@@ -103,7 +103,7 @@ experimental {
 
 原生 API 响应会按值遮蔽本字段和 `clash_api.secret`。短于 8 字节的值不遮蔽，启动时报告。
 
-token 至少 16 字节，并且不可预测。token 模式下，已启用的 listener 不在 loopback 上（通配绑定也算非 loopback）而 secret 短于 16 字节时，honk 在启动激活时记一次 WARN，之后每重新激活一次已接受配置再记一次。这条 WARN 只带 `listen` 和 `secret_length` 两个结构化字段，不记录 secret，也不拒绝配置。只监听 loopback 地址或使用密码模式时不会出现这条 WARN。它与上面短于 8 字节就不遮蔽的 warning 是两条独立的 warning。
+token 至少 16 字节，并且不可预测。token 模式下，已启用的 listener 不在 loopback 上（通配绑定也算非 loopback），且 secret 短于 16 字节时，honk 会记录一条 WARN。启动激活时记一次，之后每重新激活一次已接受配置再记一次。这条 WARN 只带 `listen` 和 `secret_length` 两个结构化字段，不记录 secret，也不拒绝配置。只监听 loopback 地址或使用密码模式时不会出现这条 WARN。它与上面短于 8 字节就不遮蔽的 warning 是两条独立的 warning。
 
 ### `native_api.password_auth`
 
@@ -199,13 +199,15 @@ Host 和 Origin 的检查独立于认证：
 
 ### Geodata 来源
 
-配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和不支持的内容编码。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。用 `assets.geodata.route` 或已存储的路由，可以让下载走路由规则，或改为经过某个代理组；路由承载不了请求时不会退回直连。每次更新都用当时适用的配置来源、已存储来源或内置来源。[主文件条目与 geodata 契约](./api.md#主文件条目与-geodata-管理)说明了网络期限、按已验证字节激活和部分耐久替换，不承诺回滚。
+配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和不支持的内容编码。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。
+
+用 `assets.geodata.route` 或已存储的路由，可以让下载走路由规则，或改为经过某个代理组；路由承载不了请求时不会退回直连。每次更新都用当时适用的配置来源、已存储来源或内置来源。[主文件条目与 geodata 契约](./api.md#主文件条目与-geodata-管理)说明了网络期限、按已验证字节激活和部分耐久替换，不承诺回滚。
 
 Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加载器仍接受旧版 `native_api` 字段，每个字段产生一条 warning；哪个字段替代哪个，见 Assets 参考中的表格。
 
 ### 共用采样与可选历史
 
-流量历史和内存历史共用现成的一秒 sampler。历史只放在内存里，重启即清空。错过采样点时留下缺口或 null，honk 既不补零，也不插值。内存读数取自进程 RSS 和可用的 cgroup v2 数据，不采用内核内存核算。
+流量历史和内存历史共用现成的一秒 sampler。历史只放在内存里，重启即清空。错过采样点时留下缺口或 null，honk 既不补零，也不插值。内存读数包含进程 RSS、可用的 cgroup v2 数据，以及 `kernel.ebpf_bytes`：本进程自有 BPF map 和 program 的 memlock 用量，每个内核对象只计一次。
 
 `record_flows: false` 禁止记录流，显式运行时设置也不例外。`record_logs: false` 禁止捕获日志，`record_dns_log: false` 禁止记录 DNS 历史。`record_traffic: false` 和 `record_memory: false` 关闭对应历史，并在重启后释放缓冲。即时计数、runtime 读数、出站读数、内存读数、控制台日志和 Clash 日志照常可用。
 
@@ -226,7 +228,7 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 
 能不能读正文和能不能写入是两件事。含凭据的源可以读，但正文被遮蔽，遮蔽后的正文不能回写。Selector 写入、受限组 PATCH，以及主文件的创建和删除，都走同一套来源写权限。自动策略里的固定成员只在运行时生效，不写回来源。
 
-源 PUT 的 `If-Match` 按磁盘字节的 SHA-256 求值，遵循 RFC 9110：strong tag、列表或多个 field line、`*` 都能匹配，weak tag 永不匹配。写完后还要执行真正的 reload 操作。写入成功不代表激活成功；不与其他编辑者协调的外部编辑器仍可能抢在最后一次检查和改名之间写入。受限组 PATCH 复用同一套来源事务，但要求已接受的组 ETag 或配置 ETag，并在写入前和激活前各检查一次；源和依赖分别检查，这个 revision 不是磁盘 hash。具体怎么从失败中恢复，见 [API 契约](./api.md#主文件条目与-geodata-管理)。
+源 PUT 的 `If-Match` 按磁盘字节的 SHA-256 求值，遵循 RFC 9110：strong tag、列表或多个 field line、`*` 都能匹配，weak tag 永不匹配。写完后还要执行真正的 reload 操作。写入完成不等于激活成功；不与其他编辑者协调的外部编辑器仍可能抢在最后一次检查和改名之间写入。受限组 PATCH 复用同一套来源事务，但要求已接受的组 ETag 或配置 ETag，并在写入前和激活前各检查一次；源和依赖分别检查，这个 revision 不是磁盘 hash。失败后如何恢复，见 [API 契约](./api.md#主文件条目与-geodata-管理)。
 
 ### 探测目标
 
@@ -370,7 +372,7 @@ experimental {
 
 ### DNS 持久化
 
-`store_dns: true` 时，每条应答是 `dns_answer` 表里的一行，内容是 `HDNS` version 2 编码，以精确缓存 key 的摘要作 primary key。恢复时只接受同时满足这些条件的行：没过期，且 key 摘要、规范 query wire、response wire 标识和当前 DNS policy 全部匹配。精确 key 里同时有入口 profile、request scope 和 operation，所以不会在不同 DNS 上下文之间混用。编码后超过 4 KiB 的条目不写入，并计入 `oversize`。
+`store_dns: true` 时，每条持久化的应答是 `dns_answer` 表里的一行，内容是 `HDNS` version 3 编码，以精确缓存 key 的摘要作 primary key。恢复时只接受同时满足这些条件的行：没过期，且 key 摘要、规范 query wire、response wire 标识和当前 DNS policy 全部匹配。该 key 保存当前策略摘要、resolver 缓存 ID、`asis` 目的地、规范 query wire 和入口 profile，没有独立的 request scope 或 operation 字段。honk 不持久化没有 leaf 的缓存应答。编码后超过 4 KiB 的条目不写入，并计入 `oversize`。
 
 ### 从 `cache.db` 升级
 

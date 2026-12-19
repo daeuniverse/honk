@@ -102,7 +102,12 @@ impl UotReceiveState {
             ));
         }
         let (data, credit) = data.into_parts();
-        self.buffered.extend_from_slice(&data);
+        if self.buffered.is_empty() {
+            // A complete PSH usually owns its allocation exclusively.
+            self.buffered = data.into();
+        } else {
+            self.buffered.extend_from_slice(&data);
+        }
         if let Some(held) = self.credit.as_mut() {
             held.merge(credit);
         } else {
@@ -185,7 +190,7 @@ const UOT_MAX_BUFFERED_BYTES: usize =
 const UOT_MAX_PACKET_SIZE: usize = 16 * 1024;
 
 /// Each sid queues up to 4096 AnyTLS PSH frames, subject to the pool's shared 12 MiB UoT byte budget.
-/// A full queue retires only that sid: dropping an arbitrary chunk would corrupt the byte stream.
+/// A sustained stall retires only that sid: dropping a chunk would corrupt the byte stream.
 pub(super) const UOT_DRAIN_QUEUE_CAP: usize = 4096;
 
 impl Drop for AnyTlsUotTransport {
@@ -639,6 +644,12 @@ mod batch_tests {
 
     #[tokio::test]
     async fn saturation_warns_and_keeps_sibling_tcp_readable() {
+        // Other tests also emit this callsite while tracing interest is process-wide.
+        if crate::bootstrap::run_global_test_in_child(
+            "proxy::anytls::uot::batch_tests::saturation_warns_and_keeps_sibling_tcp_readable",
+        ) {
+            return;
+        }
         #[derive(Clone, Default)]
         struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {

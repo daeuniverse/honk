@@ -83,7 +83,7 @@ Key 欄以破折號開頭的五列，是 dae 語法無法設定的內部欄位�
 | `bandwidth_max_rx` | `bandwidth_max_rx` | `""` | 接收頻寬提示的相容值；目前的 honk 不讀取它。 |
 | `preconnect_node_count` | `preconnect_node_count` | `"auto"` | 啟動時預熱裸 TCP 的節點數；見 [`preconnect_node_count`](#preconnect_node_count)。 |
 | `udp_warm_node_count` | `udp_warm_node_count` | `0` | 每個代理群組的 UDP 預熱候選數；見 [`udp_warm_node_count`](#udp_warm_node_count)。 |
-| `max_concurrent_dials` | `max_concurrent_dials` | `64` | 每個 generation 的代理連線和握手上限；見 [`max_concurrent_dials`](#max_concurrent_dials)。 |
+| `max_concurrent_dials` | `max_concurrent_dials` | `64` | 每個 generation 的實體出站連線和協定握手上限；見 [`max_concurrent_dials`](#max_concurrent_dials)。 |
 | —（dae 語法中不可設定） | `tproxy_mark` | `0x08000000` | 使用者空間策略路由與編譯後的 eBPF 資料路徑共用的固定 fwmark。 |
 | —（dae 語法中不可設定） | `udphop_interval_secs` | `30s` | 舊的全域 UDP hop 間隔。目前的撥號器不讀取它；協定專屬的連接埠跳躍使用節點欄位。 |
 | —（dae 語法中不可設定） | `connect_timeout_ms` | `3000ms` | 代理連線、協定準備、預連線、健康檢查和控制面撥號使用的階段逾時。透明 TCP 候選 race 與 UDP transport preparation 還共用絕對總預算 `max(10s, 4 × connect_timeout)`；不新增設定 key。 |
@@ -152,7 +152,7 @@ TCP syslog 接收端：數字 IP 加連接埠，例如 `192.0.2.10:514` 或 `[20
 
 ### auto_config_kernel_parameter
 
-自動設定 sysctl 的相容開關。執行期不再依該欄位分支；真實資料路徑一律執行固定的 best-effort sysctl 設定。
+自動設定 sysctl 的相容開關。在 TC 上，執行期不依該欄位分支；真實 TC 資料路徑一律執行固定的 best-effort sysctl 設定。
 
 該設定會把 `net.ipv6.conf.all.forwarding` 固定為 1，因此會為每個 WAN 根介面寫入 `net.ipv6.conf.<wan>.accept_ra=2`，包括同時作為 LAN 的介面。介面出現在網卡拓撲中時就會立即寫入，無論是啟動時已存在或之後才出現；寫入不等待該介面的 hook，也不要求連結 UP。這樣一來，SLAAC/RA 學到的 IPv6 預設路由不會因為 forwarding 被固定而過期消失。
 
@@ -166,7 +166,7 @@ TCP syslog 接收端：數字 IP 加連接埠，例如 `192.0.2.10:514` 或 `[20
 
 把有歧義的 LAN 轉發 UDP 原始封包留在 NFQUEUE，直到使用者空間做出最終決策。此功能需要真實 eBPF 後端。
 
-XDP/TUN（包括未宣告 `datapath` 的嵌入式裸 TUN）省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
+XDP/TUN（包括未宣告 `datapath` 的嵌入式裸 TUN）省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設定 `global.nfqueue_enable: false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
 
 在 TC 上，啟動降級會記錄 `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled`，並帶 `reason` 欄位：`the mock eBPF backend was selected`、`honk-core was built without the ebpf feature`，或固定佇列前置檢查的錯誤。honk 不改寫設定檔，在本行程內保持關閉。
 
@@ -176,7 +176,7 @@ XDP/TUN（包括未宣告 `datapath` 的嵌入式裸 TUN）省略 `global.nfqueu
 
 `experimental.udp_nfqueue.enabled` 已棄用，改用 `nfqueue_enable`。舊寫法仍被接受，並產生遷移 warning；TC 後端兩者同時存在時以 `nfqueue_enable` 為準。
 
-只有確實發生過降級時，寫入和 reload 才能繼續請求 `nfqueue_enable: true`，而 NFQUEUE 的生效值保持關閉。省略該 key、採用預設值 `true`，也算這種請求。降級分兩種：啟動早期的降級（mock、不帶 `ebpf` feature，或固定佇列的前置檢查失敗），以及資料路徑 admission 之前較晚發生的佇列、規則或健康檢查降級。請求的來源文字保持原樣，生效值在本行程的整個生命週期內都是 `false`。honk 不會自動重試啟用，只有重啟才會重試。沒有發生降級時，開關的變更仍需重啟。[通用 reload 流程](../design/control-plane.md#reload-與執行時-generation) 會在指紋/no-op 檢查之前正規化生效設定；原生 API 的寫入前檢查與完整驗證使用同一套重啟策略。
+只有確實發生過降級時，寫入和 reload 才能繼續請求 `nfqueue_enable: true`，而 NFQUEUE 的生效值保持關閉。省略該 key、採用預設值 `true`，也算這種請求。降級分兩種：啟動早期的降級（mock、建置缺少 `legacy-tc`（`ebpf` 會啟用它），或固定佇列的前置檢查失敗），以及資料路徑 admission 之前較晚發生的佇列、規則或健康檢查降級。請求的來源文字保持原樣，生效值在本行程的整個生命週期內都是 `false`。honk 不會自動重試啟用，只有重啟才會重試。沒有發生降級時，開關的變更仍需重啟。[通用 reload 流程](../design/control-plane.md#reload-與執行時-generation) 會在指紋/no-op 檢查之前正規化生效設定；原生 API 的寫入前檢查與完整驗證使用同一套重啟策略。
 
 `0.1.0-beta.4` 及更早版本沒有這個豁免：啟動降級後，該欄位仍在需重啟的比較範圍內，所以請求 `true`（包括省略該 key）的寫入和 reload 都會因需重啟而被拒絕，重新啟動後也一樣。只有在來源檔案裡寫 `nfqueue_enable: false` 才能寫入。
 
@@ -290,7 +290,7 @@ global {
 
 ### preconnect_node_count
 
-啟動時執行一輪裸 TCP 預熱，只執行一次。`"auto"` 最多選擇八個合格節點，同時進行四次嘗試；明確指定 `N` 時最多選擇 `N` 個，同時最多 `min(N, 8)` 個。各群組目前的選擇優先，之後再依節點設定順序補充。`0` 關閉這一輪預熱。
+啟動時執行一輪裸 TCP 預熱，只執行一次。`"auto"` 最多選擇八個合格節點，最多同時嘗試四次；明確指定 `N` 時最多選擇 `N` 個，同時最多 `min(N, 8)` 個。各群組目前的選擇優先，之後再依節點設定順序補充。`0` 關閉這一輪預熱。
 
 可接受的取值見[預熱與撥號預算](#預熱與撥號預算)。
 
@@ -304,11 +304,11 @@ global {
 
 ### max_concurrent_dials
 
-請求每個 generation 的實體代理連線和協定握手上限。執行期資源預算可能進一步收緊。
+請求每個 generation 的實體出站連線和協定握手上限。執行期資源預算可能進一步收緊。
 
 實際值至少為一，最多為 `1024`；更大的設定值會被接受，但會收緊到上限。重疊的 reload generation 還會共用一個由檔案描述元推導出的上限。
 
-Ready pool 命中、已熱 transport 上的邏輯流以及 `direct`/`block` 不佔 permit。
+Ready 池命中與在已熱 transport 上打開的邏輯流不佔 permit。`block` 從不撥號；新的實體 `direct` TCP 連線會佔用一個 permit。下放到資料路徑的直連流與經標記 HTTP 用戶端直連的 UI 下載不經過此閘門。
 
 ## 列表取值
 
@@ -340,7 +340,7 @@ XDP 先關閉擷取准入並卸離實體鏈路，再等待 Endpoint 的輸出與
 
 ## socket mark
 
-`so_mark_from_dae: 0` 或省略該項時，保留歷史上的實際 mark `0x100`。非零值會取代 `0x100`，不會和它按位元 OR。honk 會在 connect/send 之前原樣套用這個 mark，作用於代理 carrier、bootstrap/DNS、健康檢查、訂閱和 UI 下載。資料路徑依設定值做精確的旁路比對；只帶有 `0x100` 這一個位元並不能免於攔截。透明 listener socket 使用同一個 mark 供核心辨識；accept 得到的 TCP 用戶端 socket 會清除這個 mark。獨立的 `dns.bind` 入口仍是普通的無 mark 本機服務。
+`so_mark_from_dae: 0` 或省略該項時，保留歷史上的實際 mark `0x100`。非零值會取代 `0x100`，不會和它按位元 OR。honk 會在 connect/send 之前原樣套用這個 mark，作用於代理 carrier、bootstrap/DNS、健康檢查、訂閱和 UI 下載。資料路徑依設定值做精確的旁路比對；只帶有 `0x100` 這一個位元並不能免於攔截。TC 會清除透明監聽接受的 TCP socket 上繼承的 mark。TUN 和啟用 Host 的 XDP 在綁定 DNS、Clash 與原生 API 監聽前設定並核對旁路 mark，服務端接受的 socket 保留該值。必須設定 mark 的實體出站 socket 會傳播權限拒絕等錯誤。
 
 dae 全域純量沿用 honk 既有的十六進位優先規則：`10` 和 `0x10` 都表示 16。格式錯誤或溢位的文字會產生診斷，並退回原始值 `0`，實際生效的是 `0x100`，建議明確寫出 `0x`。這與[直連規則 mark](./routing.md#策略路由-mark) 不同：後者沒有字首時按十進位解析，錯誤值直接拒絕設定。
 
@@ -377,7 +377,7 @@ honk 不提供 `mixed-port`、`redir-port`、HTTP 或 SOCKS 代理監聽。Clash
 
 ## Linux TUN Endpoint
 
-以 `datapath.tun` 選用 honk 建立的非持久化 Linux TUN。以下資源由操作者選擇。
+以 `datapath.tun` 明確選用 honk 建立的非持久化 Linux TUN。以下資源由操作者選擇。
 
 ```dae
 global {
@@ -405,26 +405,48 @@ routing {
 }
 ```
 
-| `tun` 欄位 | 設定 |
+| `tun` 欄位 | 必需值與准入 |
 | --- | --- |
-| `name` | 必填。1–15 個 ASCII 位元組，僅限 `[A-Za-z0-9_.-]`。拒絕 `.`、`..`、`lo`、不分大小寫的 `auto` 及同名介面。 |
-| `mtu` | 選填，預設 `1500`。接受 `1280..=65535` 的整數。 |
-| `queues` | 選填，預設 `1`。接受 1 到 8 的整數，包括非 2 的冪。大於 1 時須設定 `host_facts: false`。變更須重新啟動。 |
-| `host_facts` | 選填的嚴格布林值，預設 `false`。`true` 須搭配 `queues: 1`、包含 `packet-ebpf` 的建置及實際來源擷取。參閱 [pname](./routing.md#pname)。 |
-| `address4` / `address6` | 至少一個。使用 `/32` 或 `/128` 的單播主機位址。 |
-| `table` | 必填。須為未使用的專用路由表，範圍 `1..=0xfffffffe`，排除 `253..=255`。 |
-| `rule_priority` | 必填。五個連續優先順序均須空閒，第一個大於等於 1，最後一個小於 32766。 |
-| `capture { ... }` | 必填。1–64 筆已設定的位址家族 CIDR 網路前綴。拒絕含主機位元及互相包含的前綴。 |
+| `name` | 必填；1–15 個 ASCII 位元組，僅限 `[A-Za-z0-9_.-]`，拒絕 `.`、`..`、`lo` 和不分大小寫的 `auto`。該 netns 內必須尚無同名連結，絕不接管或替換既有連結。 |
+| `mtu` | 可省略，預設 `1500`；整數 `1280..=65535`。 |
+| `queues` | 可省略，預設 `1`。接受 1 到 8 的整數，包括非 2 的冪。大於 1 時要求 `host_facts: false`。 |
+| `address4` / `address6` | 至少設定一個，嚴格使用 `/32`、`/128` 主機前綴。拒絕 unspecified、multicast、broadcast、mapped IPv6、link-local 及重複的本機位址。 |
+| `table` | 必填；`1..=0xfffffffe`，排除 `253..=255`。任何現存 route/rule 都不得使用此專用表。 |
+| `rule_priority` | 必填，第一優先順序 P；`P >= 1` 且 checked `P+4 < 32766`。五個優先順序 `[P,P+4]` 必須全部空閒。 |
+| `host_facts` | 可省略的嚴格布林值，預設 `false`。`true` 要求 `queues: 1`、包含 `packet-ebpf` 的建置與真實來源擷取。變更需重新啟動。 |
+| `capture { ... }` | 必填，1–64 條已設定位址族內的規範 CIDR 網路。拒絕主機位元與互相包含的冗餘前綴；排序並去重。僅接受裸前綴，不接受鍵值條目或巢狀區塊。 |
 
-結構化設定使用單一 `tun` 物件。dae 可跨區段或 include 補充同一 `tun` 後端的不同設定，不可重複欄位或 `capture` 區塊。變更裝置設定須重新啟動。省略 MTU、`queues` 或 `host_facts` 分別等同於設定 `1500`、`1` 或 `false`。策略重新載入沿用現有 FD 與分片。
+TUN 不接受 XDP 介面、繫結或輪詢設定。dae 的多個分段或 include 可補充同一 `tun` 後端的不同設定，不可重複欄位或 `capture` 區塊。結構化輸入只接受一個 `tun` 物件。
 
-執行時須能存取 `/dev/net/tun`、設定 TUN 和路由，並設定 `SO_MARK`。省略 NFQUEUE 或設為 `false`，清空 `global.lan_interface` 和 `global.wan_interface`，並使用實際後端。Direct 會建立新的對外連線。請參閱 [TUN 設計](../design/datapath.md#linux-tun-endpoint)與[完整 Linux TUN 資源規則](../../en/reference/global.md#linux-tun-endpoint)。
+要求 Linux、`/dev/net/tun`、建立/設定 TUN 與套用 `SO_MARK` 的權限，不能傳 `--mock-ebpf`。NFQUEUE 可省略或設為 `false`，並保持 `global.lan_interface`/`wan_interface` 為空。拒絕非零 traffic rule/default mark、MAC 謂詞及其否定；行程名稱謂詞要求單佇列 HostFacts。既有四種 dial mode 均可使用。參見 [pname](./routing.md#pname)。
 
 ### TUN 准入限制
 
-每個啟用的位址族都須有可用的來源位址與不經 TUN 的主路由出口。除了標準 local、main、default 規則，不得有外部規則或路由佔用保留的表與優先順序；不支援 VRF、流量規則的非零 mark 或 MAC 條件。程序名稱條件僅適用於單佇列的 `host_facts: true`。啟用 IPv4 時，`net.ipv4.conf.all.rp_filter` 只接受 `0` 或 `2`；honk 不會修改此全域設定。
+對每個已啟用位址族，honk 驗證系統 priority-0 local rule，並安裝恰好五條自有 RPDB rule；M 為有效 `global.so_mark_from_dae`，T 為 `tun.table`，P 為 `tun.rule_priority`：
 
-每個啟用的位址族由 honk 安裝五條規則：精確符合旁路 mark 及來自 TUN 的流量分別查 main，查無路由即禁止；其餘流量查專用表。每個擷取前綴先建立 metric 32760 的黑洞路由，就緒後才加入 metric 1024 的 TUN 路由。不接管同名裝置、不複製主路由，也不在設定失敗時退回 TC。
+| 優先順序 | 精確匹配 | 動作 |
+| --- | --- | --- |
+| P | `fwmark M/0xffffffff` | `lookup main` |
+| P+1 | `fwmark M/0xffffffff` | `prohibit` |
+| P+2 | `iif <tun.name>` | `lookup main` |
+| P+3 | `iif <tun.name>` | `prohibit` |
+| P+4 | 全部流量 | `lookup T` |
+
+系統 local rule 先執行，32766/32767 的普通 main/default rule 保留。T 中每條 capture prefix 先安裝 metric 32760 的 static blackhole guard，Endpoint 啟動後才加入經 TUN 的 metric-1024 unicast route。不複製 main 表，不合成私網豁免。daemon socket 經 P/P+1 旁路；寫入 TUN 的回覆作為新介面 ingress 進入核心，經 P+2/P+3 回程。main 缺路由時終止，不重新進入 TUN。
+
+兩個位址族的使用中 capture 都使用 metric 1024：Linux 會規範化 IPv6 的 metric 0，而 IPv4 刪除時 metric 0 表示通配。Exclusive create、回讀與刪除均使用完整 route key：table、位址族、prefix、output interface 與 metric。Blackhole guard 保持 32760。
+
+操作者持有 main/default 路由、WAN/LAN 位址、NAT、防火牆與 forwarding 開關，並須保持拓撲穩定。每個已啟用族都須有可用來源位址與非 TUN 的 main uplink；拒絕 main/default 中經 TUN 的路徑、額外 local rule、P 之前的其他 rule、VRF/l3mdev、未知 selector/action 及其他對 T 的引用。擷取段與回包段必須保持實際 L3 策略輸入，不宣稱外部 NAT 等價。拓撲變化或通知遺失關閉擷取；watcher 不是抵禦並行特權路由修改的原子柵欄。僅自有 TUN 設定 `rp_filter=0`，IPv6 關閉自動位址產生/RA，明確設定 NODAD 位址。
+
+啟用 IPv4 時，TUN 啟動會在建立 TUN 裝置或其設定收據之前讀取 `net.ipv4.conf.all.rp_filter`。啟用 `host_facts: true` 時，會先建立來源收據、pin 目錄與 BPF 程式。接受 `0` 和 `2`；嚴格模式（`1`）、未知值或讀取失敗均拒絕啟動。請在啟動 honk 前將其設為 `0` 或 `2`。Linux 驗證本機交付回覆的來源位址時，使用 `iif=lo` 和封包的 mark（未標記的實體承載回覆為 `0`）反向查路由。在 TUN capture RPDB 下，該查詢命中經 TUN 的捕獲路由，與真實入站介面不符，因此嚴格模式會丟棄代理/Direct 承載回覆。有效設定取 `max(all, interface)`，自有 TUN 的 `0` 無法降低全域 `1`。honk 從不寫入全域值，也不修改 WAN/LAN 的 `rp_filter`。操作者在啟動後改為嚴格模式不會被執行時偵測。僅 IPv6 的 TUN 不讀取也不因該 IPv4 設定而拒絕啟動；IPv6 沒有對應的 `rp_filter` 設定。
+
+Setup 以 create-new、拒絕符號連結、mode 0600 建立 `<data_dir>/state/tun-<netns_cookie>-<instance_nonce>.json` 收據，記錄完整原始碼 SHA、PID/starttime、netns cookie、link/attachment identity 及精確 address/route/rule key。每次外部變更前先持久化 Intent；ACK 與 Removed 狀態均持久化並 fsync。它只供操作者精確核對清理，不授權重放 setup、接管資源或刪除歸屬不明物件。詳見 [TUN setup 與拆卸](../design/datapath.md#linux-tun-endpoint)。
+
+Direct TCP/UDP 明確使用 Endpoint relay：真實 TUN FD read → scoped Stack → canonical Router → 新建 direct/proxy outbound → 生成回覆 → 所屬分片的 FD。啟用 `host_facts: true` 時，經認證的應用 socket 記錄攜帶原始來源事實進入獨立 Host scope；見證過但沒有歸屬的記錄仍按 plain 處理，尚未證明為 Transit。只有經認證的 Host 來源且名稱存在時，才提供行程名稱；Missing 不匹配正向謂詞，但匹配其否定。兩個 scope 共用一份行程級 capture 預算：有效記憶體不可讀時為 384 MiB，否則取有效記憶體（主機與 cgroup 限制中可讀取的較小值）的八分之一、限制在 384 MiB–4 GiB，並在有效記憶體低於 768 MiB 時進一步縮減（見 [netstack 設計](../design/netstack.md)）。獨立 DNS 與透明 DNS 共用路由事實。來源准入要求真實支援，來源錯誤不能回退 plain；讀取延遲不刷新原始來源有效期。生成回覆不提供原 operation 或 pre-NAT/TTL 等價。
+
+切換後端或改變規範化後的 TUN 裝置設定（包括 `queues` 和 `host_facts`）均需重新啟動。省略時分別等同於 MTU 1500、`queues: 1` 與 `host_facts: false`。policy/group/DNS/訂閱/mode 更新沿用既有 FD 與 scope。`dns.bind` 語義變化仍需重新啟動。正常停止時先撤銷 capture，等待真實 owner 退出，再移除自有 rule/guard 與設定收據，恢復 main 路由。失敗或未確認清理時保留 blackhole、rule 與收據，供停源後核對並精確清理；不自動重開、接管或回退後端。
+
+`/configs.tun` 報告已接受設定（`enable`、`device`、`mtu`、`stack: "honk"`），IPv6 投影由 `address6` 決定；這些欄位不是就緒證明。就緒由 `capture_ready()` 後的 lifecycle Running、`TUN datapath ready` 與 sd_notify 表達；native datapath 可見性為 `partial`（`state` 可為 `unknown`）。
 
 ## 網卡語義
 
@@ -503,22 +525,29 @@ IP6GRE 如果只有單播 remote、沒有明確的 local 位址，可能不帶 `
 
 ### 擷取後端選擇
 
-省略 `datapath` 時，常駐程式使用 TC；`datapath {}` 或 `datapath { tc {} }` 明確選擇 TC。`datapath.xdp` 和 `datapath.tun` 對需要中繼的流量使用 Endpoint，不提供路由器的轉送、防火牆或 NAT。舊版設定請參閱[遷移說明](../../migration/zh/datapath-v2.md)。
+省略 `datapath` 時，常駐程式使用 TC；`datapath {}` 或 `datapath { tc {} }` 明確選擇 TC。Linux XDP 使用 `xdp` 子塊：
 
 ```dae
+global {
+    dial_mode: ip
+}
 datapath {
     xdp {
-        lan: eth1, wg0?
-        wan: eth2
-        host: eth0.100
-        xsk: auto
+        lan: lan0
+        wan: wan0
     }
 }
 ```
 
-實體 LAN 與 WAN 是受信任的入口分區，不代表所有封包都要中繼。Endpoint 會終止需要中繼的 Direct TCP/UDP，另開對外通訊端。`wan` 僅限實體介面；只有 `lan` 接受輔助裸 IP 介面及選用的 `?`。
+需要中繼的 Direct TCP/UDP 由 Endpoint 在本機終止，再用新 socket 轉發。選擇 XDP 不會把所有封包都改為中繼。舊版平鋪設定見[遷移說明](../../migration/zh/datapath-v2.md)。
 
-實體擷取的 `xsk` 可設為 `copy`、`zerocopy`（預設）或 `auto`；Auto 依成員能力與所需區段數選擇，每次繫結都會回讀確認，不會在失敗後改用 Copy。變更後端、LAN/WAN/Host 清單順序、`?` 或生效的 `xsk`、`workers`、`dns_projection` 都須重新啟動。Host 不使用 AF_XDP 佇列。
+介面角色是可信的 LAN/WAN 入站分區，不是執行方式；必須繫結發現的全部 RX 佇列。XDP 不可同時設定 `global.lan_interface` 或 `global.wan_interface`。切換後端、改變 LAN/WAN/Host 各自的順序、LAN 的 `?` 或生效的裝置設定都需要重新啟動。未知欄位和不支援的流量標記均拒絕。`wan` 只接收實體介面，`lan` 也接收[輔助裸 IP 介面](#輔助-l3-lan)。
+
+實體擷取的 `datapath.xdp.xsk` 可設為 `copy`、`zerocopy`（預設）或 `auto`；省略仍強制 ZeroCopy。Auto 依成員能力與所需區段數選擇，每次繫結都會回讀確認，選定模式失敗後不會重試其他模式。省略與明確設定 `zerocopy` 在 reload 時等價；變更模式需要重新啟動。TC 和 TUN 拒絕明確設定模式；Host 不使用 AF_XDP 佇列。
+
+`datapath.xdp.workers` 僅適用於 XDP，接受 `1`（預設）、`2`、`3` 或 `4`，修改有效值需要重新啟動。設定 `W > 1` 時，至少一個實體成員必須有 `W` 個雙向佇列，行程繼承的 CPU 親和集合也至少要有 `W` 個 CPU。不同成員的佇列不可相加；Host 和輔助 LAN 不提供實體佇列。每個實體 worker 在獨立執行緒上持有自己的佇列與 Stack 分片。獨立的非同步協調器負責 Host 擷取；純 Host 設定不啟動任何實體 worker。實體 worker 共用記憶體與流數上限，以及一份可選的 Busy 配額；校準涵蓋每個 worker 的佇列與 CPU。
+
+舊部署若依賴 Copy，請在新 `xdp` 子塊中指定 `xsk: copy`；省略 `xsk` 不會自動回退到 Copy。
 
 JSON、TOML 和 YAML 都在 `datapath` 下放一個非 null 的後端物件。空的 `datapath` 物件或多個後端鍵都會被拒絕；明確選擇 TC 寫作 `{"datapath":{"tc":{}}}`。介面清單是字串陣列。以下三例選擇相同的裝置：
 
@@ -539,31 +568,49 @@ datapath:
     xsk: auto
 ```
 
-`datapath.xdp.workers` 僅適用於 XDP，可設為 `1`（預設）、`2`、`3` 或 `4`。設定 `W > 1` 時，至少一個實體成員須有 `W` 個雙向佇列，繼承的 CPU 親和性集合也須包含至少 `W` 個 CPU。不同成員的佇列不可相加；Host 與輔助 LAN 不提供實體佇列。每個實體工作執行緒持有自己的佇列和堆疊分片，共用記憶體、連線上限與一份可選的 Busy 配額；校準涵蓋各執行緒的佇列與 CPU。獨立的非同步協調器負責 Host 擷取；純 Host 設定保留預設值 `1`，但不啟動任何實體封包執行緒。
-
 ### XDP 准入限制
 
-XDP 不可同時設定 TC 的 `global.lan_interface` 或 `global.wan_interface`。具 IP 位址的乙太網路與 bond 皆可作為實體根介面，但必須繫結所有 RX 佇列，不得已有外部 XDP 程式；任何預設路由都不能經過受擷取的輸出。啟動後仍須由操作者維持路由條件。實體入口可提供來源 MAC，不能據此識別程序。更多限制見 [XDP 介面選擇與重新載入](../design/datapath.md#xdp-介面選擇與重新載入)。
+XDP 不可同時設定 TC 的 `global.lan_interface` 或 `global.wan_interface`。每個實體成員必須繫結所有發現的 RX 佇列，且不得已有外部 XDP 程式；任何預設路由都不能從受擷取的輸出離開。啟動後仍須由操作者維持這項條件。實體入口提供來源 MAC，但沒有經認證的行程事實；未啟用 Host 時，pname 使用 Missing 語義並透過現有 `pname_routing` 回報降級，路由器本機發起的流留在核心。具 IP 位址的乙太網路與 bond 介面皆可作為實體根介面，位址本身不是拒絕理由。實體 link 由 FD 持有，行程退出時 detach；honk 修改的 VLAN RX stripping 位元在正常停止或啟動失敗時恢復，SIGKILL 後保持關閉。更多限制見 [XDP 介面選擇與重新載入](../design/datapath.md#xdp-介面選擇與重新載入)。
 
 ### 輔助 L3 LAN
 
-在至少一個實體 LAN 或 WAN 旁，可設定最多八個不同的輔助 LAN 名稱。裝置須承載裸 IP（`ARPHRD_NONE`）、沒有硬體位址、MTU 在 1280–65535 之間、不經預設路由且未啟用 BIG TCP。實體介面不符合 XDP 條件時，不會退回 TCX。
+```dae
+datapath {
+    xdp { lan: eth1, wg0? }
+}
+```
 
-`wg0?` 可等待尚不存在的介面；缺少必填的 `wg0` 或已存在的乙太網路介面帶有 `?` 都會拒絕啟動。合格但尚未啟用的裝置可等待；就緒後兩種寫法都可重新繫結合格的替代介面。每個作用中的繫結使用 TCX ingress 與無位址、非持久化的 `honk-l3-<n>` TUN，不建立路由或政策規則，也不移除既有的 ingress 分類器。若重新導向會略過分類器，便拒絕繫結。實體擷取介面上使用 UDP 53 埠的本機服務須有明確的靜態 `direct(must)` 規則。
+至少設定一個實體 XDP `lan` 或 `wan` 後，`xdp.lan` 可額外加入裸 IP 入口。最多設定八個名稱不同的輔助介面；它們不計入實體 worker 或 RX 佇列。介面必須實際承載裸 IP（`ARPHRD_NONE`）、沒有硬體位址、MTU 為 1280–65535、不得作為預設路由的出口，且未啟用 BIG TCP。乙太網路、PPP 或 GRE 裝置不會只因名稱而獲准。此角色不適用於 TC 或 TUN。Host 出口必須與這些介面分開。實體介面 XDP 准入失敗時，絕不退回 TCX。
+
+缺少 `wg0?` 時以 `waiting_link` 啟動；缺少 `wg0`，或已存在的乙太網路介面帶 `?`，都會拒絕啟動。合格但尚未啟用的介面可用任一種寫法等待。就緒後，兩種寫法都會在介面重建時重新繫結，但絕不繫結不合規的替代介面。作用中的繫結使用 TCX ingress 與自有、無位址、非持久的 `honk-l3-<n>` TUN。不要將這些生成名稱用作設定的介面名稱。honk 不為內部 TUN 建立路由、策略規則或位址，也不移除既有 ingress 過濾器：若 Endpoint 重定向會略過既有的傳統分類器，該輔助介面便無法繫結。在**被實體擷取的介面**上監聽 UDP 53 的 WireGuard 伺服器，需要為該監聽器設定明確的靜態 `direct(must)` 流量規則；本機服務豁免不涵蓋連接埠 53。
 
 ### XDP Endpoint DNS 投影
 
-至少有一個 LAN 或 Host 時，省略 `dns_projection` 等同於 `true`；設為 `false` 可停用。純 WAN、TC 或 TUN 不接受明確設定；重複宣告或結構化輸入的 `null` 也無效。
+`datapath.xdp.dns_projection` 是選用布林值，僅適用於至少有一個 `lan` 或 `host` 介面的 XDP 設定。省略與 `true` 都啟用投影；`false` 關閉。有效值變更需要重新啟動。TC、TUN 與沒有合格介面的 XDP Endpoint 必須省略；在這些設定中明確寫出任一布林值都會被拒絕。合併分段或 include 中的重複宣告，以及結構化輸入中的明確 `null`，也會被拒絕。
 
-非 53 埠的純 TCP SYN 或完整 UDP 資料報，若規則選中無 mark 的 `direct(must)`，或在 Rule 模式選中無 mark 的 `direct`，才可依 DNS 事實走核心路由。缺少、過期或衝突的事實不授權新流。需要重組的 UDP 首片不能建立或更新原生歸屬；靜態規則及已確認的 conntrack 判定不變。
+LAN、輔助 L3 LAN、Host、TUN、TC 與設定的 `dns.bind` 監聽器在同一個控制面內共用 DNS 路由事實。實體 XDP WAN 可以回應連接埠 53，但不發布也不查詢這些事實，也不觸發回填；VLAN 繼承其根介面角色。
 
-LAN、輔助 L3 LAN、Host、TUN、TC 與獨立的 `dns.bind` 監聽器共用同一控制面的 DNS 路由事實。實體 XDP WAN 可以回應 53 埠，但不寫入、不讀取這些事實，也不觸發回填。VLAN 繼承根介面角色。
+目的連接埠非 53 的純 TCP SYN 或完整 UDP 資料報，在有序策略選中無 mark 的 `direct(must)`，或在任意 `dial_mode` 的 Rule 模式中選中一般無 mark 的 `direct` 時，可走核心路由。事實缺失、過期或衝突時，不授權新的原生流；靜態 D1 規則，包括 `:53 direct(must)`，維持不變。
 
-啟用 DNS 投影時，偵測到 `notrack` 只在本次擷取中警告一次並設定 `notrack_observed`，不關閉投影。不可達或僅套用於回送介面的規則以及 Host 出口不受影響。若受擷取的 LAN 或輔助 L3 LAN 流量因此無法建立 conntrack，非 SYN TCP 封包可能被丟棄，不同的未確認流可能累積至 8,192 個名額。此時請設 `datapath.xdp.dns_projection: false` 並重新啟動。非零或無法確認的 zone 仍會使啟動或執行期間的檢查失敗。
+完整的 UDP 資料報可以有空酬載，或帶有 IPv6 atomic fragment 標頭。真正需要重組的第一片無法取得或續簽 DNS 原生歸屬：新流走 Endpoint 路徑，而既有的原生 pending 流若沒有 conntrack 匹配，會丟棄該封包。後續分片沒有連接埠，沿用既有的分片判定，不重新查詢 DNS。靜態 Direct 與已確認的 conntrack 匹配維持原行為。
+
+TCP 與 UDP 合計最多有 8,192 條等待相符 conntrack 證據的 DNS 原生流。達到上限時，新流改為競爭 Endpoint 歸屬。在 conntrack 接手之前，重複的 SYN 或後續資料報仍須符合當時的策略；失去許可時會丟棄該封包，不會拆分同一條流。同一條流競爭且有限次檢查仍無法判定所有者時，只丟棄該封包。相符的 conntrack 項目，或閒置 30 秒後的回收，可以退役 pending 記錄；30 秒不是保證刪除時間。
+
+啟用 DNS 投影時，觀測到 `notrack` 會在每次擷取中警告一次並設定 [`notrack_observed`](./api.md)，不會停用投影。不可達或只作用於迴環的規則，以及 Host 出口，不受影響。若規則讓被捕獲的 LAN 或輔助 L3 LAN 流量無法建立 conntrack，非 SYN TCP 可能遭丟棄，不同的未確認 tuple 可能累積至 8,192 上限。此時請設 `datapath.xdp.dns_projection: false` 並重新啟動。非零或無法證明的 zone 在啟動時與定期檢查中都會造成致命錯誤。
 
 ### XDP Host Endpoint
 
-用 `datapath.xdp.host` 指定 1–4 個不同的本機出口，需使用包含 `packet-ebpf` 的建置。拒絕 `lo`、`auto`、`?`，以及與實體成員、VLAN 或輔助 LAN 重疊的擷取範圍。介面尚不存在時可等待；不相容的介面不能掛載。每個作用中的出口持有一個無位址、非持久化的 `honk-host-<n>` TUN，不要替它設定路由、位址或封包改寫程式。已證實可 Direct 的封包沿用原通訊端，其餘 Endpoint 回覆由原出口回注。程序名稱是通訊端的觀測結果，不是每次傳送時的呼叫者身分。
+使用包含 `packet-ebpf` 的建置（`ebpf` 也包含此特性），可在明確指定的出口介面上分類本機發起的 TCP/UDP：
+
+```dae
+datapath {
+    xdp { host: eth0 }
+}
+```
+
+設定 1–4 個不同名稱。拒絕 `lo`、`auto`、與實體擷取範圍（包括 bond 成員與 VLAN）或輔助 LAN 重疊的介面。見[遷移說明](../../migration/zh/gateway-host.md)。純 Host 設定不需要實體佇列，因此只支援預設的單一 worker。更改介面清單需要重新啟動。
+
+支援的乙太網路、VLAN、網橋或裸 IP 出口（例如 WireGuard）需要 MTU 1280–65535 與一般的 GRO/GSO 大小。介面不存在時等待連結出現；不相容的介面無法取得 hook。每個使用中的出口各自擁有一個無位址、非持久的 `honk-host-<n>` TUN。不要為這些私有裝置新增位址、路由或封包改寫程式。honk 不修改主路由，也不要求主機防火牆為空。
 
 ### XDP Host 的 PPP 出口
 
@@ -571,33 +618,39 @@ LAN、輔助 L3 LAN、Host、TUN、TC 與獨立的 `dns.bind` 監聽器共用同
 
 ### XDP Host 的 RAWIP 與固定隧道出口
 
-`ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。MTU 必須為 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大 輔助裸 IP LAN 的准入範圍。
+`ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。固定隧道需要 MTU 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大輔助裸 IP LAN 的准入範圍。
 
 固定隧道不支援 FOU/GUE。承載介面不得是迴路介面、無法驗證的裝置（包含私有 TUN）或另一個已設定的 Host 介面；同層 VLAN 可以共用未受擷取的底層介面。
 
+已證明可 Direct 的封包沿用原 socket，Endpoint 流固定在原出口，回覆由該出口注入 Linux。行程名稱是 socket 觀測，不能證明每次 `sendmsg` 的呼叫者。Host 模式中，honk 要求本機發起的 socket、管理與 DNS 監聽器使用有效的 bypass mark。容量與延遲封包見 [Host source custody](../../en/design/datapath.md#host-source-custody)。`datapath.tun` 有獨立的 `host_facts` 契約。
+
 ### 有界自適應輪詢
 
-只有 XDP 接受 `poll_mode: event` 或 `adaptive`。預設的 `adaptive` 從 Event 開始；明確設定 `event` 則不主動輪詢。TC/TUN 即使收到 `event` 也拒絕。輪詢與校準可重新載入，不重建裝置，也不清除行程配額或債務。
+XDP 的 `datapath.xdp.poll_mode` 接受 `event` 或 `adaptive`。省略表示選擇 adaptive **策略**，不是立即進入 Busy：owner 從 Event 開始。明確設定 `event` 禁止主動輪詢，但允許保留完全相同的調參與校準區塊，用於 Event/adaptive 對照。TC/TUN 拒絕任何明確模式（包括 `event`）及任何 `busy_poll` 區塊。輪詢與校準可重新載入而不重建裝置；變更會清除本機資格累計，但不重置行程配額或債務。
 
-選用的 `busy_poll` 區塊只能宣告一次。使用時下列九個欄位全部必填，均為無符號十進位整數；沒有預設 PPS 門檻。
+`datapath.xdp.busy_poll` 是選用的單例區塊；出現時下列九個整數全部必填，不提供已校準的 PPS 預設值。值採用無號十進位整數，不接受 duration 字串或浮點數。
 
-| 欄位 | 型別 | 範圍 |
+| 欄位 | 型別 | 接受的安全/表示邊界 |
 | --- | --- | --- |
 | `pps_enter` | `u32` | `1..=4294967295` |
 | `pps_exit` | `u32` | `0 <= pps_exit < pps_enter` |
 | `observation_window_us` | `u32` | `1..=60000000` 微秒 |
 | `enter_windows` | `u16` | `2..=65535` 個連續完整視窗 |
 | `exit_windows` | `u16` | `1..=65535` 個連續完整視窗 |
-| `max_busy_us` | `u32` | `1..=1000` 微秒，且不超過 `budget_us` |
-| `empty_rounds` | `u16` | `1..=65535` 個完整的裝置空輪次 |
-| `budget_window_us` | `u32` | `1..=60000000` 微秒 |
-| `budget_us` | `u32` | `0 < budget_us < budget_window_us` |
+| `max_busy_us` | `u32` | `1..=1000` 微秒且 `<= budget_us` |
+| `empty_rounds` | `u16` | `1..=65535` 個完整空裝置輪次 |
+| `budget_window_us` | `u32` | `1..=60000000` 微秒（W） |
+| `budget_us` | `u32` | `0 < budget_us < budget_window_us`（B） |
 
-唯一可選子區塊 `calibration` 也只能宣告一次。出現時須提供正整數 `schema`（`u16`）和 `counting_revision`（`u32`）、`status: candidate | qualified`，以及 `executable_sha256`、`context_sha256`、`parameter_sha256`、`evidence_manifest_sha256`。每個摘要都是 64 個小寫十六進位字元。執行時只接受版本 `1` / `1`；其他格式正確的版本維持 Event。未知、重複、缺漏或超出範圍的欄位會被拒絕。
+唯一的可選子區塊是單例 `datapath.xdp.busy_poll.calibration`。出現時全部欄位必填：正整數 `schema: u16`、正整數 `counting_revision: u32`、`executable_sha256`、`context_sha256`、`parameter_sha256`、`status: candidate | qualified` 和 `evidence_manifest_sha256`。四個摘要各為恰好 64 個小寫十六進位字元。消費端要求 schema 1 / counting revision 1；格式正確的其他版本維持 Event 並回報不匹配原因，不會假設相容。
 
-`candidate` 的證據摘要須對應已預先登錄的實驗清單，且須在啟動行程時明確啟用校準實驗；重新載入不能開啟。`qualified` 則須對應已完成並經審查的證據。兩者都必須與執行檔、實際裝置環境及參數完全相符。摘要不是簽章，也不是效能收益的證明。
+`candidate` 的 `evidence_manifest_sha256` 綁定**已預先登記的實驗清單**。候選資格也要求行程啟動時帶上 `--busy-poll-calibration-experiment`，不能靠設定重載開啟。`qualified` 的摘要綁定經過審查的已完成資格證據清單。兩種狀態都必須精確匹配執行檔、實際裝置/上下文及參數。摘要/狀態不是簽章、下載的測量結果或收益證明；設定不提供清單路徑或 URL。
 
-缺少相符校準或無法確認共用配額時仍以 Event 處理。進入 Busy 還需要持續達標的 RX 或 TX PPS、實際待輪詢的裝置工作及可用額度。RX 計算已准入的封包，TX 計算完整的發布，不計描述元或 CQ 事件。整個行程從零額度開始，同時至多一段 Busy，按 BOOTTIME 的實際耗時計費；到達上限即讓出執行，配額本身不會喚醒閒置執行緒。這些是協作式限制，不是硬即時保證。
+未知鍵/區塊、重複欄位/區塊（包括合併 section/include）、不完整區塊、正負號、小數、溢位及非法邊界都拒絕准入。型別化 adapter 拒絕 XDP 選用欄位（包括 `xsk`）的明確 `null`。不提供全域校準別名或逐介面配額。
+
+缺少調參/校準、證據不匹配、必要上下文不可用或無法證明共用行程記帳時，仍可正常使用 Event 網路，並保留資格原因。Busy 還要求持續達到獨立的 RX 或 TX PPS、存在具體可輪詢的裝置工作，並有行程額度。RX 統計已證明准入的結果，來源回執不計入；TX 統計完整的 producer 發布，描述元或 CQ 事件不計入。行程帳本同時至多允許一個 Busy 區間，初始額度為零，按完整 BOOTTIME 流逝時間（包括停頓）收費，跨重新載入保留債務，並放棄未結算區間跨越的補充額度。Busy 到達邊界/截止時間後退出並讓出執行，再重新評估；僅有配額不會喚醒閒置 owner。Event 不是對有效業務或總 CPU 的限額。
+
+這些是協作式安全邊界，不是實測閾值或硬即時保證。時鐘連續性觀察無法排除短於保留不確定性的 suspend；此不確定性來自非原子讀取與解析度。缺少與精確綁定上下文相符的完整證據與審查時，不宣稱吞吐、延遲、CPU 或能耗收益。
 
 ## 相關文件
 

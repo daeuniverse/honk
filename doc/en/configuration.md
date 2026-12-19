@@ -7,7 +7,7 @@ honk uses a dialect of dae configuration syntax; the [dialect reference](./refer
 | Section | Purpose | Reference |
 | --- | --- | --- |
 | `global` | Select interfaces, dial behavior, health checks, and runtime paths. | [Global reference](./reference/global.md) |
-| `datapath` | Select XDP or TUN Endpoint; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
+| `datapath` | Select TC, XDP or TUN; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
 | `node` | Declare static proxy nodes as share links. | [Node reference](./reference/nodes.md) |
 | `group` | Select among nodes and nested groups. | [Group reference](./reference/groups.md) |
 | `routing` | Apply ordered traffic rules and a fallback outbound. | [Routing reference](./reference/routing.md) |
@@ -54,9 +54,9 @@ Every relative include, including one in a nested included file, resolves agains
 
 The entry file's own sections merge first regardless of where its `include` block appears, followed by each included file and its descendants. Later scalar keys override earlier values. Collection entries such as nodes, subscriptions, groups, DNS upstreams, fixed TTLs, and routing rules append in merge order.
 
-Choose one backend in `datapath`: `tc {}`, `xdp { ... }` or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Includes may extend the same backend. LAN, WAN and Host lists append in declaration order; duplicate names, repeated scalar settings and mixed backends are rejected. XDP and TUN disable NFQUEUE when omitted and reject an explicit request to enable it. Only a raw-IP LAN may use `?` to wait for a missing interface; an existing Ethernet port with `?` is rejected.
+Choose one backend in `datapath`: `tc {}`, `xdp { ... }` or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Includes may extend the same backend. LAN, WAN and Host lists append in declaration order; honk rejects duplicate names, repeated scalar settings and mixed backends. XDP and TUN disable NFQUEUE when omitted and reject an explicit request to enable it. Only a raw-IP LAN may use `?` to wait for a missing interface; honk rejects an existing Ethernet port with `?`. A Linux TUN Endpoint uses `tun { ... }` with its own device, addresses, table, rule priorities and capture prefixes; see [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint).
 
-For an XDP Endpoint gateway, configure the logical LAN interface (a numbered Ethernet interface or bond is allowed) and optionally select Auto per member:
+For an XDP Endpoint gateway, configure the logical LAN interface, which may be a numbered Ethernet interface or bond, and optionally set `xsk: auto`, which lets honk choose the bind mode for each member:
 
 ```dae
 datapath {
@@ -73,13 +73,13 @@ routing {
 
 The DNS rule is only needed when that address and local listener should receive port 53; put it before domain rules. See [gateway admission and limits](./design/datapath.md#full-xdp-startup).
 
-On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using DNS answers learned on that LAN. IP fragments requiring reassembly cannot establish a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `lan: bond0, wg0?` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols. An optional [Host egress](./reference/global.md#xdp-host-endpoint) uses a separate shared DNS scope; it does not supply LAN facts.
+On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using the shared DNS routing facts. IP fragments requiring reassembly cannot establish or renew a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `lan: bond0, wg0?` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Physical LAN, auxiliary LAN and an optional [Host egress](./reference/global.md#xdp-host-endpoint) share DNS routing facts within one control plane. Host egress requires a `packet-ebpf` build; physical XDP WAN neither publishes nor consults these facts. Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols.
 
 ## Runtime data directory
 
 `global.data_dir` is the process-wide root for runtime state and relative runtime-supplied files. It defaults to `/var/lib/honk` and must be a non-empty absolute path. Changing it requires restart.
 
-At startup, honk recursively creates the directory and probes it by creating and removing a new private file. If the candidate is unusable, honk falls back only to a directory that passes the same probe. `--store db` and an enabled native API password login refuse this fallback.
+At startup, honk recursively creates the directory and probes it by creating and removing a new private file. If the candidate is unusable, honk falls back only to the process working directory when it passes the same probe. `--store db` and an enabled native API password login refuse this fallback.
 
 Relative writable artifacts and read-only dependencies use the first existing candidate:
 
@@ -278,7 +278,7 @@ See the [node reference](./reference/nodes.md).
 Build a group in this order:
 
 1. Select members with `filter: name(...)` for static names, `filter: subtag(...)` for subscription provenance, or `filter: group(...)` for nested groups.
-2. Combine `name(...)` and `subtag(...)` predicates with `&&` for AND and `!` to negate one predicate. `group(...)` must be the whole `filter:` value; a line combining it with `&&` or `!` is ignored with a diagnostic. Separate `filter:` lines mean OR. A group with neither filters nor nested groups includes all nodes; a group with only nested-group filters does not.
+2. Combine `name(...)` and `subtag(...)` predicates with `&&` for AND and `!` to negate one predicate. `group(...)` must be the whole `filter:` value; honk ignores a line that combines it with `&&` or `!` and emits a diagnostic. Separate `filter:` lines mean OR. A group with neither filters nor nested groups includes all ordinary proxy nodes, never built-in `direct` or `block`; a group with only nested-group filters does not.
 3. Choose `selector`/`fixed`, `urltest`/`min_moving_avg`, `loadbalance`/`roundrobin`, `fallback`, or `score`. Set `final` for an empty policy selection.
 
 Leave group names unquoted in the group header and after `->` or `fallback:`, even when they contain spaces. Quotes in these positions become part of the name, so `fallback: 'proxy'` does not find group `proxy`. `group(...)`, `final`, and `default` strip the quotes. Put subgroup and node selections on separate filter lines:
@@ -357,7 +357,7 @@ See the [subscription reference](./reference/subscription.md).
 
 ## Enabling the Clash API, cache file, and held-first-packet UDP
 
-**Native API.** `native-api` is opt-in: build with `--features native-api` (or `native-ui`), and the full and `-native-api` release artifacts include it. The listener requires `experimental.native_api.enabled: true` and one of a bearer `secret`, `password_auth: true`, or `allow_anonymous_loopback: true` on a loopback `listen`. honk sets no minimum `secret` length, so use a long random value. The default address is `127.0.0.1:9527`; explicitly anonymous loopback is for local development only. All effective native fields require a restart. An optional `ui` directory needs a readable `index.html`. Alternatively, `--features native-ui` enables `ui: embedded` with pinned real doona. The `ui: embedded-lite` value selects the lighter doona lite edition (preview) and requires `native-ui`. None of these modes downloads or builds the UI at runtime. Traffic and memory histories default on and retain at most 600 points over 600 seconds. See [native settings](./reference/experimental.md#native_api) and the [API contract](./reference/api.md#native-api).
+**Native API.** `native-api` is opt-in: build with `--features native-api` (or `native-ui`), and the full and `-native-api` release artifacts include it. The listener requires `experimental.native_api.enabled: true` and one of a bearer `secret`, `password_auth: true`, or `allow_anonymous_loopback: true` on a loopback `listen`. honk sets no minimum `secret` length, so use a long random value. The default address is `127.0.0.1:9527`; explicitly anonymous loopback is for local development only. All effective native fields require a restart. An optional `ui` directory needs a readable `index.html`. Alternatively, `--features native-ui` enables `ui: embedded` with a pinned doona release. The `ui: embedded-lite` value selects the lighter doona lite edition (preview) and requires `native-ui`. None of these modes downloads or builds the UI at runtime. Traffic history defaults on and retains at most 3,600 points over 3,600 seconds; memory history retains at most 600 points over 600 seconds. Setting `record_traffic` or `record_memory` to `false` releases that buffer on restart. See [native settings](./reference/experimental.md#native_api) and the [API contract](./reference/api.md#native-api).
 
 For a captured `.dae` startup, source metadata, offline validation, and real reload operations share the existing engine. Configuration reads return the accepted content and mask only listener-secret values, including duplicate or overridden values and their other occurrences. Credential-bearing sources remain read-only and carry original-byte hashes. Source `path` remains relative and `absolute_path` adds the canonical absolute path. Admitted anonymous loopback requests read the same data as bearer-authenticated requests. `config_write` defaults false and requires a nonempty secret or `password_auth`. Creating and deleting nodes or providers in the main source, an authorized whole-source PUT, and a restricted Group PATCH reuse this authority. All accepted noncredential includes qualify for source edits when `config_write` is enabled, but not for dedicated entry deletion. Configured geodata updates use verified immutable bytes and the same reload owner. Written bytes are not automatically rolled back after activation failure. Avoid concurrent external edits; see [configuration safety](./reference/api.md#accepted-configuration-and-reload-operations) and [entry and geodata management](./reference/api.md#managed-entries-and-geodata).
 
@@ -367,7 +367,7 @@ With `--store db`, honk runs the active db revision; at startup it imports the `
 
 **Cache file.** By default, Selector choices and delay samples persist in `<data_dir>/state/honk.db`. Setting `experimental.cache_file.enabled: true` also persists the Clash mode and GLOBAL selection when the native API is disabled; an enabled native API keeps them transient. With `store_dns: true`, it persists eligible DNS answers too. `enabled: false` persists none of them. `path`, `cache_id` and `store_fakeip` no longer have an effect; the first start imports and removes a legacy `cache.db` ([upgrade notes](./reference/experimental.md#upgrading-from-cachedb)).
 
-**Held-first-packet UDP.** On TC, `global.nfqueue_enable` defaults to `true`, which stages ambiguous LAN-forwarded UDP through NFQUEUE. Set it to `false` to disable that staging. Changing the setting requires a restart. If startup uses mock eBPF, lacks the `ebpf` feature, or fails the fixed-queue preflight, honk logs a warning and disables NFQUEUE for that process without rewriting the config file. After the real-instance lock is acquired, startup binds queue `320` and reclaims the stale owned nftables table before publishing `inet honk_nfqueue` / `udp_decision`. A firewall manager must not mutate those reserved objects while honk runs.
+**Held-first-packet UDP.** On TC, `global.nfqueue_enable` defaults to `true`, which stages ambiguous LAN-forwarded UDP through NFQUEUE. Set it to `false` to disable that staging. Changing the setting requires a restart. If startup uses mock eBPF, lacks `legacy-tc` (enabled by `ebpf`), or fails the fixed-queue preflight, honk logs a warning. It disables NFQUEUE for that process without rewriting the config file. After acquiring the real-instance lock, startup binds queue `320` and reclaims the stale owned nftables table before publishing `inet honk_nfqueue` / `udp_decision`. A firewall manager must not mutate those reserved objects while honk runs.
 
 On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
 
@@ -379,7 +379,7 @@ These mechanisms are independent and bounded by configured groups or explicit bu
 
 | Mechanism | Key | Default | Behavior |
 | --- | --- | --- | --- |
-| Bare TCP preconnect | `preconnect_node_count` | `'auto'` | One startup pass. `'auto'` tries up to 8 eligible nodes, group picks first; `0` disables it. Explicit `N` may cover all eligible nodes with at most 8 concurrent attempts. Session-owning AnyTLS/VLESS modes, QUIC, `direct`, and `block` are skipped. |
+| Bare TCP preconnect | `preconnect_node_count` | `'auto'` | One startup pass. `'auto'` selects at most 8 eligible nodes, group picks first, and runs at most 4 attempts concurrently; `0` disables it. Explicit `N` selects up to N nodes and runs at most min(N, 8) concurrently. honk skips session-owning AnyTLS/VLESS modes, QUIC, `direct`, and `block`. |
 | Selector pin | — | Always on | Keeps every Selector's configured leaf warm, including an unhealthy explicit choice. It retains a reusable session/client or one bare server TCP as the protocol permits; choice changes and reload transfer ownership without cutting active flows. |
 | UDP warm set | `udp_warm_node_count` | `0` | Takes the top `min(N,3)` UDP leaves per group and IP family, runs at most 4 attempts concurrently, and caps retained nodes at `4×N`. UDP and Selector ownership are independent. |
 | Concurrent dial cap | `max_concurrent_dials` | `64` | Bounds physical proxy connects and handshakes per generation. Ready-pool hits, logical streams on warm transports, `direct`, and `block` are exempt; overlapping reload generations also share the startup descriptor gate. |

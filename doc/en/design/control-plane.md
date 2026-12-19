@@ -6,6 +6,8 @@ The `honk-core` userspace engine connects the kernel datapath to the outbound st
 
 The control plane owns transparent ingress, kernel handoff consumption, userspace routing, sniffing, outbound selection, relay, resource admission, and runtime publication. [Datapath design](./datapath.md) describes kernel flow delivery, [Group design](./groups.md) describes group policy and health-driven selection, and [DNS design](./dns.md) describes DNS runtime behavior.
 
+The opt-in `embedded` feature exposes this control plane without an HTTP listener. `EmbeddedEngine` serves an in-process management router and keeps stored configuration and recovery available while capture is off. It also starts or stops one caller-supplied bare-IP TUN without closing the control plane. [Netstack design](./netstack.md) defines the bare TUN capture profile; the [API reference](../reference/api.md) defines the management router.
+
 The main implementation is `crates/honk-core/src/control/`. It shares one `PolicyBackend` publication cell and hands TCP streams or the `PacketTransport` UDP contract to `honk-outbound`. TC-specific operations borrow an `EbpfBackend` capability from that same cell while retaining the original backend guard.
 
 Module map:
@@ -31,7 +33,7 @@ Module map:
 
 honk collects configuration diagnostics before it sets up tracing. If loading or operator validation fails early, honk writes the diagnostics collected before the failure to stderr once, then returns the redacted terminal cause. Successful loading defers diagnostics to the configured tracing subscriber. Later runtime fatal errors keep their existing log-file mirror.
 
-The following startup sequence describes TC. Configured XDP/TUN instead use the packet supervisor below and their [capture setup](./datapath.md); TUN also takes the real instance lock without the `ebpf` feature. Startup keeps admission closed until the selected consumer can receive every captured flow:
+The startup sequence below describes TC. Configured XDP/TUN instead use the packet supervisor below and their [capture setup](./datapath.md); when the build lacks `legacy-tc` (`ebpf`), XDP/TUN capture takes the real instance lock after configuration selects the packet backend. Startup keeps admission closed until the selected consumer can receive every captured flow:
 
 1. Real mode takes `/run/honk-core.lock`, waiting up to 240 seconds for a previous instance to exit, and publishes the process PID in the locked file; `honk-core reload` reads that PID and sends `SIGHUP`. A successor that cannot take the lock exits before it reads the configuration or opens the state db. Mock mode does not take the process-global lock.
 2. Load and validate the configuration, select `global.data_dir`, initialize the process bypass mark before any network I/O, raise `RLIMIT_NOFILE`, and take one immutable descriptor-budget snapshot.
@@ -56,7 +58,7 @@ Startup refuses foreign physical XDP and does not adopt old objects or readers; 
 
 Physical XDP Endpoint policy reload prepares candidates and replaces each member link before software Router/config publication. Existing retained flows keep their owners, and reload targets new flows; publication is not atomic across devices or with software. Concurrent first packets of one new tuple during policy update can split between kernel and Endpoint. Rollback does not undo holds or CT created in the window. UDP without CT (including NOTRACK or unconfirmed CT) can change executor as DSCP/MAC or policy changes even without reload. The hold collector can also reread an idle unretained entry, race with a new XDP hit, then delete it: that new flow's first packet enters Endpoint and later packets may go to the kernel. An RX owner or worker stalled for about 29 seconds before Endpoint retention can likewise lose a hold. These are accepted limits.
 
-For TUN, the effective process mark is required: initialization stores one consistent `(mark, required)` pair, probes actual TCP/UDP mark readback, and propagates later mark failures. Standalone DNS and both management API listeners set/read back M before bind/listen, so handshake-time accepted children inherit it; transparent TC accepted-socket mark clearing does not apply to these ordinary TUN service sockets. Clash bind/mark failure reports API unavailable; native API failure rejects startup. Authorization is unchanged. `/configs.tun` projects the accepted backend/device/MTU/stack and address6-derived IPv6 flag, not runtime health; `PacketUserspace` native datapath summary reports `kind: "userspace"`, `visibility: "partial"`, `ebpf: null`, and `x-honk.routing` (`active`/`disabled`/`degraded`/`unknown`).
+For TUN, the effective process mark is required: initialization stores one consistent `(mark, required)` pair, probes actual TCP/UDP mark readback, and propagates later mark failures. Standalone DNS and both management API listeners set/read back M before bind/listen, so handshake-time accepted children inherit it; transparent TC accepted-socket mark clearing does not apply to these ordinary TUN service sockets. Clash bind/mark failure reports API unavailable; native API failure rejects startup. Authorization is unchanged. The `/configs` object's `tun` field reports the accepted device, MTU, and stack, and top-level `ipv6` follows `address6`; neither reports runtime health. `PacketUserspace` native datapath summary reports `kind: "userspace"`, `visibility: "partial"`, `ebpf: null`, and `x-honk.routing` (`active`/`disabled`/`degraded`/`unknown`).
 
 XDP optional polling has a distinct process-start resource beside immutable `ResourceBudget` sizing. Its one non-Clone publisher derives shared participant handles; public embedding constructors create no quota. The process slot cannot be reinitialized by reload, owner replacement or dropping every handle. The finite mutex ledger permits one outstanding synchronous Busy interval across the process; no lock spans device/policy work or await. Whole BOOTTIME elapsed is charged, including useful work and stalls; unknown settlement disables Busy rather than refunding it. Crossed active refill frontiers are forfeited, while debt remains.
 
@@ -167,7 +169,7 @@ only the VLESS and VMess alternatives are feature-gated. Hy2/TUIC preserve the r
 peer through bounded reassembly. Their QUIC send guard starts after source-gate
 admission and stays with the driver until the final I/O outcome is classified.
 
-Each transparent socket consumes at most eight datagrams per readiness turn with `recvmmsg`. Every slot retains independent ORIGDST, PKTINFO, and per-packet `SO_MARK` metadata, packets remain in kernel order, and malformed metadata drops only that slot. After a drained queue, the next wake starts with one slot; a full read immediately reopens the eight-slot batch, avoiding sparse-traffic setup cost. The cap bounds scheduler fairness and payload storage to 512 KiB per socket, or 4 MiB across the current four sockets per family when both families are active. The listener loop only validates, reserves, and enqueues; it never awaits `PacketTransport` I/O. The endpoint driver owns all transport calls. First and steady sends use the transport's deadline: five seconds by default, or the QUIC path's SRTT-derived deadline. Timeout or failure may follow partial acceptance, so no datagram is replayed; packet-local congestion can drop that packet and continue, while terminal failures stop the affected flow/source.
+Each transparent socket consumes at most eight datagrams per readiness turn with `recvmmsg`. Every slot retains independent ORIGDST, PKTINFO, and per-packet `SO_MARK` metadata, packets remain in kernel order, and malformed metadata drops only that slot. After a drained queue, the next wake starts with one slot. Any datagram received by that one-slot probe, or a batch of more than one datagram, reopens the eight-slot batch, avoiding setup cost on sparse traffic. The cap bounds scheduler fairness and payload storage to 512 KiB per socket, or 4 MiB across the eight sockets of both families (four per family) when both families are active. The listener loop only validates, reserves, and enqueues; it never awaits `PacketTransport` I/O. The endpoint driver owns all transport calls. First and steady sends use the transport's deadline: five seconds by default, or the QUIC path's SRTT-derived deadline. Timeout or failure may follow partial acceptance, so no datagram is replayed; packet-local congestion can drop that packet and continue, while terminal failures stop the affected flow/source.
 
 SOCKS5 UDP keeps its TCP `UDP ASSOCIATE` control stream alive for the source association's lifetime and treats control EOF or unexpected control data as association failure. Its connected UDP socket sends to the physical server `BND.ADDR` relay, resolving a domain reply and replacing an unspecified address with the control peer IP. Each request header names its destination and each reply returns the real source from its header, with a domain source projected only to the captured name and port. `PacketTransport::relay_addr()` is the first destination, so the relay itself is never mistaken for the remote peer.
 
@@ -201,8 +203,8 @@ remaining budget determines UDP endpoint count. At the cap the fixed partition i
 | **Total** |  | **437,760** |
 
 One UDP endpoint budgets a relay socket, a possible SOCKS5 control stream, and
-its eager anyfrom reply socket plus a share of the process-wide foreign pool,
-eight reply sockets per endpoint of capacity. One TCP flow budgets the accepted
+eight reply sockets per endpoint of capacity: its eager primary plus up to seven
+cached foreign peers shared across the pool. One TCP flow budgets the accepted
 and outbound sockets plus two two-FD splice pipes. Smaller limits use the same
 saturating partition; a zero VLESS-carrier result stays zero.
 
@@ -211,8 +213,9 @@ endpoint: 8,192 at 2 GiB and the 32,768 hard cap from 8 GiB. A Shadowsocks share
 source measured about 35 KiB and each further destination about 11 KiB, so the
 budget leaves room for transports with more per-flow state. The same effective
 memory input also drives `dns_udp_queries`, `wireguard_memory`, and the XDP/TUN
-capture memory budget (`1/8` of effective memory within `384 MiB..4 GiB`, bounded
-by half of tight cgroup limits; `384 MiB` when memory is unreadable).
+capture memory budget: `(effective / 8).clamp(384 MiB, 4 GiB)`, capped by
+`max(effective / 2, 64 MiB)` and by `effective`, with `384 MiB` when memory is
+unreadable.
 
 The process VLESS-carrier semaphore is shared by traffic generations and DNS
 runtime forks. A carrier holds its permit during actual I/O through provisional,
@@ -224,9 +227,9 @@ and is neutral to node health and Score.
 The remaining headroom is deliberately unassigned: a high `RLIMIT_NOFILE` is
 not proof of equivalent memory or scheduler capacity. TCP starts with a
 descriptor-derived floor capped at 16,384 flows and may borrow idle non-TCP
-headroom while retaining half that budget as burst reserve, never exceeding
-twice its floor. Existing flows are never cut, and the fixed reserve protects
-control-plane descriptors.
+headroom while retaining half the non-TCP budget as burst reserve, never
+exceeding twice its floor. Existing flows are never cut, and the fixed reserve
+protects control-plane descriptors.
 
 Admission ceilings are distinct:
 
@@ -235,7 +238,7 @@ Admission ceilings are distinct:
 | TCP flow permits | Descriptor-derived floor plus bounded borrowing of observed idle non-TCP headroom |
 | VLESS physical carriers | Startup `min(after_dns / 8, 8192)` process gate |
 | Cold non-DNS UDP slow path | `min(udp_endpoints, 256)` |
-| UDP DNS client lifecycles | `min(1536, MemTotal / 4 / 256 KiB)` process-wide, shared across reload |
+| UDP DNS client lifecycles | `min(1536, effective memory / 4 / 256 KiB)` process-wide, shared across reload |
 | All controller DNS query lifecycles | 2,048 per generation, shared by TCP and UDP |
 | DNS-owned sockets / endpoint network bootstrap | Separately backed process gate, at most 256 credits, shared across reload |
 | DNS proxy stream / non-raw packet preparation | Conservative process-wide logical leases, at most the DNS socket limit; not an aggregate proxy FD bound |
@@ -334,9 +337,9 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 | Area | Restart-required fields |
 | --- | --- |
 | Listener/datapath | `global.tproxy_port`, `global.tproxy_mark`, `global.tproxy_port_protect`, `global.pprof_port`, `global.so_mark_from_dae`, `global.lan_interface`, `global.wan_interface`, `global.auto_config_kernel_parameter` |
-| Capture device | Backend, Direct profile, canonical TUN setup (all `tun` values), XDP interface/zone setup and effective XSK mode; polling policy/calibration retain their separate reloadable contract |
-| Process state | `global.log_level`, `global.data_dir`, `global.store_subscribe` |
-| DNS listener | Semantic `dns.bind` endpoint or transport change |
+| Capture device | Backend, canonical TUN setup (all `tun` values), XDP interface/zone setup, effective XSK mode, effective worker count, and effective DNS projection; polling policy/calibration retain their separate reloadable contract |
+| Process state | `global.log_level`, `global.log_file` (resolved destination), `global.data_dir`, `global.store_subscribe`, `global.syslog_addr`, `global.syslog_dns_enabled`, `global.syslog_cee_enabled`, `global.syslog_hostname`, `global.syslog_app_name` |
+| DNS listener | Semantic `dns.bind` endpoint or transport change, or effective `dns.cache.size` |
 | Clash API | `experimental.clash_api.external_controller`, `external_ui`, `secret`, `default_mode`; effective `assets.ui.url` and `assets.ui.route` |
 | Native API | Any `experimental.native_api` change; effective `assets.geodata.geosite`, `assets.geodata.geoip`, `assets.geodata.route`; `assets.geodata.auto_update`, `assets.geodata.cron`, `assets.geodata.checksum` |
 | Persistence | `experimental.cache_file.enabled`, `store_dns` |
@@ -345,7 +348,7 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 
 The effective UI and geodata settings include the fallback from `assets.route`; changing that fallback requires restart when it changes either startup-owned download route. `assets.subscription` defaults and individual subscription options are handled by subscription reconciliation.
 
-TUN startup, SIGHUP and native offline/save use the same runtime-policy validator. `same_device_setup` compares the whole canonical `TunConfig`, including `host_facts`, backend and Direct profile; effective changes require restart. Omitted and explicit false are equal, as are omitted MTU and 1500. Policy updates retain the FD and scopes; rejected candidates preserve the active generation. Semantic `dns.bind` changes remain restart-required.
+TUN startup, SIGHUP and native offline/save use the same runtime-policy validator. `same_device_setup` compares the backend, the whole canonical `TunConfig` (including `host_facts` and `queues`), and XDP's effective setup; effective changes require restart. Omitted and explicit false are equal, as are omitted MTU and 1500. Policy updates retain the FD and scopes; rejected candidates preserve the active generation. Semantic `dns.bind` changes remain restart-required.
 
 Semantic comparison of `dns.bind` uses the parsed bind endpoint when both old and new values parse, so spelling-only changes that describe the same endpoint do not force a restart.
 
@@ -371,7 +374,7 @@ Body acceptance and runtime publication are reported separately. A collection-ad
 
 The independent, opt-in `native-api` feature supplies a default-off listener that binds before control-plane admission when enabled. Build it with `--features native-api` or `native-ui`; the full and `-native-api` release artifacts include it. Its optional phase watch reports running only after admission opens, and draining before shutdown fencing. The existing health handle can refine running to degraded. Reads hold the config publication barrier through generation and health observation without changing publication lock order. HTTP availability is not datapath health.
 
-`native_api/server.rs` owns its listener, 64-connection JoinSet, one one-second sampler and native tracker consumer through joined shutdown. The header budget is five seconds. The 30-second read-idle deadline applies only while no request is in flight on that connection; a request is in flight from the end of its body until its response resolves. Stalled writes have an independent 30-second deadline. Healthy SSE and slow handlers can therefore outlive 30 seconds. Accept errors are logged and retried, backing off 100 ms on EMFILE/ENFILE/ENOBUFS/ENOMEM; a failed connection task is logged, never fatal to the server. Shutdown has one five-second HTTP connection grace budget, followed by the actual join of any admitted blocking credential job. `crate::observe` (`observe.rs` `Observation`, flows, rules, catalog identity, `DnsRecorder`) retains process identity and bounded engine-side stores independently of clients; `native_api` holds only the HTTP projection. Without `native-api` the observation hooks compile as zero-cost inert twins. Actual TCP/UDP/DNS producer hooks capture immutable source evidence; accepted publication emits generation events under existing barriers. Per-flow completeness describes the captured execution frontier, independently of lifecycle and global coverage. Native-only final handoffs still avoid legacy rule recomputation. Traffic/memory histories share the sampler and skip missed ticks, retaining at most 3600 points/3600 seconds for traffic and 600 points/600 seconds for memory; unreadable RSS/cgroup fields remain null. Backend-owned datapath observations are partial, never full kernel transparency or kernel-memory accounting.
+`native_api/server.rs` owns its listener, 64-connection JoinSet, one 1-second sampler and native tracker consumer through joined shutdown. The header budget is five seconds. The 30-second read-idle deadline applies only while no request is in flight on that connection; a request is in flight from the end of its body until its response resolves. Stalled writes have an independent 30-second deadline. Healthy SSE and slow handlers can therefore outlive 30 seconds. Accept errors are logged and retried, backing off 100 ms on EMFILE/ENFILE/ENOBUFS/ENOMEM; a failed connection task is logged, never fatal to the server. Shutdown has one five-second HTTP connection grace budget, followed by the actual join of any admitted blocking credential job. `crate::observe` (`observe.rs` `Observation`, flows, rules, catalog identity, `DnsRecorder`) retains process identity and bounded engine-side stores independently of clients; `native_api` holds only the HTTP projection. Observation hooks compile in every build; recording depends on an attached recorder, not on the `native-api` feature. Actual TCP/UDP/DNS producer hooks capture immutable source evidence; accepted publication emits generation events under existing barriers. Per-flow completeness describes the captured execution frontier, independently of lifecycle and global coverage. Native-only final handoffs still avoid legacy rule recomputation. Traffic/memory histories share the sampler and skip missed ticks, retaining at most 3600 points/3600 seconds for traffic and 600 points/600 seconds for memory; unreadable RSS/cgroup fields remain null. Backend-owned datapath observations are partial, never full kernel transparency or kernel-memory accounting.
 
 `native_api/handlers.rs` registers each resource's methods once; the shared security boundary still precedes method and resource validation. `observe/flows/record.rs` owns typed summaries, inputs and evidence steps; retention counts owned heap capacity, snapshots and the bounded kernel-dictionary reservation, and JSON projection stays at the wire boundary. Core lifecycle and mode commands return typed outcomes rather than HTTP errors or JSON.
 

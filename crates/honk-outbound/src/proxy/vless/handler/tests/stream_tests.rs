@@ -964,3 +964,20 @@ async fn response_strip_rejects_nonzero_version() {
         crate::group::ScoreOutcome::NodeFailure
     );
 }
+
+#[tokio::test]
+async fn vision_record_input_leaves_coalesced_raw_suffix_on_socket() {
+    let node = vision_node("06060606-0606-0606-0606-060606060606", 443);
+    let connector = crate::tls::RecordReads::for_node(&node);
+    let mut input = connector.wrap(&b"outerraw"[..]);
+    let mut header = [0; 5];
+    tokio::io::AsyncReadExt::read_exact(&mut input, &mut header)
+        .await
+        .unwrap();
+    assert_eq!(&header, b"outer");
+    assert_eq!(
+        *input.get_ref(),
+        b"raw",
+        "Vision prefetch stole the raw suffix"
+    );
+}

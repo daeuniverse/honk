@@ -207,7 +207,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
             endpoint: Arc::clone(&endpoint),
             queue_rx,
             reply_socket: Arc::clone(endpoint.source_reply_socket()),
-            foreign_replies: ForeignReplySockets::for_one_endpoint(),
+            pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr,
             client_dst: target,
             alive_set: Arc::clone(&alive),

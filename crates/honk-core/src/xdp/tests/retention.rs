@@ -240,12 +240,38 @@ fn authority() -> Arc<worker::PeerAuthority> {
     worker::PeerAuthority::isolated(Arc::new(true.into()))
 }
 
+impl Realm {
+    #[track_caller]
+    fn assert_no_output(
+        &mut self,
+        now: Instant,
+        class: TxClass,
+        frame: &mut [u8],
+        edges: &mut TxEdges,
+        expected: GeneratedAttempt,
+    ) {
+        let mut attempt = GeneratedAttempt::Idle;
+        let output = self
+            .generate_output(now, class, 10, frame, &mut attempt, edges)
+            .unwrap();
+        assert!(output.is_none());
+        assert_eq!(attempt, expected);
+    }
+}
+
 fn generate(realm: &mut Realm, now: Instant, class: TxClass) -> (Vec<u8>, Retained) {
     let (_, capacity) = realm.generated.expect("eligible realm");
     let mut frame = vec![0xa5; capacity];
     let mut attempt = GeneratedAttempt::Idle;
     let (packet, owner) = realm
-        .generate_output(now, class, 10, &mut frame, &mut attempt)
+        .generate_output(
+            now,
+            class,
+            10,
+            &mut frame,
+            &mut attempt,
+            &mut TxEdges::default(),
+        )
         .unwrap()
         .expect("actual Stack output");
     let length = packet.len;
@@ -355,7 +381,17 @@ fn receive(
     now: Instant,
 ) -> PacketReceive {
     shared
-        .receive(endpoints, scope, packet, now, now, path)
+        .receive_with_output_check(
+            endpoints,
+            scope,
+            &PhysicalPacket::parse(packet),
+            now,
+            now,
+            path,
+            false,
+            None,
+            &mut None,
+        )
         .unwrap()
 }
 
@@ -1453,6 +1489,7 @@ async fn generated_tcp_wire_matrix_freezes_qos_and_uses_full_eligible_extent() {
 
 #[tokio::test]
 async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families() {
+    use GeneratedAttempt::{CpuQueuePending, Idle};
     for (client, server) in [
         ("192.0.2.10:41000", "198.51.100.9:53"),
         ("[2001:db8::10]:41000", "[2001:db8::9]:53"),
@@ -1484,14 +1521,8 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         // The app accepts fragment zero after the outer CPU-empty observation.
         sender.send_to(&payload, client).await.unwrap();
         let mut frame = vec![0xa5; realm.generated.unwrap().1];
-        let mut attempt = GeneratedAttempt::Idle;
-        assert!(
-            realm
-                .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(attempt, GeneratedAttempt::CpuQueuePending);
+        let mut edges = TxEdges::default();
+        realm.assert_no_output(now, TxClass::Bulk, &mut frame, &mut edges, CpuQueuePending);
         assert!(frame.iter().all(|&byte| byte == 0xa5));
         assert_eq!(
             realm
@@ -1508,18 +1539,8 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         let short = b"older CPU output";
         sender.send_to(short, client).await.unwrap();
         for _ in 0..2 {
-            attempt = GeneratedAttempt::Idle;
-            assert!(
-                realm
-                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                attempt,
-                GeneratedAttempt::Idle,
-                "a saved CPU head blocks direct generation"
-            );
+            // A saved CPU head blocks direct generation.
+            realm.assert_no_output(now, TxClass::Bulk, &mut frame, &mut edges, Idle);
         }
         let (selected, saved) = realm.poll_outputs(&mut cx, TxClass::Bulk, 1, &mut outputs);
         assert_eq!(selected, Poll::Ready(Some(1)));
@@ -1531,13 +1552,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         fill_output(&mut [&mut first_wire], &header, first.packet()).unwrap();
         assert_eq!(fragment_bytes(&first_wire[22..]).1, 0);
         let mut completed = [Some(first.into_owner())];
-        assert!(
-            realm
-                .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(attempt, GeneratedAttempt::CpuQueuePending);
+        realm.assert_no_output(now, TxClass::Bulk, &mut frame, &mut edges, CpuQueuePending);
         let (selected, saved) = realm.poll_outputs(&mut cx, TxClass::Bulk, 0, &mut outputs);
         assert_eq!(selected, Poll::Ready(Some(1)));
         assert!(saved.is_none());
@@ -1569,14 +1584,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         drop(completed);
         for payload in [b"".as_slice(), b"ordinary CPU reply".as_slice()] {
             sender.send_to(payload, client).await.unwrap();
-            attempt = GeneratedAttempt::Idle;
-            assert!(
-                realm
-                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(attempt, GeneratedAttempt::CpuQueuePending);
+            realm.assert_no_output(now, TxClass::Bulk, &mut frame, &mut edges, CpuQueuePending);
             assert_eq!(
                 realm
                     .poll_outputs(&mut cx, TxClass::Bulk, 1, &mut outputs)
@@ -1689,6 +1697,7 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
             physical_ifindex,
             &mut frame,
             &mut attempt,
+            &mut TxEdges::default(),
         );
         assert_eq!(
             attempt,
@@ -1718,7 +1727,8 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
                     TxClass::Control,
                     physical_ifindex,
                     &mut frame,
-                    &mut attempt
+                    &mut attempt,
+                    &mut TxEdges::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -1732,7 +1742,43 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
 }
 
 #[tokio::test]
+async fn generated_scope_credit_exhaustion_is_not_stack_idle() {
+    use GeneratedAttempt::Idle;
+    let (scope, owner, _, plane, _) = fixture_parts();
+    let (endpoints, owner, driver) = driven(scope.clone(), owner, plane).await;
+    let mut realm = output_realm(driver, path(), 1500);
+    let sender = scope.datagram_sender("198.51.100.9:53".parse().unwrap());
+    for _ in 0..2 {
+        sender
+            .send_to(b"no peer", "192.0.2.10:41000".parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut held = [None, None];
+    let class = TxClass::Bulk;
+    assert_eq!(
+        realm.poll_outputs(&mut cx, class, 2, &mut held).0,
+        Poll::Ready(Some(2))
+    );
+    let now = Instant::now();
+    let mut edges = TxEdges::default();
+    let mut frame = vec![0; realm.generated.unwrap().1];
+    realm.driver.begin_turn(now);
+    for expected in [(1, 0), (1, 1)] {
+        realm.assert_no_output(now, class, &mut frame, &mut edges, Idle);
+        assert_eq!((edges.scope_credit_exhausted, edges.idle), expected);
+        drop(held[0].take());
+    }
+    drop(held);
+    realm.driver.finish_turn(&mut cx, now);
+    drop(sender);
+    join_driven(endpoints, owner, &mut realm.driver).await;
+}
+
+#[tokio::test]
 async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() {
+    use GeneratedAttempt::{Emitted, Idle};
     let (scope, owner, _budget, plane, _slots) = fixture_parts();
     let (endpoints, owner, driver) = driven(scope.clone(), owner, plane).await;
     let mut realm = output_realm(driver, path(), 1500);
@@ -1743,14 +1789,8 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
     let (_, flow) = scope.poll_accept().unwrap();
     realm.driver.begin_turn(now);
     let mut frame = vec![0; realm.generated.unwrap().1];
-    let mut attempt = GeneratedAttempt::Idle;
-    assert!(
-        realm
-            .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(attempt, GeneratedAttempt::Emitted);
+    let mut edges = TxEdges::default();
+    realm.assert_no_output(now, TxClass::Control, &mut frame, &mut edges, Emitted);
     let ip = wire::parse_ip(&frame[22..]).unwrap();
     let (original, _) = tcp::parse(&frame[22 + ip.payload.start..22 + ip.payload.end]).unwrap();
     let original_seq = original.seq;
@@ -1761,14 +1801,16 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
         .deadline()
         .expect("disposed SYNACK still arms the actual protocol timer");
     assert!(due > now);
-    attempt = GeneratedAttempt::Idle;
-    assert!(
-        realm
-            .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
-            .unwrap()
-            .is_none()
+    realm.assert_no_output(now, TxClass::Control, &mut frame, &mut edges, Idle);
+    assert_eq!(
+        (
+            edges.emitted,
+            edges.missing_peer_disposed,
+            edges.idle,
+            edges.scope_credit_exhausted
+        ),
+        (1, 1, 1, 0)
     );
-    assert_eq!(attempt, GeneratedAttempt::Idle);
     realm.driver.finish_turn(&mut cx, now);
     assert_eq!(realm.driver.deadline(), Some(due));
     realm.driver.begin_turn(due);
@@ -1973,6 +2015,7 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
 
 #[tokio::test]
 async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
+    use GeneratedAttempt::Idle;
     for (client, server) in [
         ("192.0.2.10:41000", "198.51.100.9:443"),
         ("[2001:db8::10]:41000", "[2001:db8::9]:443"),
@@ -2004,14 +2047,8 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             let mut cx = Context::from_waker(std::task::Waker::noop());
             let mut outputs = [None];
             let mut frame = [0xa5; honk_xsk::FRAME_SIZE];
-            let mut attempt = GeneratedAttempt::Idle;
-            assert!(
-                realm
-                    .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(attempt, GeneratedAttempt::Idle);
+            let mut edges = TxEdges::default();
+            realm.assert_no_output(now, TxClass::Control, &mut frame, &mut edges, Idle);
             realm.driver.service(&mut cx, now);
             assert_eq!(
                 realm
@@ -2030,13 +2067,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             );
             let payload = vec![0x3c; mtu - wire::ip_header_len(client.is_ipv6()) - 20];
             flow.write_all(&payload).await.unwrap();
-            assert!(
-                realm
-                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(attempt, GeneratedAttempt::Idle);
+            realm.assert_no_output(now, TxClass::Bulk, &mut frame, &mut edges, Idle);
             realm.driver.service(&mut cx, now);
             assert_eq!(
                 realm
@@ -2075,6 +2106,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
 
 #[tokio::test]
 async fn generated_empty_turns_do_not_create_protocol_deadlines() {
+    use GeneratedAttempt::Idle;
     let (scope, owner, _budget, plane, _slots) = fixture_parts();
     let (endpoints, owner, driver) = driven(scope, owner, plane).await;
     let mut realm = output_realm(driver, path(), 1500);
@@ -2084,14 +2116,7 @@ async fn generated_empty_turns_do_not_create_protocol_deadlines() {
     for _ in 0..4 {
         realm.driver.begin_turn(now);
         for class in [TxClass::Control, TxClass::Bulk] {
-            let mut attempt = GeneratedAttempt::Idle;
-            assert!(
-                realm
-                    .generate_output(now, class, 10, &mut frame, &mut attempt)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(attempt, GeneratedAttempt::Idle);
+            realm.assert_no_output(now, class, &mut frame, &mut TxEdges::default(), Idle);
         }
         realm.driver.finish_turn(&mut cx, now);
         assert!(realm.driver.deadline().is_none());

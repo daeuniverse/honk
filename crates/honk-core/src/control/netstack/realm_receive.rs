@@ -227,9 +227,9 @@ impl Inner {
             process,
             ..FlowSlot::new(id, source.src, source.dst)
         });
+        self.slot_index.insert(id, index);
         #[cfg(target_os = "linux")]
-        if let Some(indexes) = &mut self.physical.local_slots {
-            indexes.insert(id, index);
+        if self.local_peers.is_some() {
             self.physical.local_pending.push(id);
         }
         #[cfg(target_os = "linux")]

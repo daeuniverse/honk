@@ -1,54 +1,27 @@
 use super::reply::{ReplyNotifications, SourceReplyPipeline};
 use super::*;
-use honk_netstack::MemoryBudget;
 use honk_outbound::proxy::MAX_NATIVE_DATAGRAMS;
 
-pub(super) struct ReceiveSlots {
-    slots: Vec<DatagramSlot>,
-    // Drop wire storage before refunding either tier's grant.
-    grants: [Option<MemoryCharge>; 2],
-}
-impl ReceiveSlots {
-    pub(super) fn new() -> Self {
-        Self {
-            slots: vec![DatagramSlot::new(budget::RECEIVE_BYTES)],
-            grants: [None, None],
-        }
-    }
-    pub(super) fn buffers(&mut self) -> &mut [DatagramSlot] {
-        &mut self.slots
-    }
-    pub(super) fn grow(
-        &mut self,
-        count: usize,
-        backlog: impl FnOnce() -> bool,
-        budget: Option<&Arc<MemoryBudget>>,
-        live_cap: Option<&Arc<MemoryBudget>>,
-    ) {
-        let old = self.slots.len();
-        let (next, tier) = match old {
-            1 => (4, 0),
-            4 => (MAX_NATIVE_DATAGRAMS, 1),
-            _ => return,
-        };
-        let Some(budget) = budget else {
-            return;
-        };
-        // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
-        if count != old || !backlog() {
-            return;
-        }
-        let Some(credit) = reserve_with_cap(
-            budget,
-            live_cap,
-            (next - old) * (budget::RECEIVE_BYTES + size_of::<DatagramSlot>()),
-        ) else {
-            return;
-        };
-        self.slots.reserve_exact(next - old);
-        self.slots
-            .resize_with(next, || DatagramSlot::new(budget::RECEIVE_BYTES));
-        self.grants[tier] = Some(credit);
+type Burst = ReplyBurst<reply::SourceReplyTarget>;
+
+pub(super) async fn flush(
+    pool: &UdpEndpointPool,
+    pipe: &mut SourceReplyPipeline<'_>,
+    burst: &mut Burst,
+) {
+    let mut run = [&[][..]; honk_netstack::MAX_USO_TX];
+    if burst.retain_current(pool, pipe.owner)
+        && let Some((target, peer, n)) = burst.take(&mut run)
+    {
+        send(
+            pool,
+            pipe,
+            peer,
+            target,
+            &run[..n],
+            &mut ReplyNotifications::default(),
+        )
+        .await;
     }
 }
 
@@ -56,8 +29,20 @@ pub(super) async fn deliver(
     pool: &UdpEndpointPool,
     pipe: &mut SourceReplyPipeline<'_>,
     mut slots: &mut [DatagramSlot],
+    burst: &mut Burst,
+    burst_candidate: bool,
 ) -> io::Result<()> {
     let owner = pipe.owner;
+    let client = owner.scope.client;
+    if burst.retain_current(pool, owner) {
+        let (used, room) = burst.extend(client, slots);
+        if room && burst_candidate && owner.transport.continue_receive_burst() {
+            return Ok(());
+        }
+        flush(pool, pipe, burst).await;
+        slots = &mut slots[used..];
+    }
+    let n = slots.len();
     let mut notices = ReplyNotifications::default();
     while let Some((slot, tail)) = slots.split_first_mut() {
         slots = tail;
@@ -82,28 +67,61 @@ pub(super) async fn deliver(
         for (out, slot) in run[1..].iter_mut().zip(same) {
             *out = slot.take_packet()?.expect("checked same-peer reply").0;
         }
-        let result =
-            deliver_source_reply_batch(pool, pipe, peer, target, &run[..=followers], &mut notices)
-                .await;
-        match result {
-            SourceReplyDisposition::Delivered if owner.is_ready() => {
-                owner.report_available();
-                pipe.last_reply = tokio::time::Instant::now();
-            }
-            SourceReplyDisposition::Observed if owner.is_ready() => {
-                notices.flush();
-                owner.note_reply();
-                pipe.last_reply = tokio::time::Instant::now();
-            }
-            _ => notices.flush(),
+        if burst_candidate
+            && n > 1
+            && followers + 1 == n
+            && !pipe.has_pending()
+            && let reply::SourceReplyTarget::Flow { endpoint, source } = &target
+            && source.is_ipv4() == client.is_ipv4()
+            && owner.transport.continue_receive_burst()
+            && burst.start(
+                pool,
+                endpoint.source_reply_socket(),
+                client,
+                peer,
+                &run[..=followers],
+                || reply::SourceReplyTarget::Flow {
+                    endpoint: endpoint.clone(),
+                    source: *source,
+                },
+            )
+        {
+            return Ok(());
         }
+        send(pool, pipe, peer, target, &run[..=followers], &mut notices).await;
     }
     Ok(())
+}
+
+async fn send(
+    pool: &UdpEndpointPool,
+    pipe: &mut SourceReplyPipeline<'_>,
+    peer: SocketAddr,
+    target: reply::SourceReplyTarget,
+    run: &[&[u8]],
+    notices: &mut ReplyNotifications,
+) {
+    let owner = pipe.owner;
+    let result = deliver_source_reply_batch(pool, pipe, peer, target, run, notices).await;
+    match result {
+        SourceReplyDisposition::Delivered(now) if owner.is_ready() => {
+            owner.report_available(now);
+            pipe.last_reply = tokio::time::Instant::now();
+        }
+        SourceReplyDisposition::Observed if owner.is_ready() => {
+            notices.flush();
+            owner.note_reply();
+            pipe.last_reply = tokio::time::Instant::now();
+        }
+        _ => notices.flush(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use budget::ReceiveSlots;
+    use honk_netstack::MemoryBudget;
     use honk_outbound::proxy::{PacketTransport, ProxyRegistry};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -175,11 +193,11 @@ mod tests {
                 .reserve(limiting.limit() - limiting.used())
                 .unwrap();
             let before = (root.used(), cap.used());
-            slots.grow(old, || true, Some(&root), Some(&cap));
+            slots.grow(None, old, || true, Some(&root), Some(&cap));
             assert_eq!(slots.buffers().len(), old);
             assert_eq!((root.used(), cap.used()), before);
             drop(hold);
-            slots.grow(old, || true, Some(&root), Some(&cap));
+            slots.grow(None, old, || true, Some(&root), Some(&cap));
             assert_eq!(slots.buffers().len(), next);
             assert_eq!(root.used(), cap.used());
         }
@@ -203,7 +221,13 @@ mod tests {
                 Some((std::slice::from_ref(byte), peer))
             );
         }
-        slots.grow(count, || transport.receive_backlog(), Some(memory), None);
+        slots.grow(
+            Some(transport),
+            count,
+            || transport.receive_backlog(),
+            Some(memory),
+            None,
+        );
         assert_eq!(
             slots.buffers().len(),
             next_capacity,
@@ -317,6 +341,76 @@ mod tests {
         drop(slots);
         assert_eq!(memory.used(), 0);
     }
+    #[tokio::test]
+    async fn available_reports_skip_clean_interval_but_not_the_retirement_fence() {
+        use honk_outbound::alive::{AliveDialerSet, HealthSignal, IpVersion, ProbeDomain};
+        let (node, accept) = anytls_peer().await;
+        let peer = tokio::spawn(accept);
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
+        let pool = Arc::new(UdpEndpointPool::new());
+        let alive = Arc::new(AliveDialerSet::new());
+        let domain = ProbeDomain::DataUdp;
+        let family = IpVersion::V4;
+        let attachment = pool
+            .prepare_source(
+                ScopeId::HOST,
+                &ProxyRegistry::default_resolver().unwrap(),
+                generation.clone(),
+                generation.get(&node.id).unwrap(),
+                "127.0.0.1:4000".parse().unwrap(),
+                SharedSourceKey::Shared,
+                None,
+                "192.0.2.1:53".parse().unwrap(),
+                None,
+                Duration::from_secs(3),
+                alive.clone(),
+                Arc::new(StatsManager::new()),
+                family,
+                false,
+                None,
+            )
+            .await
+            .unwrap()
+            .commit(&pool)
+            .await
+            .unwrap();
+        let owner = attachment.owner();
+        let down = || alive.apply_signal(HealthSignal::ForceDown(node.id, domain, family));
+        let up = || alive.store().is_alive_for(node.id, domain, family);
+        down();
+        assert!(!up());
+        owner.report_available(1);
+        assert!(up() && owner.has_reply.load(Ordering::Acquire));
+        let due = 1 + nanos_from_dur(TRAFFIC_ALIVE_REPORT_INTERVAL);
+        down();
+        // Hold the publication lock on another thread to detect unnecessary serialization.
+        std::thread::scope(|scope| {
+            let guard = owner.state.lock();
+            let (done, rx) = std::sync::mpsc::channel();
+            let owner = &owner;
+            scope.spawn(move || {
+                owner.report_available(due - 1);
+                let _ = done.send(());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            result.expect("clean interval must not wait for publication");
+        });
+        assert!(!up());
+        owner.report_available(due);
+        assert!(up());
+        down();
+        owner.start_retiring(SourceRetirement::Neutral(ScoreOutcome::Cancelled));
+        owner.report_available(due * 2);
+        assert!(!up());
+        drop((attachment, owner));
+        assert!(pool.shutdown().await.joined);
+        generation.shutdown().await;
+        peer.abort();
+        let _ = peer.await;
+    }
+
     #[tokio::test]
     async fn shared_anytls_first_flush_belongs_to_each_view_not_the_opener() {
         use crate::control::udp_endpoint::{
@@ -443,3 +537,6 @@ mod tests {
         generation.shutdown().await;
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod burst_tests;

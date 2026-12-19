@@ -49,6 +49,21 @@ impl TlsOptions {
         }
     }
 
+    pub(super) fn validate_pin(&self) -> Result<(), ValidationFailure> {
+        if self
+            .pin_sha256
+            .as_deref()
+            .is_some_and(|pin| parse_pin_sha256(pin).is_none())
+        {
+            // A pin replaces PKI verification, so an unusable one rejects the node.
+            return Err(ValidationFailure::new(
+                Some("tls_pin_sha256"),
+                "TLS certificate pin must be 64 hex digits",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_alpn(&self) -> Result<(), ValidationFailure> {
         let mut encoded_len = 0usize;
         for protocol in &self.alpn {
@@ -69,6 +84,23 @@ impl TlsOptions {
         }
         Ok(())
     }
+}
+
+/// Parse a `pinSHA256` value (hex, optionally colon-separated) into 32 bytes.
+pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
+    let hex: String = s
+        .chars()
+        .filter(|c| *c != ':' && !c.is_whitespace())
+        .collect();
+    // `from_str_radix` alone would also take a leading `+`.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq)]

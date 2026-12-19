@@ -1,4 +1,6 @@
 mod burst;
+mod coalesce;
+pub(super) use coalesce::ReplyBurst;
 mod receive;
 pub(super) use burst::SourceBurst;
 mod preparation;
@@ -490,18 +492,26 @@ impl SourceOwner {
         true
     }
     fn note_reply(&self) {
+        if self.has_reply.load(Ordering::Acquire) {
+            return;
+        }
         let state = self.state.lock();
         if state.retirement.is_none() {
             self.has_reply.store(true, Ordering::Release);
         }
     }
 
-    fn report_available(&self) {
+    fn report_available(&self, now: i64) {
+        // Only publication needs serialization against retirement and other receipts.
+        if self.has_reply.load(Ordering::Acquire)
+            && now < self.next_alive_report_at.load(Ordering::Relaxed)
+        {
+            return;
+        }
         let state = self.state.lock();
         if state.retirement.is_some() {
             return;
         }
-        let now = monotonic_nanos();
         self.has_reply.store(true, Ordering::Release);
         if now < self.next_alive_report_at.load(Ordering::Relaxed) {
             return;
@@ -950,7 +960,7 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 }
 
 async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
-    let mut slots = receive::ReceiveSlots::new();
+    let mut slots = budget::ReceiveSlots::new();
 
     let retired = owner.retire_notify.notified();
     tokio::pin!(retired);
@@ -971,6 +981,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
     }
 
     let mut pipe = reply::SourceReplyPipeline::new(owner);
+    let mut burst = ReplyBurst::default();
     let reply_idle_timeout = tokio::time::sleep_until(pipe.last_reply + REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
@@ -983,12 +994,27 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         }
         // A stream decoder may have consumed a frame header before awaiting its body.
         // Receipt progress must not cancel and restart that read.
-        let received = {
+        let width = slots.buffers().len();
+        let received = 'read: {
             let mut read = std::pin::pin!(
                 owner
                     .transport
                     .receive(honk_outbound::proxy::PacketSlots::Batch(slots.buffers()))
             );
+            if burst.pending() {
+                let next = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(read.as_mut().poll_recv_batch(cx))
+                })
+                .await;
+                if let std::task::Poll::Ready(result) = next {
+                    break 'read result.map(|(n, _)| n);
+                }
+                // Backlog may mean just a header. Publish the run before waiting on this same read.
+                receive::flush(pool, &mut pipe, &mut burst).await;
+                if !owner.is_ready() {
+                    return;
+                }
+            }
             loop {
                 tokio::select! {
                     biased;
@@ -1008,19 +1034,31 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
             }
         };
         let result = match received {
-            Ok(n) => receive::deliver(pool, &mut pipe, &mut slots.buffers()[..n])
+            Ok(n) if (1..=width).contains(&n) => {
+                let burst_candidate = n > 1 && slots.full_tier();
+                receive::deliver(
+                    pool,
+                    &mut pipe,
+                    &mut slots.buffers()[..n],
+                    &mut burst,
+                    burst_candidate,
+                )
                 .await
-                .map(|()| n),
+                .map(|()| n)
+            }
+            Ok(_) => Err(io::Error::other("invalid UDP receive count")),
             Err(e) => Err(e),
         };
         match result {
             Ok(n) => slots.grow(
+                Some(owner.transport.as_ref()),
                 n,
                 || owner.transport.receive_backlog(),
                 pool.memory_budget.as_ref(),
                 pool.live_cap.as_ref(),
             ),
             Err(error) => {
+                receive::flush(pool, &mut pipe, &mut burst).await;
                 pipe.flush_all().await;
                 if owner.is_ready() && !owner.handle_transport_error(&error) {
                     owner.fail(&error);

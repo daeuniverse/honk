@@ -4,7 +4,7 @@
 
 ## `honk-core`
 
-`honk-core` loads the configuration, initializes the control plane, and selects either the real eBPF backend or the mock backend.
+`honk-core` loads the configuration and initializes the control plane. It selects the TC eBPF backend, the shared userspace policy backend for XDP/TUN, or the mock backend.
 
 ### Invocation
 
@@ -16,7 +16,7 @@ honk-core [OPTIONS] [COMMAND]
 | --- | --- | --- |
 | `-c`, `--config PATH` | Omitted; `/etc/honk/config.dae` | Configuration entry file. See [`--config`](#--config). |
 | `--log-file PATH` | Omitted; unset | Override `global.log_file` for this engine process. See [`--log-file`](#--log-file). |
-| `-b`, `--bpf-object PATH` | Omitted; embedded object | Replace the object embedded by an `ebpf` build; only the real backend reads it. |
+| `-b`, `--bpf-object PATH` | Omitted; embedded object | Replace the object embedded by an `ebpf` build; only the real TC loader reads it. |
 | `--bpf-pin-root PATH` | Omitted; `/sys/fs/bpf` | Root for pinned eBPF maps, passed to the real backend. |
 | `--disable-timestamp` | Omitted; off | Omit the timestamp from console log lines. See [`--disable-timestamp`](#--disable-timestamp). |
 | `-d`, `--debug` | Omitted; off | Use `debug` as the default console filter when `RUST_LOG` gives no valid filter. |
@@ -67,7 +67,7 @@ The file selected by `--log-file` or `global.log_file` keeps its timestamps.
 honk-core --mock-ebpf
 ```
 
-Uses `MockEbpfBackend` instead of loading kernel eBPF.
+Uses `MockEbpfBackend` instead of loading kernel eBPF on TC. XDP and TUN reject this flag.
 
 If the configuration requests `global.nfqueue_enable: true`, honk logs a warning and disables NFQUEUE staging for this process.
 
@@ -212,7 +212,7 @@ An exhausted [compiled-routing publication counter](../design/routing.md#synchro
 | `HONK_QUIC_GSO` | Omitted; unset | Force UDP GSO on or off for QUIC outbounds. See [`HONK_QUIC_GSO`](#honk_quic_gso). |
 | `HONK_QUIC_BBR` | Omitted | Legacy BBR v1 request; see [`HONK_QUIC_BBR`](#honk_quic_bbr). |
 | `TOKIO_WORKER_THREADS` | Omitted; core count | Tokio worker count for `honk-core`. See [`TOKIO_WORKER_THREADS`](#tokio_worker_threads). |
-| `HONK_VMLINUX_BTF` | Omitted; `/sys/kernel/btf/vmlinux`, then `/usr/lib/debug/boot/vmlinux` | Raw kernel BTF override for process-name routing and native UDP receive tracing. See [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf). |
+| `HONK_VMLINUX_BTF` | Omitted; `/sys/kernel/btf/vmlinux`, then `/usr/lib/debug/boot/vmlinux` | Raw kernel BTF override for the TC loader's process-name routing and native UDP receive tracing. See [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf). |
 | `DAE_LOCATION_ASSET` | Omitted; unset | Directory that `honk-core` and `honk-tool` check first for `geoip.dat` and `geosite.dat`. |
 
 ### HONK_UI_DOWNLOAD_URL
@@ -271,9 +271,9 @@ The relay path runs on these workers, so size the value to the traffic.
 HONK_VMLINUX_BTF=/path/to/vmlinux.btf honk-core
 ```
 
-Overrides the raw kernel BTF shared by process-name routing and native UDP receive tracing. The file must match the running kernel.
+Overrides the raw kernel BTF used by the TC loader for process-name routing and native UDP receive tracing. The file must match the running kernel.
 
-An explicit unreadable or invalid override refuses real-backend startup rather than falling back to another file. TCP ownership proof reads no kernel structures and does not depend on it.
+An explicit unreadable or invalid override refuses TC backend startup rather than falling back to another file. XDP capture, XDP Host and TUN `host_facts` read `/sys/kernel/btf/vmlinux` and any required module BTF directly; this override does not apply to them. TCP ownership proof reads no kernel structures and does not depend on it.
 
 ### UDP NFQUEUE
 
@@ -283,7 +283,7 @@ UDP NFQUEUE has no environment-variable switch. It is enabled by default on TC t
 
 | Key | Meaning |
 | --- | --- |
-| eBPF object | Object the real backend loads. See [eBPF object](#ebpf-object). |
+| eBPF object | Object the real TC backend loads. See [eBPF object](#ebpf-object). |
 | Kernel BTF | Kernel type information for routing and receive tracing. See [Kernel BTF](#kernel-btf). |
 | Bypass mark | Exact socket mark for dials, probes, DNS and downloads. See [Bypass mark](#bypass-mark). |
 | TPROXY mark | `TPROXY_MARK = 0x08000000`; `global.tproxy_mark` must equal this value. |
@@ -291,19 +291,19 @@ UDP NFQUEUE has no environment-variable switch. It is enabled by default on TC t
 
 ### eBPF object
 
-With the `ebpf` feature, `build.rs` supplies the object embedded by `include_bytes!`. The `--bpf-object` option replaces those bytes at runtime.
+With the `ebpf` feature, `build.rs` supplies the object embedded by `include_bytes!`. The `--bpf-object` option replaces those bytes only when the real TC loader runs. Mock mode ignores it, and selecting XDP or TUN does not read it or replace the Host and TUN objects.
 
-`packet-ebpf` selects XDP/TUN without the traditional TC loader. This build requires an explicit XDP or TUN configuration (`global.nfqueue_enable` may be omitted; explicit `true` is rejected) and rejects `--bpf-object` (`-b`). `legacy-tc` and the compatible `ebpf` feature include all three objects.
+A packet-only build (`packet-ebpf` without `legacy-tc`) selects XDP/TUN without the traditional TC loader. It requires an explicit XDP or TUN configuration and rejects `--bpf-object` (`-b`). It allows omitting `global.nfqueue_enable` and rejects explicit `true`. `legacy-tc` and the compatible `ebpf` feature include all three objects.
 
-Object-declared `ByName` pinning is refused before probe/loading: rebuild with unpinned maps, leaving pin paths to core. Builds without `ebpf` use the mock backend.
+honk refuses object-declared `ByName` pinning before probe/loading: rebuild with unpinned maps, leaving pin paths to core. A plain build with neither `legacy-tc` nor `packet-ebpf` uses the mock backend for TC; a packet-only build rejects TC. XDP and TUN use the shared userspace policy backend instead; physical XDP and plain TUN run without `packet-ebpf`, while XDP Host and TUN `host_facts` require it.
 
 ### Kernel BTF
 
-Without an override, honk reads `/sys/kernel/btf/vmlinux`. If that file is unreadable, it reads `/usr/lib/debug/boot/vmlinux` (OpenWrt's `vmlinux-btf` package). Only raw BTF is accepted. For an ELF debug vmlinux, extract its `.BTF` section and point the override at it.
+For the TC backend without an override, honk reads `/sys/kernel/btf/vmlinux`. If that file is unreadable, it reads `/usr/lib/debug/boot/vmlinux` (OpenWrt's `vmlinux-btf` package). honk accepts only raw BTF. For an ELF debug vmlinux, extract its `.BTF` section and point the override at it.
 
-The selected BTF supplies kernel-field offsets, the Aya loader target and receive-trace function signatures. Missing or invalid BTF refuses startup. If kernel argv capture is unavailable, honk can still fall back to the thread `comm`.
+The selected BTF supplies kernel-field offsets, the Aya loader target and receive-trace function signatures. Missing or invalid BTF refuses startup. If kernel argv capture is unavailable, honk can still fall back to the thread `comm`. XDP capture, XDP Host and TUN `host_facts` read `/sys/kernel/btf/vmlinux` (and the `nf_conntrack` or `tun` module BTF they need) directly; `HONK_VMLINUX_BTF` applies only to the TC loader.
 
-Native UDP receive tracing additionally needs the in-kernel BTF and ftrace, and degrades without them. An external file does not replace them.
+On TC, native UDP receive tracing additionally needs the in-kernel BTF and ftrace, and degrades without them. An external file does not replace them.
 
 ### Bypass mark
 
@@ -569,7 +569,7 @@ The API check has no timeout, so a stalled peer can hang the command. Wrap it in
 
 #### Checks
 
-`diagnose` runs `ip`. If `ip` cannot be executed, it exits nonzero before the remaining checks and the summary.
+`diagnose` runs `ip`. If `ip` cannot run, `diagnose` exits nonzero before the later checks and the summary.
 
 The check is read-only and inspects:
 
@@ -578,6 +578,8 @@ The check is read-only and inspects:
 - the fwmark rule inside `daens`;
 - required pinned maps and readable occupancy/overflow statistics;
 - a successful HTTP response from `<api>/version`.
+
+These plumbing checks target the TC datapath. XDP and TUN instances have no `daens` namespace or `dae0` pair and report those checks as missing.
 
 #### Results
 

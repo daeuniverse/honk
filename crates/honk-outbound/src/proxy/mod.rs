@@ -289,23 +289,43 @@ impl ProxyStream {
     /// Borrow the physical socket for a pool probe without transferring its owner.
     /// Opaque carriers cannot be probed at the fd level.
     pub fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        use crate::tls::{BatchRead, TlsStream};
+        use crate::tls::BatchRead;
         use std::os::fd::{AsFd, BorrowedFd};
+        use tokio_boring::SslStream;
+
+        fn tls<T: 'static>(io: &dyn std::any::Any) -> Option<&SslStream<T>> {
+            io.downcast_ref::<SslStream<T>>().or_else(|| {
+                io.downcast_ref::<BatchRead<SslStream<T>>>()
+                    .map(BatchRead::get_ref)
+            })
+        }
 
         fn project<T: AsFd + 'static>(io: &dyn std::any::Any) -> Option<BorrowedFd<'_>> {
             if let Some(tcp) = io.downcast_ref::<T>() {
                 return Some(tcp.as_fd());
             }
-            let tls = io.downcast_ref::<TlsStream<T>>().or_else(|| {
-                io.downcast_ref::<BatchRead<TlsStream<T>>>()
-                    .map(BatchRead::get_ref)
-            })?;
-            Some(tls.get_ref().as_fd())
+            tls::<crate::tls::RecordReader<T>>(io)
+                .map(|s| s.get_ref().get_ref().as_fd())
+                .or_else(|| tls::<T>(io).map(|s| s.get_ref().as_fd()))
         }
 
         let io = (*self.stream).as_any();
         project::<tokio::net::TcpStream>(io)
             .or_else(|| project::<crate::transport_quality::tcp::ObservedTcp>(io))
+    }
+
+    /// Only known physical TLS readers can reuse spare memory from another
+    /// packet flow. Never expose it to an opaque transport or custom handler.
+    pub fn reads_tls_records(&self) -> bool {
+        type Tls = crate::tls::BatchRead<
+            crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
+        >;
+        let stream = (*self.stream).as_any();
+        #[cfg(feature = "rprx")]
+        if Self::is_plain_vless_tls(stream) {
+            return true;
+        }
+        stream.is::<Tls>()
     }
 
     /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.

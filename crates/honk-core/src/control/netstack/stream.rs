@@ -240,6 +240,10 @@ impl FlowIo {
             let slot = inner.slots[index].as_mut().unwrap();
             slot.app_open = false;
             slot.close_pending = true;
+            #[cfg(packet_datapath)]
+            if !slot.driver_owned {
+                inner.shared_apps -= 1;
+            }
             let registrations = inner.take_stream_wakers(index, true, true);
             inner.pending_closes += 1;
             inner.closed_apps += 1;
@@ -758,6 +762,62 @@ pub(crate) fn stream_error(error: StreamError) -> io::Error {
 }
 
 impl FlowIo {
+    // Only shared TUN streams access the stack directly. Local XDP uses RemoteEndpoint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tx_chunk_size(&self) -> io::Result<usize> {
+        debug_assert!(self.physical.is_none());
+        self.scope
+            .0
+            .protocol()
+            .and_then(|s| s.stack.as_ref().map(honk_netstack::Stack::tcp_chunk_size))
+            .ok_or_else(closed)
+    }
+
+    // The iterator runs under the shared scope lock: no codec I/O or callbacks.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_write_chunks<'a>(
+        &mut self,
+        cx: &mut Context<'_>,
+        chunks: impl Iterator<Item = honk_netstack::TcpChunk<'a>>,
+    ) -> Poll<io::Result<(usize, usize)>> {
+        debug_assert!(self.physical.is_none());
+        self.poll_protocol(
+            |stack| {
+                #[cfg(test)]
+                super::tests::TX_BATCHES.update(|n| n + 1);
+                let mut total = 0;
+                let mut tail = stack.tcp_chunk_size();
+                for chunk in chunks {
+                    use honk_netstack::TcpChunk;
+                    let (len, result) = match chunk {
+                        TcpChunk::Exchange(bytes, len) => {
+                            (len, stack.tcp_write_chunk(self.id, bytes, len))
+                        }
+                        TcpChunk::Borrowed(bytes) => (
+                            bytes.len(),
+                            stack
+                                .tcp_write(self.id, bytes)
+                                .map(|n| (n, stack.tcp_chunk_size())),
+                        ),
+                    };
+                    match result {
+                        Ok((n, next)) => {
+                            total += n;
+                            tail = next;
+                            if n < len {
+                                break;
+                            }
+                        }
+                        Err(_) if total != 0 => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((total, tail))
+            },
+            |core| core.register_tx(self.id, cx.waker()),
+        )
+    }
+
     fn poll_protocol<T>(
         &self,
         op: impl FnOnce(&mut honk_netstack::Stack) -> Result<T, StreamError>,

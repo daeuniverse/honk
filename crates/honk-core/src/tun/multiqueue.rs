@@ -6,7 +6,7 @@ mod queue;
 use super::{
     linux::{STANDALONE_TX_CAPS, finish_failed_setup},
     poll_topology,
-    pump::poll_deadline,
+    pump::{poll_deadline, poll_turns, service_turn},
     setup::{TunDevice, TunSetup},
 };
 use crate::control::{ControlPlane, netstack::PacketDriver, packet_endpoint::PacketEndpoints};
@@ -161,20 +161,20 @@ impl Worker {
             tokio::select! {
                 biased;
                 changed = phases.changed() => { changed.context("TUN coordinator stopped")?; continue; }
-                result = poll_fn(|cx| {
+                result = poll_fn(|cx| poll_turns(cx, |cx| {
+                    if *gate.phase.borrow() != phase {return Poll::Ready(Some(Ok(())));}
                     let now = Instant::now();
                     let more = if phase == Phase::Draining {
                         self.driver.close_tun_direct();
                         self.driver.service_closing(cx, now)
                     } else if self.endpoints.is_closing() || (phase == Phase::Active && !gate.open.load(Ordering::Acquire)) {
                         gate.close();
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Some(Ok(())));
                     } else if phase == Phase::Active {
-                        self.driver.begin_turn(now);
-                        let result = self.queue.poll(cx, &device, &mut self.driver,
-                            &self.endpoints, &self.realm, &gate.open, now);
-                        self.driver.finish_turn(cx, Instant::now());
-                        result?
+                        service_turn(std::slice::from_mut(&mut self.driver),cx,now,|drivers,cx| {
+                            self.queue.poll(cx, &device, &mut drivers[0],
+                                &self.endpoints, &self.realm, &gate.open, now)
+                        })?
                     } else {
                         if ready.is_some() { self.driver.register_tun_direct(cx)?; }
                         let more = self.driver.service(cx, now);
@@ -182,15 +182,14 @@ impl Worker {
                         more
                     };
                     if more || poll_deadline(timer.as_mut(), self.driver.deadline(), cx).is_ready() {
-                        Poll::Ready(Ok::<(), anyhow::Error>(()))
+                        Poll::Ready(None::<anyhow::Result<()>>)
                     } else { Poll::Pending }
-                }) => if let Err(error) = result {
+                })) => if let Err(error) = result {
                     gate.close();
                     ready.take();
                     outcome = Err(error);
                 }
             }
-            tokio::task::coop::consume_budget().await;
         }
     }
 }
@@ -285,7 +284,10 @@ pub(super) async fn run(
             return (plane, Err(finish_failed_setup(setup, error)));
         }
     };
-    let direct = PacketDriver::prepare_tun_direct(&mut drivers, &budget);
+    let direct = drivers
+        .iter_mut()
+        .try_for_each(PacketDriver::prepare_tun_output)
+        .and_then(|()| PacketDriver::prepare_tun_direct(&mut drivers, &budget));
     let gate = Arc::new(Capture {
         phase: watch::channel(Phase::Starting).0,
         open: admission,

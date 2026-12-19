@@ -1,8 +1,8 @@
 # Documentation / 文档
 
-The **honk** design, configuration, and operations docs are in [en/](./en/) for English, [zh/](./zh/) for Simplified Chinese and [zh-TW/](./zh-TW/) for Traditional Chinese (Taiwan). All three trees have the same layout.
+The **honk** design, configuration, and operations docs are in [en/](./en/) for English, [zh/](./zh/) for Simplified Chinese and [zh-TW/](./zh-TW/) for Traditional Chinese (Taiwan). All three trees have the same layout. Migration pages are available in English and Simplified Chinese.
 
-**honk** 的设计、配置与运维文档按语言分目录：英文在 [en/](./en/)，简体中文在 [zh/](./zh/)，正体中文（台湾）在 [zh-TW/](./zh-TW/)。三个目录结构相同。
+**honk** 的设计、配置与运维文档按语言分目录：英文在 [en/](./en/)，简体中文在 [zh/](./zh/)，正体中文（台湾）在 [zh-TW/](./zh-TW/)。三个目录结构相同。迁移说明提供英文和简体中文版本。
 
 Start with the Startup guide to install honk and choose a minimal configuration, then use the Configuration guide to add routing, DNS and subscriptions. Use Reference for exact fields, Operations for deployment checks, and Migration when upgrading. The root [README.md](../README.md) gives the project overview.
 
@@ -43,6 +43,8 @@ Migrate an existing configuration by release tag or by feature. / 按发行标�
 | `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
 | V2.3 upgrade / 升级（PR #483） | [English](./migration/en/refactor-layer.md) | [简体中文](./migration/zh/refactor-layer.md) | — |
 | Datapath backend blocks / 数据路径后端子块 | [English](./migration/en/datapath-v2.md) | [简体中文](./migration/zh/datapath-v2.md) | — |
+| XDP Gateway Host migration / XDP Gateway Host 迁移 | [English](./migration/en/gateway-host.md) | [简体中文](./migration/zh/gateway-host.md) | — |
+| XDP router migration / XDP 路由器迁移 | [English](./migration/en/xdp-core.md) | [简体中文](./migration/zh/xdp-core.md) | — |
 
 ## Operations / 运维
 
@@ -66,7 +68,7 @@ How honk works, by subsystem. / honk 的工作原理，按子系统划分。
 | Client DNS audit over TCP syslog / 客户端 DNS TCP syslog 审计 | [en/design/dns-syslog.md](./en/design/dns-syslog.md) | [zh/design/dns-syslog.md](./zh/design/dns-syslog.md) | [zh-TW/design/dns-syslog.md](./zh-TW/design/dns-syslog.md) |
 | Outbound stack | [en/design/outbound.md](./en/design/outbound.md) | [zh/design/outbound.md](./zh/design/outbound.md) | [zh-TW/design/outbound.md](./zh-TW/design/outbound.md) |
 | Groups, health, warm-up | [en/design/groups.md](./en/design/groups.md) | [zh/design/groups.md](./zh/design/groups.md) | [zh-TW/design/groups.md](./zh-TW/design/groups.md) |
-| Userspace network stack and WireGuard tunnel | [en/design/netstack.md](./en/design/netstack.md) | [zh/design/netstack.md](./zh/design/netstack.md) | — |
+| Userspace network stack and WireGuard tunnel | [en/design/netstack.md](./en/design/netstack.md) | [zh/design/netstack.md](./zh/design/netstack.md) | [zh-TW/design/netstack.md](./zh-TW/design/netstack.md) |
 
 ---
 

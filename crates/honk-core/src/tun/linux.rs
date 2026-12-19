@@ -662,6 +662,9 @@ async fn run_owned(
     let timer = None;
     tokio::pin!(timer);
     let started = async {
+        for driver in &mut runtime.pump.drivers {
+            driver.prepare_tun_output()?;
+        }
         if !tun.host_facts {
             runtime.pump.direct_fence =
                 PacketDriver::prepare_tun_direct(&mut runtime.pump.drivers, &budget)?;
@@ -745,7 +748,15 @@ async fn run_owned(
             failure.get_or_insert(error);
         }
         let turn = tokio::select! {
-            turn = poll_fn(|cx| runtime.poll_turn(cx, timer.as_mut())) => Some(turn),
+            turn = poll_fn(|cx| poll_turns(cx, |cx| {
+                if !runtime.closing && (shutdown.requested() || runtime.pump.endpoints.is_closing()) {
+                    return Poll::Ready(Some(None));
+                }
+                runtime.poll_turn(cx,timer.as_mut()).map(|turn| match turn {
+                    Turn::Serviced(Ok(()))=>None,
+                    other=>Some(Some(other)),
+                })
+            })) => turn,
             _ = shutdown.wait(), if !runtime.closing => None,
         };
         match turn {
@@ -758,7 +769,6 @@ async fn run_owned(
             }
             Some(Turn::Serviced(Ok(()))) | None => {}
         }
-        tokio::task::coop::consume_budget().await;
     };
     if !runtime.closing
         && let Err(error) = runtime.close_capture()

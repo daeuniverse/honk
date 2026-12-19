@@ -45,7 +45,7 @@ dns {
 
 ## 解析器管线
 
-Tier 0 保留旧 `routing.request` 和 `routing.response`。Tier 1 可增加命名解析器而不替换这两张表。Tier 2 使用扁平的客户端 `routing`，节点域名另走 `node_host`。即使跨 include，也不能混写新旧路由、旧缓存标量与 `cache {}`，或旧请求 `subtag()` 与 `node_host`。
+Tier 0 保留旧 `routing.request` 和 `routing.response`。Tier 1 保留这两张表，并增加可供请求规则和其他解析器引用的命名解析器。Tier 2 用扁平的客户端 `routing` 规则替换这两张表，节点域名另走 `node_host`。即使跨 include，也不能混写新旧路由、旧缓存标量与 `cache {}`，或旧请求 `subtag()` 与 `node_host`。
 
 ```dae
 dns {
@@ -70,9 +70,75 @@ dns {
 }
 ```
 
-解析器与上游共用一个不区分 ASCII 大小写的命名空间；`default` 可作上游名，不能作解析器名。解析器可写成 `key: value` 块，也可写成阶段链。续行从带空格的 `->` 开始，允许中间只有注释，不允许空行。`response {}` 判断实际返回的应答，其中 `upstream(name)` 匹配叶子上游。`fallback` 可在 `wait` 后发起并发备用请求；`parallel` 并发启动可用分支。引用不能成环，最大深度 8，最多 4 个并发叶子。
+解析器和上游共用一个 ASCII 小写命名空间。解析器名是只含 ASCII 字母、数字、`_`、`-` 和 `.` 的标识符；不能是 `default`、已声明的上游名、另一个解析器名，或保留关键字（`asis`、`hosts`、`reject`、`reply`、`accept`、`direct`、`fallback`、`parallel`、`forward`、`cache`、`prefer`、`project`、`ttl`、`ecs`、`drop_qtype`、`response`）。解析器名称冲突会报 `dns-name-conflict`。
 
-显式写 `cache {}` 时，默认值为 `size: 10000`、`ttl: 0`（保留报文 TTL）、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。省略该块沿用旧的 600 秒 TTL。修改有效容量必须重启。解析器 TTL 优先于 `fixed_domain_ttl`，再取缓存默认值。`cache(off)` 绕过复用；`project(off)` 独立禁止路由投影。仅 `prefer` 或 `project` 不同的包装器共享缓存条目，解析链不同则隔离。不同于旧响应规则，Tier 2 的 `reject` 和 `drop_qtype` 不缓存也不清除路由事实。`reply` 默认不投影，也不清除地址族。
+解析器可写成 `key: value` 设置块，也可写成阶段链，如上例中的 `local` 和 `local_v4`。
+
+续行从下一行带空格的 `->` 开始；允许只有注释的行，空行会中断链。设置块字段有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必须指定解析器或上游名称、`asis`、`hosts`，或它们组成的 `fallback`/`parallel` 组合。`forward(name[, timeout: <duration>])` 在链中指定目标，并可附加超时。
+
+一条链必须正好有一个目标阶段，其他每种阶段最多一个；重复阶段会被拒绝。解析器引用不能成环。每条路径上的解析器引用、组合分支和 `response` 表共用 8 层深度上限。组合包含 2 到 4 个分支；一条链的分支合计最多 4 个并发叶子。`parallel` 不能包含另一个 `parallel`。
+
+### 阶段
+
+| 阶段 | 参数 | 作用 |
+| --- | --- | --- |
+| 上游或解析器名 | 标识符 | 查询该上游，或执行该命名解析器。 |
+| `forward(name[, timeout: <duration>])` | 目标名；可选正时长 | 选择目标，并把超时应用到该阶段。 |
+| `asis` | | 重新查询被拦截的原始目的地址。没有原始目的地址时失败。 |
+| `hosts` | | 用 `use_host` 快照回答 IN A/AAAA；未命中时继续下一条规则或分支，没有下一条时返回不匹配。 |
+| `reject` 或 `reject(nodata\|nxdomain\|refused)` | 可选 RCODE | 返回该 RCODE 的本地应答；裸 `reject` 是 `nodata`。 |
+| `reply(IP, ..., [ttl: <seconds>])` | 一个或多个字面 IP；可选正 TTL，默认 `60` | 返回合成的 NOERROR 应答，带上匹配的 A/AAAA 记录；其他 QTYPE 得到 NODATA。`reply` 默认不发布路由事实；设置 `project(on)` 后，只有符合条件且非回环、非未指定的字面地址才发布。 |
+| `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 按顺序启动分支。前一个分支失败或返回不可用应答时启动下一个分支；设置 `wait` 时，等待到期也会启动下一个分支；任何分支返回 `Closed` 或 `BudgetExceeded`，或第一分支出现拒绝、过载或终止型上游错误，都会结束整组；`primary_timeout` 限制第一个分支。 |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 符合推测执行资格的分支同时启动；不符合资格的分支会等待，直到取得主分支资格。`primary_timeout` 限制第一个分支的执行时间。可以设置 `wait`，但它只在 `fallback` 中错开分支启动时间。 |
+| `accept` | | 仅用于 response 表：保留当前应答。 |
+| `cache(off\|false)` | | 该路径绕过缓存读写；普通阶段链可直接使用，`fallback` 或 `parallel` 内则要放在整个组合上，不能放在分支内。 |
+| `drop_qtype(type, ...)` | QTYPE 名称或数字码 | 在交换前对匹配的 QTYPE 返回 NODATA，不缓存也不生成路由投影。 |
+| `ecs(strip\|auto\|auto(IPv4)\|IPv4\|IPv4/prefix)` | | 覆盖该路径的 ECS：停用 honk 注入的 ECS 并原样转发原始查询、自动推断或设置前缀。离上游最近的策略优先。 |
+| `prefer(ipv4\|ipv6\|off\|none)` | | 覆盖该路径渲染时的地址族偏好。 |
+| `project(on\|true\|off\|false)` | | 启用或禁止该路径的路由投影。 |
+| `ttl(<n> \| <min>..<max> \| min: <n>, max: <n>)` | 正的 `u32` 边界 | 把正应答的所选 TTL 限制在闭区间内。单个值同时设置上下界。 |
+| `timeout(<duration>)` | 正时长 | 限制该路径的交换；最小的边界生效。 |
+| `response { ... }` | response 规则表 | 判断返回的应答。每个 `response` 阶段在每个新的上游应答上按书写顺序执行。 |
+
+时长接受 `ms` 或 `s` 后缀，如 `150ms`、`2s`，也可以是不带单位的毫秒数。请求链中的裸 `accept` 会被拒绝。`reject`、`reply` 和 `drop_qtype` 不读取也不写入缓存。`hosts` 地址条目不读取也不写入缓存；`hosts` 别名会为目标名称重新选择请求计划，该计划可以使用缓存或查询上游，合成应答不缓存。
+
+`response` 表使用相同的规则语法和下文列出的 response 谓词。`upstream(name)` 匹配产生该应答的叶子上游，不是解析器名。response 规则可以查询上游或解析器、accept、reject，或结束该表。
+
+### 管线条件
+
+同一规则里的条件用 `&&` 连接；谓词参数按 OR 组合；谓词前加 `!` 表示取反。
+
+| 语法 | 表 | 含义 |
+| --- | --- | --- |
+| `qname(...)` | Request、response、`node_host` | 用 `suffix:`、`keyword:`、`full:`、`regex:`、`geosite:` 或裸后缀匹配查询名。 |
+| `cname(...)` | Response | 用与 `qname` 相同的匹配形式匹配应答中的 CNAME 目标。 |
+| `qtype(type, ...)` | Request、response、`node_host` | 匹配 QTYPE 名称或数字码。 |
+| `qclass(in, ch, hs, any, ...)` | Request、response、`node_host` | 匹配 QCLASS 名称或数字码。 |
+| `sip(IP, CIDR, ...)` | Request、`node_host` | 匹配逻辑客户端来源。 |
+| `ingress(transparent, bind, internal, api)` | Request、`node_host` | 匹配查询来源。 |
+| `subtag(tag, ...)` | 仅 `node_host` | 匹配订阅 tag：精确值、`keyword:` 或 `regex:`，区分大小写。 |
+| `upstream(name, ...)` | Response | 匹配产生应答的叶子上游；名称按 ASCII 转小写。 |
+| `resp_ip(IP, CIDR, geoip: name, ...)` | Response | 匹配属于某个 CIDR 或 GeoIP 集的任一应答 IP。 |
+| `rcode(noerror, formerr, servfail, nxdomain, notimp, refused, ...)` | Response | 按名称或数字值匹配响应码。 |
+| `has_resp` | Response | 存在应答报文时匹配。 |
+| `has_wanted_ans` | Response | 应答中存在所查询 QTYPE 的记录时匹配。 |
+
+`sip` 和 `subtag` 在来源或订阅 tag 不存在时，即使取反也为 false。`qname`、`qtype`、`qclass`、`sip` 和 `ingress` 是请求侧谓词；`cname`、`upstream`、`resp_ip`、`rcode`、`has_resp` 和 `has_wanted_ans` 只在 response 中有效。`node_host` 规则还能看到索引主机的订阅 tag；平铺 `routing` 和 response 表中会拒绝 `subtag`。
+
+### 缓存块
+
+`cache {}` 设置平铺缓存策略，不能与旧版缓存标量同时声明，也不能声明两次。默认值：`size: 10000`、`ttl: 0`、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。修改有效容量必须重启。
+
+| 字段 | 含义 |
+| --- | --- |
+| `size` | 最大应答条目数；必须为正，并遵循 [`max_cache_size`](#max_cache_size) 的分片与字节预算规则。 |
+| `ttl` | 带记录的正 NOERROR 应答的缓存和回复 TTL（秒）；`0` 使用非 OPT 报文的最小 TTL。解析器 `ttl` 阶段会改为限制应答 TTL；否则由 `fixed_domain_ttl` 覆盖此值。 |
+| `neg_ttl` | NXDOMAIN、SERVFAIL 和 NODATA 生命周期的上限。 |
+| `stale_ttl` | 写入 serve-stale 正应答的 TTL；`0` 保留缓存里的报文 TTL。 |
+| `stale_retention` | 过期的正应答或 NODATA 仍可用于 serve-stale 的秒数。 |
+| `persist` | 正缓存写入是否通知 [`store_dns`](./experimental.md) 持久化。 |
+
+没有 `cache {}` 块时，使用旧版缓存默认值，包括 600 秒固定 TTL。`cache(off)` 绕过复用；`project(off)` 独立禁止路由更新。仅 `prefer` 或 `project` 不同的包装器共享缓存条目；不同解析链不共享。Tier 2 `reject` 和 `drop_qtype` 不缓存也不清除路由事实。旧版响应 `reject` 会发布合成应答，但缓存资格仍按原始上游应答判断；例如上游 `REFUSED` 被渲染为空 `NOERROR` 后仍不缓存。`reply` 默认不投影，也不清除地址族。
 
 ## 字段
 
@@ -82,13 +148,16 @@ dns {
 | `use_host` | `省略`（`false`） | 可重复配置的 hosts 来源：`true` 或路径 `/etc/hosts` 按标准 hosts 语法读取，其他路径按 OxiDNS 兼容的规则文件读取。见 [`use_host`](#hosts-快照use_host)。 |
 | `client_subnet` | `省略`（`""`） | 命名上游使用的可选 EDNS Client Subnet 预设值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。见 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
 | `upstream { ... }` | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游服务器，即 Clash 配置中的 `nameserver`；第一个显式 `upstream` 块会替换内置条目。见 [上游](#上游)。 |
-| `routing { ... }` | `省略`（无规则；request fallback 为 `default`；response fallback 为 `accept`） | 有序的 request 和 response 路由，第一条匹配的规则生效。见 [DNS 路由](#dns-路由)。 |
+| `routing { ... }` | `省略`（无规则；request fallback 为 `default`；response fallback 为 `accept`） | Tier 0 的有序 `request` 和 `response` 表，或 Tier 2 的平铺客户端规则；第一条匹配的规则生效。见 [DNS 路由](#dns-路由) 和 [解析器管线](#解析器管线)。 |
+| `resolver { ... }` | `省略` | 命名解析器管线，可用于请求路由、Tier 2 规则和其他解析器。见[解析器管线](#解析器管线)。 |
+| `node_host { ... }` | `省略` | 订阅节点域名使用的节点域名规则表。见[节点服务器域名](#节点服务器域名)。 |
+| `cache { ... }` | `省略` | 平铺缓存策略；不能与旧版缓存标量组合。见[缓存块](#缓存块)。 |
 | `ipversion_prefer` | `省略`（`both`） | 地址族偏好；honk 解析不了的值保持 `both`，并输出诊断。见 [`ipversion_prefer`](#ipversion_prefer)。 |
 | `optimistic_cache` | `省略`（`true`） | 启用正、负缓存的读取和写入。见 [`optimistic_cache`](#optimistic_cache)。 |
-| `optimistic_cache_ttl` | `省略`（`600` 秒） | 除 NXDOMAIN、SERVFAIL 和 NODATA 外，把所有应答的缓存 TTL 和报文 TTL 设为固定值；写 `0` 用上游应答里的最小 TTL。见 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
+| `optimistic_cache_ttl` | `省略`（`600` 秒） | 可缓存且带记录的正 NOERROR 应答的固定缓存和报文 TTL；`0` 使用上游的最小 TTL。NXDOMAIN、SERVFAIL、NODATA 及其他响应码不使用它。见 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
 | `optimistic_stale_reply_ttl` | `省略`（`30` 秒） | serve-stale 正应答使用的 TTL；非零值替换每个非 OPT RR 的 TTL，写 `0` 保留缓存里已按策略改写的 wire TTL。见 [`optimistic_stale_reply_ttl`](#optimistic_stale_reply_ttl)。 |
 | `max_cache_size` | `省略`（`10000`） | 缓存条目数上限，最大 100,000；它也决定分片字节预算。见 [`max_cache_size`](#max_cache_size)。 |
-| `fixed_domain_ttl { domain: seconds }` | `省略`（空） | 按域名覆盖正应答和 NODATA 的 TTL；写 `0` 时，所有响应码的应答都不缓存。见 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
+| `fixed_domain_ttl { domain: seconds }` | `省略`（空） | 按域名覆盖正应答和 NODATA 的 TTL；写 `0` 时，除带解析器 `ttl` 阶段的正应答外，所有响应码的应答都不缓存。见 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
 
 所有 key 都是可选的。默认值栏写 `省略`，表示该 key 可以省略，括号里是它的默认值或等效写法。标量的延伸范围、注释规则和布尔取值见[解析规则](#解析规则)。
 
@@ -145,7 +214,7 @@ keyword:internal 192.0.2.30
 regexp:^(foo|bar)\.example$ 192.0.2.40 # 共享地址
 ```
 
-`ipv4only`/`ipv6only` 的硬地址族过滤之后，已知名称的 IN class A 或 AAAA 查询优先于 request 规则、缓存查询和上游交换，`reject` 规则也不例外。地址条目没有所请求的地址族时，honk 返回 NOERROR/NODATA，不查上游。其他 class 和 qtype 照常走正常管线。本地地址记录用 60 秒 TTL，hosts 应答不走 honk 的 DNS 缓存。
+`ipv4only`/`ipv6only` 的硬地址族过滤之后，当没有任何请求计划使用 `hosts` 阶段时，已知名称的 IN class A 或 AAAA 查询优先于 request 规则、缓存查询和上游交换，`reject` 规则也不例外。`hosts` 阶段改为在计划中的位置读取快照。地址条目没有所请求的地址族时，honk 返回 NOERROR/NODATA，不查上游。其他 class 和 qtype 照常走正常管线。本地地址记录默认用 60 秒 TTL；直接选中的地址规则会用计划中的 `ttl` 阶段限制它，`fallback` 或 `parallel` 里的 `hosts` 地址分支仍保持 60 秒。hosts 地址应答不走 honk 的 DNS 缓存。
 
 honk 在 OxiDNS 格式上做了扩展：规则可以只写域名、不写地址，此时这个名称就成为该域名的别名：
 
@@ -198,11 +267,11 @@ upstream {
 }
 ```
 
-上游声明保留名称原来的拼写。dae 的请求动作和应答动作解析器先去掉首尾空白，再调用 Rust 的 `to_lowercase()`，然后识别关键字或生成上游目标。查找时，转换后的目标必须和声明的名称完全一致。声明名称建议用小写：声明 `alidns`、动作写 `AliDNS` 能匹配；两边都写 `AliDNS` 反而匹配不上。旧版结构化目标不做大小写转换。
+上游和解析器名在查找前都会按 ASCII 转成小写。请求和应答动作解析器先去掉首尾空白并转小写，再识别关键字或生成目标；结构化旧版目标和声明也同样按 ASCII 转小写。请写小写名称，如 `alidns`。在 dae 语法中，只有大小写不同的两个上游声明会冲突。
 
 启动和 reload 时，完整配置校验会检查生效的请求规则、应答规则，以及 `fallback` 引用的每个上游名称。只解析配置的 API 不做这项校验。第一个显式 `upstream` 块会替换内置条目，所以必须保留名为 `default` 的声明，或者选一个已声明的回退上游，或者把请求 `fallback` 设为 `reject`、`asis`。即使请求规则覆盖了所有查询，`fallback` 校验也免不掉。
 
-后续的 `upstream` 块，honk 会追加到第一个块后面。同一名称声明多次时，以最后一条为准。
+后续的 `upstream` 块，honk 会追加到第一个块后面。没有解析器管线时，重复名称使用最后一条声明。使用 `resolver`、`node_host`、平铺 `routing` 或 `cache {}` 时，重复的上游或解析器名称是 `dns-name-conflict` 错误。
 
 ### URI scheme 与默认值
 
@@ -264,7 +333,7 @@ upstream {
 
 ## DNS 路由
 
-`routing` 里是排好序的 `request` 和 `response` 规则，第一条匹配的生效。同一个条件里的参数按 OR 组合；用 `&&` 连起来的条件按 AND 组合。条件前加 `!` 表示取反。
+旧版 Tier 0/1 表位于 `routing.request` 和 `routing.response`。Tier 2 用直接写在 `routing` 下的平铺规则替换它们；其谓词和阶段见[解析器管线](#解析器管线)。第一条匹配的规则生效。同一个条件里的参数按 OR 组合；用 `&&` 连起来的条件按 AND 组合。条件前加 `!` 表示取反。
 
 要按路由规则拒绝 AAAA，可在 `dns.routing.request` 中使用 `qtype(aaaa) -> reject`。嵌入方也可以为单次隧道设置 `TunnelConfig.disable_ipv6: true`：客户端的 AAAA 查询会收到不缓存的 NOERROR/NODATA，即使 hosts 中有地址。传入 `false` 保留正常双栈 DNS。这不会关闭 IPv6 套接字、改变 IPv6 字面地址连接，也不筛除 SVCB（64）或 HTTPS（65）记录。节点域名和原生 API 诊断仍按配置解析。
 
@@ -286,7 +355,7 @@ upstream {
 | `qtype(a, aaaa, ...)` | Request 与 response | 匹配 QTYPE 名称或数字 `u16`。可识别名称为 `A`、`AAAA`、`CNAME`、`MX`、`TXT`、`NS`、`PTR`、`SOA`、`SRV`、`HTTPS`、`SVCB`、`ANY` 和 `*`。`*` 是 `ANY` 的别名，不是通配符。 |
 | `sip(192.168.50.1, 100.64.0.0/10, 2001:db8::/32)` | 仅 request | 把逻辑客户端来源和列出的任一个 IP 主机地址或 CIDR 匹配。 |
 | `subtag(MyAirport, keyword: Air, regex: ^Paid)` | 仅 request | 匹配[节点服务器域名](#节点服务器域名)查询所属订阅的 tag：精确值、`keyword:` 或 `regex:`，区分大小写。 |
-| `upstream(name, ...)` | 仅 response | 匹配生成当前应答的上游。名称精确比较，且不像动作目标那样转为小写。 |
+| `upstream(name, ...)` | 仅 response | 匹配产生当前应答的叶子上游。名称和声明一样按 ASCII 转小写。 |
 | `ip(192.0.2.0/24, geoip: private, ...)` | 仅 response | 任一应答 IP 属于所列 CIDR 或 GeoIP 集时匹配。 |
 
 `qname` 用去掉末尾点的小写查询名称匹配。`full:` 和 `suffix:` 的模式会转成小写，但模式里的末尾点会保留，所以带末尾点的模式永远匹配不上。`keyword:` 和 `regex:` 模式区分大小写；应写小写，或者加 `(?i)`。
@@ -346,6 +415,8 @@ dns {
 
 ### Request 动作
 
+这些动作属于 Tier 0/1 请求表。Tier 2 目标阶段见[阶段](#阶段)。
+
 | 动作 | 结果 |
 | --- | --- |
 | `reject` | 返回空的成功应答。 |
@@ -362,6 +433,8 @@ dns {
 原生 `direct(must)` 的绕过与 `asis` 重新查询不同；见[DNS 来源/NAT 与投影限制](../design/dns.md#入口路径)。
 
 ### Response 动作
+
+这些动作属于 Tier 0/1 response 表。Tier 2 response 表使用[解析器管线](#解析器管线)里列出的谓词和目标阶段。
 
 | 动作 | 结果 |
 | --- | --- |
@@ -409,7 +482,7 @@ dns {
 
 ### optimistic_cache
 
-启用正、负缓存的读取和写入。默认 `true`；设为 `false` 时，回复保留上游 TTL。
+启用正、负缓存的读取和写入。默认 `true`；设为 `false` 时不读取也不写入缓存，回复保留上游 TTL，除非解析器 `ttl` 阶段设置了边界。
 
 ```dae
 dns {
@@ -419,7 +492,7 @@ dns {
 
 ### optimistic_cache_ttl
 
-设置除 NXDOMAIN、SERVFAIL 和 NODATA 外所有应答的缓存生命周期和回复里的 RR TTL；这三类响应码按[负应答](#负应答)处理。默认 `600` 秒。写 `0` 用上游应答里的最小 TTL。只接受十进制秒数：`10m` 这类值会产生诊断，并回落到 `60`，不是 `600`。
+设置可缓存且带记录的正 NOERROR 应答的缓存生命周期和回复里的 RR TTL。NXDOMAIN、SERVFAIL 和 NODATA 按[负应答](#负应答)处理；其他响应码不缓存。默认 `600` 秒。写 `0` 用上游应答里的最小 TTL。只接受十进制秒数：`10m` 这类值会产生诊断，并回落到 `60`，不是 `600`。
 
 ```dae
 dns {
@@ -449,7 +522,7 @@ dns {
 
 ### fixed_domain_ttl
 
-按域名覆盖正应答和 NODATA 的 TTL，先于 `optimistic_cache_ttl` 应用。默认空。写 `0` 时，所有响应码的应答都不缓存，NXDOMAIN 和 SERVFAIL 也一样。key 只匹配一个精确名称，用不带末尾点的小写形式，不覆盖子域。
+按域名覆盖正应答和 NODATA 的 TTL，先于 `optimistic_cache_ttl` 应用。默认空。写 `0` 时，所有响应码的应答都不缓存，NXDOMAIN 和 SERVFAIL 也一样；只有解析器 `ttl` 阶段限制正应答 TTL 的情况例外。key 只匹配一个精确名称，用不带末尾点的小写形式，不覆盖子域。
 
 例如，`www.example.com` 需要单独的条目：
 
@@ -468,27 +541,27 @@ dns {
 
 ### 缓存条目与过期
 
-Request 路由在缓存查询之前执行。查询除事务 ID 外完全相同，走同一类入口，又选中相同的 DNS 策略和相同的上游或 `asis` 目的地址时，客户端才共享缓存条目；原始客户端来源不参与缓存 key。偏好地址族的渲染仍保留来源元数据，所以依赖来源的 sibling 策略不会经由 foreground singleflight 泄漏。
+Request 路由在缓存查询之前执行。查询除事务 ID 外完全相同，走同一入口 profile，选中相同的解析计划和 DNS 策略（使用 `asis` 时还要有相同的原始目的地址）时，客户端才共享缓存条目；原始客户端来源不参与缓存 key。偏好地址族的渲染仍保留来源元数据，所以依赖来源的 sibling 策略不会经由 foreground singleflight 泄漏。
 
 设了 `optimistic_cache_ttl: 0`，又没有 `fixed_domain_ttl` 覆盖时，`NOERROR` 正应答取 answer、authority 和 additional 段里所有非 OPT 记录的最小 TTL。缓存这份应答时，honk 把每个非 OPT 记录的 TTL 改写成这个最小值。只要有一条记录的 TTL 为零，honk 就不缓存该应答，并移除精确缓存槽，避免旧地址或更早的负应答再次返回。非零的配置 TTL 或固定 TTL 仍能覆盖零值。
 
-honk 只在缓存应答时改写回复 TTL；不可缓存的查询，或者 `optimistic_cache: false` 时，保留上游 TTL。除 `NXDOMAIN` 和 `SERVFAIL` 外的失败码，例如 `REFUSED`，按 `optimistic_cache_ttl` 处理，默认缓存 600 秒。
+honk 在保留可缓存的正应答时改写其回复 TTL，也会在解析器 `ttl` 阶段限制正应答 TTL 时改写。其他不可缓存的查询，或者没有 `ttl` 阶段的 `optimistic_cache: false`，保留上游 TTL。NOERROR、SERVFAIL 和 NXDOMAIN 之外的响应码，例如 REFUSED，不缓存。
 
-旧响应路由：即使响应策略 `reject` 把回复换成合成的 NOERROR，缓存生命周期仍按原始上游应答的分类、响应码和 TTL 决定。所以被拒绝的 REFUSED 保留失败响应码的 TTL 规则；没有配置 TTL 或固定 TTL 覆盖时，被拒绝的 NOERROR 正应答用原始 TTL。
+旧响应路由：即使响应策略 `reject` 把回复换成合成的 NOERROR，缓存生命周期仍按原始上游应答的分类、响应码和 TTL 决定。没有配置 TTL 或固定 TTL 覆盖时，被拒绝的 NOERROR 正应答用原始 TTL；被拒绝的失败响应码不缓存。
 
 缓存命中时，报文里的记录 TTL 不会递减。这种改写只发生在内存里，已保存的持久化行不会被删。
 
 ### 负应答
 
-NXDOMAIN 的缓存时间是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。缺少 SOA，或者 SOA 生命周期为零时，honk 不缓存，并移除精确缓存 key 下已有的正、负缓存，避免旧地址又作为过期应答返回。前台结果替换当时已有的写入结果；后台刷新只移除它开始时读到的那一版。`fixed_domain_ttl: 0` 禁止缓存，但已有的条目不删。除此之外，SERVFAIL 仍按 SOA 算出的生命周期处理，默认 60 秒，并限制在 `1..=300` 秒。
+NXDOMAIN 的缓存时间是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒，`neg_ttl` 默认为 `300`。缺少 SOA，或者 SOA 生命周期为零时，honk 不缓存，并移除精确缓存 key 下已有的正、负缓存，避免旧地址又作为过期应答返回。前台结果替换当时已有的写入结果；后台刷新只移除它开始时读到的那一版。`fixed_domain_ttl: 0` 禁止缓存，但已有的条目不删。除此之外，SERVFAIL 仍按 SOA 算出的生命周期处理，默认 60 秒，并限制在 `1..=neg_ttl` 秒。
 
-这里的 NODATA 指没有 answer 记录的 NOERROR 应答，即 `ANCOUNT=0`。answer 非空时，honk 仍把它归为正应答，只含 CNAME/DNAME 的也算。NODATA 的完整报文留在正缓存槽里，生命周期是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。非零的 `fixed_domain_ttl` 优先于 SOA 和上限，即使缺 SOA 也生效。没有这个覆盖值时，缺 SOA 或生命周期为零的 NODATA 和 NXDOMAIN 一样处理：移除精确缓存槽，新应答不保留。
+这里的 NODATA 指没有 answer 记录的 NOERROR 应答，即 `ANCOUNT=0`。answer 非空时，honk 仍把它归为正应答，只含 CNAME/DNAME 的也算。NODATA 的完整报文留在正缓存槽里，生命周期是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒。非零的 `fixed_domain_ttl` 优先于 SOA 和上限，即使缺 SOA 也生效。没有这个覆盖值时，缺 SOA 或生命周期为零的 NODATA 和 NXDOMAIN 一样处理：移除精确缓存槽，新应答不保留。
 
 旧响应路由：缓存的 NODATA 仍能作为过期应答返回；过期应答改写的是 SOA 记录 TTL，不是 SOA MINIMUM。对上游 NODATA 套用响应策略 `reject`，会生成空的 NOERROR 报文；它的缓存生命周期按同样的 TTL 规则算，SOA 取被拒绝的应答，不取合成报文。后续请求在这个生命周期内复用合成应答。
 
 ### serve-stale 与刷新
 
-过期应答，包括缓存的 `NODATA`，到期后 1 小时内还能用于 serve-stale，除非已经被淘汰。`optimistic_stale_reply_ttl` 只设置回复 TTL，不管这个窗口。缓存命中时，剩余时间不超过 `max(原 TTL / 10, 1)` 秒就启动一次后台刷新。
+过期应答，包括缓存的 `NODATA`，到期后在 `stale_retention` 秒内（默认 `3600`）还能用于 serve-stale，除非已经被淘汰。`optimistic_stale_reply_ttl` 或 `stale_ttl` 只设置回复 TTL，不管这个窗口。缓存命中时，剩余时间不超过 `max(原 TTL / 10, 1)` 秒就启动一次后台刷新。
 
 ### 路由投影
 
@@ -523,10 +596,10 @@ NXDOMAIN 的缓存时间是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。缺少 SOA，
 生效的请求路由按下面的优先级选：
 
 1. 新式 `request.rules` 非空时，用新式规则和它的回退动作，忽略所有旧版字段。
-2. 新式规则为空、旧版 `rules` 非空时，把旧版规则转换成请求规则，旧版回退名称保留原来的拼写。即使另外配了新式回退动作，也以旧版为准。
+2. 新式规则为空、旧版 `rules` 非空时，把旧版规则转换成请求规则，旧版回退名称按 ASCII 转小写。即使另外配了新式回退动作，也以旧版为准。
 3. 两组规则都为空时，用已配置的请求路由。只有回退动作是 `Upstream("default")`，并且旧版回退值不是 `""`、`"upstream"` 或 `"default"` 时，才用旧版值替换它。
 
-`"upstream"` 只在第三个分支里当哨兵值忽略；有旧版规则时，它就是普通的上游名称，必须有对应声明。旧版目标按原样精确匹配，不套用 dae 动作的大小写转换规则。
+`"upstream"` 只在第三个分支里当哨兵值忽略；有旧版规则时，它就是普通的上游名称，必须有对应声明。旧版结构化目标会按 ASCII 转小写，并作为名称精确匹配，不按关键字解释。
 
 校验诊断保留原始字段路径。新式规则和回退用 `dns.routing.request.rules[i].action` 和 `dns.routing.request.fallback`；转换后的旧版规则用 `dns.routing.rules[i].upstream`；转换或提升的回退用 `dns.routing.fallback`。
 

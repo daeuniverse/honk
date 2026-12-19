@@ -33,11 +33,11 @@
 
 | 范围 | 实现模块 |
 | --- | --- |
-| Proxy 契约 | `proxy/{error,packet,outbound,registry}.rs` |
-| 协议族 | `proxy/shadowsocks/{mod,aead2022,stream}.rs`；`proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
+| Proxy 契约 | `proxy/{error,packet,outbound,registered,registry}.rs` |
+| 协议族 | `proxy/shadowsocks/{mod,aead2022,stream,datagram}.rs`；`proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
 | QUIC | `quic/{path_health,flow_control,metrics,client,stream}.rs`；`quic/engine/` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
-| Score 与健康 | `group/score/{evidence,ranking,feedback}.rs`；`alive/{health,urltest}.rs` |
+| Score 与健康 | `group/score/{model,selection,flow,wave,pressure,verification}.rs`；`alive/{health,urltest,route_health}.rs` |
 | Session pool | `session/{maintenance,speculative}.rs` |
 | Stream transport | `proxy/transport/{grpc,h2_io}.rs`；`proxy/transport/xhttp/{browser,preparation,request,response,runtime,session,stream,upload}.rs` |
 | Pooled runtime 生命周期 | `runtime/pooled.rs` |
@@ -101,8 +101,8 @@ native socket 包在 `PacketTransport` 后面；tunnel 协议在自己的真实 
 
 `src/descriptor.rs` 里的 `ProtocolDescriptor` 是唯一的逐协议事实表。predicate 接
 收具体节点，因为 VLESS 的 `network` 和 TCP path，以及 Trojan 的 transport，会影
-响 capability 或 pooling。Trojan 与 AnyTLS 共用 `network_allows_udp`。VMess 和 VLESS
-分别使用各自的 `udp_enabled()` 判断 UDP 能力。
+响 capability 或 pooling。Trojan、AnyTLS 和 WireGuard 共用 `network_allows_udp`。
+VMess 和 VLESS 分别使用各自的 `udp_enabled()` 判断 UDP 能力。
 
 | 协议 | `supports_udp` | `pool_ready_streams` | `pool_bare_tcp` | Generation runtime | 分享链接 scheme |
 | --- | --- | --- | --- | --- | --- |
@@ -111,10 +111,11 @@ native socket 包在 `PacketTransport` 后面；tunnel 协议在自己的真实 
 | VMess | `udp_over_tcp` 为 `true` 且 `network` 允许 UDP 时 | 否 | XHTTP 之外 | `None` | `vmess` |
 | VLESS | `network` 允许 UDP 时 | 否 | direct TCP path 且非 XHTTP | `Vless` | `vless` |
 | SOCKS5 | 是 | 是 | 是 | `None` | `socks5`、`socks4`、`socks4a` |
-| Hysteria2 | 是 | 否 | 否 | `Quic` | `hysteria2`、`hysteria` |
+| Hysteria2 | 是 | 否 | 否 | `Quic` | `hysteria2`、`hysteria`、`hy2` |
 | TUIC | 是 | 否 | 否 | `Quic` | `tuic` |
 | Juicity | 是 | 否 | 否 | `Quic` | `juicity` |
 | AnyTLS | `network` 缺省或包含 `udp` 时 | 否 | 否 | `AnyTls` | `anytls` |
+| WireGuard | `network` 缺省或包含 `udp` 时 | 否 | 否 | `WireGuard` | `wireguard`、`wg` |
 | Direct | 是 | 否 | 否 | `None` | 无 |
 | Block | 否 | 否 | 是 | `None` | 无 |
 | Chain | `Own` 为否，见[链式节点的路径要求](#链式节点) | 否 | 否 | `None` | 无 |
@@ -191,9 +192,10 @@ generation 中，可复用的出站状态都由它持有。它把 `Node.id` 映�
 - 由 descriptor 选择的一个 `ProtocolRuntime`；
 - 可选的 XHTTP transport 状态，它与协议 runtime 并存，不替代协议 runtime。
 
-`ProtocolRuntime` 可以是 `None`、AnyTLS 状态、`VlessRuntime`，或类型擦除的 QUIC
-client 槽。每个 VLESS 节点都持有 `VlessRuntime`，其中只创建配置选中的 H2、
-shared-Cool 或 separate-Cool pool，并保存 lazy private source-ID key。这些资源归
+`ProtocolRuntime` 可以是 `None`、AnyTLS 状态、`VlessRuntime`、类型擦除的 QUIC
+client 槽、`WireGuardRuntime` 槽，或链式 `RouteRuntime`。启用 `rprx` 时，每个 VLESS
+节点都持有 `VlessRuntime`，其中只创建配置选中的 H2、shared-Cool 或 separate-Cool
+pool，并保存配置的 TCP/UDP 预热选择和 lazy private source-ID key。这些资源归
 generation 所有，handler 保持无状态。
 
 遇到未知 transport、无效的 pin 或 REALITY key、保留的内置名称或协议时，一律 fail-closed。
@@ -279,7 +281,7 @@ VLESS 物理 carrier 还持有不可变进程级 VLESS-carrier gate 的一个 pe
 
 ### Stream transport
 
-Trojan、VMess 和 VLESS 共用 `src/proxy/transport.rs`。具体行为由 `node.transport()` 返回的 `StreamTransportOptions` 决定，用到其中 `transport`、`ws_path`、`ws_host`、`grpc_service`、`xhttp` 这几个字段。建立顺序固定：
+Trojan、VMess 和 VLESS 共用 `src/proxy/transport.rs`。具体行为由 `node.transport()` 返回的 `StreamTransportOptions` 决定，用到其中 `transport`、`ws_path`、`ws_host`、`ws_headers`、`grpc_service`、`xhttp` 这几个字段。建立顺序固定：
 
 ```text
 TCP -> optional TLS or REALITY -> optional WebSocket, gRPC or XHTTP -> protocol header
@@ -348,7 +350,7 @@ VMess TCP 流和 UoT 关联的每个方向最多可用 65,536 个 AES-GCM 记录
 
 `proxy/transport/xhttp.rs` 把原始 H2 body 适配成已有的 stream 契约，并持有节点级 `SessionPool`。它不是新的代理协议，也不是 loopback relay。开启下载后会多一个 peer：它有自己的 pool 和拨号节点，只承载 GET。调用方传入的 socket 始终属于上传 peer。winner commit 在同一次 lifecycle 锁内同时持有两个 pool 锁，先校验两侧的 private carrier，再发布；任何一侧的 carrier 已经断开，两侧都不会发布。每个 pool 最多保留两条可复用物理 carrier。draining carrier 可以在既有的进程 FD/VLESS-carrier gate 下与 replacement 短暂重叠。物理 driver 拥有 socket、观测和 carrier permit；HTTP 请求和逻辑代理流使用独立的 reservation。对端公布的并发 stream 上限保持权威，包括零、一和后续的缩小。
 
-每条 carrier 最多保留 2048 个本地 reset 请求，相当于 16 个 admission 窗口。它使用 h2 默认的一秒在途 frame 宽限期，也保留 h2 默认的终身协议错误 reset 预算：最多 1024 次。持续的短流 churn 会在旧 reset 状态过期前取消多个 admission 窗口，所以保留数量必须高于活跃请求上限。
+每条 carrier 最多保留 2048 个本地 reset 请求，相当于 16 个 admission 窗口。它使用 h2 默认的五秒 reset stream 保留期，也保留 h2 默认的终身协议错误 reset 预算：最多 1024 次。持续的短流 churn 会在旧 reset 状态过期前取消多个 admission 窗口，所以保留数量必须高于活跃请求上限。
 
 Stream-one 使用一个 POST，stream-up 使用 GET 和流式 POST，packet-up 使用 GET 和有序的有限 POST。建链不必等响应头，就能返回可写流。上传响应里的 padding 会被持续排空并丢弃，不计入应用 RX。Packet-up 在空闲后的第一批数据到达时立即发送，不额外等凑批。连续的 POST 遵守 `scMinPostsIntervalMs`。POST 等待节奏间隔、或其 body 正在发送时接纳的字节，会合并到下一次 POST。每流字节缓冲和最多八个未完成响应的 POST 一起限制背压；前一个 body 物理写完之后，就可以继续后续 POST，不必等它的响应。
 
@@ -403,9 +405,9 @@ Basic Authorization header；显式配置的 Authorization 优先。同源重定
 `bootstrap.rs` 避免代理主机名解析依赖 honk 自己拦截的 DNS 路径。节点拨号点经
 `connect_marked` 或 QUIC 建立调用 `bootstrap::resolve`，绝不直接调用裸
 `lookup_host`；否则代理主机名解析会和 honk 自己拦截的 DNS 路径形成死锁。
-`resolve` 先交给 core 的进程级 `NodeHostResolver`。它只接管当前 DNS generation
-中由 [`subtag()` 规则](../reference/dns.md#节点服务器域名)路由的主机名。
-显式 `resolve_with` 与上游 endpoint 的 `resolve_records` 跳过该钩子。先用配置的解析器，再依次尝试已启用的移动平台备用列表、`/etc/hosts` 和 `/etc/resolv.conf` 中首个数字 nameserver。不调用 libc NSS，不追加搜索后缀。socket 保护拒绝时立即停止。
+`resolve` 先交给 core 的进程级 `NodeHostResolver`。它接管当前 DNS generation
+中由 hosts 别名覆盖，或由 [`node_host` 规则及其 fallback](../reference/dns.md#节点服务器域名)（含旧版 `subtag()` 请求规则）路由的主机名；hosts 别名优先于节点主机规则。
+显式 `resolve_with` 与上游 endpoint 的 `resolve_records` 跳过该钩子。先用配置的解析器，再依次尝试嵌入方提供的备用解析器（`set_fallback_resolvers`，启用 `socket-protect` feature 时可用）、`/etc/hosts` 和 `/etc/resolv.conf` 中首个数字 nameserver。不调用 libc NSS，不追加搜索后缀。socket 保护拒绝时立即停止。
 
 每轮查询带 bypass mark，在调用方截止时间内最多用 3 秒。UDP 在同一 socket 上于 0、400、1200 ms 发包。忽略不匹配的包，不延长等待。仅匹配且明确截断的响应允许用剩余时间改走 TCP。双方都校验 ID、响应位、opcode 和唯一的问题。只接收问题名或其 CNAME 链上的 IN 地址。首个非空答案到达后，等次选族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 记录查询也用这条有时限的交换路径。
 
@@ -419,7 +421,7 @@ socket mark 和安全配置保持一致。TCP TLS 建立与 QUIC 协议初始化
 证，只在胜出的 transport 上执行；QUIC TLS 握手也参与地址 race。错误按原始地址顺
 序确定性地上报。
 
-`crates/honk-outbound/src/util.rs` 提供 `connect_marked`、`connect_outbound` 和 `udp_marked_bind`。`connect_marked` 与 `connect_outbound` 负责 TCP `SO_MARK`、保活和超时。`marked_udp_socket` 请求 8 MiB 的 `SO_RCVBUF`/`SO_SNDBUF`；Linux 会分别按 `rmem_max`/`wmem_max` 限制，并报告两倍的记账值。honk-core 在非 mock 启动时尝试把 `net.core.rmem_max`/`wmem_max` 提高到 16 MiB，失败时只记录 warning。208 KiB 的默认窗口会让 QUIC 在 1 ms RTT 下大约受限于 2 Gbps。必须遵守 runtime 的 Bypass mark 不变量，否则 `wan_egress` 会把 socket 循环导入 `daens`。
+`crates/honk-outbound/src/util.rs` 提供 `connect_marked`、`connect_outbound` 和 `udp_marked_bind`。`connect_marked` 与 `connect_outbound` 负责 TCP `SO_MARK`、保活和超时。`marked_udp_socket` 请求 8 MiB 的 `SO_RCVBUF`/`SO_SNDBUF`；Linux 会分别按 `rmem_max`/`wmem_max` 限制，并报告两倍的记账值。honk-core 在真实 TC 模式启动时尝试把 `net.core.rmem_max`/`wmem_max` 提高到 16 MiB，失败时只记录 warning。XDP 和 TUN 启动不调整这两个值。208 KiB 的默认窗口会让 QUIC 在 1 ms RTT 下大约受限于 2 Gbps。必须遵守 runtime 的 Bypass mark 不变量，否则 `wan_egress` 会把 socket 循环导入 `daens`。
 
 ## TLS、指纹、ECH 与 pin
 
@@ -600,9 +602,9 @@ TCP 和 XUDP record。一个有序 writer 串行化所有 child frame。每条 c
 carrier 进入 draining，由 replacement 接纳新工作。这里没有逐节点两 carrier 上限；
 进程级 VLESS-carrier FD gate 才是权威边界。
 
-接收 payload 共用每 carrier 8 MiB 的预算。TCP delivery 在瞬时预算或队列压力下保
-留 100 ms 宽限；超时只 reset 停滞的 child。UDP 在仍然满载时丢包。池化的 Mux.Cool
-packet 保持 8 KiB 上限；Single XUDP 保持 7,526 字节上限。
+每条承载连接有 8 MiB 接收额度，其中 UDP 最多占用 2 MiB，满时丢包。TCP 最多等待
+100 ms 获取额度或队列空间，超时只重置受阻的子流。XUDP 先交付已排队的数据报，再报告
+承载连接故障。池化 Mux.Cool 的单包上限仍为 8 KiB，Single XUDP 为 7,526 字节。
 
 ### Source/session ownership and capacity
 
@@ -779,7 +781,7 @@ raw socket。random-mode Direct 每次 write 最多确认并复制 8 KiB。Heade
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 和 BoringSSL。`DirectUdp` 通过 `honk-io` 驱动带 mark 的 socket；代理 DNS 使用选定的 `PacketTransport`。DoH3 使用内置的 `quiche::h3`。Hysteria2 保留专用的 `hysteria2/h3.rs` 认证交换，省略 `SETTINGS_H3_DATAGRAM`，以兼容官方 quic-go 服务端。
 
-`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；请求 v1 时记录一次警告，仍使用同一控制器。Hysteria2 设置正值上传速率时改用 Brutal。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
+`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；设置 `HONK_QUIC_BBR=v1` 时记录一次警告，仍使用同一控制器。Hysteria2 设置正值上传速率时改用 Brutal。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
@@ -810,7 +812,7 @@ replacement，现有流可以在旧 clone 上完成。移除最后一份 warm �
 每条池化的 QUIC 连接每秒采样一次 quiche 路径和 UDP I/O 计数器，汇总到 `/stats`
 的 `quic` 字段，不包含临时的 URL 和健康探测连接。计数器和窗口策略见 [QUIC 字段](../reference/api.md#quic-字段)。
 
-原生 TUIC 和 Hysteria2 UDP endpoint 的单次发送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。仅发送超时不会关闭 connection，因为 拥塞控制限制容量时发送可能等待。只有当最近一次确认之后发出的 ack-eliciting 报文至少还有三个未确认，且超过 `max(8 × SRTT, 10 s)` 没有新的 QUIC 报文被确认时，路径 watchdog 才会关闭该 connection，退役 endpoint，让下一条流重新拨号。确认有进展就会重置这个时钟；已尝试的 UDP 报文绝不重放。TUIC 还启用 QUIC PING 保活，包括无法发送协议心跳数据报的 UDP-over-stream 回退路径。
+原生 TUIC、Hysteria2 和 Juicity UDP endpoint 的单次发送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。发送超时本身不会关闭 connection，因为拥塞控制限制容量时发送可能等待。只有当最近一次确认之后发出的 ack-eliciting 报文至少还有三个未确认，且超过 `max(8 × SRTT, 10 s)` 没有新的 QUIC 报文被确认时，路径 watchdog 才会关闭该 connection，退役 endpoint，让下一条流重新拨号。确认有进展就会重置这个时钟；已尝试的 UDP 报文绝不重放。TUIC 还启用 QUIC PING 保活，包括无法发送协议心跳数据报的 UDP-over-stream 回退路径。
 
 ### 协议契约
 
@@ -917,12 +919,9 @@ terminal，不会继续增长内存。
 字节的 frame。stream 的 SYN 和第一个 PSH 作为一个 atomic batch 插入，其他 stream
 不能插在两者之间。打开流的注册被中途放弃时，会发送 FIN，不会终止 session。
 
-一次 blocking pop 完成后，writer 只收集已经排队的 frame，最多 63 frame 或 256 KiB，
-两者都不含首帧，然后执行一次 `flush`，不等待凑满 batch。data frame 在接纳
-payload 的那次复制中连同 header 一起序列化。不加 padding 时，writer 直接从这个缓
-冲区写出完整的 TLS record，只复制 control frame 和不足一个 record 的 data 字节，
-所以 batch 的 record 边界与一次连续写入相同。只有物理 batch 成功，或者 session
-变成 terminal，才释放 data permit 和 confirmed-write completion。
+停止填充后，写入任务取出首帧，再从队列中取最多 63 帧或 256 KiB，不等待凑批。
+完整的 TLS 记录直接从帧缓冲区写出，短尾与下一帧合并。每批只调用一次 `flush`。
+只有整批写入成功或会话失败，才释放数据许可并通知等待写入确认的调用方。
 
 只含控制帧的 batch 有 5 秒 deadline，与 sing-anytls 的 `writeControlFrame` 一致；到期会让 session 失败。含数据帧的 batch 没有 deadline：拥塞只对容量上限施加背压，不会终止同一 session 中的其他流。
 
@@ -948,12 +947,10 @@ admission 会立即 reap 它。否则 demultiplexer 以有界 100 ms 的
 的首次 flush 通过 `overflow_notify` 唤醒等待。每次移除都把对应的 overflow
 counter 归零。
 
-同一节点 pool 中所有 current 和 draining session，对 TCP 和 UoT 的 retained
-payload 各使用 12 MiB 的 pool-wide byte budget，合计上限 24 MiB。把 drop-on-full
-的 UoT class 分开，可以防止 stalled datagram consumer 阻塞 TCP recovery。TCP
-budget 覆盖主 delivery queue 和 overflow；达到上限后同样按 100 ms 轮次等待。最旧
-的 TCP retained payload 如果整整 3 秒没有 application-read progress，就只 reset
-该 stream，丢掉它的 retained payload。reader 持续有进展会重新开始 grace。
+同一节点池中正在使用和排空的会话共享接收预算。TCP 与 UoT 各有 12 MiB，合计
+24 MiB。读取缓慢的 UoT 流不会耗尽 TCP 额度。TCP 预算覆盖交付队列和溢出队列。
+额度用尽时，每轮等待 100 ms。只有最早积压的 TCP 流连续 3 秒没有读取进展，才重置该流并丢弃
+它保留的数据。每次读取有进展都会重新计时。
 
 一个被放弃的主队列不会耗尽 pool 中所有 sibling session 的容量。
 
@@ -968,9 +965,9 @@ admitted 的 data。pool-budget recovery 是 fail-safe 例外，只丢弃 stalle
 deferred error 的大小。TCP stream 在交付终止读取结果时释放容量 permit，包括先交
 付缓冲数据、再交付 deferred error 的路径；drop stream 也会释放 permit。
 
-UoT delivery 使用非阻塞的 `try_send`。UoT sink 满时，会移除该 sink 并退役对应的
-SID，不会阻塞 session demux，也不会丢掉任意 chunk 后继续使用已经损坏的长度分隔字
-节流。
+同一会话的所有 UoT 流共享 100 ms 等待额度，用于等待队列空间或字节额度。
+等待以外的时间每满 20 ms 恢复 1 ms，最多恢复到上限。超时只停用受阻的 SID，
+不跳过字节，以免破坏后续帧的长度边界。
 
 ### Lazy UoT 创建
 
@@ -1013,7 +1010,7 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 链在 `without_target_milestones` 中运行出口之前的各跳，屏蔽它们的 `TargetRequestSent` 和 `TargetConfirmed`，保留 `TransportAttached`、`TransportReady` 等传输事件。`TransportAttached` 对应实体入口的物理连接。
 末跳将协议请求完整写入其流并成功刷新后，才记录 `TargetRequestSent`。中继仍可能缓存这些字节；该事件不证明本地 UDP 提交或对端确认。观测不会触发重发。只有肯定的协议响应才产生 `TargetConfirmed`。Hysteria2 可合并写入请求头和首段负载；发生短写时，仅向调用方返回已接受的负载字节数。
 
-复用 WireGuard 隧道或选中的 XHTTP 上传连接时，只记录实际对端，不重复记录握手就绪。WireGuard 仅在内层 TCP 连接建立后确认目标，绑定 UDP 端口不代表目标确认。共享 UDP 源上的每条流分别记录自己的首个成功发送的数据报，空载荷也算。
+复用 WireGuard 隧道或选中的 XHTTP 上传连接时，只记录实际对端，不重复记录握手就绪。WireGuard 仅在内层 TCP 连接建立后确认目标，绑定 UDP 端口本身不确认目标。共享 UDP 源上的每条流分别记录自己的首个成功发送的数据报，空载荷也算。
 
 出口之前的某一跳拒绝连接下一跳时，失败归于链式节点。即使拒绝延迟到后续的读、写、刷新缓冲区或关闭流时才返回，也会保留出错的跳、原始 I/O 错误及同一次共享失败的标识。出口对实际目的地的拒绝仍是目标失败。本地策略拒绝、容量不足和取消保留各自的分类。
 
@@ -1073,7 +1070,7 @@ registry 归 runtime 的所有者：control plane 的第一个 `OutboundRuntimeR
 否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU 或 keepalive 的重载保持节点 ID，
 上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节与 allowed IPs。
 
-这里刻意包含重载后继代与 DNS fork runtime（它们对其他协议拥有全新的协议状态）：fork 另开会话会把业务 runtime 的隧道顶掉。
+这里刻意包含重载后继代与 DNS fork runtime（它们对其他协议拥有全新的协议状态）：fork 另开会话会使业务 runtime 原有隧道的握手失效。
 owner 任务属于 registry 而不属于任何节点的 task owner（无论是否启用 `owned-tasks`）：它在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`、
 最后一个使用它的 runtime 关闭且没有可承载数据的流时（立即），或 120 秒内没有流且没有 warm 持有者时结束。
 `NodeRuntime` 持有缓存隧道的 slot，并被记为该隧道的使用者。warm 保留会持有隧道（计数持有，因此把同一隧道再次装入 slot 不会丢失钉住），
@@ -1093,9 +1090,9 @@ owner 任务属于 registry 而不属于任何节点的 task owner（无论是�
   之后对其他不被允许目的地的逐包发送是 `Policy` 拒绝。`confirmed` 发送会等到 owner 把数据报交给 socket 才完成，并在此时设置 `admitted`
   （非 confirmed 发送在入队时设置）。speculative preparation 会获取隧道，但只在 `commit` 时才把它发布到 runtime。
 - 等待者自己的预算在握手完成前耗尽时得到节点失败，但隧道本身不失败：它继续为预算更长的等待者重试。同一次握手尝试上超时的等待者共享一个
-  `SharedError::fanout` episode（新尝试开始或会话建立时清除）。存在流时 boringtun 会话过期以及 owner 任务意外结束会让隧道对所有等待者失败。
+  `SharedError::fanout` episode（新尝试开始或会话建立时清除）。存在流、上次接收后送过数据且此后未收到认证包时，boringtun 会话过期以及 owner 任务意外结束，都会让隧道对所有等待者失败。
   认证失败的数据报被静默丢弃，与内核一致（源地址可伪造，大量垃圾包不能结束隧道）。本地资源耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是
-  `Capacity` 拒绝而不是节点失败。隧道被其所有者关闭（runtime 关闭、设置被替换、进程关闭）时，其上的流以 `RuntimeClosed`
+  `Capacity` 拒绝而不是节点失败。所有者关闭隧道（runtime 关闭、设置被替换、进程关闭）时，其上的流以 `RuntimeClosed`
   （`ConnectionAborted`，绝不是节点失败）失败。handler 自己不上报 Score 或健康状态。
 - `warm` 完成握手。`test_connectivity` 执行真实握手，而不是 TCP 连接。
 
@@ -1111,7 +1108,7 @@ owner 任务属于 registry 而不属于任何节点的 task owner（无论是�
 此后的新流以本地 `Capacity` 拒绝失败。
 
 预算看不到的是隧道的固定开销，所以 registry 另把活动隧道数限制为 `share / 4 MiB`，并夹在 1 到 128 之间。该开销按代码计算：接收 scratch（64 KiB）、
-GRO 批次（8 x 64 KiB）、输出批次（64 x 约 1.5 KiB）与分段表合计约 0.7 MiB，没有流的栈不再持有其他东西，4 MiB 为 socket、任务与隧道状态留出余量。
+GRO 批次（8 x 64 KiB）、输出批次（64 x 约 1.5 KiB）与分段表合计约 0.7 MiB，没有流的栈不再持有其他内存，4 MiB 为 socket、任务与隧道状态留出余量。
 即 64 MiB 最小份额下 16 条，256 MiB 下 64 条，512 MiB 起 128 条（设上限是因为每条隧道在控制面描述符分区之外占用一个描述符）。
 内核接收队列不计入：它是上限而不是分配，诚实 peer 的在途数据又受预算约束。来自网络的垃圾包可以把它填满，每条隧道最多 128 MiB 内核内存
 （64 MiB 的请求被内核按两倍执行），这是不丢弃合法突发流量的代价。到达隧道上限时，最旧的未使用隧道（没有还能承载数据的流、没有 warm 持有者、

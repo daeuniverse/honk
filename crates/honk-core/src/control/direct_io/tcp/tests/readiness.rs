@@ -124,6 +124,16 @@ fn queued_input_reaches_client_on_first_waiter_with_a_pre_origin_turn() {
     }
 }
 
+async fn wait_readable(reactor: &DirectReactor) {
+    let edge = owned_notification(reactor).readable();
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), edge)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+}
+
 async fn hold_download_credit(
     reactor: &mut DirectReactor,
     stack: &mut Stack,
@@ -139,16 +149,7 @@ async fn hold_download_credit(
     peer.write_all(b"r").unwrap();
     wait_for_fd(socket, libc::POLLIN);
     let handle = attach_flow(reactor, id, attach, now);
-    {
-        // Drive the fixture with a real outer edge before testing the forced drain.
-        let _ready = tokio::time::timeout(
-            Duration::from_secs(2),
-            owned_notification(reactor).readable(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    }
+    wait_readable(reactor).await;
     assert!(reactor.poll_ready(&mut cx).unwrap());
     reactor.service(stack, now).unwrap();
     assert_eq!(reactor.epoll_waiters, 0);
@@ -596,4 +597,196 @@ fn finish_callback_precedes_observer_wake_on_success_error_and_drain() {
         assert_eq!(result.is_err(), reset);
         assert_eq!(reactor.epoll_waiters(), 0);
     }
+}
+
+#[tokio::test]
+async fn short_reads_rearm_for_arrivals_before_and_after_the_outer_poll() {
+    for before_rearm in [false, true] {
+        let (_, _, mut stack, id, now) = connected();
+        let budget = MemoryBudget::new(1 << 20);
+        let mut reactor = new_reactor(if before_rearm { 1 } else { 2 }, &budget);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(!reactor.poll_ready(&mut cx).unwrap());
+        let (a, _observer, mut peer, counts) = attach(&budget);
+        let socket = attachment_fd(&a);
+        peer.set_nodelay(before_rearm).unwrap();
+        let handle = attach_flow(&mut reactor, id, a, now);
+        assert!(!owned_kernel_ready(&reactor));
+        reactor.service(&mut stack, now).unwrap();
+        for n in 1..=3 {
+            if !before_rearm {
+                assert!(reactor.arm_notification(&mut cx).unwrap());
+                peer.write_all(b"x").unwrap();
+            } else if n == 1 {
+                peer.write_all(b"x").unwrap();
+            } else {
+                // No other fd or timer can drive the owner between read and rearm.
+                std::thread::scope(|scope| {
+                    scope.spawn(|| peer.write_all(b"y").unwrap());
+                    wait_for_fd(socket, libc::POLLIN);
+                });
+            }
+            let ready = poll_fn(|cx| match reactor.poll_ready(cx).unwrap() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            });
+            tokio::time::timeout(Duration::from_secs(2), ready)
+                .await
+                .expect("lost aggregate edge");
+            let before = pump::READS.get();
+            reactor.service(&mut stack, now).unwrap();
+            assert_eq!(counts.download.load(Ordering::Relaxed), n);
+            assert_eq!(
+                pump::READS.get() - before,
+                1,
+                "trailing read after short result"
+            );
+            assert!(!owned_kernel_ready(&reactor));
+            if !before_rearm || n == 3 {
+                assert!(!reactor.poll_remaining(&mut cx, now, false, false).unwrap());
+            }
+        }
+        reactor.abort(handle);
+        assert!(!reactor.has_pending_work());
+    }
+}
+
+#[tokio::test]
+async fn download_credit_rearms_after_eagain_without_an_empty_turn() {
+    struct Edge(tokio::sync::Notify);
+    impl Wake for Edge {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    for stale in [true, false] {
+        let (mut client, _, mut server, id, mut now) = connected();
+        let budget = MemoryBudget::new(1 << 20);
+        let mut reactor = new_reactor(1, &budget);
+        let (a, _observer, mut peer, counts) = attach(&budget);
+        peer.set_nodelay(true).unwrap();
+        let (_, handle) =
+            hold_download_credit(&mut reactor, &mut server, id, a, &mut peer, now).await;
+        if stale {
+            peer.write_all(b"s").unwrap();
+            // Cache the outer edge while the pump still owns read readiness.
+            wait_readable(&reactor).await;
+        }
+        for _ in 0..8 {
+            now += Duration::from_millis(10);
+            transfer(&mut server, &mut client, now);
+            transfer(&mut client, &mut server, now);
+        }
+        let edge = Arc::new(Edge(tokio::sync::Notify::new()));
+        let waker = Waker::from(edge.clone());
+        let mut cx = Context::from_waker(&waker);
+        let armed = reactor.arm_notification(&mut cx).unwrap();
+        assert!(!armed);
+        reactor.mark_ready(handle);
+        reactor.service(&mut server, now).unwrap();
+        let bytes = 1 + u64::from(stale);
+        assert_eq!(counts.download.load(Ordering::Relaxed), bytes);
+        assert_eq!(reactor.epoll_waiters(), 1);
+        assert!(
+            !owned_kernel_ready(&reactor),
+            "software readiness poisoned epoll"
+        );
+        assert!(
+            !reactor.poll_remaining(&mut cx, now, armed, false).unwrap(),
+            "empty turn (stale={stale})"
+        );
+        peer.write_all(b"x").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), edge.0.notified())
+            .await
+            .expect("lost post-EAGAIN edge");
+        assert!(reactor.poll_remaining(&mut cx, now, false, false).unwrap());
+        assert!(
+            !owned_kernel_ready(&reactor),
+            "real edge not dispatched inline"
+        );
+        reactor.service(&mut server, now).unwrap();
+        assert_eq!(counts.download.load(Ordering::Relaxed), bytes + 1);
+        reactor.abort(handle);
+    }
+}
+
+#[tokio::test]
+async fn urgent_mark_cannot_strand_the_normal_suffix_of_a_short_read() {
+    use nix::sys::socket::{MsgFlags, send};
+    let (mut client, client_id, mut server, id, now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(!reactor.poll_ready(&mut cx).unwrap());
+    let (a, _observer, mut peer, _) = attach(&budget);
+    peer.set_nodelay(true).unwrap();
+    peer.write_all(b"a").unwrap();
+    assert_eq!(send(peer.as_raw_fd(), b"!", MsgFlags::MSG_OOB).unwrap(), 1);
+    peer.write_all(b"b").unwrap();
+    wait_for_fd(attachment_fd(&a), libc::POLLPRI);
+    let handle = attach_flow(&mut reactor, id, a, now);
+    wait_readable(&reactor).await;
+    assert!(reactor.poll_ready(&mut cx).unwrap());
+    reactor.service(&mut server, now).unwrap();
+    transfer(&mut server, &mut client, now + Duration::from_millis(10));
+    let mut out = [0; 2];
+    assert_eq!(
+        client.tcp_read(client_id, &mut out),
+        Ok(2),
+        "stranded after urgent mark"
+    );
+    assert_eq!(&out, b"ab");
+    reactor.abort(handle);
+}
+
+#[tokio::test]
+async fn nested_download_quota_keeps_the_unread_suffix_runnable() {
+    use nix::sys::socket::{MsgFlags, recv};
+    let (mut client, _, mut stack, id, mut now) = connected_with_config(|cfg| {
+        cfg.max_flows = 1;
+        cfg.tcp_chunk = Some(64 << 10);
+        cfg.tcp_snd_buf_max = 512 << 10;
+    });
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(!reactor.poll_ready(&mut cx).unwrap());
+    let (a, _observer, mut peer, counts) = attach(&budget);
+    // Preload one byte beyond the turn, with no subsequent edge to rely on.
+    let mut bytes = vec![0x51; (256 << 10) + 1];
+    socket2::SockRef::from(&a.socket)
+        .set_recv_buffer_size(1 << 20)
+        .unwrap();
+    peer.write_all(&bytes).unwrap();
+    a.socket.set_nonblocking(false).unwrap();
+    a.socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(
+        recv(
+            attachment_fd(&a),
+            &mut bytes,
+            MsgFlags::MSG_PEEK | MsgFlags::MSG_WAITALL
+        )
+        .unwrap(),
+        bytes.len()
+    );
+    a.socket.set_nonblocking(true).unwrap();
+    let handle = attach_flow(&mut reactor, id, a, now);
+    wait_readable(&reactor).await;
+    assert!(reactor.poll_ready(&mut cx).unwrap());
+    reactor.service(&mut stack, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), 256 << 10);
+    assert_eq!(reactor.epoll_waiters(), 0);
+    assert!(reactor.poll_remaining(&mut cx, now, false, false).unwrap());
+    // Return Stack credit without marking the socket or polling the outer fd.
+    for _ in 0..4 {
+        now += Duration::from_millis(10);
+        transfer(&mut stack, &mut client, now);
+        transfer(&mut client, &mut stack, now);
+    }
+    reactor.service(&mut stack, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), bytes.len() as u64);
+    assert!(!reactor.poll_remaining(&mut cx, now, false, false).unwrap());
+    reactor.abort(handle);
 }

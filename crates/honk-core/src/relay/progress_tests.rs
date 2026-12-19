@@ -13,10 +13,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 
-thread_local! {
-    pub(super) static DOWNLINK_COPY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn ss_node() -> honk_config::node::Node {
     use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
     Node {
@@ -895,4 +891,252 @@ async fn buffered_ss_accounts_for_the_authenticated_reply_before_reset() {
         ),
         (1, n, n, n)
     );
+}
+
+fn anytls_frame(wire: &mut Vec<u8>, cmd: u8, sid: u32, data: &[u8]) {
+    wire.push(cmd);
+    wire.extend_from_slice(&sid.to_be_bytes());
+    wire.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+    wire.extend_from_slice(data);
+}
+
+#[tokio::test]
+async fn blocked_anytls_downlink_counts_reads_without_copying() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (proxy, mut peer, addr, sid) = anytls_peer().await;
+        let bytes: Vec<u8> = (0..24001).map(|n| (n % 137) as u8).collect();
+        let mut wire = Vec::new();
+        anytls_frame(&mut wire, 2, sid, &bytes);
+        anytls_frame(&mut wire, 3, sid, &[]);
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut sink = StagingSink {
+            start: 0,
+            same_slice: false,
+            received: Vec::new(),
+            limit: 101,
+            gate: Some(gate),
+        };
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let accepted = Arc::new(AtomicU64::new(0));
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: Some(Arc::new({
+                let observed = observed.clone();
+                move || observed.notify_one()
+            })),
+            on_transfer: Some(Arc::new({
+                let accepted = accepted.clone();
+                move |_, n| {
+                    accepted.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        };
+        DOWNLINK_COPY_ALLOCS.set(0);
+        let unblock = async {
+            observed.notified().await;
+            assert_eq!(
+                progress.download.load(Ordering::Relaxed),
+                bytes.len() as u64
+            );
+            assert_eq!(accepted.load(Ordering::Relaxed), 0);
+            release.send(()).unwrap();
+        };
+        let (stats, ()) = tokio::join!(
+            relay_plain_proxy(&mut sink, proxy, addr, addr, progress.clone()),
+            unblock
+        );
+        assert_eq!(stats.unwrap().proxy_to_client, bytes.len() as u64);
+        assert_eq!(sink.received, bytes);
+        assert_eq!(
+            progress.download.load(Ordering::Relaxed),
+            bytes.len() as u64
+        );
+        assert_eq!(accepted.load(Ordering::Relaxed), bytes.len() as u64);
+        assert_eq!(
+            DOWNLINK_COPY_ALLOCS.get(),
+            0,
+            "AnyTLS allocated a second relay buffer"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn anytls_peer() -> (
+    honk_outbound::ProxyStream,
+    tokio_boring::SslStream<TcpStream>,
+    SocketAddr,
+    u32,
+) {
+    use honk_config::node::{AnyTlsConfig, OutboundConfig};
+    use honk_outbound::proxy::{TcpOutbound, anytls::AnyTlsHandler};
+    let deadline = Duration::from_secs(5);
+    let (listener, acceptor, node) = tls_listener(OutboundConfig::AnyTls(AnyTlsConfig {
+        password: Some("secret".into()),
+        ..Default::default()
+    }))
+    .await;
+    let addr = listener.local_addr().unwrap();
+    let accept = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio_boring::accept(&acceptor, tcp).await.unwrap()
+    };
+    let (dial, mut peer) = tokio::join!(AnyTlsHandler.dial(&node, addr, None, deadline), accept);
+    let proxy = dial.unwrap();
+    peer.read_exact(&mut [0; 32]).await.unwrap();
+    let padding = peer.read_u16().await.unwrap();
+    peer.read_exact(&mut vec![0; usize::from(padding)])
+        .await
+        .unwrap();
+    let sid = loop {
+        let cmd = peer.read_u8().await.unwrap();
+        let sid = peer.read_u32().await.unwrap();
+        let n = peer.read_u16().await.unwrap();
+        peer.read_exact(&mut vec![0; usize::from(n)]).await.unwrap();
+        if cmd == 2 {
+            break sid;
+        }
+    };
+    (proxy, peer, addr, sid)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn anytls_reports_only_the_accepted_batch_prefix() {
+    use crate::control::netstack::tests::{TX_BATCHES, handshake, runtime};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut proxy, mut peer, target, sid) = anytls_peer().await;
+        let now = std::time::Instant::now();
+        let (scope, owner, budget) = runtime(now);
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let (mut flow, _) = handshake(&scope, now, client, 100);
+        let chunk = flow.tx_chunk_size().unwrap();
+        let mut wire = Vec::new();
+        for n in 0..4 {
+            anytls_frame(&mut wire, 2, sid, &vec![n; chunk]);
+        }
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        // Synchronize on actual queue contents, not scheduler timing.
+        let stream = anytls_stream(&mut proxy).unwrap();
+        loop {
+            let ready = match stream
+                .poll_frame_batch(&mut Context::from_waker(std::task::Waker::noop()), 65536)
+            {
+                Poll::Ready(Ok(Some(frame))) => frame.batch_len() == 4 * chunk,
+                Poll::Pending => false,
+                _ => panic!("lost AnyTLS frames"),
+            };
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let reports = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: None,
+            on_transfer: Some(Arc::new({
+                let reports = reports.clone();
+                let accepted = accepted.clone();
+                move |_, n| {
+                    reports.fetch_add(1, Ordering::Relaxed);
+                    accepted.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        };
+        {
+            TX_BATCHES.set(0);
+            let mut relay = std::pin::pin!(relay_tun_proxy(
+                &mut flow,
+                proxy,
+                client,
+                target,
+                progress.clone()
+            ));
+            assert!(futures::poll!(relay.as_mut()).is_pending());
+            assert_eq!(
+                progress.download.load(Ordering::Relaxed),
+                4 * chunk as u64,
+                "queued frames not offered together"
+            );
+            assert_eq!(accepted.load(Ordering::Relaxed), 8192);
+            assert_eq!(reports.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                TX_BATCHES.get(),
+                2,
+                "one accepted batch then a blocked retry"
+            );
+            assert!(futures::poll!(relay.as_mut()).is_pending());
+            assert_eq!(progress.download.load(Ordering::Relaxed), 4 * chunk as u64);
+            assert_eq!(reports.load(Ordering::Relaxed), 1);
+        }
+        scope.shutdown(true);
+        drop((flow, owner, scope));
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_psh_exchanges_two_funded_chunks() {
+    use crate::control::netstack::tests::{handshake, runtime};
+    use honk_netstack::TcpChunk;
+    fn chunk_addresses(
+        frame: &mut honk_outbound::proxy::anytls::Frame<'_>,
+        chunk: usize,
+    ) -> [*const u8; 2] {
+        let mut parts = frame.write_batch(chunk);
+        let ptrs = std::array::from_fn(|_| {
+            let Some(TcpChunk::Exchange(bytes, len)) = parts.next() else {
+                panic!("not exchangeable")
+            };
+            assert_eq!(len, chunk);
+            bytes.as_ptr()
+        });
+        assert!(parts.next().is_none());
+        ptrs
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut proxy, mut peer, _, sid) = anytls_peer().await;
+        let now = std::time::Instant::now();
+        let (scope, owner, budget) = runtime(now);
+        let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+        let stream = anytls_stream(&mut proxy).unwrap();
+        let chunk = flow.tx_chunk_size().unwrap();
+        stream.set_tx_chunk_size(chunk);
+        let n = 2 * chunk;
+        let mut wire = Vec::new();
+        anytls_frame(&mut wire, 2, sid, &vec![39; n]);
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        std::future::poll_fn(|cx| {
+            let mut frame = ready!(stream.poll_frame_batch(cx, n))?.unwrap();
+            let original = chunk_addresses(&mut frame, chunk);
+            let result = flow.poll_write_chunks(cx, frame.write_batch(chunk));
+            assert!(matches!(result, Poll::Ready(Ok((written, _))) if written == n));
+            let replaced = chunk_addresses(&mut frame, chunk);
+            for (before, after) in original.into_iter().zip(replaced) {
+                assert_ne!(before, after, "Tcb copied the frame");
+            }
+            frame.consume(n);
+            Poll::Ready(io::Result::Ok(()))
+        })
+        .await
+        .unwrap();
+        scope.shutdown(true);
+        drop((flow, owner, scope));
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .unwrap();
 }

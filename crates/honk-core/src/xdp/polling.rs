@@ -467,6 +467,7 @@ impl AdaptivePoll {
             reason: self.reason,
             clock: self.last_clock,
             clock_error: self.clock_error,
+            clock_events: self.test_control.clock_events(),
             executable_sha256: self
                 .budget
                 .as_ref()

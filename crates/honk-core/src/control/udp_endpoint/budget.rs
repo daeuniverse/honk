@@ -2,9 +2,66 @@ use super::admission::{InitializingEndpoint, ReadyEndpoint};
 use super::*;
 use crate::control::task_registry::capacity_error;
 use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_outbound::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
 
 pub(super) const MAP_SHARDS: usize = 8;
 pub(super) const RECEIVE_BYTES: usize = 65_536;
+
+pub(super) const SLOT_BYTES: usize = RECEIVE_BYTES + size_of::<DatagramSlot>();
+
+pub(super) struct ReceiveSlots {
+    slots: Vec<DatagramSlot>,
+    // Drop wire storage before refunding either tier's grant.
+    grants: [Option<Arc<MemoryCharge>>; 2],
+}
+impl ReceiveSlots {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: vec![DatagramSlot::new(RECEIVE_BYTES)],
+            grants: [None, None],
+        }
+    }
+    pub(super) fn buffers(&mut self) -> &mut [DatagramSlot] {
+        &mut self.slots
+    }
+    pub(super) fn full_tier(&self) -> bool {
+        self.grants[1].is_some()
+    }
+    pub(super) fn grow(
+        &mut self,
+        _transport: Option<&dyn honk_outbound::PacketTransport>,
+        count: usize,
+        backlog: impl FnOnce() -> bool,
+        budget: Option<&Arc<MemoryBudget>>,
+        live_cap: Option<&Arc<MemoryBudget>>,
+    ) {
+        let (old, next, tier) = match &self.grants {
+            [None, _] => (1, 4, 0),
+            [Some(_), None] => (4, MAX_NATIVE_DATAGRAMS, 1),
+            _ => return,
+        };
+        let Some(budget) = budget else {
+            return;
+        };
+        // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
+        if count != self.slots.len() || !backlog() {
+            return;
+        }
+        let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * SLOT_BYTES) else {
+            return;
+        };
+        let credit = Arc::new(credit);
+        #[cfg(target_os = "linux")]
+        let next = _transport.map_or(next, |t| {
+            t.receive_batch_width(next, &credit)
+                .clamp(self.slots.len(), next)
+        });
+        self.slots.reserve_exact(next - self.slots.len());
+        self.slots
+            .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
+        self.grants[tier] = Some(credit);
+    }
+}
 
 pub(in crate::control) struct PoolMemory {
     pub(super) budget: Arc<MemoryBudget>,

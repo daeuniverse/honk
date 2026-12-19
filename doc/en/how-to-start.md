@@ -1,6 +1,6 @@
 # honk Quick Start
 
-Install, configure, and start honk. honk is an experimental eBPF transparent proxy engine for Linux.
+Install, configure, and start honk. honk is an experimental transparent proxy engine for Linux.
 
 > **Warning**
 >
@@ -15,8 +15,8 @@ uname -r
 ```
 
 - Only Linux is supported. The real transparent datapath must run as `root`.
-- Linux `6.12+` is required: compiled routing needs synchronous map-in-map publication. honk rejects older kernels before attachment.
-- `netkit` is optional. honk falls back to veth when the kernel does not support it.
+- The TC backend requires Linux `6.12+`: compiled routing needs synchronous map-in-map publication, and honk rejects older kernels before loading its TC eBPF objects.
+- `netkit` is optional. honk falls back to veth when the kernel does not support it. XDP physical capture needs `CONFIG_XDP_SOCKETS`; TUN needs `/dev/net/tun` (`CONFIG_TUN`).
 
 `lan_interface` intercepts traffic entering the gateway from the LAN. `wan_interface` intercepts traffic originated by the gateway itself:
 
@@ -33,7 +33,7 @@ Desktop and server distributions usually enable the required features. Check the
 zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
 ```
 
-The real datapath needs at least these kernel options:
+The TC backend needs at least these kernel options:
 
 ```text
 CONFIG_BPF=y
@@ -46,7 +46,7 @@ CONFIG_NET_XGRESS=y
 CONFIG_NET_NS=y
 ```
 
-The TCX backend needs `CONFIG_NET_XGRESS`. That hidden option is selected by `CONFIG_NET_CLS_ACT`, not by legacy `CONFIG_NET_CLS_BPF` or `CONFIG_NET_SCH_INGRESS`. See [hook and qdisc ownership](./design/datapath.md#interface-hook-sets).
+The TCX backend needs `CONFIG_NET_XGRESS`. `CONFIG_NET_CLS_ACT` selects that hidden option, not legacy `CONFIG_NET_CLS_BPF` or `CONFIG_NET_SCH_INGRESS`. XDP auxiliary LANs and Host egress also use TCX. See [hook and qdisc ownership](./design/datapath.md#interface-hook-sets).
 
 On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`. TC enables held-first-packet UDP by default and needs:
 
@@ -60,17 +60,17 @@ CONFIG_NETFILTER_NETLINK_QUEUE=y|m
 
 honk relies on kernel module autoloading for `nfnetlink_queue` and `nft_queue`. On a system with autoloading disabled, load both with `modprobe` and list them in `/etc/modules-load.d/`.
 
-cgroup v2 with `CONFIG_CGROUP_BPF` is required. The real datapath attaches socket-identity hooks and the TCP `sock_ops` program `honk_tcp_passive` to the root cgroup. Startup fails if either is unavailable. A legacy program with flags=0 that occupies the root cgroup's `sock_ops` slot also prevents startup, even one attached with `bpftool cgroup attach`.
+The TC backend requires cgroup v2 with `CONFIG_CGROUP_BPF` and attaches socket-identity hooks and the TCP `sock_ops` program `honk_tcp_passive` to the root cgroup. Startup fails if either is unavailable. A legacy program with flags=0 that occupies the root cgroup's `sock_ops` slot also prevents startup, even one attached with `bpftool cgroup attach`. XDP Host process-name rules require cgroup2 root capture; TUN `host_facts` uses the same root cgroup2 socket identity.
 
 `honk_tcp_passive` receives every host TCP `sock_ops` callback, several per connection. It returns immediately for sockets outside honk's namespace. TCP ownership proof needs no in-kernel BTF, ftrace, or built-in IPv6 support; an external raw BTF file is enough.
 
-Startup always loads raw BTF. The eBPF loader needs raw BTF for its target and for the process-name and receive-trace offsets. It selects the file in this order:
+For the TC backend, startup loads raw BTF for its target and for the process-name and receive-trace offsets. It selects the file in this order. XDP capture, XDP Host and TUN `host_facts` instead read the running kernel's `/sys/kernel/btf/vmlinux` and any required module BTF (`nf_conntrack`, `tun`) directly; `HONK_VMLINUX_BTF` applies only to the TC loader.
 
 1. The file specified by `HONK_VMLINUX_BTF`.
 2. `/sys/kernel/btf/vmlinux` when no override is set.
 3. `/usr/lib/debug/boot/vmlinux` when the preceding default path is unreadable. OpenWrt's `vmlinux-btf` package installs this file.
 
-Only the optional `native-api` UDP receive-trace fallback attaches fentry/fexit programs. That fallback runs when UDP receive-priority ancillary metadata is unavailable. It needs the in-kernel BTF and ftrace; `HONK_VMLINUX_BTF` does not substitute. Without them it degrades:
+On TC, the optional native UDP receive-trace fallback attaches fentry/fexit programs only with the native API attached and `native_api.record_flows` enabled. It runs when UDP receive-priority ancillary metadata is unavailable, requires the in-kernel BTF and ftrace (`HONK_VMLINUX_BTF` does not substitute), and degrades without them:
 
 ```text
 CONFIG_DEBUG_INFO_BTF=y
@@ -82,7 +82,7 @@ A missing or incompatible `udp_recvmsg` or `udpv6_recvmsg` hook disables the fal
 
 ### bpffs
 
-eBPF maps must be pinned on bpffs, not an ordinary directory:
+Pin TC and TUN `host_facts` eBPF maps on bpffs, not an ordinary directory:
 
 ```shell
 sudo install -d -m 0755 /sys/fs/bpf
@@ -213,27 +213,27 @@ source .github/ci/pins.env
 cargo install bpf-linker --version "$BPF_LINKER_VERSION"
 ```
 
-Build the current `main` branch:
+Build the current `main` branch with its verified eBPF objects:
 
 ```shell
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-(
-  cd crates/honk-ebpf
-  cargo build --release \
-    -Zbuild-std=core --target bpfel-unknown-none
-)
-
-readelf -S crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf \
-  | grep -q '\.BTF'
+# Build the engine; build.rs embeds verified objects.
 cargo build --release -p honk-core --features ebpf
 sudo install -m 0755 target/release/honk-core /usr/local/bin/honk-core
+
+# Optional: prebuild and verify the TC, Host and TUN objects.
+just build-ebpf                 # legacy-tc profile
+just build-ebpf packet-ebpf     # packet-only profile
+# Without just:
+sh ci/ebpf-objects.sh build legacy-tc
+sh ci/ebpf-objects.sh build packet-ebpf
 ```
 
-`RUSTFLAGS` overrides the eBPF crate's BTF flags. Aya cannot load an object without `.BTF`, so do not omit the environment cleanup or the check.
+`build.rs` runs `ci/ebpf-objects.sh embed`, rebuilding missing or stale objects with the pinned nightly compiler and verifying `.BTF` and object receipts. The script clears inherited `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS` and `CARGO_PROFILE_*` overrides; do not replace this flow with a bare `cargo build` in `crates/honk-ebpf`.
 
 ## Minimal configuration
 
-Start with a direct-only configuration to verify the datapath, then add subscriptions or proxy nodes. Replace `br-lan` with the LAN interface receiving client traffic. Remove `lan_interface` to intercept only local traffic.
+Start with a direct-only configuration to verify the datapath, then add subscriptions or proxy nodes. Replace `br-lan` with the LAN interface receiving client traffic. Remove `lan_interface` to intercept only local traffic. To use XDP or TUN instead of TC, set [`datapath`](./reference/global.md#capture-backend-selection).
 
 ```dae
 global {
@@ -608,9 +608,9 @@ A successful start logs `native API listener ready` for an enabled listener, the
 
 ## Check runtime status
 
-A running process does not prove that the datapath is usable. The logs should show that the real eBPF backend, interface hooks, listeners, and control plane are all ready.
+A running process does not prove that the datapath is usable. On TC, the logs should show that the real eBPF backend, interface hooks, listeners, and control plane are all ready. XDP and TUN log `XDP datapath ready` or `TUN datapath ready` after admission opens.
 
-Interface binding produces the following logs:
+On TC, interface binding produces the following logs:
 
 | Interface state | Log level and frequency | Message |
 | --- | --- | --- |
@@ -628,7 +628,7 @@ sudo bpftool map show
 sudo journalctl -u honk-core --since '5 minutes ago'
 ```
 
-If `honk-tool` was built from source, run its read-only diagnosis:
+If you built `honk-tool` from source, run its read-only diagnosis, which checks the TC datapath's `daens`, `dae0` and pinned maps:
 
 ```shell
 cargo build --release -p honk-tool
@@ -668,7 +668,7 @@ The control plane also logs `SIGHUP reload request <id> started` and either `SIG
 
 Disabling startup at boot does not stop a running service. To keep honk stopped after a reboot, run both stop and disable.
 
-Changes to interfaces, TPROXY settings, `data_dir`, the NFQUEUE switch, DNS bind, the Clash API listener/secret, cache settings, and other process-scoped fields require a restart. An interface that appears or disappears at runtime needs no reload: the watcher binds and releases it.
+Restart honk after changing the datapath backend or device setup (LAN/WAN/Host lists, `xsk`, `workers`, `dns_projection`, TUN settings). Changes to TC interface settings, TPROXY, `data_dir`, NFQUEUE, DNS bind, the Clash API listener/secret, cache, and other process-scoped fields also need a restart. On TC, interface appearance or disappearance needs no reload.
 
 Stop normally with:
 
@@ -704,13 +704,13 @@ cargo run --release -p honk-core -- \
 
 ## Current capabilities and limitations
 
-- Outbounds include Direct, Block, SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, and VLESS. [Proxy chains](reference/nodes.md#proxy-chains) carry TCP through two to four supported proxies.
-- UDP: Direct, SOCKS5, Shadowsocks, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess with explicit UoT v2, and VLESS when its independent packet permission is enabled. VLESS fallback encoding and the multiplex carrier are separate choices. See the [VLESS node reference](reference/nodes.md#vless-udp-and-multiplexing).
+- Outbounds include Direct, Block, SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, and WireGuard. [Proxy chains](reference/nodes.md#proxy-chains) dial two to four supported nodes in order; later hops need tunneled dial support, and UDP chains need an eligible prefix and exit.
+- UDP: Direct, SOCKS5, Shadowsocks, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess with explicit UoT v2, VLESS with its packet permission enabled, and WireGuard for numeric targets inside `wg_allowed_ips`. VLESS fallback encoding and multiplex carrier are independent choices. See the [VLESS node reference](reference/nodes.md#vless-udp-and-multiplexing).
 - Groups: Selector, URLTest, LoadBalance, Fallback, and Score.
 - DNS upstreams: UDP, TCP, DoT, DoH, DoH3, and DoQ, optionally through a node or group.
 - `direct` and `block` are built-in nodes and must not be redeclared.
 - On TC, `nfqueue_enable` defaults to enabled, always uses queue 320, and exclusively owns `inet honk_nfqueue` / `udp_decision`. Firewall managers in the same network namespace must not modify those objects.
-- Mock builds and builds without the Cargo `ebpf` feature do not provide transparent proxying. Plain `cargo build --release` omits the real datapath; use `--features ebpf`.
+- In a plain build with neither `legacy-tc` nor `packet-ebpf`, TC uses the mock backend and does not intercept traffic; a packet-only build rejects TC. `ebpf` enables TC, NFQUEUE, XDP and TUN. Physical XDP and plain TUN also run without `packet-ebpf`; XDP Host egress and TUN `host_facts` require it (`ebpf` includes it).
 - Native VMess UDP (`CMD_UDP` or XUDP), a rootless datapath, and non-Linux platforms are not currently supported.
 
 ## Troubleshooting
@@ -758,6 +758,8 @@ The command performs these checks in order:
 With Cargo dependencies cached, `just fuzz-replay` needs only stable Rust. It uses the same assertions as the fuzz targets. A replay failure prints the input path; a hung input fails after five seconds.
 
 The `parser` CI lane runs when configuration code, the oracle, fuzz inputs, corpus source documents or their build inputs change. It also runs with `ci:full`. Ordinary workspace commands enable neither `conformance` nor `fuzz-checks`, so they require neither Go nor nightly.
+
+On a pull request, the `ebpf` lane runs the real-kernel VM gate on the Linux 6.12 floor kernel when eBPF, XDP, datapath, netstack, routing or the `honk-dns` crate changes, or with `ci:ebpf` or `ci:full`. `ci:full` also runs the recent-kernel lane, and a push to main runs both. A failing gate does not stop the others, so one run shows every failure; the job summary lists each gate's result and time.
 
 The weekly fuzz job uses:
 

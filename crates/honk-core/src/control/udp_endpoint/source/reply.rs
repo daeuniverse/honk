@@ -81,6 +81,16 @@ impl UdpEndpointPool {
         }
     }
 
+    pub(super) fn source_reply_current(
+        &self,
+        owner: &SourceOwner,
+        peer: SocketAddr,
+        endpoint: &Arc<UdpEndpoint>,
+    ) -> bool {
+        matches!(self.classify_source_reply(owner, peer),
+            SourceReplyTarget::Flow { endpoint: found, .. } if Arc::ptr_eq(&found, endpoint))
+    }
+
     fn admit_foreign_source_reply<'a>(
         &self,
         owner: &'a SourceOwner,
@@ -119,7 +129,7 @@ impl UdpEndpointPool {
 pub(super) enum SourceReplyDisposition {
     #[cfg(target_os = "linux")]
     InFlight,
-    Delivered,
+    Delivered(i64),
     Observed,
     Drop,
 }
@@ -163,7 +173,7 @@ async fn send_reply(
         },
     };
     match sent {
-        Ok(_) => SourceReplyDisposition::Delivered,
+        Ok(_) => SourceReplyDisposition::Delivered(monotonic_nanos()),
         Err(error) if is_auxiliary_retirement(&error) => SourceReplyDisposition::Drop,
         Err(_) => SourceReplyDisposition::Observed,
     }
@@ -186,7 +196,7 @@ async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
     };
     assert!(matches!(
         send_reply(&socket, b"live", client).await,
-        SourceReplyDisposition::Delivered
+        SourceReplyDisposition::Delivered(_)
     ));
     assert!(matches!(
         send_reply(
@@ -204,12 +214,19 @@ async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
     ));
 }
 
-fn record_delivered(endpoint: &UdpEndpoint, stats: &StatsManager, accepted: usize, bytes: usize) {
-    endpoint.advance_reply_at(monotonic_nanos(), accepted);
+fn record_delivered(
+    endpoint: &UdpEndpoint,
+    stats: &StatsManager,
+    accepted: usize,
+    bytes: usize,
+) -> i64 {
+    let now = monotonic_nanos();
+    endpoint.advance_reply_at(now, accepted);
     if let Some(elapsed) = endpoint.take_first_reply_metric() {
         stats.record_udp_first_reply_latency(elapsed);
     }
     endpoint.record_source_reply(bytes as u64);
+    now
 }
 
 fn delivery_failed(endpoint: &UdpEndpoint, error: &io::Error) -> bool {
@@ -229,9 +246,9 @@ impl ReplyDelivery for UdpEndpoint {
         let EndpointTransport::Source(source) = &self.transport else {
             unreachable!("physical source receipt")
         };
-        record_delivered(self, &source.owner.stats, count, bytes);
+        let now = record_delivered(self, &source.owner.stats, count, bytes);
         self.reply_notify.notify_waiters();
-        source.owner.report_available();
+        source.owner.report_available(now);
     }
 }
 
@@ -443,6 +460,7 @@ struct DeliveredPrefix<'a> {
     sent: &'a Mutex<crate::control::netstack::BatchSend>,
     accounted: usize,
     accounted_bytes: usize,
+    last_delivery: Option<i64>,
 }
 
 impl DeliveredPrefix<'_> {
@@ -452,12 +470,12 @@ impl DeliveredPrefix<'_> {
             (sent.accepted, sent.bytes)
         };
         if accepted != self.accounted {
-            record_delivered(
+            self.last_delivery = Some(record_delivered(
                 self.endpoint,
                 self.stats,
                 accepted - self.accounted,
                 bytes - self.accounted_bytes,
-            );
+            ));
             self.accounted = accepted;
             self.accounted_bytes = bytes;
             self.notices.0 = Some(Arc::clone(self.endpoint));
@@ -539,7 +557,7 @@ pub(super) async fn deliver_source_reply_batch(
                 if !suspended.load(Ordering::Relaxed) {
                     return true;
                 }
-                let live = matches!(pool.classify_source_reply(owner, peer), SourceReplyTarget::Flow { endpoint: found, .. } if Arc::ptr_eq(&found,&endpoint));
+                let live = pool.source_reply_current(owner, peer, &endpoint);
                 if live {
                     suspended.store(false, Ordering::Relaxed);
                 }
@@ -571,6 +589,7 @@ pub(super) async fn deliver_source_reply_batch(
                 sent: &sent,
                 accounted: 0,
                 accounted_bytes: 0,
+                last_delivery: None,
             };
             let result = prefix
                 .during(&suspended, async {
@@ -594,8 +613,9 @@ pub(super) async fn deliver_source_reply_batch(
             let failed = result
                 .as_ref()
                 .is_err_and(|e| delivery_failed(&endpoint, e));
-            if sent.lock().accepted != 0 {
-                SourceReplyDisposition::Delivered
+            prefix.flush();
+            if let Some(now) = prefix.last_delivery {
+                SourceReplyDisposition::Delivered(now)
             } else if failed {
                 SourceReplyDisposition::Observed
             } else {
@@ -637,7 +657,7 @@ pub(super) async fn deliver_source_reply_batch(
             }
             let disposition = send_reply(&socket, data, owner.scope.client).await;
             match disposition {
-                SourceReplyDisposition::Delivered => {
+                SourceReplyDisposition::Delivered(_) => {
                     if let Some(tracker) = owner.state.lock().foreign_tracker() {
                         tracker.add_bytes(0, data.len() as u64);
                     }

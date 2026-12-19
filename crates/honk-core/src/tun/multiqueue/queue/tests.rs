@@ -321,7 +321,11 @@ async fn same_queue_raw_is_inline_and_remote_raw_keeps_metadata_and_storage() {
                     endpoints: &f.endpoints,
                     admission: &f.admission,
                 };
-                assert!(!turn.drain(&mut Context::from_waker(&waker)).unwrap());
+                assert!(
+                    !turn
+                        .drain(&mut Context::from_waker(&waker), &mut None)
+                        .unwrap()
+                );
             }
             let len = wire::udp::emit_packet(
                 &mut bytes,
@@ -811,4 +815,61 @@ async fn last_queue_file_outlives_final_worker() {
     join.await;
     outcome.unwrap();
     assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn empty_inbox_skips_lock_and_rearms_after_migration() {
+    struct Count(AtomicUsize);
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let f = Fixture::new().await;
+    let handoffs = &f.queues[1].handoffs;
+    let turn = ReceiveTurn {
+        index: 1,
+        handoffs,
+        realm: &f.realm,
+        endpoints: &f.endpoints,
+        admission: &f.admission,
+    };
+    let old = Waker::noop();
+    let mut cached = None;
+    let mut poll = |w: &Waker| {
+        turn.drain(&mut Context::from_waker(w), &mut cached)
+            .unwrap()
+    };
+    assert!(!poll(old));
+    let count = Arc::new(Count(0.into()));
+    let waker = Waker::from(count.clone());
+    assert!(!poll(&waker));
+    let inbox = &handoffs.inboxes[1];
+    std::thread::scope(|s| {
+        let (release, wait) = std::sync::mpsc::channel();
+        let (locked, start) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let guard = inbox.records.lock();
+            locked.send(()).unwrap();
+            let result = wait.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            result.expect("empty poll took inbox mutex");
+            handoffs.send(
+                1,
+                Dispatch::Other,
+                &[0],
+                None,
+                RxMeta::VERIFY,
+                Instant::now(),
+            );
+        });
+        start.recv().unwrap();
+        assert!(!poll(&waker));
+        let _ = release.send(());
+    });
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    assert!(!poll(&waker));
+    assert!(f.inbox(1).is_empty());
+    assert!(inbox.armed.load(Ordering::Acquire));
+    f.finish().await;
 }

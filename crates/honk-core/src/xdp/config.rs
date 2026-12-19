@@ -39,6 +39,29 @@ fn single_frame(mtu: u32) -> bool {
     mtu.checked_add(22).is_some_and(|n| n <= FRAME_SIZE as u32)
 }
 
+const PORT_WIDE_BULK: usize = 480;
+const _: () = {
+    let [max, mid, base] = SCOPE_BULK_TIERS;
+    assert!(max > mid && mid > base);
+    assert!(max + BATCH == PORT_WIDE_BULK && BATCH >= 32);
+};
+
+pub(super) fn scope_bulk_target(
+    info: &DeviceInfo,
+    members: usize,
+    realms_on_device: usize,
+) -> usize {
+    if members == 1
+        && realms_on_device == 1
+        && single_frame(info.mtu)
+        && info.speed_mbps.is_some_and(|s| s >= 2500)
+    {
+        SCOPE_BULK_TIERS[0]
+    } else {
+        device_sizing(info.mtu).1
+    }
+}
+
 #[cold]
 pub(super) fn queue_sizing(
     mtu: u32,
@@ -54,11 +77,11 @@ pub(super) fn queue_sizing(
         (256, 224, 256, 128)
     } else if (1..=8).contains(&eligible_queues)
         && remaining.saturating_sub(budget_limit / 2)
-            >= eligible_queues * 2 * (RX_TIER + 32 + 480) * FRAME_SIZE
+            >= eligible_queues * 2 * (RX_TIER + 32 + PORT_WIDE_BULK) * FRAME_SIZE
     {
-        (RX_TIER, 480, 1024, CAPTURE_WIDE_BULK_FRAMES)
+        (RX_TIER, PORT_WIDE_BULK, 1024, CAPTURE_WIDE_BULK_FRAMES)
     } else {
-        (256, 480, 512, CAPTURE_WIDE_BULK_FRAMES)
+        (256, PORT_WIDE_BULK, 512, CAPTURE_WIDE_BULK_FRAMES)
     };
     (
         PortConfig {
@@ -810,6 +833,8 @@ pub(super) async fn prepare(
             .first()
             .context("logical capture realm has no physical member")?;
         let device = &devices[device_index];
+        // Bind the fleet at the original scope price. Optional growth comes only
+        // after every Port, including the larger RX tier, has its real charge.
         let (_, scope_bulk_frames) = device_sizing(device.info.mtu);
         let link = LogicalLink {
             mtu: logical.mtu,
@@ -1062,6 +1087,7 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
         vlan_metadata: false,
         tx_checksum: false,
         physical_member: true,
+        speed_mbps: None,
         direct_relay_physical: false,
     };
     let tier = |dev: &DeviceInfo, mode, single, budget| {
@@ -1080,6 +1106,14 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
     };
     for mode in [None, Some(BindMode::ZeroCopy)] {
         assert_eq!(tier(&info, mode, true, CAPTURE_MEMORY), (512, 1024));
+    }
+    info.speed_mbps = Some(2500);
+    for queues in [1, 2] {
+        info.queues = (0..queues).collect();
+        let cutoff = CAPTURE_MEMORY / 2 + queues as usize * (8 << 20);
+        assert_eq!(scope_bulk_target(&info, 1, 1), 448);
+        assert_eq!(tier(&info, None, true, cutoff), (512, 1024));
+        assert_eq!(tier(&info, None, true, cutoff - 1), (256, 512));
     }
     assert_eq!(tier(&info, None, false, CAPTURE_MEMORY), (256, 512));
     assert_eq!(tier(&info, None, true, CAPTURE_MEMORY / 2), (256, 512));

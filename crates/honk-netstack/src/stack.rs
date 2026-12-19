@@ -414,6 +414,7 @@ impl Stack {
         let reserved = floor_cap as usize * floor;
         let pool = Pool::with_limits(cfg.memory_limit.saturating_sub(reserved), cfg.memory_limit)
             .with_chunk(cfg.chunk())
+            .with_cache(transparent, now)
             .with_budget(cfg.shared_budget.clone());
         let ports = Ports::new(&cfg.secret);
         Stack {
@@ -521,6 +522,7 @@ impl Stack {
         let floors = stack.floor_cap as usize * ring::floor(stack.cfg.chunk());
         stack.pool = Pool::with_limits(stack.cfg.memory_limit - floors, stack.cfg.memory_limit)
             .with_chunk(stack.cfg.chunk())
+            .with_cache(matches!(stack.cfg.mode, Mode::Transparent { .. }), now)
             .with_budget(stack.cfg.shared_budget.clone())
             .with_index_accounting();
         stack.overhead = Some(overhead);
@@ -611,7 +613,11 @@ impl Stack {
                 )?
             })?
             .checked_add(crate::udp_t::UdpTx::overhead_bound(usize::from(mtu))?)?
-            .checked_add(Pool::overhead_bound(cfg.memory_limit, cfg.chunk())?)?
+            .checked_add(Pool::overhead_bound(
+                cfg.memory_limit,
+                cfg.chunk(),
+                transparent,
+            )?)?
             .checked_add(prefixes)
             .filter(|&bytes| bytes <= isize::MAX as usize)
     }
@@ -621,6 +627,7 @@ impl Stack {
             self.timers.next(),
             self.timers.pending(&self.table),
             self.reasm.poll_timeout(),
+            self.pool.idle_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -629,6 +636,9 @@ impl Stack {
 
     pub fn handle_timeout(&mut self, now: Instant) {
         self.now = now;
+        if self.pool.idle_deadline().is_some_and(|due| due <= now) {
+            self.pool.trim_idle();
+        }
         self.reasm.expire(now);
         // Flushed before every pop: a timer that fires can arm another one that is already due.
         loop {

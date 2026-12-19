@@ -122,8 +122,8 @@ fn challenger(value: &ScoreChallenger) -> serde_json::Value {
 }
 
 pub(super) fn budget(value: ScoreBudgetCounters) -> serde_json::Value {
-    // Only business starts and half-open TCP admissions (sources.recovery) have v2 counters.
-    // The remaining v1 trial and budget keys retain their zero values for wire compatibility.
+    // trialSuccess, trialFailure and trialCancelled cover v2 calibration flows and TTFB trials.
+    // Calibration already counts as business. trialStarts and unused v1 budgets stay zero.
     serde_json::json!({
         "businessStarts": value.business_starts,
         "sources": { "cold": value.cold_trial_starts, "periodic": value.periodic_trial_starts, "recovery": value.recovery_starts },
@@ -146,4 +146,61 @@ pub(super) fn budget(value: ScoreBudgetCounters) -> serde_json::Value {
         "trialSetupMillis": value.trial_setup_millis,
         "trialElapsedMillis": value.trial_elapsed_millis,
     })
+}
+
+#[test]
+fn calibration_outcomes_reach_clash_and_runtime_budgets_without_extra_starts() {
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_config::node::Node;
+    use honk_outbound::alive::ProbeDomain;
+    use honk_outbound::group::{ScoreOutcome, ScoreSelectionContext, ScoreTarget};
+    use std::time::{Duration, Instant};
+
+    let nodes = ["a", "b"]
+        .map(|name| Node::from_share_link(&format!("socks5://{name}.test:1080#{name}")).unwrap());
+    let group = Group {
+        name: "g".into(),
+        policy: GroupPolicy::Score,
+        nodes: nodes.iter().map(|n| n.id).collect(),
+        ..Default::default()
+    };
+    let m = GroupManager::new(&[group], &nodes);
+    let ctx = ScoreSelectionContext {
+        target: Some(ScoreTarget::domain("target.test", 443)),
+        target_family: Some(IpVersion::V4),
+        ..ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    for outcome in [
+        ScoreOutcome::Success,
+        ScoreOutcome::Timeout,
+        ScoreOutcome::Cancelled,
+    ] {
+        m.notify_network_change();
+        for i in 1..=32 {
+            let entry = m.relay_plan("g", &ctx).0.entries.remove(0);
+            let now = Instant::now();
+            let f = entry.feedback.unwrap().admit(now).unwrap();
+            assert_eq!(f.is_calibration(), i == 32);
+            let result = if i == 32 {
+                outcome
+            } else {
+                ScoreOutcome::Success
+            };
+            if result == ScoreOutcome::Success {
+                f.replied_timed(now, Some(Duration::from_millis(100)));
+            }
+            f.finish(result, true, true, now);
+        }
+    }
+    let tcp = m.score_budget_counters("g", SelectionNetwork::Tcp);
+    assert_eq!(
+        m.score_runtime_telemetry("g", Instant::now()).budgets[0],
+        tcp
+    );
+    let wire = budget(tcp);
+    assert_eq!(wire["trialStarts"], 0);
+    assert_eq!(wire["businessStarts"], 96);
+    for key in ["trialSuccess", "trialFailure", "trialCancelled"] {
+        assert_eq!(wire[key], 1, "{key}");
+    }
 }

@@ -2,9 +2,10 @@
 
 ## Scope
 
-Routing has one semantic model and two derived execution paths. The userspace
+Routing has one semantic model and three derived execution paths. The userspace
 `Router` evaluates a canonical policy IR. A restricted compiler lowers that same
-IR to native eBPF comparisons, and the kernel interprets no second policy
+IR to native eBPF comparisons for TC, and a gateway emitter lowers the compiled
+plan to D1 for physical XDP and Host routing. The kernel interprets no second policy
 representation. Linux 6.12 is the real-backend baseline.
 
 The static TC programs retain packet parsing, special/local exclusions, DNS ownership,
@@ -13,9 +14,11 @@ accounting. Generated code implements only `RoutingInput -> RoutingDecision`.
 No flow is sent to userspace merely because its policy is compiled. Existing
 native-direct and cached-flow paths remain native.
 
-Physical XDP Endpoint also emits D1 from the canonical ordered policy. On a hold/CT miss it evaluates only TCP pure SYN or UDP. A non-must Direct passes only in Rule mode, for non-53 traffic with direct finality; `direct(must)` may pass port 53 when its full predicates are statically decidable. Earlier block/proxy decisions and unresolved domain/geosite predicates form barriers; dynamic groups are not terminal Direct. Source MAC and other static facts are available, but LAN pname is Missing: positive pname fails and negation matches. Mode is read at runtime. See the [gateway reference](../reference/routing.md#xdp-endpoint-gateway).
+Physical XDP Endpoint and Host egress also emit D1 from the canonical ordered policy. The physical gateway evaluates it on a hold/CT miss only for TCP pure SYN or UDP; Host egress applies the ordered policy to new local flows. A non-must Direct passes only in Rule mode, for non-53 traffic with direct finality; `direct(must)` may pass port 53 when its full predicates are statically decidable. Earlier block/proxy decisions and unresolved domain/geosite predicates form barriers; dynamic groups are not terminal Direct.
 
-Observations share the publication read fence. A future generation waits for its snapshot; a stale generation cannot mutate it. The userspace packet backend skips TC map writes and reload prefill, not plan publication, expiry or gateway maintenance.
+Source MAC and other static facts are available. Pname is Missing on LAN and auxiliary LAN: a positive pname fails and negation matches; Host can supply a normalized process name. D1 reads mode at runtime. See the [gateway reference](../reference/routing.md#xdp-endpoint-gateway).
+
+DNS observations share the publication read fence. A future generation waits for its snapshot; a stale generation cannot mutate it. The userspace packet backend skips TC map writes and reload prefill, not plan publication, expiry or gateway maintenance.
 
 ## Gateway verification and late binding
 
@@ -32,6 +35,7 @@ The publisher closes DNS epochs, drains readers and preserves pending arbitratio
 The canonical IR retains ordered rule IDs, display metadata, conditions, and an
 outbound/mark/must action. Lower numeric priority wins; equal priorities retain
 stable source order. The dae parser assigns source-order priorities `0, 1, ...`.
+
 Startup, SIGHUP/reload and network events never synthesize local-interface rules
 or a hidden kernel replacement allowlist. Conditions are ANDed, alternatives in
 a condition are ORed, and negation applies once to the entire condition.
@@ -92,17 +96,22 @@ predicate ID within one policy.
 
 ### Source organization
 
+- [`crates/honk-matcher/`](../../../crates/honk-matcher/): shared matcher
+  algorithms used by traffic and DNS. `domain.rs` owns `GeositeMatcher` and
+  `DomainSet`; `geo.rs` parses `geoip.dat`/`geosite.dat` and decodes only
+  referenced codes; `ip.rs` and `lpm.rs` hold the shared IP and longest-prefix
+  helpers.
 - [`crates/honk-core/src/routing/`](../../../crates/honk-core/src/routing/):
-  userspace `Router`, priority-ordered compiled routes, `route_action`, and the
-  `BinaryLpmTrie`/geo-asset helpers. `domain.rs` owns the domain matchers,
-  `GeositeMatcher`, and the build-local interner. `geo.rs` parses
-  `geoip.dat`/`geosite.dat` once per `Router` build and decodes only referenced
-  codes. `category@attr` splits at the first `@` and filters attribute keys
-  case-insensitively. Startup uses one captured Geo source set for both traffic
+  userspace `Router`, priority-ordered compiled routes, and `route_action`.
+  `domain.rs` owns the build-local `DomainRegistry` interner, and `geo.rs`
+  captures one Geo source set per startup, builds per-router assets and owns the
+  scan helpers. `category@attr` splits at the first `@` and filters attribute
+  keys case-insensitively. Startup uses the captured source set for both traffic
   and DNS compilation and drops it after both routers are built. Compiled
   matchers and fingerprints remain owned by the routers.
 - [`crates/honk-core/src/control/routing_matcher.rs`](../../../crates/honk-core/src/control/routing_matcher.rs):
-  compiles the IR into `RoutingPushPlan` and has no map side effects.
+  compiles the IR into `RoutingPushPlan` and has no map side effects. Its
+  `codegen` module emits the TC routing function and the gateway `D1` program.
   [`crates/honk-core/src/ebpf/real/routing.rs`](../../../crates/honk-core/src/ebpf/real/routing.rs)
   owns generation maps, extension loading, target attachment, and publication.
 - [`crates/honk-ebpf/src/route.rs`](../../../crates/honk-ebpf/src/route.rs):
@@ -110,16 +119,17 @@ predicate ID within one policy.
   fallback rule engine. Static TC callers retain packet parsing and enforcement
   around this synchronous call.
 - Older sockops/sk_msg redirection experiments are not part of the current
-  datapath. They were removed after kernel-panic reports on some kernels; TC
-  redirect is the supported path, and the loader resolves only current program
-  names.
+  datapath. They were removed after kernel-panic reports on some kernels. TC
+  redirect remains the default backend; explicit `datapath.xdp` and
+  `datapath.tun` select packet Endpoint backends, and the loader resolves only
+  current program names.
 
-The userspace reference and kernel compiler consume this representation. DNS and
-sniffing produce the truth bits of every domain predicate, not only those of the
-first matching complete traffic rule. That includes predicates used by negated
-rules: the evaluator applies negation, not the projection writer. A known domain
-with no matching predicate produces a present zero bitmap. Removing its final
-live owner removes the IP entry.
+The userspace reference, kernel compiler and gateway emitter consume this
+representation. DNS and sniffing produce the truth bits of every domain
+predicate, not only those of the first matching complete traffic rule. That
+includes predicates used by negated rules: the evaluator applies negation, not
+the projection writer. A known domain with no matching predicate produces a
+present zero bitmap. Removing its final live owner removes the IP entry.
 
 DNS association remains IP-based and source-independent, with multiple live
 owners ORed as before. It does not prove the exact SNI of every connection to a
@@ -136,8 +146,9 @@ objects cross the boundary.
 `RoutingInput` contains network-order source/destination addresses, a canonical
 16-byte MAC key, normalized process bytes and length, host-order ports, protocol
 and family masks, DSCP, and provenance/presence information. `RoutingDecision`
-contains outbound, mark, must, domain-finality, and rule ID. A scalar return code
-separates a successful decision from an unavailable or failed evaluator.
+contains outbound, mark, must, domain-finality, rule ID, and direct-mark index. A
+scalar return code separates a successful decision from an unavailable or
+failed evaluator.
 
 `RoutingInput.flags` keeps MAC presence separate from direct-finality permission.
 The static caller rebuilds that permission from the same captured Rule-mode
@@ -230,13 +241,14 @@ bit on both edges, so the skip edge and the resolve edge agree at the bit test.
 Testing a copy in `R0` leaves the register unrefined on the skip edge, at
 82,234. With all three the two policies cost 53,741 and 100,645 processed
 instructions, close to unconditional rule-entry resolution; `jset` alone on a
-constant mask changes nothing. At runtime every fact use follows a completed
-resolution. These are measurements of Linux 6.12.107; a verifier that tracked
-memory contents through the store would make the mask a constant again. Because
-the mask is loaded from `mark`, the prologue never writes a configured value
-there. A marked or `must` fallback stores its mark, `must` and direct-mark index
-only on the fallback exit reached after every rule; a plain fallback adds no
-stores.
+constant mask changes nothing.
+
+At runtime every fact use follows a completed resolution. These are measurements
+of Linux 6.12.107; a verifier that tracked memory contents through the store
+would make the mask a constant again. Because the prologue loads the mask from `mark`,
+it never writes a configured value there. A marked or `must` fallback
+stores its mark, `must` and direct-mark index only on the fallback exit reached
+after every rule; a plain fallback adds no stores.
 
 The copy exists for the verifier. A pointer's type depends on the lookup
 outcome, and the verifier never merges a NULL with a map pointer. A fact pointer
@@ -289,6 +301,7 @@ Every relevant, loaded TC program exposes two non-inlined, distinct BTF-global
 functions, `honk_route_slot0` and `honk_route_slot1`. Uninstalled functions
 return an error and contain no fallback rule engine. The backend attaches the
 policy to every loaded LAN/WAN L2/L3 routing target before admitting traffic.
+
 Startup loads at least one target. Verification of later targets runs outside
 the backend lock and retains both slots' target metadata. Commit attaches the
 generation active at commit time before making a target bindable, even if a

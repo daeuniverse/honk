@@ -24,6 +24,7 @@ struct Entry {
 }
 
 pub(super) struct Bindings {
+    owner: std::sync::Weak<Shared>,
     entries: Box<[Entry]>,
     pub(super) ready: VecDeque<FlowId>,
     fence: Arc<DirectRelayFence>,
@@ -57,6 +58,11 @@ impl Bindings {
         };
         if !std::mem::replace(&mut entry.queued, true) {
             self.ready.push_back(id);
+            if self.ready.len() == 1
+                && let Some(owner) = self.owner.upgrade()
+            {
+                owner.device.tun_work.store(true, Ordering::Release);
+            }
         }
         true
     }
@@ -111,6 +117,7 @@ impl PacketDriver {
                 let reactor = DirectReactor::new(n.min(reactor_slots), |b| budget.reserve(b))?;
                 // Bindings, unlike reactor handles, are indexed by the full protocol slab.
                 let bindings = Bindings {
+                    owner: Arc::downgrade(&driver.scope.0),
                     entries: (0..n).map(|_| Entry::default()).collect(),
                     ready: VecDeque::with_capacity(n),
                     fence: fence.clone(),
@@ -212,9 +219,14 @@ impl PacketDriver {
         let Some(reactor) = &mut self.tun_pump else {
             return Ok(false);
         };
-        reactor.poll_ready(cx)?;
+        let armed = reactor.arm_notification(cx)?;
         let shared = &self.scope.0;
         for _ in 0..BATCH {
+            // Producers set the hint under the scope lock before notifying. Only
+            // this driver clears it, after checking both close and FIFO state.
+            if !shared.device.tun_work.load(Ordering::Acquire) {
+                break;
+            }
             let mut inner = shared.protocol().expect("prepared TUN driver");
             if inner.custody.closing || inner.stack.is_none() {
                 drop(inner);
@@ -228,10 +240,14 @@ impl PacketDriver {
                 .ready
                 .pop_front()
             else {
+                shared.device.tun_work.store(false, Ordering::Release);
                 break;
             };
             let state = inner.stack.as_ref().and_then(|stack| stack.tcp_state(id));
             let b = inner.tun_direct.as_mut().unwrap();
+            if b.ready.is_empty() {
+                shared.device.tun_work.store(false, Ordering::Release);
+            }
             let entry = &mut b.entries[id.index()];
             debug_assert_eq!(entry.id, Some(id));
             entry.queued = false;
@@ -261,6 +277,12 @@ impl PacketDriver {
                 };
                 if registered.is_err() {
                     b.clear(id);
+                } else if let Some(slot) = inner.slot(id)
+                    && slot.app_open
+                {
+                    // Successful transfer is irrevocable. Refused sockets still use FlowIo.
+                    slot.driver_owned = true;
+                    inner.shared_apps -= 1;
                 }
                 drop(inner);
                 match registered {
@@ -281,22 +303,33 @@ impl PacketDriver {
                 }
             }
         }
+        let mut published = false;
         let mut turn = reactor.begin_service()?;
         while reactor.has_tcp_work(&turn, now) {
-            // The guard ends before any external wake, terminal send, or next pump quota.
+            // Batch only silent steps from this bounded turn. Progress wakes and
+            // terminal sends may re-enter the scope, including to close it.
             let action = {
-                let mut inner = shared.protocol().expect("prepared TUN driver");
-                let Some(stack) = inner.stack.as_mut() else {
-                    drop(inner);
-                    self.close_tun_direct();
-                    return Ok(false);
-                };
-                let step = reactor.step(stack, now, &mut turn);
-                if let DirectStep::Finished(id, _) = &step {
-                    inner.tun_direct.as_mut().unwrap().clear(*id);
+                let mut state = shared.inner.lock();
+                loop {
+                    let inner = state.active_mut().expect("prepared TUN driver");
+                    if inner.custody.closing || inner.stack.is_none() {
+                        drop(state);
+                        self.close_tun_direct();
+                        return Ok(false);
+                    }
+                    let step = reactor.step(inner.stack.as_mut().unwrap(), now, &mut turn);
+                    match step {
+                        DirectStep::More(None) if reactor.has_tcp_work(&turn, now) => {
+                            MutexGuard::bump(&mut state);
+                            continue;
+                        }
+                        DirectStep::Finished(id, _) => inner.tun_direct.as_mut().unwrap().clear(id),
+                        _ => (),
+                    }
+                    break step;
                 }
-                step
             };
+            published |= matches!(action, DirectStep::More(Some(_)));
             if !action.publish() {
                 break;
             }
@@ -306,7 +339,7 @@ impl PacketDriver {
             return Ok(false);
         }
         let udp = reactor.service_udp(cx, now);
-        Ok(reactor.poll_ready(cx)? || turn.worked || udp)
+        Ok(udp || reactor.poll_remaining(cx, now, armed, published)?)
     }
 }
 

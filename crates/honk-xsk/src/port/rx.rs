@@ -218,6 +218,7 @@ impl Drop for RxBorrowGuard<'_> {
 
 impl<L> Port<L> {
     /// Borrow a packet with exactly 0, 32, 64, or 128 bytes of selected producer metadata.
+    /// As in `receive_segments_with`, oversize drops spend batch credit but are not deliveries.
     /// `Ok(0)` may leave RX queued pending FILL consumer publication; callers must retry later.
     pub fn receive_segments(
         &mut self,
@@ -231,6 +232,7 @@ impl<L> Port<L> {
     }
 
     /// The restricted sink permits same-port forwarding without releasing borrowed RX frames.
+    /// Oversize drops count towards `batch`; the return value counts only callbacks.
     /// `Ok(0)` may leave RX queued pending FILL consumer publication; callers must retry later.
     /// Zero exports no metadata; a nonzero length must match the admitted UMEM headroom.
     /// The owned callback is dropped before publishing the RX consumer or refilling FILL.
@@ -248,9 +250,12 @@ impl<L> Port<L> {
                 .rx_batch_available(metadata_len)
                 .and_then(|mut remaining| {
                     let mut packets = 0;
-                    while remaining != 0 && packets < batch && !port.closed.get() {
+                    for _ in 0..batch {
+                        if remaining == 0 || port.closed.get() {
+                            break;
+                        }
                         let first = port.rings.rx.read(port.rx_consumer);
-                        let count = if first.options == 1 && port.scatter_gather {
+                        let packet = if first.options == 1 && port.scatter_gather {
                             port.receive_borrowed_packet::<MAX_SEGMENTS>(
                                 remaining,
                                 metadata_len,
@@ -265,18 +270,18 @@ impl<L> Port<L> {
                                 &mut f,
                             )?
                         };
-                        if count == 0 {
+                        let Some((count, delivered)) = packet else {
                             break;
-                        }
+                        };
                         remaining -= count;
-                        packets += 1;
+                        packets += usize::from(delivered);
                     }
                     Ok(packets)
                 });
             drop(f);
             result
         };
-        // The cached cursor includes admitted callbacks. Publish the prefix even on an
+        // The cached cursor includes deliveries and drops. Publish the prefix even on an
         // ordinary error. Unwind keeps the shared cursor and FILL at their last publication.
         if self.rx_consumer != start {
             self.rings.rx.publish_consumer(self.rx_consumer);
@@ -294,7 +299,7 @@ impl<L> Port<L> {
         metadata_len: usize,
         first: Descriptor,
         f: &mut impl FnMut(&[&[u8]], &[u8], &mut TxSink<'_, L>),
-    ) -> io::Result<u32> {
+    ) -> io::Result<Option<(u32, bool)>> {
         let mut descriptors = [first; N];
         let Some(packet) = self.read_rx_packet(
             available,
@@ -303,15 +308,14 @@ impl<L> Port<L> {
             &mut descriptors,
         )?
         else {
-            return Ok(0);
+            return Ok(None);
         };
         let count = packet.descriptors.len();
-        let mut leases = [None; N];
-        for (lease, descriptor) in leases.iter_mut().zip(packet.descriptors) {
-            *lease = Some(self.lease_rx(descriptor)?);
+        if self.drop_oversize_rx(&packet)? {
+            return Ok(Some((count as u32, false)));
         }
-        self.rx_consumer = self.rx_consumer.wrapping_add(count as u32);
-        self.counters.rx += 1;
+        let leases = self.lease_rx_chain(&packet)?;
+        increment(&mut self.counters.rx);
         // SAFETY: the whole chain is leased until the slices expire. TxSink only reserves
         // and writes the TX partitions of the stable UMEM mapping.
         unsafe {
@@ -319,13 +323,12 @@ impl<L> Port<L> {
                 f(segments, metadata, &mut TxSink { port: self })
             });
         }
-        for lease in &leases[..count] {
-            self.release_rx_lease(lease.expect("leased RX packet"))?;
-        }
-        Ok(count as u32)
+        self.release_rx_chain(&leases[..count])?;
+        Ok(Some((count as u32, true)))
     }
 
     /// Install whole-chain custody before calling the synchronous packet consumer.
+    /// Oversize drops spend batch credit but neither occupy a slot nor count as deliveries.
     pub fn receive_segments_owned(
         &mut self,
         batch: usize,
@@ -344,7 +347,10 @@ impl<L> Port<L> {
     ) -> io::Result<usize> {
         let mut available = self.rx_batch_available(metadata_len)?;
         let mut packets = 0;
-        while available != 0 && packets < batch && !self.closed.get() {
+        for _ in 0..batch {
+            if available == 0 || self.closed.get() {
+                break;
+            }
             let first = self.rings.rx.read(self.rx_consumer);
             let mut descriptors = [first; MAX_SEGMENTS];
             let Some(packet) =
@@ -352,10 +358,15 @@ impl<L> Port<L> {
             else {
                 break;
             };
+            let count = packet.descriptors.len();
+            if self.drop_oversize_rx(&packet)? {
+                available -= count as u32;
+                self.rings.rx.publish_consumer(self.rx_consumer);
+                continue;
+            }
             if self.retained_rx.free == NO_RX_SLOT {
                 break;
             }
-            let count = packet.descriptors.len();
             let index = self.retained_rx.free;
             let slot = &mut self.retained_rx.slots[index];
             let Some(generation) = slot.generation.checked_add(1) else {
@@ -381,7 +392,7 @@ impl<L> Port<L> {
             }
             self.rx_consumer = self.rx_consumer.wrapping_add(count as u32);
             available -= count as u32;
-            self.counters.rx += 1;
+            increment(&mut self.counters.rx);
             packets += 1;
             self.rings.rx.publish_consumer(self.rx_consumer);
             let disposition = {
@@ -483,9 +494,6 @@ impl<L> Port<L> {
                 return Err(self.rx_invalid(io::Error::other("invalid RX chain descriptor")));
             }
             length += u64::from(descriptor.len);
-            if length > u64::from(self.mtu) + 22 {
-                return Err(self.rx_invalid(io::Error::other("RX chain exceeds device MTU")));
-            }
             if descriptors[..count].iter().any(|previous| {
                 previous.addr / FRAME_SIZE as u64 == descriptor.addr / FRAME_SIZE as u64
             }) {
@@ -547,6 +555,38 @@ impl<L> Port<L> {
             pointers,
             metadata,
         }))
+    }
+
+    // Only a fully validated, ready chain can be recycled without delivery.
+    fn drop_oversize_rx<const N: usize>(&mut self, packet: &RxPacket<'_, N>) -> io::Result<bool> {
+        if packet.length as u64 <= u64::from(self.mtu) + 22 {
+            return Ok(false);
+        }
+        let leases = self.lease_rx_chain(packet)?;
+        self.release_rx_chain(&leases[..packet.descriptors.len()])?;
+        increment(&mut self.counters.rx_oversize_drops);
+        Ok(true)
+    }
+
+    fn lease_rx_chain<const N: usize>(
+        &mut self,
+        packet: &RxPacket<'_, N>,
+    ) -> io::Result<[Option<FrameLease>; N]> {
+        let mut leases = [None; N];
+        for (lease, descriptor) in leases.iter_mut().zip(packet.descriptors) {
+            *lease = Some(self.lease_rx(descriptor)?);
+        }
+        self.rx_consumer = self
+            .rx_consumer
+            .wrapping_add(packet.descriptors.len() as u32);
+        Ok(leases)
+    }
+
+    fn release_rx_chain(&mut self, leases: &[Option<FrameLease>]) -> io::Result<()> {
+        for lease in leases {
+            self.release_rx_lease(lease.expect("leased RX packet"))?;
+        }
+        Ok(())
     }
 
     /// The callback and its result cannot carry a borrow of the retained packet.
@@ -715,15 +755,19 @@ impl<L> Port<L> {
             };
             self.rings.fill.write(self.fill_producer, address);
             self.fill_producer = self.fill_producer.wrapping_add(1);
-            self.counters.fill += 1;
+            increment(&mut self.counters.fill);
             count += 1;
         }
         self.rings.fill.publish_producer(self.fill_producer);
-        self.kick_rx()?;
+        // RX batch exit checks FILL after the last publication, even on an empty receive.
+        if !self.tx_batch_active {
+            self.kick_rx(KickSite::Refill)?;
+        }
         Ok(count)
     }
 
     /// Borrow single-buffer packets, recycling their frames after the callback returns.
+    /// Oversize drops spend batch credit but are not deliveries. Chains are still invalid.
     /// `Ok(0)` may leave RX queued pending FILL consumer publication; callers must retry later.
     pub fn receive(&mut self, batch: usize, mut f: impl FnMut(&[u8])) -> io::Result<usize> {
         self.receive_segments_inner(batch, 0, false, |_, segments, _, _| {

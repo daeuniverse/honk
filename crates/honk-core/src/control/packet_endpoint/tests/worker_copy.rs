@@ -1,4 +1,5 @@
 use super::{FlowIo, MemoryBudget, MemoryReservation, PacketDriver};
+use crate::control::netstack::PhysicalPacket;
 use honk_netstack::wire::tcp;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
 
@@ -78,9 +79,14 @@ pub(in crate::control) fn accept_local_syn(
     let now = Instant::now();
     let peer = crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7);
     driver
-        .receive_realm_timed(&packet[..length], now, now, &mut None, false, |_, _| {
-            Some(peer.clone())
-        })
+        .receive_realm_timed(
+            &PhysicalPacket::parse(&packet[..length]),
+            now,
+            now,
+            &mut None,
+            false,
+            |_, _| Some(peer.clone()),
+        )
         .unwrap();
     driver.poll_accept_local().unwrap().expect("physical SYN").1
 }

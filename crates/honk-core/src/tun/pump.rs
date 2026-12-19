@@ -189,22 +189,29 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                             now,
                         )
                     })?;
-            let tx_now = Self::packet_time();
+            let direct_now = Self::packet_time();
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
-                direct_more |= driver.service_tun_direct(cx, tx_now)?;
-                driver.begin_turn(tx_now)
+                direct_more |= driver.service_tun_direct(cx, direct_now)?;
             }
-            let write_more =
-                poll_outputs::<VNET, _>(io, drivers, &mut self.first_group, cx, tx_now, open)
-                    .context(PumpError::Write)?;
+            let write_more = poll_outputs::<VNET, _>(
+                io,
+                drivers,
+                &mut self.first_group,
+                cx,
+                Self::packet_time(),
+                open,
+            )
+            .context(PumpError::Write)?;
             Ok(read_more || direct_more || write_more)
         })?;
-        let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
-        let ready = poll_deadline(timer, deadline, cx).is_ready();
         // The last turn may have returned the driver, leaving no timer or waker
         // for the bare owner to learn that its endpoint has closed.
-        if serviced || external_ready || ready || (!VNET && self.endpoints.is_closing()) {
+        if serviced || external_ready || (!VNET && self.endpoints.is_closing()) {
+            return Poll::Ready(Ok(()));
+        }
+        let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
+        if poll_deadline(timer, deadline, cx).is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -293,6 +300,7 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
             first_group: 0,
             _memory: memory,
         };
+        pump.drivers.as_mut()[0].prepare_tun_output()?;
         pump.direct_fence = Some(
             PacketDriver::prepare_bare_tun_direct(pump.drivers.as_mut(), budget)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
@@ -328,7 +336,9 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
         let joined = self.endpoints.shutdown();
         tokio::pin!(joined);
         let result = poll_fn(|cx| {
-            service_turn(self.drivers.as_mut(), cx, Instant::now(), |_, _| Ok(false))?;
+            if service_turn(self.drivers.as_mut(), cx, Instant::now(), |_, _| Ok(false))? {
+                cx.waker().wake_by_ref();
+            }
             joined.as_mut().poll(cx)
         })
         .await;
@@ -374,9 +384,25 @@ pub(crate) fn admit_packet(
     }
 }
 pub(crate) fn turn_limit(attempts: usize, bytes: usize, started: Instant, maximum: usize) -> bool {
-    attempts >= maximum
-        || bytes >= TURN_BYTES
-        || (attempts != 0 && attempts.is_multiple_of(8) && started.elapsed() >= TURN_TIME)
+    let mut sample = started;
+    turn_limit_at(attempts, bytes, started, maximum, &mut sample)
+}
+
+fn turn_limit_at(
+    attempts: usize,
+    bytes: usize,
+    started: Instant,
+    maximum: usize,
+    service_at: &mut Instant,
+) -> bool {
+    if attempts >= maximum || bytes >= TURN_BYTES {
+        return true;
+    }
+    if attempts != 0 && attempts.is_multiple_of(8) {
+        *service_at = Instant::now().max(*service_at);
+        return service_at.duration_since(started) >= TURN_TIME;
+    }
+    false
 }
 
 pub(crate) fn service_turn(
@@ -390,10 +416,30 @@ pub(crate) fn service_turn(
     }
     let result = io(drivers, cx);
     // No materialization after the output pass: overdue work retains its next-turn deadline.
+    let mut rescan = false;
     for driver in drivers {
-        driver.finish_turn(cx, Instant::now());
+        if result.is_ok() {
+            rescan |= driver.finish_tun_turn(cx, now, matches!(result, Ok(true)) || rescan);
+        } else {
+            driver.finish_turn(cx, Instant::now());
+        }
     }
-    result
+    result.map(|more| more || rescan)
+}
+
+/// A ready None means another bounded turn. Pending already has a wake
+/// source; at budget exhaustion Tokio registers the continuation itself.
+#[cfg(target_os = "linux")]
+pub(super) fn poll_turns<T>(
+    cx: &mut Context<'_>,
+    mut turn: impl FnMut(&mut Context<'_>) -> Poll<Option<T>>,
+) -> Poll<T> {
+    loop {
+        if let Some(done) = std::task::ready!(turn(cx)) {
+            return Poll::Ready(done);
+        }
+        std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+    }
 }
 
 pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
@@ -464,6 +510,7 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     open: impl Fn() -> bool,
     mut write: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
 ) -> io::Result<bool> {
+    let mut service_at = now;
     let mut attempts = 0;
     let mut bytes = 0;
     let mut more = false;
@@ -472,15 +519,15 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     *first_group = (first + 1) % groups;
     'groups: for offset in 0..groups {
         let group = (first + offset) % groups;
-        let driver = &mut drivers[group / 2];
+        let mut driver = drivers[group / 2].tun_writer();
         let class = [TxClass::Control, TxClass::Bulk][group % 2];
         for _ in 0..BATCH {
-            if !open() || turn_limit(attempts, bytes, now, BATCH * 2) {
+            if !open() || turn_limit_at(attempts, bytes, now, BATCH * 2, &mut service_at) {
                 return Ok(true);
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
             attempts += 1;
-            match driver.write_tun(now, class, |header, parts, tx| {
+            match driver.write_tun(service_at, class, |header, parts, tx| {
                 if !open() {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
@@ -488,8 +535,14 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 // scatter transmit must advance and return their credit exactly once.
                 consume_write(write(header, parts, tx)).map(drop)
             }) {
-                Ok(TunOutput::Packet(len)) => bytes += record_bytes::<VNET>(len),
-                Ok(TunOutput::Progress) => {}
+                Ok(TunOutput::Packet(len)) => {
+                    bytes += record_bytes::<VNET>(len);
+                    // Every eighth attempt already refreshes at the budget check.
+                    if attempts % 8 == 4 {
+                        service_at = Instant::now().max(service_at);
+                    }
+                }
+                Ok(TunOutput::Progress) => service_at = Instant::now().max(service_at),
                 Ok(TunOutput::Idle) => continue 'groups,
                 Ok(TunOutput::Closed) if !open() => return Ok(true),
                 Ok(TunOutput::Closed) => {
@@ -917,6 +970,12 @@ pub(super) fn require_complete_write(count: usize, length: usize) -> io::Result<
         format!("TUN packet boundary violation: accepted {count} of {length} bytes; no replay"),
     ))
 }
+
+#[cfg(test)]
+thread_local! {
+    static RESETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn poll_deadline(
     mut timer: Pin<&mut Option<tokio::time::Sleep>>,
     deadline: Option<Instant>,
@@ -932,7 +991,13 @@ pub(crate) fn poll_deadline(
     }
     let deadline = tokio::time::Instant::from_std(deadline);
     if let Some(mut sleep) = timer.as_mut().as_pin_mut() {
-        sleep.as_mut().reset(deadline);
+        // A superseded short timer must not wake the owner. Even when the
+        // target is unchanged, poll below to register the current task.
+        if sleep.deadline() != deadline {
+            #[cfg(test)]
+            RESETS.update(|n| n + 1);
+            sleep.as_mut().reset(deadline);
+        }
     } else {
         timer.set(Some(tokio::time::sleep_until(deadline)));
     }

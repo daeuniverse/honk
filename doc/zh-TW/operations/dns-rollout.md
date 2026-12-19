@@ -10,7 +10,7 @@
 - 只有特權金絲雀部署需要以下條件：root 或免密碼 `sudo`；支援 cgroup v2 和原始 BTF 的 Linux 核心，BTF 可以來自核心內建、OpenWrt 的 `/usr/lib/debug/boot/vmlinux`，或用 `HONK_VMLINUX_BTF` 指定的外部檔案；以及真實冒煙測試所需的目標介面、路由和 DNS 用戶端。
 - Rust stable、專案 nightly 工具鏈、`rust-src`、`bpf-linker`、CMake、C/C++ 編譯器、libclang/bindgen 依賴和 `readelf`。
 - 目前二進位檔、設定、BPF 目標檔案和持久化狀態的確切路徑。狀態在 `<data_dir>/state/`，使用狀態資料庫之前是 `cache.db`。還要留出足以儲存唯讀復原副本的空間，並記下上一份已知可用二進位檔與設定的檢查碼。
-- 觀察服務日誌和主機健康的途徑。DNS 計數器和結構化日誌只供內部診斷，沒有新增公開的 DNS 指標 endpoint。
+- 觀察服務日誌和主機健康的途徑。DNS 計數器和結構化日誌是診斷資訊；沒有公開的 DNS 指標 endpoint。
 
 ## 部署前與備份
 
@@ -21,10 +21,15 @@
    just dns-smoke
    ```
 
-   該命令建置 debug 版 `honk-core`，並用 `--mock-ebpf` 啟動真實行程。它分別透過 UDP 和一條持久 TCP 連線，在設定不變的 SIGHUP 前後各驗證一次設定中的 loopback listener。命令返回前會停止行程並清除全部臨時資源。
+   該命令建置 release 版 `honk-core`，並用 `--mock-ebpf` 啟動真實行程。它先透過 UDP 和一條持久 TCP 連線驗證 loopback listener，傳送一次內容不變的 SIGHUP，然後再送一次 UDP 查詢。命令返回前會停止行程並清除全部臨時資源。要測試既有二進位檔而不重新建置，把 `HONK_CORE_BIN` 設為該可執行檔：
+
+   ```bash
+   HONK_CORE_BIN=/path/to/honk-core just dns-smoke
+   ```
+
 3. 用一般服務管理器暫停已安裝的服務，把目前二進位檔和設定複製到帶時間戳的唯讀復原路徑。
-4. 服務暫停期間備份持久化狀態（`<data_dir>/state/` 或 `cache.db`），並保留擁有權與權限模式。啟用 `global.store_subscribe` 時，還要備份舊的訂閱存放區，也就是 `<data_dir>/.sub`、`/var/share/honk/.sub` 與 `./.sub` 裡第一個找到的私有 `.sub` 目錄。帶狀態資料庫的候選版本首次啟動時會匯入並刪除其中的 `*.sub` 內容。記錄二進位檔、設定、狀態和 `.sub` 備份的檢查碼。不要刪除、改寫、壓縮整理或遷移資料庫。
-5. 重新啟動舊版本，做完 UDP 和 TCP 的 DNS 冒煙測試，確認復原檔案可用後再繼續。
+4. 服務暫停期間備份持久化狀態（`<data_dir>/state/` 或 `cache.db`），並保留擁有權與權限模式。啟用 `global.store_subscribe` 時，還要備份舊的訂閱存放區，也就是 `<data_dir>/.sub`、`/var/share/honk/.sub` 與 `./.sub` 裡第一個找到的私有 `.sub` 目錄。帶狀態資料庫的候選版本首次啟動時會從該目錄匯入已啟用的 `*.sub` 內容，並刪除已複製的檔案。記錄二進位檔、設定、狀態和 `.sub` 備份的檢查碼。不要刪除、改寫、壓縮整理或遷移資料庫。
+5. 用舊二進位檔執行獨立冒煙測試（`HONK_CORE_BIN=/path/to/previous/honk-core just dns-smoke`）後再繼續。冒煙測試會自行建立暫存設定、工作目錄和 BPF pin 根目錄，並以 `--mock-ebpf` 啟動，不讀取復原設定或資料庫。
 
 ## 特權金絲雀部署
 
@@ -47,7 +52,7 @@
 ## 復原
 
 1. 正常停止候選版本並保留日誌。不要清理 BPF 狀態，也不要修改持久化狀態。
-2. 從已驗證的復原副本還原舊二進位檔和設定。只有金絲雀部署損壞或替換了資料庫時才還原資料庫備份，通常保留目前資料庫。帶狀態資料庫的候選版本首次啟動時會匯入並刪除 `cache.db`，啟用 `global.store_subscribe` 時還會刪除舊的 `.sub` 訂閱內容；所以復原到沒有狀態資料庫的版本時，要還原 `cache.db` 和 `.sub` 備份。
+2. 從已驗證的復原副本還原舊二進位檔和設定。只有金絲雀部署損壞或替換了資料庫時才還原資料庫備份，通常保留目前資料庫。帶狀態資料庫的候選版本首次啟動時會匯入 `cache.db`，除非非空的 `cache_id` 需要為另一個執行個體保留該檔案；否則會刪除它。啟用 `global.store_subscribe` 時，它會從第一個舊 `.sub` 目錄匯入已啟用的內容並刪除已複製的檔案。所以復原到沒有狀態資料庫的版本時，要還原 `cache.db` 和 `.sub` 備份。
 3. 用舊設定和 BPF 目標檔案啟動舊二進位檔，再觸發一次一般的設定 reload，讓它重新推送舊路由 generation。重新開放流量前，先從日誌確認 generation 已提交。
 4. 重複 UDP 和 TCP 的 DNS 冒煙測試、路由檢查，以及原本已設定時的 Clash 冒煙測試。確認主機健康，並把計數器和日誌與部署前的記錄比較。
 5. 為事件檢討儲存候選日誌、檢查碼、建置輸出和查詢結果。絕不能把破壞性清理當作復原方式。

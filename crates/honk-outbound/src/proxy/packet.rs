@@ -297,6 +297,20 @@ pub trait PacketTransport: Send + Sync + Debug {
         self.receive(PacketSlots::Batch(&mut slots[..n]))
             .map(|r| r.map(|(n, _)| n))
     }
+    /// Split a funded tier between caller slots and transport-owned receive slabs.
+    /// Keep a credit reference for as long as transport buffers outlive their receiver.
+    #[cfg(target_os = "linux")]
+    fn receive_batch_width(
+        &self,
+        funded: usize,
+        _credit: &Arc<honk_io::udp::BufferCharge>,
+    ) -> usize {
+        funded
+    }
+    /// Only for an immediate nonblocking receive followed by a flush on Pending.
+    fn continue_receive_burst(&self) -> bool {
+        self.receive_backlog()
+    }
     /// A backlog hint, not proof that another complete datagram is ready.
     fn receive_backlog(&self) -> bool {
         false
@@ -726,6 +740,17 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
         self.inner.receive(slots)
     }
 
+    #[cfg(target_os = "linux")]
+    fn receive_batch_width(
+        &self,
+        funded: usize,
+        credit: &Arc<honk_io::udp::BufferCharge>,
+    ) -> usize {
+        self.inner.receive_batch_width(funded, credit)
+    }
+    fn continue_receive_burst(&self) -> bool {
+        self.inner.continue_receive_burst()
+    }
     fn receive_backlog(&self) -> bool {
         self.inner.receive_backlog()
     }

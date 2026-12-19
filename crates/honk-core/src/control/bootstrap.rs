@@ -126,7 +126,7 @@ impl ControlPlane {
                 host.embedded() || config.experimental.native_api.enabled,
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
+            .map_err(|e| anyhow::Error::new(e).context("invalid node set"))?;
         let runtime_registry = Arc::new(runtime_registry);
         group_manager.bind_transport_quality(&runtime_registry);
         runtime_registry.activate_background_dial_admission();

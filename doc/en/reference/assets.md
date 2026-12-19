@@ -97,7 +97,7 @@ assets {
 
 ### geodata.auto_update
 
-Automatic updates of the geodata files that routing or DNS loaded. A file that was never loaded is not downloaded.
+Controls automatic updates of the geodata files loaded by routing or DNS. honk does not download a file that was never loaded.
 
 Updates run only with the native API enabled and a state db. See [geodata sources and automatic updates](./api.md#geodata-sources-and-automatic-updates).
 
@@ -111,9 +111,9 @@ assets {
 
 ### geodata.cron
 
-Time of the automatic updates. It is a five-field cron expression (minute, hour, day of month, month, day of week) in the system's local time zone, plus a random delay of up to an hour.
+Automatic updates run at a five-field cron time (minute, hour, day of month, month, day of week) in the system's local time zone. Each run adds a random delay of up to an hour.
 
-A nonexistent local time is skipped. A repeated local time fires only at its first occurrence.
+honk skips a nonexistent local time and fires a repeated local time only at its first occurrence.
 
 Each field takes numbers, `*`, lists `a,b`, ranges `a-b` and steps `*/n` or `a-b/n`. Day of week 0 and 7 are Sunday, and when neither day field starts with `*`, a day matching either field fires.
 
@@ -249,6 +249,6 @@ A nonempty legacy value together with the matching `assets` setting fails with `
 
 Only `.dae` configs resolve `assets`. JSON, YAML and TOML configs store the resolved download fields.
 
-In those formats, `assets` records the defaults but is not applied again. Set the `experimental` download fields and each subscription's own fields directly in those formats.
+In those formats, `assets` records the defaults but honk does not apply them again. Set the `experimental` download fields and each subscription's own fields directly in those formats.
 
 `assets.geodata.auto_update`, `cron` and `checksum` have no `experimental` field and are read from `assets` in every format.

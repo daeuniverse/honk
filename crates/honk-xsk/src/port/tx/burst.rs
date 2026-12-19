@@ -92,6 +92,10 @@ impl<L> Drop for GeneratedTx<'_, L> {
                 .unwrap_or_else(|error| panic!("unpublished burst lease: {error}"));
             self.port.sidecar.release(r.slot);
         }
+        let tx = &mut self.port.tx_counts[class_index(self.class)];
+        tx.burst_empty_or_short_cancelled = tx
+            .burst_empty_or_short_cancelled
+            .saturating_add((self.funded - self.committed) as u64);
         if std::thread::panicking() {
             self.port.close();
         }
@@ -184,6 +188,7 @@ impl<L> Port<L> {
             *out = unsafe { std::slice::from_raw_parts_mut(ptr, max_length) };
         }
         if batch.funded == 0 {
+            increment(&mut batch.port.tx_counts[class_index(class)].port_would_block);
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         generate(&mut frames[..batch.funded], &mut batch)

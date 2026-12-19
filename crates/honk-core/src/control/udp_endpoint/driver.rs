@@ -242,7 +242,7 @@ pub(super) struct UdpDriverContext {
     pub(super) endpoint: Arc<UdpEndpoint>,
     pub(super) queue_rx: mpsc::Receiver<QueuedDatagram>,
     pub(super) reply_socket: Arc<ReplySocket>,
-    pub(super) foreign_replies: Arc<ForeignReplySockets>,
+    pub(super) pool: Arc<UdpEndpointPool>,
     pub(super) client_addr: SocketAddr,
     pub(super) client_dst: SocketAddr,
     pub(super) alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
@@ -596,7 +596,7 @@ impl UdpEndpointPool {
                 endpoint: Arc::clone(&endpoint),
                 queue_rx,
                 reply_socket,
-                foreign_replies: Arc::clone(&pool.foreign_replies),
+                pool,
                 client_addr,
                 client_dst,
                 alive_set,
@@ -609,12 +609,12 @@ impl UdpEndpointPool {
         let spawned = match direct {
             Some(socket) => socket.launch(launch).map(|()| None),
             None => drivers
-                .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
+                .spawn_with(|| launch.run(), budget::SLOT_BYTES)
                 .map(Some),
         };
         #[cfg(not(packet_datapath))]
         let spawned = drivers
-            .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
+            .spawn_with(|| launch.run(), budget::SLOT_BYTES)
             .map(Some);
         let (task, admission_error) = match spawned {
             Ok(task) => (task, None),
@@ -652,7 +652,7 @@ pub(super) async fn run_endpoint_driver(
         endpoint,
         queue_rx,
         reply_socket,
-        foreign_replies,
+        pool,
         client_addr,
         client_dst,
         alive_set,
@@ -717,7 +717,7 @@ pub(super) async fn run_endpoint_driver(
             Arc::clone(&endpoint),
             bare_idle,
             reply_socket,
-            foreign_replies,
+            pool,
             client_addr,
             client_dst,
             Arc::clone(&alive_set),

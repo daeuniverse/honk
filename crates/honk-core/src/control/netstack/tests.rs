@@ -7,6 +7,11 @@ use honk_netstack::wire::{self, tcp};
 use honk_netstack::{ExcludeSet, Mode};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    pub(crate) static TX_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 mod driven;
 mod host;
 mod offload;
@@ -50,16 +55,21 @@ impl PacketScope {
         now: Instant,
     ) -> Option<impl Drop + use<>> {
         let (_, _, work) = self
-            .receive_realm_timed(packet, now, now, &mut None, true, |src, pending| {
-                peers.retain(self.scope(), src, path, now, pending)
-            })
+            .receive_realm_timed(
+                &PhysicalPacket::parse(packet),
+                now,
+                now,
+                &mut None,
+                true,
+                |src, pending| peers.retain(self.scope(), src, path, now, pending),
+            )
             .unwrap();
         self.after_receive();
         work
     }
 }
 
-fn config() -> Config {
+pub(crate) fn config() -> Config {
     let mut cfg = Config::new([37; 32]);
     cfg.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),
@@ -72,7 +82,7 @@ fn config() -> Config {
     cfg
 }
 
-fn limits() -> RuntimeLimits {
+pub(crate) fn limits() -> RuntimeLimits {
     RuntimeLimits {
         max_slots: 8,
         control_frames: 1,
@@ -81,10 +91,40 @@ fn limits() -> RuntimeLimits {
     }
 }
 
-fn runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
+pub(crate) fn runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
     let budget = MemoryBudget::new(32 << 20);
     let (scope, owner) = PacketScope::new(config(), Arc::clone(&budget), limits(), now).unwrap();
     (scope, owner, budget)
+}
+
+#[cfg(packet_datapath)]
+fn tso_runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
+    let budget = MemoryBudget::new(32 << 20);
+    let caps = TxCaps {
+        tso4: true,
+        tso6: true,
+        ..TxCaps::NONE
+    };
+    let (scope, owner) =
+        PacketScope::new_with_output(config(), budget.clone(), limits(), now, caps, 65535).unwrap();
+    scope.prepare_endpoint(None).unwrap();
+    scope.open_admission_if(|| true).unwrap();
+    (scope, owner, budget)
+}
+
+#[cfg(packet_datapath)]
+fn bulk(
+    driver: &mut PacketDriver,
+    at: Instant,
+    mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+) -> io::Result<TunOutput> {
+    for _ in 0..BATCH {
+        match driver.write_tun(at, TxClass::Bulk, &mut emit)? {
+            TunOutput::Progress => continue,
+            out => return Ok(out),
+        }
+    }
+    panic!("exhausted the bulk maintenance budget")
 }
 
 fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payload: usize) {
@@ -98,6 +138,8 @@ fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payl
         + size_of_val(inner.output_peers.as_ref())
         + size_of_val(inner.queue.as_ref())
         + size_of_val(inner.slots.as_ref())
+        + (inner.slots.len() - inner.frames.len()) * size_of::<Option<(FlowId, usize)>>()
+        + inner.slots.len() * 4 * (size_of::<(FlowId, usize)>() + 1)
         + Sources::bytes(inner.slots.len()).unwrap();
     #[cfg(target_os = "linux")]
     let arrays = arrays + size_of_val(inner.physical.tables.quotes.as_ref());
@@ -272,7 +314,12 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
     }
 }
 
-fn handshake(scope: &PacketScope, now: Instant, client: SocketAddr, seq: u32) -> (FlowIo, u32) {
+pub(crate) fn handshake(
+    scope: &PacketScope,
+    now: Instant,
+    client: SocketAddr,
+    seq: u32,
+) -> (FlowIo, u32) {
     handshake_with_class(scope, now, client, seq, TxClass::Control)
 }
 
@@ -311,6 +358,175 @@ fn handshake_with_class(
         Rx::Consumed
     );
     (io, server_seq)
+}
+
+fn assert_shared_slots(scope: &PacketScope, ids: &[FlowId]) {
+    let inner = scope.0.protocol().unwrap();
+    inner.assert_slot_index();
+    assert_eq!(inner.slot_index.len(), ids.len());
+    for &id in ids {
+        assert!(inner.slot_index(id).is_some());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(inner.local_peers.is_none());
+        assert!(inner.physical.local_pending.is_empty());
+    }
+}
+
+#[test]
+fn slot_index_direct_accept_without_realm_credit_survives_abort() {
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    {
+        let inner = scope.0.protocol().unwrap();
+        assert!(inner.custody.resources.is_none());
+        assert!(inner.half_open.is_empty());
+        assert_eq!(inner.slot_index.max_slots(), limits().max_slots);
+    }
+    let client = "10.0.0.2:40000".parse().unwrap();
+    assert_eq!(
+        scope.receive(&segment(client, 100, 0, tcp::SYN, &[]), now),
+        Rx::Consumed
+    );
+    assert_shared_slots(&scope, &[]);
+    let (syn, io) = scope.poll_accept().unwrap();
+    assert_shared_slots(&scope, &[syn.id]);
+    scope.drive(now);
+    let synack = output(&scope);
+    assert_eq!(synack.flow_id(), Some(syn.id));
+    scope.shutdown(true);
+    drop(io);
+    assert_shared_slots(&scope, &[syn.id]);
+    synack.release();
+    assert_shared_slots(&scope, &[]);
+    drop((scope, owner));
+    assert_eq!(budget.used(), 0);
+}
+
+fn accept_reused_slot(
+    scope: &PacketScope,
+    client: SocketAddr,
+    old: FlowId,
+    later: Instant,
+) -> (SynInfo, FlowIo) {
+    let syn = segment(client, 900, 0, tcp::SYN, &[]);
+    assert_eq!(scope.receive(&syn, later), Rx::Consumed);
+    let (syn, next) = scope.poll_accept().unwrap();
+    assert_eq!(old.index(), syn.id.index());
+    assert_ne!(old, syn.id);
+    assert_shared_slots(scope, &[old, syn.id]);
+    (syn, next)
+}
+
+#[test]
+fn slot_index_shared_time_wait_and_out_of_order_completions() {
+    for old_first in [true, false] {
+        let budget = MemoryBudget::new(32 << 20);
+        let now = Instant::now();
+        let limits = RuntimeLimits {
+            max_slots: 1,
+            control_frames: 2,
+            ..limits()
+        };
+        let (scope, owner) = PacketScope::new(config(), Arc::clone(&budget), limits, now).unwrap();
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let (mut flow, _) = handshake(&scope, now, client, 100);
+        let old = flow.flow_id();
+        let retired = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::clone(&retired);
+        flow.set_retirement_callback(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        let ack = export_final_ack(&scope, &mut flow, now);
+        drop(flow);
+        scope.drive(now);
+        assert_eq!(scope.stats().unwrap().timewait_entries, 1);
+        assert_shared_slots(&scope, &[old]);
+        let later = now + Duration::from_secs(61);
+        scope.drive(later);
+        assert_eq!(scope.stats().unwrap().timewait_entries, 0);
+        assert_shared_slots(&scope, &[old]);
+        let (syn, next) = accept_reused_slot(&scope, client, old, later);
+        scope.drive(later);
+        let synack = output(&scope);
+        assert_eq!(synack.flow_id(), Some(syn.id));
+        let check = |old_live: bool, new_outputs: usize| {
+            let inner = scope.0.protocol().unwrap();
+            inner.assert_slot_index();
+            assert_eq!(inner.slot_index.active(&old), None);
+            assert_eq!(inner.slot_index.is_alias(&old), old_live);
+            assert_eq!(inner.slot_index(old).is_some(), old_live);
+            assert_eq!(retired.load(Ordering::SeqCst), usize::from(!old_live));
+            let &i = inner.slot_index.active(&syn.id).unwrap();
+            assert_eq!(inner.slots[i].as_ref().unwrap().outputs, new_outputs);
+            if let Some(j) = inner.slot_index(old) {
+                assert_ne!(i, j);
+                assert_eq!(inner.slots[j].as_ref().unwrap().outputs, 1);
+            }
+        };
+        check(true, 1);
+        if old_first {
+            ack.release();
+            check(false, 1);
+            synack.release();
+        } else {
+            synack.release();
+            check(true, 0);
+            ack.release();
+        }
+        check(false, 0);
+        assert_shared_slots(&scope, &[syn.id]);
+        scope.shutdown(true);
+        drop(next);
+        assert_shared_slots(&scope, &[]);
+        drop((scope, owner));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn slot_index_callback_can_reenter_accept_and_displace_its_own_generation() {
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (mut flow, _) = handshake(&scope, now, client, 100);
+    let old = flow.flow_id();
+    let later = now + Duration::from_secs(61);
+    let callback = scope.clone();
+    let successor = Arc::new(Mutex::new(None));
+    let result = Arc::clone(&successor);
+    flow.set_retirement_callback(move || {
+        assert!(callback.0.inner.try_lock().is_some());
+        assert_shared_slots(&callback, &[old]);
+        let (syn, next) = accept_reused_slot(&callback, client, old, later);
+        let inner = callback.0.protocol().unwrap();
+        let index = inner.slot_index(old).unwrap();
+        assert!(inner.slots[index].as_ref().unwrap().retiring);
+        assert!(inner.slot_index.is_alias(&old));
+        assert!(inner.slot_index.active(&syn.id).is_some());
+        drop(inner);
+        *result.lock() = Some(next);
+    })
+    .unwrap();
+    let ack = export_final_ack(&scope, &mut flow, now);
+    drop(flow);
+    scope.drive(later);
+    assert!(successor.lock().is_none());
+    ack.release();
+    let next = successor.lock().take().unwrap();
+    assert_shared_slots(&scope, &[next.flow_id()]);
+    assert_eq!(scope.0.protocol().unwrap().slot_index(old), None);
+    scope.drive(later);
+    let synack = output(&scope);
+    assert_eq!(synack.flow_id(), Some(next.flow_id()));
+    synack.release();
+    scope.shutdown(true);
+    drop(next);
+    assert_shared_slots(&scope, &[]);
+    drop((scope, owner));
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -2263,6 +2479,8 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
             assert!(live * expected.passive_floor_bytes() + (224 << 10) <= pool_kib << 10);
             {
                 let inner = scope.0.protocol().unwrap();
+                inner.assert_slot_index();
+                assert_eq!(inner.slot_index.max_slots(), slots);
                 assert_eq!(inner.frames.len(), frames);
                 assert_eq!(inner.waiters.len(), slots * 2);
                 assert_eq!(
@@ -2281,4 +2499,16 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
         assert_eq!(root.used(), 0);
     }
     Ok(())
+}
+
+#[cfg(packet_datapath)]
+impl PacketDriver {
+    pub(crate) fn write_tun(
+        &mut self,
+        now: Instant,
+        class: TxClass,
+        emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+    ) -> io::Result<TunOutput> {
+        self.tun_writer().write_tun(now, class, emit)
+    }
 }

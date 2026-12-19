@@ -205,6 +205,44 @@ impl GroupManager {
         self.publish_probe_pools();
     }
 
+    // The first physical hop shares a carrier failure domain across ports and chains.
+    fn score_cluster<'a>(&'a self, mut node: &'a honk_config::node::Node) -> Option<u64> {
+        use honk_config::types::NodeProtocol;
+        let mut visited = HashSet::new();
+        while node.protocol() == NodeProtocol::Chain {
+            if !visited.insert(node.id) {
+                return None;
+            }
+            node = self.nodes.get(node.resolved_chain_hops()?.first()?)?;
+        }
+        if matches!(node.protocol(), NodeProtocol::Direct | NodeProtocol::Block) {
+            return None;
+        }
+        let host = if node.host.is_empty() {
+            node.address.as_str()
+        } else {
+            node.host.as_str()
+        };
+        let host = if let Some(bracketed) = host.strip_prefix('[') {
+            bracketed.split_once(']')?.0
+        } else if let Some((name, port)) = host.split_once(':')
+            && !port.contains(':')
+        {
+            name
+        } else {
+            host
+        };
+        let host = host.trim_end_matches('.');
+        if host.is_empty() {
+            return None;
+        }
+        let key = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ScoreTarget::Socket(SocketAddr::new(ip.to_canonical(), 0)),
+            Err(_) => ScoreTarget::domain(host, 0),
+        };
+        Some(key.host_key())
+    }
+
     fn stage_score_membership(&self, current: Option<&Published>) -> Published {
         self.score_authority.0.store(false, Ordering::Release);
         if let Some(old) = current {
@@ -271,16 +309,17 @@ impl GroupManager {
                     .is_some_and(|(_, old)| {
                         old == &shape && shape.iter().filter_map(|p| p.exit.as_ref()).all(retained)
                     });
-            let members = leaves
-                .iter()
-                .map(|n| (n.id, same_routes && retained(&n.id)));
+            let members: Vec<_> = leaves
+                .into_iter()
+                .map(|n| (n.id, same_routes && retained(&n.id), self.score_cluster(n)))
+                .collect();
             for shard in shards {
                 let mut s = shard.lock();
                 s.reset_epoch();
                 s.owner = Some(self.score_authority.clone());
                 s.retired = false;
                 s.dial_only = g.group.idle_timeout == Some(0);
-                s.reload(members.clone(), now);
+                s.reload(members.iter().copied(), now);
                 if s.direct != direct {
                     s.direct = direct.clone();
                     s.restart_cold();

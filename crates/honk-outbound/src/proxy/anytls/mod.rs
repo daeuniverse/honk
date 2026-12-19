@@ -22,6 +22,7 @@ use super::{
 use crate::session::SpeculativeCheckout;
 
 mod inbound;
+pub use inbound::Frame;
 mod overflow;
 mod padding;
 mod uot;
@@ -54,6 +55,70 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const FRAME_HEADER_LEN: usize = 7;
+
+// Recycle only whole, similarly sized allocations. Independent of the number
+// of sessions/streams; a short queued body cannot retain a bulk window.
+thread_local! {
+    static FRAMES: std::cell::RefCell<Vec<CachedFrame>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+enum CachedFrame {
+    Buffer(bytes::BytesMut),
+    Chunk(Box<[u8]>),
+}
+
+fn cached_frame(matches: impl Fn(&CachedFrame) -> bool) -> Option<CachedFrame> {
+    FRAMES.with_borrow_mut(|pool| {
+        let index = pool.iter().rposition(matches)?;
+        Some(pool.swap_remove(index))
+    })
+}
+
+fn frame_buffer(len: usize) -> bytes::BytesMut {
+    if len >= 4096
+        && let Some(CachedFrame::Buffer(buf)) = cached_frame(
+            |b| matches!(b, CachedFrame::Buffer(buf) if (len..=len + 256).contains(&buf.capacity())),
+        )
+    {
+        return buf;
+    }
+    bytes::BytesMut::with_capacity(len)
+}
+
+fn frame_chunk(size: usize) -> Box<[u8]> {
+    match cached_frame(|b| matches!(b, CachedFrame::Chunk(buf) if buf.len() == size)) {
+        Some(CachedFrame::Chunk(buf)) => buf,
+        _ => vec![0; size].into_boxed_slice(),
+    }
+}
+
+fn recycle_frame(mut buf: bytes::BytesMut) {
+    if !(4096..=66_048).contains(&buf.capacity()) {
+        return;
+    }
+    buf.clear();
+    cache_frame(CachedFrame::Buffer(buf));
+}
+
+fn cache_frame(buf: CachedFrame) {
+    let _ = FRAMES.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        // One striped PSH must fit without raising the four-frame byte ceiling.
+        let capacity = |b: &CachedFrame| match b {
+            CachedFrame::Chunk(data) => data.len(),
+            CachedFrame::Buffer(data) => data.capacity(),
+        };
+        let limit = if matches!(buf, CachedFrame::Chunk(_)) {
+            inbound::BODY_PARTS
+        } else {
+            4
+        };
+        let mut total = capacity(&buf) + pool.iter().map(capacity).sum::<usize>();
+        while pool.len() >= limit || total > 4 * 66_048 {
+            total -= capacity(&pool.remove(0));
+        }
+        pool.push(buf);
+    });
+}
 
 /// sing-anytls defaults (session/client.go). honk applies a configured timeout as given, with no clamp.
 const DEFAULT_IDLE_CHECK_INTERVAL_SECS: u64 = 30;
@@ -320,6 +385,7 @@ pub(crate) struct AnyTlsSession {
     writer_task: Mutex<Option<tokio::task::AbortHandle>>,
     /// Open streams: sid → demux delivery channel.
     streams: Mutex<HashMap<u32, StreamSink>>,
+    routes_epoch: AtomicU64,
     /// TCP payload ownership, including queues held by callers after a stream reset.
     tcp_inbound: parking_lot::Mutex<HashMap<u32, Arc<TcpInbound>>>,
     /// Remote FINs suppress the local Drop notification.
@@ -349,7 +415,7 @@ pub(crate) struct AnyTlsSession {
     killed_streams: Mutex<HashSet<u32>>,
     /// Per-stream ordered overflow for full TCP queues, with exact session
     /// and stream frame/byte accounting.
-    overflow: parking_lot::Mutex<OverflowState>,
+    overflow: overflow::Overflow,
     /// Wakes the demux waiting at an emergency hard cap when a flush
     /// actually frees overflow space (reader progress).
     overflow_notify: tokio::sync::Notify,
@@ -400,6 +466,7 @@ impl AnyTlsSession {
             writer_q: Arc::new(WriterQueue::new()),
             writer_task: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
+            routes_epoch: AtomicU64::new(0),
             tcp_inbound: parking_lot::Mutex::new(HashMap::new()),
             remote_fin: parking_lot::Mutex::new(HashSet::new()),
             next_sid: AtomicU32::new(0),
@@ -410,7 +477,7 @@ impl AnyTlsSession {
             session_state: AtomicUsize::new(crate::session::SessionState::Active as usize),
             terminal_error: std::sync::OnceLock::new(),
             killed_streams: Mutex::new(HashSet::new()),
-            overflow: parking_lot::Mutex::new(OverflowState::default()),
+            overflow: overflow::Overflow::default(),
             overflow_notify: tokio::sync::Notify::new(),
             stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
             idle: crate::session::IdleClock::new(),
@@ -651,7 +718,7 @@ impl AnyTlsSession {
     fn enqueue_confirmed_data_with_permit(
         &self,
         sid: u32,
-        frame: bytes::Bytes,
+        frame: impl Into<writer::DataFrame>,
         permit: DataPermit,
     ) -> std::io::Result<tokio::sync::oneshot::Receiver<bool>> {
         let (completion, completed) = tokio::sync::oneshot::channel();
@@ -668,7 +735,7 @@ impl AnyTlsSession {
             }
             self.writer_q.push_batch([FrameCommand::Data {
                 sid,
-                frame,
+                frame: frame.into(),
                 _permit: permit,
                 completion: Some(completion),
             }])
@@ -747,7 +814,7 @@ impl AnyTlsSession {
     fn enqueue_data_with_permit(
         &self,
         sid: u32,
-        frame: bytes::Bytes,
+        frame: impl Into<writer::DataFrame>,
         permit: DataPermit,
     ) -> std::io::Result<()> {
         let queued = {
@@ -763,7 +830,7 @@ impl AnyTlsSession {
             }
             self.writer_q.push_batch([FrameCommand::Data {
                 sid,
-                frame,
+                frame: frame.into(),
                 _permit: permit,
                 completion: None,
             }])
@@ -793,10 +860,7 @@ impl AnyTlsSession {
                 },
             );
         }
-        if let Some(inbound) = tcp_inbound {
-            self.tcp_inbound.lock().insert(sid, inbound);
-        }
-        self.streams.lock().unwrap().insert(sid, sink);
+        self.register_sink(sid, sink, tcp_inbound);
         let mut guard = StreamRegistration {
             session: Arc::clone(self),
             sid,
@@ -882,6 +946,27 @@ impl AnyTlsSession {
             .ok_or_else(|| self.stream_not_registered_error())
     }
 
+    // Publish changes before releasing either map. Registration and cache
+    // misses take the maps in streams -> tcp_inbound order.
+    fn register_sink(&self, sid: u32, sink: StreamSink, inbound: Option<Arc<TcpInbound>>) {
+        let mut streams = self.streams.lock().unwrap();
+        let mut registered = self.tcp_inbound.lock();
+        if let Some(inbound) = inbound {
+            registered.insert(sid, inbound);
+        }
+        streams.insert(sid, sink);
+        self.routes_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn unregister_sink(&self, sid: u32) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        let removed = streams.remove(&sid).is_some();
+        if removed {
+            self.routes_epoch.fetch_add(1, Ordering::Release);
+        }
+        removed
+    }
+
     fn tcp_sink_is_live(&self, sid: u32) -> bool {
         matches!(
             self.streams.lock().unwrap().get(&sid),
@@ -918,6 +1003,7 @@ impl AnyTlsSession {
             .is_some_and(|current| Arc::ptr_eq(current, &inbound))
         {
             registered.remove(&sid);
+            self.routes_epoch.fetch_add(1, Ordering::Release);
         }
         drop(registered);
         let stall_ms = u64::try_from(stalled_for.as_millis()).unwrap_or(u64::MAX);
@@ -971,7 +1057,7 @@ impl AnyTlsSession {
         let (was_registered, received_fin) = {
             let mut remote_fin = self.remote_fin.lock();
             let received_fin = remote_fin.remove(&sid);
-            let was_registered = self.streams.lock().unwrap().remove(&sid).is_some();
+            let was_registered = self.unregister_sink(sid);
             (was_registered, received_fin)
         };
         if notify_fin && was_registered && !received_fin {
@@ -991,12 +1077,17 @@ impl AnyTlsSession {
             let mut killed_streams = self.killed_streams.lock().unwrap();
             let received_fin = remote_fin.remove(&sid);
             let was_killed = killed_streams.remove(&sid);
-            let was_registered = self.streams.lock().unwrap().remove(&sid).is_some();
+            let was_registered = self.unregister_sink(sid);
             (was_registered, received_fin, was_killed)
         };
 
         self.discard_overflow(sid);
-        self.tcp_inbound.lock().remove(&sid);
+        {
+            let mut registered = self.tcp_inbound.lock();
+            if registered.remove(&sid).is_some() {
+                self.routes_epoch.fetch_add(1, Ordering::Release);
+            }
+        }
         if notify_fin && was_registered && !received_fin {
             let _ = self.enqueue_control(CMD_FIN, sid, bytes::Bytes::new());
         }
@@ -1018,6 +1109,7 @@ impl AnyTlsSession {
                 return None;
             }
             streams.remove(&sid);
+            self.routes_epoch.fetch_add(1, Ordering::Release);
             remote_fin.remove(&sid);
             killed_streams.insert(sid);
             tx.capacity()
@@ -1065,7 +1157,11 @@ impl AnyTlsSession {
             Ordering::Release,
         );
         self.remote_fin.lock().clear();
-        self.streams.lock().unwrap().clear();
+        {
+            let mut streams = self.streams.lock().unwrap();
+            streams.clear();
+            self.routes_epoch.fetch_add(1, Ordering::Release);
+        }
         self.clear_overflow();
         if let Some(handle) = self.demux.lock().unwrap().take() {
             handle.abort();
@@ -1093,32 +1189,33 @@ impl AnyTlsSession {
             .await
             .expect("test session payload budget open");
         let credit = credit.expect("test stream remains live");
-        let data = bytes::Bytes::from(data);
-        let payload = match self.tcp_inbound.lock().get(&sid).cloned() {
-            Some(inbound) => InboundPayload::for_tcp(data, credit, inbound),
-            None => InboundPayload::new(data, credit),
+        let Some(inbound::Route::Tcp(route)) = inbound::Route::resolve(self, sid) else {
+            return;
         };
-        self.dispatch_payload(sid, payload).await;
+        self.dispatch_payload(&route, bytes::Bytes::from(data), credit)
+            .await;
     }
 
-    async fn dispatch_payload(self: &Arc<Self>, sid: u32, data: InboundPayload) {
-        let Some(StreamSink::Tcp(tx)) = self.streams.lock().unwrap().get(&sid).cloned() else {
-            return;
-        };
-        let delivery_owner = data.delivery_owner();
-        let delivery = delivery_owner.delivery_guard();
-        if !self.tcp_sink_is_live(sid) {
-            return;
-        }
+    async fn dispatch_payload(
+        self: &Arc<Self>,
+        route: &inbound::TcpRoute,
+        bytes: impl Into<inbound::Body>,
+        credit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Option<usize> {
+        let sid = route.sid;
+        let inbound = route.inbound.upgrade()?;
+        let delivery = inbound.delivery_guard();
+        let tx = route.sender(self)?;
+        let data = InboundPayload::for_tcp(bytes, credit, Arc::clone(&inbound));
         if self.overflow_has(sid) {
             drop(delivery);
             self.park_overflow(sid, StreamEvent::Data(data)).await;
-            return;
+            return None;
         }
         let result = tx.try_send(StreamEvent::Data(data));
         drop(delivery);
         match result {
-            Ok(()) => {}
+            Ok(()) => return Some(tx.capacity()),
             Err(mpsc::error::TrySendError::Full(ev)) => {
                 self.park_overflow(sid, ev).await;
             }
@@ -1126,6 +1223,7 @@ impl AnyTlsSession {
                 self.end_stream(sid, false);
             }
         }
+        None
     }
 
     async fn dispatch_fin(self: &Arc<Self>, sid: u32) {
@@ -1434,12 +1532,12 @@ async fn connect_transport(
         .map_err(|_| {
             anyhow::anyhow!("AnyTLS TLS handshake timed out after {connect_timeout:?}")
         })??;
-    tls.get_mut().activate();
+    tls.get_mut().get_mut().activate();
     crate::runtime::flow_observation::milestone(
         crate::runtime::flow_observation::Milestone::TransportReady,
     );
     debug!("AnyTLS: TLS handshake completed with {}", addr);
-    let (read, write) = tokio::io::split(crate::tls::BatchRead::new(tls));
+    let (read, write) = tokio::io::split(crate::tls::BatchRead::relay(tls));
 
     Ok((Box::new(read), Box::new(write), auth))
 }
@@ -1521,7 +1619,7 @@ impl AnyTlsHandler {
 
 /// Direct `AsyncRead`/`AsyncWrite` over a session stream. Avoiding an
 /// intermediate duplex bridge removes two task hops and two copies per byte.
-pub(crate) struct AnyTlsStream {
+pub struct AnyTlsStream {
     session: Arc<AnyTlsSession>,
     sid: u32,
     receive: Arc<parking_lot::Mutex<TcpReceiveState>>,
@@ -1556,7 +1654,11 @@ impl AnyTlsStream {
     ) -> Self {
         let receive = Arc::new(parking_lot::Mutex::new(TcpReceiveState::new(rx)));
         let inbound = TcpInbound::new(&receive);
-        session.tcp_inbound.lock().insert(sid, inbound);
+        {
+            let mut registered = session.tcp_inbound.lock();
+            registered.insert(sid, inbound);
+            session.routes_epoch.fetch_add(1, Ordering::Release);
+        }
         Self::from_receive(session, sid, receive, permit)
     }
 
@@ -1768,28 +1870,18 @@ where
     ))
 }
 
-/// Read `len` body bytes into a buffer of exactly that size and hand it out
-/// frozen. `read_buf` fills spare capacity, so the body is not zeroed before
-/// the read, and a full buffer freezes without a second allocation. One
-/// allocation per frame remains: consumers own the body, and recycling it
-/// needs the buffer to come back from them.
-async fn read_frame_body<R>(reader: &mut R, len: usize) -> std::io::Result<bytes::Bytes>
-where
-    R: AsyncReadExt + Unpin,
-{
-    use bytes::BufMut;
-    let mut body = bytes::BytesMut::with_capacity(len);
-    while body.len() < len {
-        let remaining = len - body.len();
-        let n = reader.read_buf(&mut (&mut body).limit(remaining)).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "AnyTLS frame body ended early",
-            ));
-        }
-    }
-    Ok(body.freeze())
+async fn read_frame_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> std::io::Result<bytes::Bytes> {
+    super::packet::frames::read_body_into(
+        reader,
+        len,
+        "AnyTLS frame body ended early",
+        frame_buffer(len),
+    )
+    .await
+    .map(bytes::BytesMut::freeze)
 }
 
 async fn drain_frame_body<R>(reader: &mut R, mut len: usize) -> std::io::Result<()>
@@ -1818,3 +1910,6 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::write_max_batch;

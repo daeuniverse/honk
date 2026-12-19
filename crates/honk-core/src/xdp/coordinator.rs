@@ -592,6 +592,7 @@ impl Coordinator {
         self.sample_worker_pressure();
         self.diagnostics.lifecycle(Lifecycle::Closed);
         fold_capture_result(&mut result, backend.write().await.cleanup().await);
+        tracing::info!("XDP admission closed; UMEM retained until process exit");
         self.finished = true;
         result.map_or(Ok(()), Err)
     }
@@ -724,16 +725,16 @@ impl CaptureInput {
             .collect();
         let mut physical_realms = Vec::with_capacity(prepared.realms.len());
         for (realm_id, device, link, scope) in prepared.realms {
-            let members: Vec<_> = workers
-                .placements()
+            // One placement per logical realm and physical member, not per queue.
+            let placements = workers.placements();
+            let realms_on_device = placements.iter().filter(|p| p.device == device).count();
+            let members: Vec<_> = placements
                 .iter()
                 .filter(|p| p.realm.scope() == scope)
                 .map(|p| p.device)
                 .collect();
-            let local = endpoints
-                .realm(scope)
-                .expect("prepared realm")
-                .local_eligible();
+            let realm = endpoints.realm(scope).expect("prepared realm");
+            let local = realm.local_eligible();
             let generated = (members.len() == 1)
                 .then(|| {
                     generated_layout(
@@ -750,7 +751,13 @@ impl CaptureInput {
                 scope,
                 device,
                 members: members.len(),
-                bulk_frames: device_sizing(devices[device].info.mtu).1,
+                target: config::scope_bulk_target(
+                    &devices[device].info,
+                    members.len(),
+                    realms_on_device,
+                ),
+                bulk_frames: realm.startup_bulk_frames(),
+                widened: false,
                 local,
             });
             for (id, group) in realm_sets.iter_mut().enumerate() {
@@ -926,17 +933,23 @@ impl Coordinator {
             self.workers
                 .prepare_relays(&self.maintenance.as_ref().unwrap().polling_budget)?;
         }
-        let wide = self.grants.len() >= 2
-            && self
-                .physical_realms
-                .iter()
-                .any(|r| r.local && r.bulk_frames == CAPTURE_WIDE_BULK_FRAMES);
+        let wide = self
+            .physical_realms
+            .iter()
+            .any(|r| r.local && r.target >= CAPTURE_WIDE_BULK_FRAMES && r.target > r.bulk_frames);
         worker::StartupGrant::dispatch(
             std::mem::take(&mut self.grants),
             &mut self.realm_sets,
             wide.then_some(|bound: &mut [Vec<Realm>]| {
-                for r in self.physical_realms.iter().filter(|r| r.local) {
-                    widen_local_group_across(bound, r.realm_id, r.bulk_frames);
+                for r in self.physical_realms.iter_mut().filter(|r| r.local) {
+                    if widen_local_group_across(bound, r.realm_id, r.target) {
+                        let first = bound[0]
+                            .iter()
+                            .find(|owner| owner.realm_id == r.realm_id)
+                            .unwrap();
+                        r.bulk_frames = first.driver.local_output_window().1;
+                        r.widened = true;
+                    }
                 }
             }),
         )
@@ -945,13 +958,19 @@ impl Coordinator {
         self.realm_sets.clear();
         self.capture_plan.take();
         self.capture_plan_memory.take();
-        if self.workers.workers == 2 && !self.endpoints.is_closing() {
-            for r in self.physical_realms.iter().filter(|r| !r.local) {
-                self.endpoints
-                    .realm(r.scope)
-                    .unwrap()
-                    .widen_startup_output(r.bulk_frames);
+        for r in &mut self.physical_realms {
+            let realm = self.endpoints.realm(r.scope).unwrap();
+            let owners = realm.owners().len();
+            if !r.local && !self.endpoints.is_closing() && realm.widen_startup_output(r.target) {
+                r.bulk_frames = realm.startup_bulk_frames();
+                r.widened = true;
             }
+            let info = &self.devices[r.device].info;
+            tracing::info!(
+                realm = r.realm_id, interface = %info.name, owners,
+                scope_bulk_frames = r.bulk_frames, widened = r.widened,
+                speed_mbps = ?info.speed_mbps, "XDP scope output window"
+            );
         }
         if !defer_gateway {
             let shutdown = self.shutdown.clone();

@@ -821,7 +821,10 @@ impl<'a> Candidate<'a> {
         ) {
             Ok((registry, reused)) => (Arc::new(registry), reused),
             Err(e) => {
-                warn!("Failed to build runtime registry (reload aborted): {}", e);
+                warn!(
+                    "Failed to build runtime registry (reload aborted): {:#}",
+                    anyhow::Error::new(e)
+                );
                 return Err(reject_build());
             }
         };

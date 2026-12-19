@@ -13,7 +13,7 @@ fn wait_for_direct_event(worker: &WorkerEpoll, token: u64, flag: u32, missing: &
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     loop {
         let now = Instant::now();
-        let count = worker.wait(Some(deadline), now, &mut events).unwrap();
+        let count = worker.wait_driver(now, deadline, &mut events, &mut Default::default());
         for event in &events[..count] {
             if event.u64 == token && event.events & flag != 0 {
                 return event.events;
@@ -97,9 +97,12 @@ fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 3];
     let mut saw_topology = false;
     for _ in 0..3 {
-        let count = worker
-            .wait(Some(deadline), Instant::now(), &mut events)
-            .unwrap();
+        let count = worker.wait_driver(
+            Instant::now(),
+            deadline,
+            &mut events,
+            &mut Default::default(),
+        );
         assert_ne!(count, 0, "Shared Direct consumed a worker source");
         for event in &events[..count] {
             let token = event.u64;

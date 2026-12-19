@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
-pub const MAX_RECEIVE: usize = 8;
+pub const MAX_RECEIVE: usize = 16;
 
 /// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
 pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);
@@ -184,6 +184,18 @@ impl BackendKind {
         payloads: &[&[u8]],
         gso: &mut bool,
     ) -> io::Result<usize> {
+        self.send_reported(socket, peer, payloads, gso)
+            .map(|(n, _)| n)
+    }
+
+    /// As `send`, reporting whether this prefix used UDP_SEGMENT (not sendmmsg).
+    pub fn send_reported(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        peer: &SockAddr,
+        payloads: &[&[u8]],
+        gso: &mut bool,
+    ) -> io::Result<(usize, bool)> {
         sys::send_plain(socket, peer, payloads, gso)
     }
 

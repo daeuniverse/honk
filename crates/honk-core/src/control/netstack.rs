@@ -51,6 +51,8 @@ pub(crate) mod local;
 mod physical;
 mod realm;
 mod realm_receive;
+mod slot_index;
+use slot_index::SlotIndex;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod remote;
 #[cfg(packet_datapath)]
@@ -58,7 +60,7 @@ mod tun_direct;
 #[cfg(target_os = "linux")]
 pub(crate) use self::{
     auxiliary::auxiliary_scope,
-    physical::{CAPTURE_WIDE_BULK_FRAMES, FlowIdMap, RealmRxBatch},
+    physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch, SCOPE_BULK_TIERS},
     realm::{capture_realm_for_workers, capture_tun_realm},
 };
 #[cfg(target_os = "linux")]
@@ -96,7 +98,7 @@ pub(crate) use self::{
 pub use stream::{FlowIo, FlowRetirement};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 type Received = (
     Rx,
@@ -241,6 +243,12 @@ impl DirectRelayFence {
     }
 }
 
+fn packet_source(packet: &[u8]) -> Option<IpAddr> {
+    honk_netstack::wire::packet_addresses(packet)
+        .ok()
+        .map(|(source, _)| source)
+}
+
 struct Shared {
     scope: ScopeId,
     project_dns: bool,
@@ -253,6 +261,8 @@ struct Shared {
     inner: Mutex<ScopeState>,
     // Mirrors only the stack in this mutex, not a physical worker's private Stack.
     stack_present: AtomicBool,
+    // Host binding is one-way. Publish it under the scope lock before handing off the driver.
+    is_host: AtomicBool,
     tcp_capacity_saturated: AtomicBool,
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
@@ -280,6 +290,8 @@ struct FlowSlot {
     client: SocketAddr,
     destination: SocketAddr,
     app_open: bool,
+    #[cfg(packet_datapath)]
+    driver_owned: bool,
     close_pending: bool,
     retiring: bool,
     outputs: usize,
@@ -305,6 +317,8 @@ impl FlowSlot {
             client,
             destination,
             app_open: true,
+            #[cfg(packet_datapath)]
+            driver_owned: false,
             close_pending: false,
             retiring: false,
             outputs: 0,
@@ -338,6 +352,8 @@ struct OutputTarget {
 
 #[derive(Clone, Copy)]
 struct Queued {
+    #[cfg(packet_datapath)]
+    tun_staged: bool,
     lease: FrameLease,
     tx: Transmit,
     class: TxClass,
@@ -450,6 +466,8 @@ struct Inner {
     custody: Custody,
     #[cfg(packet_datapath)]
     tun_direct: Option<Box<tun_direct::Bindings>>,
+    #[cfg(packet_datapath)]
+    tun_payload: Option<Box<honk_netstack::TcpPayload>>,
     #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
     host_process: Option<host::HostProcessBinding>,
     #[cfg(target_os = "linux")]
@@ -487,9 +505,16 @@ struct ProtocolCore {
     cpu_tx_caps: TxCaps,
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
+    slot_index: SlotIndex,
     half_open: Box<[Option<(FlowId, HalfOpenHold)>]>,
     pending_closes: usize,
     closed_apps: usize,
+    // Accepted shared streams that can poll concurrently with the device.
+    #[cfg(packet_datapath)]
+    shared_apps: usize,
+    // Stack TX counts handoff to the lease. Scope stats count publication.
+    #[cfg(packet_datapath)]
+    unpublished_tun: u64,
     reap_pending: bool,
     pending_routing: usize,
     waiters: Box<[Option<Registration>]>,
@@ -507,6 +532,7 @@ struct ProtocolCore {
 
 struct ScopeFrameLayout {
     config: FrameConfig,
+    max_slots: usize,
     aliases: usize,
     #[cfg(target_os = "linux")]
     peer_capacity: PeerCapacity,
@@ -551,7 +577,9 @@ impl ScopeFrameLayout {
             .checked_mul(frames)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("frame storage overflow"))?;
-        let metadata_bytes = aliases.checked_mul(size_of::<Option<FlowSlot>>());
+        let metadata_bytes = aliases
+            .checked_mul(size_of::<Option<FlowSlot>>())
+            .and_then(|n| n.checked_add(SlotIndex::bytes(limits.max_slots, aliases)?));
         #[cfg(target_os = "linux")]
         let metadata_bytes =
             metadata_bytes.and_then(|n| n.checked_add(peer_capacity.bytes(frames)?));
@@ -564,6 +592,7 @@ impl ScopeFrameLayout {
             .ok_or_else(|| invalid("runtime metadata overflow"))?;
         Ok(Self {
             config,
+            max_slots: limits.max_slots,
             aliases,
             #[cfg(target_os = "linux")]
             peer_capacity,
@@ -589,6 +618,7 @@ impl ScopeFrameLayout {
             source_work: Sources::new(self.aliases),
             queue: (0..frame_count).map(|_| None).collect(),
             slots: (0..self.aliases).map(|_| None).collect(),
+            slot_index: SlotIndex::new(self.max_slots, self.aliases),
         }
     }
 }
@@ -601,6 +631,7 @@ struct ScopeFrames {
     source_work: Sources,
     queue: Box<[Option<Queued>]>,
     slots: Box<[Option<FlowSlot>]>,
+    slot_index: SlotIndex,
 }
 
 #[cfg(target_os = "linux")]
@@ -619,6 +650,7 @@ impl ScopeFrames {
         std::mem::swap(&mut self.source_work, &mut inner.custody.source_work);
         std::mem::swap(&mut self.queue, &mut inner.queue);
         std::mem::swap(&mut self.slots, &mut inner.slots);
+        std::mem::swap(&mut self.slot_index, &mut inner.slot_index);
         std::mem::swap(
             &mut self.physical.sources,
             &mut inner.physical.tables.sources,
@@ -825,6 +857,7 @@ impl PacketScope {
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
+            is_host: AtomicBool::new(false),
             tcp_capacity_saturated: AtomicBool::new(false),
             inner: Mutex::new(ScopeState::Shared(Inner {
                 custody: Custody {
@@ -852,9 +885,14 @@ impl PacketScope {
                     cpu_tx_caps: caps,
                     next_tx: TxClass::Control,
                     slots: frames.slots,
+                    slot_index: frames.slot_index,
                     half_open,
                     pending_closes: 0,
                     closed_apps: 0,
+                    #[cfg(packet_datapath)]
+                    shared_apps: 0,
+                    #[cfg(packet_datapath)]
+                    unpublished_tun: 0,
                     reap_pending: false,
                     pending_routing: 0,
                     waiters: (0..limits.max_waiters).map(|_| None).collect(),
@@ -868,6 +906,8 @@ impl PacketScope {
                 },
                 #[cfg(packet_datapath)]
                 tun_direct: None,
+                #[cfg(packet_datapath)]
+                tun_payload: None,
                 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
                 host_process: None,
                 #[cfg(target_os = "linux")]
@@ -1037,7 +1077,7 @@ impl PacketScope {
                 if inner.custody.source_work.is_host() {
                     return (Rx::Dropped(DropReason::NotForUs), Default::default());
                 }
-                let pending = check_output && inner.pending_source_output(packet);
+                let pending = check_output && inner.pending_source_output(packet_source(packet));
                 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
                 if inner.host_process.is_some() {
                     return self.receive_process(inner, packet, meta, now, |source| {
@@ -1114,7 +1154,7 @@ impl PacketScope {
                 if inner.custody.source_work.is_host() {
                     return (Rx::Dropped(DropReason::NotForUs), Default::default());
                 }
-                let pending = check_output && inner.pending_source_output(packet);
+                let pending = check_output && inner.pending_source_output(packet_source(packet));
                 let (rx, report) = inner.receive_checked(
                     packet,
                     meta,
@@ -1181,10 +1221,9 @@ impl PacketScope {
                 let syn = stack.poll_accept()?;
                 let pending = inner
                     .protocol
-                    .slots
-                    .iter_mut()
-                    .flatten()
-                    .find(|slot| slot.id == syn.id);
+                    .slot_index
+                    .get(&syn.id)
+                    .and_then(|&i| inner.protocol.slots[i].as_mut());
                 if vacant.is_none() && pending.is_none() {
                     if let Some(stats) = &inner.bare_stats
                         && stack.accepting()
@@ -1219,8 +1258,13 @@ impl PacketScope {
                         accepted: true,
                         ..FlowSlot::new(syn.id, syn.client, syn.original_dst)
                     });
+                    inner.protocol.slot_index.insert(syn.id, vacant);
                     None
                 };
+                #[cfg(packet_datapath)]
+                {
+                    inner.protocol.shared_apps += 1;
+                }
                 let mut flow = FlowIo::new(self.clone(), syn, process, source_mac);
                 flow.set_routing(routing);
                 if let Some(context) = source {
@@ -1262,6 +1306,10 @@ impl PacketScope {
         };
         let wake_credit = !inner.custody.closing && inner.credit_waiters != 0;
         inner.custody.closing = true;
+        #[cfg(packet_datapath)]
+        if inner.tun_direct.is_some() {
+            self.0.device.tun_work.store(true, Ordering::Release);
+        }
         if let Some(aux) = &self.0.auxiliary {
             aux.close();
         }
@@ -1369,7 +1417,14 @@ impl PacketScope {
             return local.snapshot.lock().0;
         }
         let core = self.0.protocol()?;
-        core.stack.as_ref().map(Stack::stats)
+        let stats = core.stack.as_ref()?.stats();
+        #[cfg(packet_datapath)]
+        let stats = StackStats {
+            tx_packets: stats.tx_packets - core.unpublished_tun
+                + u64::from(self.0.device.published.load(Ordering::Acquire)),
+            ..stats
+        };
+        Some(stats)
     }
 }
 
@@ -1535,6 +1590,7 @@ impl Shared {
                 .take()
                 .expect("retirement callback owns exact slot");
             assert_eq!(slot.id, id);
+            inner.slot_index.remove(&id);
             inner.tx_waiters -= usize::from(slot.tx.is_some());
             if let Some(resources) = &inner.custody.resources {
                 resources.retire_tcp(self.worker, id, slot.client, slot.destination);
@@ -1621,6 +1677,7 @@ impl ProtocolCore {
 
     fn quiescent(&self) -> bool {
         self.stack.as_ref().is_none_or(Stack::is_quiescent)
+            && self.slot_index.is_empty()
             && self.slots.iter().all(Option::is_none)
     }
 
@@ -1665,15 +1722,8 @@ impl ProtocolCore {
         }
     }
 
-    // ponytail: bounded linear owner lookup; use a fixed index if measured flow counts need it.
     fn slot_index(&self, id: FlowId) -> Option<usize> {
-        #[cfg(target_os = "linux")]
-        if let Some(indexes) = &self.physical.local_slots {
-            return indexes.get(&id).copied();
-        }
-        self.slots
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|slot| slot.id == id))
+        self.slot_index.get(&id).copied()
     }
 
     fn slot(&mut self, id: FlowId) -> Option<&mut FlowSlot> {
@@ -1806,14 +1856,7 @@ impl Inner {
 
         let owner = match report.outcome {
             TcpAccepted(id) | TcpNew(id) if !self.custody.closing && !self.custody.finished => {
-                #[cfg(target_os = "linux")]
-                if let Some(indexes) = &core.physical.local_slots {
-                    return ProtocolCore::receive_from_slot(
-                        report,
-                        indexes.get(&id).and_then(|&i| core.slots[i].as_ref()),
-                    );
-                }
-                core.slots.iter().flatten().find(|slot| slot.id == id)
+                core.slot_index(id).and_then(|i| core.slots[i].as_ref())
             }
             _ => None,
         };
@@ -1845,7 +1888,25 @@ impl Inner {
         let mut count = 0;
         for output in outputs {
             let Some(queued) = self.pop(class) else { break };
+            #[cfg(packet_datapath)]
+            if queued.tun_staged {
+                self.unpublished_tun -= 1;
+            }
             let index = self.index(queued.lease);
+            #[cfg(packet_datapath)]
+            if queued.tun_staged
+                && queued.class == TxClass::Bulk
+                && let Some(payload) = self.tun_payload.as_mut()
+            {
+                // Only an explicit contiguous CPU export after EAGAIN needs a gather.
+                let bytes = self.protocol.frames[index].as_mut().unwrap();
+                let mut pos = queued.tx.len - payload.payload_len();
+                for part in payload.parts(&mut [&[]; honk_netstack::TCP_PAYLOAD_PARTS]) {
+                    bytes[pos..pos + part.len()].copy_from_slice(part);
+                    pos += part.len();
+                }
+                self.release_tun_payload();
+            }
             let bytes = self.frames[index]
                 .take()
                 .expect("queued frame owns storage");
@@ -1880,8 +1941,8 @@ impl Inner {
         Poll::Pending
     }
 
-    fn pending_source_output(&self, packet: &[u8]) -> bool {
-        let Ok((address, _)) = honk_netstack::wire::packet_addresses(packet) else {
+    fn pending_source_output(&self, source: Option<IpAddr>) -> bool {
+        let Some(address) = source else {
             return false;
         };
         self.protocol
@@ -1935,7 +1996,13 @@ impl Inner {
                 .expect("original output slot")
                 .outputs += 1;
         }
-        Ok(Queued { lease, tx, class })
+        Ok(Queued {
+            lease,
+            tx,
+            class,
+            #[cfg(packet_datapath)]
+            tun_staged: false,
+        })
     }
 
     fn install(
@@ -2192,6 +2259,8 @@ impl Inner {
             self.abort_wake_end = self.slots.len();
         }
         self.custody.aborted = true;
+        #[cfg(packet_datapath)]
+        self.tun_payload.take();
         // Dropping the stack is explicit protocol disposal, never a fabricated device return.
         self.stack = None;
         self.reap_pending = true;
@@ -2257,12 +2326,24 @@ impl PacketOwner {
             "one driving right per original owner"
         );
         inner.rights = Rights::Driven;
+        // Only configured vnet queues on one executor can borrow across writev.
+        // Bare embedders may poll their driver from an unrelated OS thread.
+        #[cfg(packet_datapath)]
+        let serial_tun = inner
+            .active()
+            .is_some_and(|s| s.endpoint_prepared && s.cpu_tx_caps != TxCaps::NONE)
+            && tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+                    || (tokio::task::try_id().is_some() && runtime.metrics().num_workers() == 1)
+            });
         drop(inner);
         PacketDriver {
             #[cfg(target_os = "linux")]
             local: None,
             #[cfg(packet_datapath)]
             tun_pump: None,
+            #[cfg(packet_datapath)]
+            serial_tun,
             #[cfg(packet_datapath)]
             udp_live_cap: None,
             scope: self.scope.clone(),
@@ -2371,6 +2452,7 @@ impl Drop for PacketOwner {
 )]
 pub(crate) enum MaterializedOutput {
     Idle,
+    ScopeCreditExhausted,
     Closed,
     CpuQueuePending,
     Packet(DirectOutput),
@@ -2395,6 +2477,8 @@ pub struct PacketDriver {
     local: Option<Box<local::LocalOwner>>,
     #[cfg(packet_datapath)]
     tun_pump: Option<Box<crate::control::direct_io::tcp::DirectReactor>>,
+    #[cfg(packet_datapath)]
+    serial_tun: bool,
     #[cfg(packet_datapath)]
     pub(in crate::control) udp_live_cap: Option<Arc<MemoryBudget>>,
     scope: PacketScope,
@@ -2475,17 +2559,39 @@ impl PacketDriver {
 
     /// Rearm after the last emission or disposal, preserving any unserviced mutation.
     pub(crate) fn finish_turn(&mut self, cx: &mut Context<'_>, now: Instant) {
+        self.finish_scan(cx, now, false, false);
+    }
+
+    // Only callers that synchronously consume the continuation may skip the wake.
+    #[cfg(packet_datapath)]
+    #[must_use]
+    pub(crate) fn finish_tun_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        continuing: bool,
+    ) -> bool {
+        self.finish_scan(cx, now, true, continuing)
+    }
+
+    fn finish_scan(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        inline: bool,
+        continuing: bool,
+    ) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.local {
             self.deadline = owner.finish_turn(&self.scope, cx, now);
-            return;
+            return false;
         }
         let shared = &self.scope.0;
         let mut state = shared.inner.lock();
         let inner = state.active_mut().expect("shared driver");
         if inner.custody.rights != Rights::Driven {
             self.deadline = None;
-            return;
+            return false;
         }
         if inner.turn_needs_scan.is_none() {
             register(&mut inner.output_waker, cx.waker());
@@ -2506,12 +2612,21 @@ impl PacketDriver {
             self.deadline = None;
             shared.owner_wake.notify_one();
             resume_wake_panic(wakes);
-            return;
+            return false;
         }
-        inner.output_waker = armed;
-        register(&mut inner.output_waker, cx.waker());
+        // A continuing turn owns the next poll, even after a cooperative yield.
+        if !continuing {
+            inner.output_waker = armed;
+            register(&mut inner.output_waker, cx.waker());
+        }
         let blocked = inner.credit_waiters != 0 || inner.tx_waiters != 0;
-        self.fallback = blocked.then(|| self.fallback.unwrap_or(now + READINESS_FALLBACK));
+        // Only TUN samples the clock; explicit-clock drivers must stay deterministic.
+        self.fallback = blocked.then(|| {
+            self.fallback.unwrap_or_else(|| {
+                let at = if inline { now.max(Instant::now()) } else { now };
+                at + READINESS_FALLBACK
+            })
+        });
         self.deadline = [
             inner.stack.as_ref().and_then(Stack::poll_timeout),
             self.fallback,
@@ -2531,12 +2646,14 @@ impl PacketDriver {
                 .tun_direct
                 .as_ref()
                 .is_some_and(|bindings| !bindings.ready.is_empty());
-        if rescan {
-            let wake = inner.output_waker.take().expect("armed driving device");
-            drop(state);
+        let wake =
+            (rescan && !inline).then(|| inner.output_waker.take().expect("armed driving device"));
+        drop(state);
+        if let Some(wake) = wake {
             wake.wake();
         }
         resume_wake_panic(wakes);
+        rescan
     }
 
     /// Emit into an already-reserved L3 frame, only after older CPU work of this class.
@@ -2585,7 +2702,7 @@ impl PacketDriver {
             return Ok(MaterializedOutput::CpuQueuePending);
         }
         let Some(lease) = inner.reserve_output(class)? else {
-            return Ok(MaterializedOutput::Idle);
+            return Ok(MaterializedOutput::ScopeCreditExhausted);
         };
         let mut reservation = OutputReservation {
             inner,
@@ -2644,7 +2761,7 @@ impl PacketDriver {
                 .and_then(Option::as_ref)
                 .filter(|hold| hold.learned())
                 .map(|hold| hold.original_path());
-            let local_peer = if reservation.inner.physical.local_slots.is_some() {
+            let local_peer = if reservation.inner.local_peers.is_some() {
                 reservation
                     .inner
                     .physical
@@ -2956,6 +3073,24 @@ impl DatagramSender {
         Ok(self.realm.as_ref().map_or(&self.scope, |realm| {
             &realm.owners()[realm.worker_for_udp(client)]
         }))
+    }
+
+    pub(in crate::control) fn supports_uso(&self, client: SocketAddr) -> bool {
+        if !cfg!(packet_datapath) {
+            return false;
+        }
+        let Ok(scope) = self.output_scope(client) else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        if scope.is_local() {
+            return false;
+        }
+        scope.0.protocol().is_some_and(|inner| {
+            self.binding == scope.binding()
+                && self.binding & 1 == 0
+                && inner.cpu_tx_caps.uso(client.is_ipv6())
+        })
     }
 
     pub(in crate::control) fn physical_scope(

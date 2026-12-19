@@ -9,6 +9,8 @@ fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     info.tcpi_state = 1;
     info.tcpi_rtt = 40_000;
+    info.tcpi_snd_mss = 308;
+    info.tcpi_advmss = 1460;
     info.tcpi_bytes_acked = 16384;
     info.tcpi_data_segs_out = 64;
     info.tcpi_total_retrans = 4;
@@ -16,6 +18,17 @@ fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     info.tcpi_bytes_sent = 65536;
     info.tcpi_bytes_received = 8192;
     let now = Instant::now();
+    let truncated = |offset| sample_from_info(&info, offset + 3, now);
+    assert!(
+        truncated(std::mem::offset_of!(libc::tcp_info, tcpi_snd_mss))
+            .snd_mss
+            .is_none()
+    );
+    assert!(
+        truncated(std::mem::offset_of!(libc::tcp_info, tcpi_advmss))
+            .advmss
+            .is_none()
+    );
     let short = sample_from_info(
         &info,
         std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked) + 7,
@@ -23,6 +36,7 @@ fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     );
     assert_eq!(short.rtt, Some(Duration::from_millis(40)));
     assert_eq!(short.lost, Some(4));
+    assert_eq!((short.snd_mss, short.advmss), (Some(308), Some(1460)));
     assert!(short.acknowledged.is_none());
     assert!(short.transmitted.is_none());
     assert!(short.tx_bytes.is_none());

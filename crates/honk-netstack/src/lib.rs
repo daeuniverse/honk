@@ -159,7 +159,8 @@
 //! (everything read or acknowledged) returns all its chunks, and descriptor storage is released
 //! when nothing is
 //! in flight: the floor is a guarantee, not resident memory. Allocation statistics include
-//! the pool's cached free chunks (up to 256 while any chunk is in use, one otherwise).
+//! the pool's cached free chunks (at most 256). Endpoint keeps just one on drain. Transparent
+//! caches at most 1 MiB, trimming to one chunk after 100 ms empty or on last TCP retirement.
 //! [`Config::shared_budget`] lets stacks of one process share an additional limit, charged
 //! for floors and commitments and refunded as flows retire and when a stack is dropped.
 //! Reassembly storage, queued Time Exceeded quotes and pending UDP fragment datagram capacities
@@ -224,6 +225,15 @@ pub use stack::{
     FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,
     ReceiveReport, Rx, Stack, StackStats, StreamError, TcpConsumeError, UdpError, ValidatedSource,
 };
+pub use tcp::ring::{MAX_PARTS as TCP_PAYLOAD_PARTS, TcpPayload};
+
+/// A synchronous send-ring offer. Only a fully accepted exchange may
+/// replace storage, and only with another box of the same size.
+pub enum TcpChunk<'a> {
+    Borrowed(&'a [u8]),
+    Exchange(&'a mut Box<[u8]>, usize),
+}
+
 pub use tcp::{TcpState, TcpStats};
 pub use udp_t::UdpRefuse;
 

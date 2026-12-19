@@ -34,7 +34,7 @@ pub(super) const SCRATCH_BYTES: usize = if TX_SCRATCH > RX_SCRATCH {
 // both live on either syscall; the shared credit owner fits in the same reservation.
 pub(super) const BATCH_OVERHEAD: usize = MAX_SEND
     * (size_of::<libc::mmsghdr>() + size_of::<libc::iovec>() + size_of::<&[u8]>())
-    + MAX_RECEIVE * size_of::<SockAddrStorage>();
+    + MAX_RECEIVE * (size_of::<SockAddrStorage>() + size_of::<Control<FULL_CONTROL>>());
 const _: () = assert!(
     BATCH_OVERHEAD
         >= SCRATCH_BYTES + size_of::<honk_netstack::MemoryReservation>() + 2 * size_of::<usize>()
@@ -215,7 +215,7 @@ fn submit<const N: usize>(
     required: Option<NonZeroU16>,
     control: &mut Control<N>,
     base: usize,
-) -> io::Result<usize> {
+) -> io::Result<(usize, bool)> {
     assert!(
         !payloads.is_empty() && payloads.len() <= MAX_SEND,
         "invalid UDP offload batch size"
@@ -233,12 +233,12 @@ fn submit<const N: usize>(
                 bytes,
                 gso,
             )? {
-                return Ok(n);
+                return Ok((n, true));
             }
         }
     }
     // On fallback retain source/ECN control, never the rejected UDP_SEGMENT record.
-    mmsg(socket, target, payloads, &control.bytes[..base])
+    mmsg(socket, target, payloads, &control.bytes[..base]).map(|n| (n, false))
 }
 
 pub(super) fn send_plain(
@@ -246,7 +246,7 @@ pub(super) fn send_plain(
     target: &SockAddr,
     payloads: &[&[u8]],
     gso: &mut bool,
-) -> io::Result<usize> {
+) -> io::Result<(usize, bool)> {
     submit(
         socket,
         target,
@@ -320,6 +320,7 @@ pub(super) fn send_meta(
         &mut c,
         n,
     )
+    .map(|(count, _)| count)
 }
 
 pub(super) fn receive<const N: usize>(

@@ -85,6 +85,7 @@ impl<'g> ScoreSelectionRules<'_, 'g> {
         }
         let mut ipv4 = ctx.clone();
         ipv4.health_family = IpVersion::V4;
+        self.relay = false;
         self.tcp_fallback = TcpFallbackMode::NoFallback;
         self.children = None;
         let effects = if effects.prepares_score() {
@@ -101,7 +102,23 @@ impl<'g> ScoreSelectionRules<'_, 'g> {
             && let Some(cache) = self.children
             && rows.iter().any(|c| c.via.is_some())
         {
-            rows.retain(|c| c.via.is_some());
+            // A fallback must reselect a calibration pick and cannot earn relay credit.
+            rows.retain_mut(|c| {
+                if c.via.is_none() {
+                    return false;
+                }
+                for (_, binding, _) in &mut c.attribution {
+                    match binding {
+                        PoolBinding::Relay(Some(_)) => return false,
+                        PoolBinding::Relay(None) => *binding = PoolBinding::Member,
+                        _ => {}
+                    }
+                }
+                true
+            });
+            if rows.is_empty() {
+                return;
+            }
             let mut path = [None; MAX_GROUP_DEPTH];
             for (slot, name) in path.iter_mut().zip(parents.iter().copied().chain([group])) {
                 *slot = Some(name);
@@ -792,6 +809,7 @@ impl GroupManager {
                             depth + 1,
                             effects,
                             ScoreSelectionRules {
+                                relay: false,
                                 sole_leaf: false,
                                 ..rules
                             },
@@ -906,7 +924,14 @@ impl GroupManager {
                 (visited, trace.as_deref_mut()),
                 depth + 1,
                 effects,
-                rules,
+                ScoreSelectionRules {
+                    // A pin changes the pick, not the configured policy's scope.
+                    relay: rules.relay
+                        && group.policy == GroupPolicy::Selector
+                        && group.exit.is_none()
+                        && group.check_url.is_none(),
+                    ..rules
+                },
             );
             visited.pop();
             if candidate.is_none()
@@ -1150,9 +1175,11 @@ impl GroupManager {
                     withdrawn: &withdrawn,
                     tcp_fallback: rules.tcp_fallback,
                     retry: rules.excluded.is_some(),
+                    // A Selector rechecks global TCP health, not the child's URL.
                     relay: rules.relay
-                        && depth == 0
-                        && !rules.routes
+                        && group.exit.is_none()
+                        && (depth == 0 || group.check_url.is_none())
+                        && rules.excluded.is_none()
                         && rules.tcp_fallback == TcpFallbackMode::Standard,
                     preferred,
                     pinned_via,
@@ -1299,6 +1326,7 @@ impl GroupManager {
             ..context.clone()
         };
         let preview = ScoreSelectionRules {
+            relay: false,
             cold_urltest: false,
             tcp_fallback: TcpFallbackMode::NoFallback,
             children: None,
@@ -1340,6 +1368,7 @@ impl GroupManager {
         ordinary.probe_domain = ProbeDomain::DataUdp;
         ordinary.health_family = rules.packet_initial_family.unwrap_or(context.health_family);
         let rules = ScoreSelectionRules {
+            relay: false,
             node_targets_only: false,
             ..rules
         };
@@ -1423,6 +1452,7 @@ impl GroupManager {
                 depth + 1,
                 effects,
                 ScoreSelectionRules {
+                    relay: false,
                     sole_leaf: true,
                     ..rules
                 },
@@ -1601,7 +1631,10 @@ impl GroupManager {
                 (visited, trace.as_deref_mut()),
                 depth + 1,
                 sub_effects,
-                rules,
+                ScoreSelectionRules {
+                    relay: false,
+                    ..rules
+                },
             ) {
                 candidate.via = Some(subgroup);
                 candidates.push(candidate);
@@ -1850,4 +1883,30 @@ impl GroupManager {
         )
         .map(|candidate| candidate.tag().to_owned())
     }
+}
+
+#[test]
+fn child_replay_skips_calibration_picks_and_strips_relay_credit() {
+    let leaf = honk_config::node::Node::default();
+    let group = Group::default();
+    let cache = std::cell::RefCell::new(ChildPicks::default());
+    let rules = ScoreSelectionRules {
+        children: Some(&cache),
+        ..Default::default()
+    };
+    let rows = [Some(7), None].map(|token| {
+        let mut c = Candidate::direct(&leaf);
+        c.via = Some(&group);
+        c.attribution
+            .push(("child", PoolBinding::Relay(token), false));
+        c
+    });
+    rules.save_children(&[], "root", rows.into());
+    let saved = cache.borrow();
+    let replay = &saved.first.as_ref().unwrap().rows;
+    assert_eq!(replay.len(), 1, "calibration pick must be resolved again");
+    assert_eq!(
+        replay[0].attribution,
+        [("child", PoolBinding::Member, false)]
+    );
 }

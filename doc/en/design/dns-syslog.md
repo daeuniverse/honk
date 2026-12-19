@@ -43,15 +43,15 @@ appears only in the RFC 5424 header; the JSON body omits `hostname` and
 
 ## Capture and event format
 
-The DNS controller and the standalone `dns.bind` UDP/TCP adapters capture the
-actual client peer, the time the frontend starts handling the query, and the
-final response as rendered. Each accepted query or frame produces one logical
-event, including cache hits, negative responses, parseable refusals and
-failures. Upstream retries add no client events; client retransmissions are
-separate requests. Cancellation before a response exists yields
-`result: "cancelled"` and null `rcode`. A question that cannot be projected is
-counted and omitted. Start time is the audit hook time, not kernel packet
-arrival time.
+The DNS controller (transparent TCP/UDP and packet-endpoint DNS) and the
+standalone `dns.bind` UDP/TCP adapters capture the actual client peer, the time
+the frontend starts handling the query, and the final response as rendered.
+Each accepted query or frame produces one logical event, including cache hits,
+negative responses, parseable refusals and failures. Upstream retries add no
+client events; client retransmissions are separate requests. Cancellation
+before a response exists yields `result: "cancelled"` and null `rcode`. A
+question that cannot be projected is counted and omitted. Start time is the
+audit hook time, not kernel packet arrival time.
 
 Audit does not depend on `native-api`, UI attachment, `record_dns_log` and its
 512-entry history, or the log level. Diagnostic calls, background refresh and
@@ -140,9 +140,9 @@ independently framed events:
 
 The receiver must support octet counting; an HTTP JSON Lines endpoint cannot
 consume this protocol directly. There is no UDP output and no application-level
-fragmentation. An event above 8192 bytes still goes out as one whole frame, up
-to the 4 MiB limit. Repeated keys, expanded name/search arrays, long TXT records
-and binary or unknown data all grow the JSON.
+fragmentation. An event larger than 8192 bytes goes out as one frame; the
+whole-message limit is 4 MiB. Repeated keys, expanded name/search arrays, long
+TXT records and binary or unknown data all grow the JSON.
 
 One asynchronous task creates one TCP connection when it needs it, then reuses
 it. A batch targets 128 KiB, or flushes one second after its first prepared

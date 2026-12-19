@@ -1,8 +1,38 @@
 use super::realm_receive::AdmissionUnwind;
 use super::*;
 use crate::xdp::worker::{PeerAuthority, PeerHold, PeerObservation, PeerPathChanged};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use honk_netstack::wire;
+
+/// Placement and source accounting for these exact bytes. Stack still verifies the packet.
+pub(crate) struct PhysicalPacket<'a> {
+    bytes: &'a [u8],
+    ip: Result<wire::IpPacket, wire::ParseError>,
+}
+
+impl<'a> PhysicalPacket<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            ip: wire::parse_ip(bytes),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn ip(&self) -> &Result<wire::IpPacket, wire::ParseError> {
+        &self.ip
+    }
+
+    pub(crate) fn source(&self) -> Option<IpAddr> {
+        match &self.ip {
+            Ok(ip) => Some(ip.src),
+            Err(wire::ParseError::Fragment) => packet_source(self.bytes),
+            Err(_) => None,
+        }
+    }
+}
 
 pub(crate) struct RealmRxBatch<'a> {
     owner: &'a PacketScope,
@@ -19,7 +49,7 @@ impl<'a> RealmRxBatch<'a> {
     pub(crate) fn receive(
         batch: &mut Option<Self>,
         owner: &'a PacketScope,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         (ingress_at, service_at): (Instant, Instant),
         path: crate::xdp::ReturnPath,
         peers: &'a PeerAuthority,
@@ -34,7 +64,7 @@ impl<'a> RealmRxBatch<'a> {
             can_batch,
             |stack, peer, checked| {
                 let (_, report) = stack.receive_reported(
-                    packet,
+                    packet.bytes,
                     ReceiveOptions::new(ingress_at, RxMeta::VERIFY)
                         .with_realm(service_at, &mut |_| false),
                     |source, _| {
@@ -61,7 +91,7 @@ impl<'a> RealmRxBatch<'a> {
     pub(crate) fn receive_sharded(
         batch: &mut Option<Self>,
         owner: &'a PacketScope,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         (ingress_at, service_at): (Instant, Instant),
         path: crate::xdp::ReturnPath,
         peers: &'a PeerAuthority,
@@ -75,7 +105,7 @@ impl<'a> RealmRxBatch<'a> {
             path,
             can_batch,
             |stack, peer, checked| {
-                stack.try_receive_realm_tcp(ingress_at, service_at, packet, |source| {
+                stack.try_receive_realm_tcp(ingress_at, service_at, packet.bytes, |source| {
                     peers.confirm_tcp::<true>(
                         peer,
                         owner.scope(),
@@ -93,7 +123,7 @@ impl<'a> RealmRxBatch<'a> {
     fn receive_with<E>(
         batch: &mut Option<Self>,
         owner: &'a PacketScope,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         service_at: Instant,
         path: crate::xdp::ReturnPath,
         can_batch: impl FnOnce() -> bool,
@@ -103,7 +133,7 @@ impl<'a> RealmRxBatch<'a> {
             &mut Option<PeerObservation<'a>>,
         ) -> Result<honk_netstack::ReceiveReport, E>,
     ) -> Option<Result<super::super::packet_endpoint::PacketReceive, E>> {
-        use honk_netstack::wire::{self, tcp};
+        use honk_netstack::wire::tcp;
 
         if batch
             .as_ref()
@@ -111,11 +141,11 @@ impl<'a> RealmRxBatch<'a> {
         {
             return None;
         }
-        let ip = wire::parse_ip(packet).ok()?;
+        let ip = packet.ip.as_ref().ok()?;
         if ip.proto != wire::PROTO_TCP {
             return None;
         }
-        let (header, _) = tcp::parse(&packet[ip.payload]).ok()?;
+        let (header, _) = tcp::parse(&packet.bytes[ip.payload.clone()]).ok()?;
         if header.flags & (tcp::SYN | tcp::FIN | tcp::RST | tcp::ACK) != tcp::ACK {
             return None;
         }
@@ -287,7 +317,6 @@ impl PeerTables {
 
 pub(super) struct PhysicalState {
     pub(super) tables: PeerTables,
-    pub(super) local_slots: Option<local::SlotIndex>,
     pub(super) local_pending: Vec<FlowId>,
     // Holes below this bound retain their indices.
     pub(super) peer_end: usize,
@@ -299,35 +328,11 @@ impl PhysicalState {
     pub(super) fn new(tables: PeerTables, fragment_slots: usize) -> Self {
         Self {
             tables,
-            local_slots: None,
             local_pending: Vec::new(),
             peer_end: 0,
             fragment_peers: (0..fragment_slots).map(|_| None).collect(),
             fragment_peer_count: 0,
         }
-    }
-}
-
-pub(crate) type FlowIdMap<V> = HashMap<FlowId, V, BuildHasherDefault<FlowIdHasher>>;
-
-// Stack-issued FlowIds hash their slot index and generation as two u32s.
-#[derive(Default)]
-pub(crate) struct FlowIdHasher(u64);
-
-impl Hasher for FlowIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 << 8) | u64::from(byte);
-        }
-    }
-
-    fn write_u32(&mut self, word: u32) {
-        self.0 = (self.0 << 32) | u64::from(word);
-    }
-
-    fn finish(&self) -> u64 {
-        let mixed = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        mixed ^ (mixed >> 32)
     }
 }
 
@@ -411,7 +416,7 @@ impl PacketScope {
 
     pub(in crate::control) fn receive_realm_timed(
         &self,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         ingress_at: Instant,
         service_at: Instant,
         admission: &mut Option<super::super::packet_endpoint::EndpointAdmission>,
@@ -425,7 +430,7 @@ impl PacketScope {
             .with_silent(|inner| {
                 inner.receive_realm_timed(
                     self,
-                    packet,
+                    (packet.bytes, packet.source()),
                     ingress_at,
                     service_at,
                     admission,
@@ -598,7 +603,7 @@ impl Inner {
     pub(super) fn receive_realm_timed(
         &mut self,
         scope: &PacketScope,
-        packet: &[u8],
+        (packet, source): (&[u8], Option<IpAddr>),
         ingress_at: Instant,
         service_at: Instant,
         admission: &mut Option<super::super::packet_endpoint::EndpointAdmission>,
@@ -610,9 +615,8 @@ impl Inner {
     ) -> io::Result<Received> {
         self.advance(service_at);
         self.reap_peers();
-        let pending = check_output && self.pending_source_output(packet);
-        let has_peer_slot = honk_netstack::wire::packet_addresses(packet)
-            .is_ok_and(|(address, _)| self.peer_cell(address).is_some());
+        let pending = check_output && self.pending_source_output(source);
+        let has_peer_slot = source.is_some_and(|address| self.peer_cell(address).is_some());
         let mut peer = None;
         let (rx, report) = self.receive_checked(
             packet,
@@ -629,7 +633,17 @@ impl Inner {
             },
         );
         if let Some(hold) = peer.as_ref().filter(|peer| peer.learned()) {
-            self.remember_peer(hold);
+            // SourceWork carries the datagram's own pin. The local table only needs
+            // a copy for protocol or output work, including not-yet-published obligations.
+            let packet_only = matches!(rx, Rx::Transparent { .. })
+                && self
+                    .local_peers
+                    .as_ref()
+                    .is_some_and(|local| !local.retains(hold.address()))
+                && !self.stack.as_ref().is_some_and(Stack::has_pending_sources);
+            if !packet_only {
+                self.remember_peer(hold);
+            }
             if let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
                 && let Some(slot) = self.slot(id)
             {
@@ -773,6 +787,7 @@ impl PacketDriver {
 }
 
 pub(crate) const CAPTURE_WIDE_BULK_FRAMES: usize = 256;
+pub(crate) const SCOPE_BULK_TIERS: [usize; 3] = [448, 384, CAPTURE_WIDE_BULK_FRAMES];
 
 #[cfg(test)]
 mod fragment_tests;

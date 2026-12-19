@@ -306,7 +306,7 @@ WireGuard 使用独立的单 peer adapter，接受仅含一个元素的 Mihomo `
 | Allowed IPs | 父条目或唯一 peer 的 `allowed-ips` | 父条目或唯一 peer 的 `allowed_ips` | 唯一 peer 的 `allowed_ips` |
 | UDP 权限 | `udp`，或与其一致的数据包 `network` | 数据包 `network` | 数据包 `network` |
 
-Key 解码、接口前缀移除、allowed-IP 规范化与 MTU 范围和 [WireGuard 分享链接及扁平节点](./nodes.md#wireguard) 共用实现。省略 allowed IPs 时使用两个全路由前缀；不会合成隧道地址。URI 列表调用同一个规范解析器。Surge 的 WireGuard section 引用不是 URI 分享链接，仍不受支持。
+Key 解码、隧道地址前缀移除、allowed-IP 规范化与 MTU 范围，都与 [WireGuard 分享链接及扁平节点](./nodes.md#wireguard) 共用同一实现。省略 allowed IPs 时使用两个全路由前缀；不会合成隧道地址。URI 列表调用同一个规范解析器。Surge 的 WireGuard section 引用不是 URI 分享链接，仍不受支持。
 
 | 协议 | 导入的选项 |
 | --- | --- |

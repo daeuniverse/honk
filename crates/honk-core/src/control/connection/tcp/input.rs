@@ -425,13 +425,8 @@ impl TcpFlow {
             drop(prefix);
             #[cfg(target_os = "linux")]
             if buffered_tun && let Self::Packet(flow) = &mut self {
-                let relay = relay::relay_plain_proxy(
-                    &mut flow.stream,
-                    proxy,
-                    client,
-                    destination,
-                    progress,
-                );
+                let relay =
+                    relay::relay_tun_proxy(&mut flow.stream, proxy, client, destination, progress);
                 return relay_until_close(close, relay).await;
             }
             relay_until_close(close, self.relay_io(proxy, client, destination, progress)).await

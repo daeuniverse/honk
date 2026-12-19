@@ -5384,6 +5384,27 @@ async fn subscription_refresh_stale_id_reports_one_safe_rejection() {
 }
 
 #[tokio::test]
+async fn reload_tls_preflight_rejection_names_node_and_input() {
+    let mut current = Config::default();
+    current.global.nfqueue_enable = false;
+    let cp = control_plane(current.clone());
+    let mut node =
+        honk_config::node::Node::from_share_link("trojan://pw@192.0.2.20:443#edge").unwrap();
+    node.tls_mut().unwrap().ech_config_path = Some("/missing/PRIVATE.ech".into());
+    node.id = node.derive_id();
+    let mut candidate = current.clone();
+    candidate.nodes.push(node);
+    let log =
+        capture_runtime_admission(cp.reload_runtime_config(candidate, Default::default())).await;
+    assert_eq!(cp.published().load().config.as_ref(), &current);
+    assert!(
+        log.contains("node 'edge' failed TLS preflight: TLS ECH configuration rejected"),
+        "{log}"
+    );
+    assert!(!log.contains("PRIVATE"), "{log}");
+}
+
+#[tokio::test]
 async fn pname_routing_is_reported_only_while_an_applied_rule_uses_pname() {
     use crate::ebpf::PnameSupport;
     for (support, expected) in [

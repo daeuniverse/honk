@@ -320,9 +320,9 @@ fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
     let mut gso = true;
     let data: &[&[u8]] = &[b"left", b"next", b"!"];
     assert_eq!(
-        IO.send(&sender, &target, data, &mut gso)
+        IO.send_reported(&sender, &target, data, &mut gso)
             .expect("refused GSO must retry the unsent datagrams"),
-        3
+        (3, false)
     );
     assert!(!gso, "refused GSO must disable segmentation for this flow");
     assert_eq!(
@@ -525,5 +525,20 @@ fn rejected_gso_retains_source_and_ecn_on_each_plain_datagram() {
     for ((cell, m), expected) in b.iter().zip(meta).zip(data) {
         assert_eq!(cell.segments().next(), Some(*expected));
         assert_eq!((m.peer.ip(), m.ecn, m.gro_stride), (source, Some(2), None));
+    }
+}
+
+#[test]
+fn recvmmsg_returns_sixteen_distinct_datagrams_in_one_call() {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut cells = buffers(16, 128);
+    for i in 0..16 {
+        sender.send_to(&[i], peer.local_addr().unwrap()).unwrap();
+    }
+    assert_eq!(IO.receive(&peer, &mut cells).unwrap(), 16);
+    for (i, b) in cells.iter().enumerate() {
+        assert_eq!(b.peer(), sender.local_addr().unwrap());
+        assert!(b.segments().eq([[i as u8].as_slice()]));
     }
 }

@@ -435,3 +435,41 @@ fn vectored_send_refunds_unused_credit_and_retransmits_after_close() {
     drop(p.server);
     assert_eq!(p.budget.used(), 0);
 }
+
+#[test]
+fn transient_loan_drains_reuse_chunks_until_timeout_or_retirement() {
+    fn drain(stack: &mut Stack, id: FlowId) -> Vec<usize> {
+        let mut addresses = vec![];
+        let err = stack
+            .tcp_reserve_tx(id, 4 * CHUNK, |parts| {
+                addresses.extend(parts.iter().map(|part| part.as_ptr() as usize));
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(addresses.len(), 4);
+        addresses.sort_unstable();
+        addresses
+    }
+    let mut p = pair();
+    drain(&mut p.client, p.cid);
+    assert!(p.client.stats().memory_allocated <= CHUNK);
+    let used = p.budget.used();
+    let first = drain(&mut p.server, p.sid);
+    assert_eq!(p.server.stats().memory_allocated, 4 * CHUNK);
+    assert_eq!(drain(&mut p.server, p.sid), first);
+    assert_eq!(p.budget.used(), used);
+    let due = p.server.poll_timeout().unwrap();
+    assert!(due > p.now && due <= p.now + Duration::from_secs(1));
+    p.server.handle_timeout(due - Duration::from_nanos(1));
+    assert_eq!(p.server.stats().memory_allocated, 4 * CHUNK);
+    p.server.handle_timeout(due);
+    assert!(p.server.stats().memory_allocated <= CHUNK);
+    drain(&mut p.server, p.sid);
+    assert_eq!(p.server.stats().memory_allocated, 4 * CHUNK);
+    p.server.tcp_abort(p.sid);
+    let _ = pull(&mut p.server, due);
+    assert!(p.server.is_quiescent());
+    assert!(p.server.stats().memory_allocated <= CHUNK);
+}

@@ -1,6 +1,6 @@
 # 用户态网络栈与 WireGuard 隧道
 
-`embedded` 构建支持调用方移交的单队列裸 IP TUN。单栈使用共享捕获预算的一半；Linux 守护进程仍使用固定的 384 MiB 总预算。裸帧不含 virtio 头，始终校验和，不启用分段卸载。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
+`embedded` 构建支持调用方移交的单队列裸 IP TUN。调用方提供捕获预算，单个栈获得其中一半。Linux 守护进程则为所有 XDP/TUN scope 推导一份根捕获预算；有效内存未知时回退 `CAPTURE_MEMORY`（384 MiB），大内存主机会放大至最高 4 GiB。裸帧不含 virtio 头，始终校验和，不启用分段卸载。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
 
 嵌入式启动忽略守护进程监听器的密码和 UI 设置。裸 TUN 读取线程意外退出时，引擎报告 `failed` 并撤销套接字保护。停止隧道仍会等待该线程退出并返回其错误。
 
@@ -28,17 +28,17 @@ flowchart LR
 | 调用 | 约定 |
 | --- | --- |
 | `receive(now, packet) -> Rx` | 借用一个完整 IP 包并验证校验和（`RxMeta::VERIFY`）。需要保留的 TCP 字节会复制进栈自有的环。UDP 返回 `Rx::Datagram`（Endpoint）或 `Rx::Transparent`（透明模式）：**返回的范围只在调用方复用或回收输入 buffer 之前有效**。`Rx::TransparentOwned` 自带重组后的包。`Rx::Dropped(reason)` 会被计数。 |
-| `receive_reported(packet, options, on_source) -> (Rx, ReceiveReport)` | `ReceiveOptions::new(ingress_at, meta)` 提供入站时间和设备元数据。校验通过后、协议状态变更前调用来源回调。报告区分已验证来源和协议接收结果，并给出新被动 TCP 流的确切 `FlowId`。`with_context` 要求预先准备来源存储。`with_realm` 还提供半开连接的准入回调，并在接收后恢复服务时钟。 |
+| `receive_reported(packet, options, on_source) -> (Rx, ReceiveReport)` | `ReceiveOptions::new(ingress_at, meta)` 提供入站时间和设备元数据。校验通过后、协议状态变更前调用来源回调。报告区分已验证来源和协议接收结果，并给出新被动 TCP 流的确切 `FlowId`。`with_context` 要求预先准备来源存储。`with_realm` 还提供半开连接的准入回调，并在接收后切换到服务时钟。 |
 | `try_receive_realm_tcp(ingress_at, service_at, packet, on_source)` | 未配置来源存储时，来源回调可推迟处理已验证的完整 TCP 包。返回 `Err` 时保留原时钟、收包计数和丢包计数。 |
 | `reassemble_for_dispatch(ingress_at, service_at, packet)` | 由 0 号所有者先重组分片，再选择传输层所有者。完整报文继续占用原有内存预算。 |
 | `poll_transmit(now, out) -> Option<usize>` | 把一个完整 IP 包写入 `out[..n]`。`out` 过小时返回 `None` 且不丢包。`None` 也表示 cwnd、rwnd 或 pacing 当前不允许发送。 |
-| `poll_transmit_with(now, out, TxCaps) -> Option<Transmit>` | 同一调度器，在透明模式下可选用 TCP 分段卸载；返回 `len`、`gso`、`csum` 和已知 TCP 输出的原始 `flow` 句柄，无状态或未知流输出的 `flow` 为 `None`。Endpoint 模式忽略卸载能力。`poll_transmit` 是使用 `TxCaps::NONE` 的普通包封装，会丢弃这些元数据。 |
+| `poll_transmit_with(now, out, TxCaps) -> Option<Transmit>` | 同一调度器，在透明模式下可选用 TCP 分段卸载；返回 `len`、`gso`、`csum`、`source` 和已知 TCP 输出的原始 `flow` 句柄。`None` 表示没有输出；无状态或未知流输出的 `flow` 为 `None`。Endpoint 模式忽略卸载能力。`poll_transmit` 是使用 `TxCaps::NONE` 的普通包封装，会丢弃这些元数据。 |
 | `poll_control_transmit(now, out)` | 复用 TCP emitter，但不发送 TCP/UDP 载荷；保留普通 readiness、DRR 和载荷 TLP 义务，允许符合协议条件的 ACK/RST/SYN/FIN/探测、TIME_WAIT ACK 和 ICMP。调用前须取得控制 frame/descriptor credit。 |
 | `poll_transmit_iov` | 同步借出一个 IP/传输头及最多 18 个载荷切片。回调接受整包后提交。拒写保留原队位、协议状态和预算。`Progress` 单独完成有界的准备或清理，调用方随后重新轮询。 |
 | `poll_timeout()` / `handle_timeout(now)` | 所有流或重组中最早的 deadline；条目可能已过期，因此提前唤醒是合法的。 |
 | `poll_event()` | 合并后的 `Ready` 位（`CONNECTED`、`READABLE`、`WRITABLE`、`READ_CLOSED`、`ERROR`）；每个流在事件链表上最多出现一次。 |
 | `tcp_retained(id)` | 原始 TCP 句柄仍在本 Stack 持有应用/协议状态、紧凑 TIME_WAIT 或排队控制回复时为 true；不包含已经交给 driver 的输出包。 |
-| `take_tx_wakeup()` | 由 `tcp_write`、`tcp_shutdown`、`tcp_close`、`tcp_abort`、`tcp_connect`、`tcp_accept`、`tcp_complete`、`tcp_refuse`、产生 ACK 义务的 `tcp_read`，以及留下待发分片的 `udp_send_from` 置位。返回 true 时调用方必须唤醒 owner。 |
+| `take_tx_wakeup()` | 由 `tcp_write`、`tcp_write_chunk`、`tcp_shutdown`、`tcp_close`、`tcp_abort`、`tcp_connect`、`tcp_accept`、`tcp_complete`、`tcp_refuse`、产生 ACK 义务的 `tcp_read`，以及留下待发分片的 `udp_send_from` 置位。返回 true 时调用方必须唤醒 owner。 |
 | `tcp_*`、`udp_*` | 语义同 `write(2)`：用 `WouldBlock` 代替阻塞，`tcp_read` 返回 `Ok(0)` 为 EOF，终止错误具有粘性，并在缓冲数据读完之后才返回。`FlowId` 带 generation，过期 id 返回 `Stale`，绝不会命中新占用者。 |
 
 同一个接收批次（最多 64 个包）内的所有 `receive` 必须传入同一个入口时间戳，避免 RTT、RACK 和自动调优把处理延迟当作网络延迟。
@@ -108,7 +108,7 @@ Endpoint 模式只支持主动打开：`tcp_connect` 用 RFC 6056 算法 3 选�
 - **拥塞控制：** 定点 CUBIC（RFC 9438），不使用浮点，配合 HyStart++（RFC 9406）。初始窗口 `min(10·MSS, max(2·MSS, 14600))`；从最后一个数据段起空闲超过一个 RTO 后恢复写入时，窗口（及 HyStart++ 状态）重置为初始值。控制器位于 `Cc` 枚举之后；Reno 变体只用于参照测试。
 - **pacing：** 令牌桶，慢启动 2.0 × cwnd/SRTT，之后 1.2 × cwnd/SRTT；通常突发 10 个段，但不超过 2 ms 的流量，且至少 1 个段。TSO 可以增大桶的段数。XDP 发送完整 MSS 的 TCP 新数据时，按约 1 ms 的速率额度选择最多 32 个独立校验的包。两条路径均受 2 ms 上限约束。下一次放行时刻是流的 deadline 之一。
 - **计分板：** 每个已发送段一个描述符（结束序号、发送时间、SACKED/LOST/RETRANS 标志、速率采样字段）。`packets_out`、`sacked`、`lost`、`retrans` 字节计数增量维护，debug 构建下每个 ACK 之后与从头重算的结果断言相等。每个 ACK 按 draft-cheng-iccrg 采样 delivery rate，跟踪 app-limited，并通过 `TcpStats` 报告。
-- **发送缓冲。** `tcp_write` 复制进发送环；被接受的字节由栈负责，直到被累计 ACK（SACK 过的数据不会释放，因为对端可能 renege）。记 `chunk = Config::chunk()`，缓冲上限随窗口变化：`min(max(2 × cwnd, 4 × chunk), 限制后的 tcp_snd_buf_max)`，剩余空间至少为 `min(chunk, 上限的一半)` 且池或环尾有空间时报告 `WRITABLE`。Endpoint 默认 16 KiB chunk 下，仍是原来的 64 KiB 下限和 16 KiB 就绪阈值。
+- **发送缓冲。** `tcp_write` 将数据复制到发送环。`tcp_write_chunk` 仅在环尾对齐、缓冲区大小匹配且全部写入时才可交换缓冲区。短写保留未写入的后缀。已接受的字节由栈负责，直到被累计 ACK（SACK 过的数据不会释放，因为对端可能 renege）。记 `chunk = Config::chunk()`，缓冲上限随窗口变化：`min(max(2 × cwnd, 4 × chunk), 限制后的 tcp_snd_buf_max)`，剩余空间至少为 `min(chunk, 上限的一半)` 且池或环尾有空间时报告 `WRITABLE`。Endpoint 默认 16 KiB chunk 下，仍是原来的 64 KiB 下限和 16 KiB 就绪阈值。
 
 零窗口处理（persist 探测）、窗口更新恢复和 `snd_wl1/snd_wl2` 窗口跟踪遵循 RFC 9293。探测间隔翻倍直至 120 s，只在窗口打开时复位；使窗口保持关闭的 ACK 只复位重试计数（连续 15 次无应答的探测仍会使流失败），不复位间隔。与接收窗口有重叠的段即被接受，已记录的 FIN 之后的数据不被接受。
 
@@ -120,8 +120,8 @@ ACK 取得进展时，同时撤销旧 PTO deadline 与已到期但尚未物化�
 
 - **进展保底。** 每个已接纳的 TCP 流无论全局压力如何，都有权持有 1 个发送 chunk、1 个接收 chunk 和 16 个描述符槽。保底预先预留：`floor_flows = min(max_flows, memory_limit / 保底大小)`，`memory_limit` 扣除保底后的余量是共享池。没有剩余保底时 `tcp_connect` 返回 `Memory`，达到 `max_flows` 时返回 `FlowLimit`；`max_flows` 同时统计 UDP 关联。保底防止这样的死锁：窗口占满整个池，使 `tcp_write` 没有空间，而对端恰恰在等这个请求。
 - **承诺。** 保底之外的接收窗口空间在通告之前先从共享池*承诺*，而 chunk 在数据到达时惰性分配。因此窗口内的数据不会因缺少内存被丢弃。栈记住曾通告的最大右沿且从不收回；窗口缩放取整只会把线上值向下取整，绝不超过承诺。初始接收目标是 `min(65535, 限制后的 tcp_rcv_buf_max)`，而不是一个 chunk：共享空间足够时，通告窗口会承诺多于保底的空间，即使流已空闲且没有驻留的载荷 chunk。
-- **诚实计账。** 预算按 chunk 容量（和描述符存储）计费，而非逻辑字节。`StackStats.memory_committed` 为已用保底加共享 TCP 承诺；`memory_allocated` 是实际驻留的 chunk 和描述符存储，加上池缓存的空闲 chunk。只要有 chunk 在用，缓存最多保留 256 个（一次突发写入及其 ACK 从缓存取还，不经过分配器）；没有 chunk 在用时只留一个备用，所以空闲栈的 `memory_allocated` 至多一个 chunk。这两个值只覆盖 TCP 池，不含重组或排队的 UDP；配置共享预算时，`MemoryBudget::used()` 还包括重组、排队的超时引用报文和待发 UDP 数据报的容量计费。
-- **空闲流。** 保底是计账上的保证，而不是驻留内存。环变空（接收环已读完且没有乱序数据，发送环已被全部确认）就把所有 chunk 还给池；没有在途数据时，描述符存储（包括保底部分）也被释放。下一次写入或到达的段再从池缓存取，所以保底永远不会无法兑现。乱序区间表、chunk 列表桩和定时器堆在变空或变稀疏时同样收缩。空闲的已建立流保留 `Tcb`（有大小断言，不超过 1 KiB）、slab 槽、流表桶、定时器项和 chunk 列表桩。`tests/idle_footprint.rs` 在 1000 条已建立流重复请求/响应后按分配器取整统计堆占用，要求最多保留一个共享缓存 chunk，且每流不超过 1.5 KiB。紧凑 TIME_WAIT 表项不占 chunk。
+- **诚实计账。** 预算按 chunk 容量（和描述符存储）计费，而非逻辑字节。`StackStats.memory_committed` 为已用保底加共享 TCP 承诺；`memory_allocated` 是实际驻留的 chunk 和描述符存储，加上池缓存的空闲 chunk。Endpoint 最多缓存 256 个 chunk，全部归还后最多保留 1 个。透明模式最多缓存 1 MiB（256 × 4 KiB 或 64 × 16 KiB）。最后一条 TCP 流退出或连续 100 ms 没有 chunk 在用时，最多保留 1 个。`poll_timeout` 和 `handle_timeout` 驱动该定时器。描述符扩容时可提前释放缓存，以免超出 `memory_limit`。这两个值只覆盖 TCP 池，不含重组或排队的 UDP；配置共享预算时，`MemoryBudget::used()` 还包括重组、排队的超时引用报文和待发 UDP 数据报的容量计费。
+- **空闲流。** 保底只承诺记账额度；实际驻留内存按需分配。环变空（接收环已读完且没有乱序数据，发送环的数据已全部确认）就把所有 chunk 还给池；没有在途数据时，描述符存储（包括保底部分）也被释放。下一次写入或到达的段再从池缓存取，所以保底总能兑现。乱序区间表、chunk 列表桩和定时器堆在变空或变稀疏时同样收缩。空闲的已建立流保留 `Tcb`（有大小断言，不超过 1 KiB）、slab 槽、流表桶、定时器项和 chunk 列表桩。`tests/idle_footprint.rs` 在 1000 条已建立流重复请求/响应后按分配器取整统计堆占用，要求最多保留一个共享缓存 chunk，且每流不超过 1.5 KiB。紧凑 TIME_WAIT 表项不占 chunk。
 - **进程共享预算。** `Config::shared_budget`（`Option<Arc<MemoryBudget>>`，`MemoryBudget::new(limit_bytes)`、`limit()`、`used()`）让多个栈在各自 `memory_limit` 之外共用字节上限。发送环写入或借用空间时，将新增共享块和索引扩容合并计费；额度不足时仍接受能支付的前缀。ACK 或借用回滚时合并退还释放的容量。预算耗尽不影响已接纳流的保底；流退休时退还保底，丢弃 `Stack` 时退还剩余额度。预算无锁，不做 I/O。
 - 每流缓冲上限被限制在一个 chunk 到 1 GiB 之间，使序号运算保持模运算安全。
 
@@ -177,6 +177,10 @@ realm 的半开、UDP 与 ICMP 限额仍共享；各 owner 分摊流槽、Stack 
 
 XDP owner 先注册 readiness，再重查设备与输出状态，按本轮服务后计算的最早实际义务等待。未归还 CQ、TX consumer 可见性延迟及未读/不完整 RX 保留有条件的 1ms 重试；仅已投递 FILL 不产生该重试。需要 metadata 的设备保留每秒故障检查。阻塞 scope 保留原有 100ms 共享预算后备，已设期限直到服务才重置，不被无关轮询延后。shutdown intent 在阻塞的控制命令完成前即可唤醒 capture；不承诺整个进程零唤醒。
 
+XDP worker 以纳秒精度将剩余等待时间传给 `epoll_pwait2`。若内核返回 `ENOSYS`，则改用 `epoll_wait`，将正的等待时间向上取整到毫秒。回退只计一次等待。
+
+每个物理端口在 RX 批次结束时检查 FILL 的 `NEED_WAKEUP`，空批次也检查。输出阶段可处理稍后出现的请求，但同一轮不会重复唤醒 RX。若 RX 唤醒遇到暂时性错误，端口会保留 1 ms 的条件重试，直到唤醒成功或标志清除。
+
 AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEED_WAKEUP 前发布完整前缀。读取 ring 或归属、显式 kick 和处理 CQ 也会先发布前缀。独立发送立即发布并 kick。工作错误与唤醒错误独立返回。panic 时发布已完成前缀并关闭准入，真实 CQ 完成后才释放相应 owner。
 
 按类别导出输出时，最多填充调用者提供的 64 个空 lease 槽，保持类别内 FIFO 顺序，不复制载荷。XDP daemon 每轮每 realm 每类别最多考虑 32 个输出，暂存/已导出的 CPU 输出、直接生成包及已生成但被处置的包共用该上限。实际端口 MTU、类别 credit 和 TX ring 空间继续决定容量；CPU 批量保留短包 singleton 后备。一个类别阻塞不妨碍另一个类别；无输出或容量探测失败不算进展，也不能据此 busy-poll。CQ 每轮最多验证 64 个 descriptor，只借出全部 descriptor 已完成的包 owner，按真实 scope 分组归还。后续 CQ 非法也不阻止已验证完成前缀的释放；未完整归还的 SG owner 继续保留。退休回调和非 Endpoint sidecar 析构在解锁后执行，TCP ACK 持有与设备完成相互独立。
@@ -203,11 +207,13 @@ Capture 退役以 `PacketEndpoints::retains` 为准，包括控制器 DNS 查询
 
 plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts 保留独立的执行域，不另设 DNS 表。
 
-`control::netstack::capture_scope(mtu, realms, bulk_frames, &budget)` 与 `ControlPlane::capture_budget` 让 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动按 `(effective / 8).clamp(384 MiB, 4 GiB)` 并受 `min(effective, max(64 MiB, effective / 2))` 约束确定根预算，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。准入 `R` 个 realm 时，每个 Stack 的 limit 为 `root_limit / 2 / R`；在 `384 MiB` 以内 flow/slot 上限保持 `min(4096 / R, 1024)`、waiter 至多 `256`，超过 `384 MiB` 后总槽位按每 `256 KiB` 增 1 至最多 `16,384`（单域上限 `max(1024, total / 4)` 至多 `4,096`，waiter `max(total / 16, slots / 4)` 至多 `1,024`）。默认 scope 保留 32 个 control frame，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(32 + bulk_frames) * mtu.max(1280)` 字节计费：bulk 128 对应 160 个 frame，bulk 256 对应 288 个 frame。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。两个 helper 都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 总承诺。
+`control::netstack` 的捕获构造函数与 `ControlPlane::capture_budget` 使 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。单队列 TUN 与嵌入式裸 TUN 使用 `capture_scope_with_output`，多队列 TUN 使用 `capture_tun_realm`，XDP 使用 `capture_realm_for_workers`。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动时按 `(effective / 8).clamp(384 MiB, 4 GiB)` 计算根预算，并受 `min(effective, max(64 MiB, effective / 2))` 约束，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。
+
+准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 初始使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
 
 Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
-XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢出且不超过 4096 字节时，TX 可用单帧（Ethernet 加最多两层 VLAN 标签）。这不代表 RX 也一定是单帧；仍须校验分散聚集（SG）能力和实际绑定。
+XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢出且不超过 4096 字节时，TX 可用单帧（Ethernet 加最多两层 VLAN 标签）。这不保证 RX 也是单帧；仍须校验分散聚集（SG）能力和实际绑定。
 
 | 可发送队列 | RX / control / bulk 帧数 | 环项数 | UMEM | 每个 realm 的基础 bulk 帧数 |
 |---|---:|---:|---:|---:|
@@ -216,9 +222,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 | 巨帧，宽档 | 512 / 32 / 224 | 512 | 3 MiB | 128 |
 | 巨帧，窄档 | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-在单帧档位，若只有一个物理成员且每个本地 worker 各有一个队列，两个 owner 启动时每人分到 16 个 control 帧和 128 个 bulk 帧；三个或四个 owner 则每人分到 8 个和 64 个。开放准入前，每个请求直接生成 UDP 输出的 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll），整组才有资格扩窗。缺少后端时全组保持窄窗，不影响启动。仅在共享预算还能覆盖窗口替换峰值及所需的 TCP 归属目录扩容时，才将全组一次扩大到每人 32 个 control 帧和 256 个 bulk 帧。Stack 内存和流数上限不变。
+单帧 realm 只有一个物理成员、独占该设备，且启动时从 `/sys/class/net/<name>/speed` 读到的链路速率不低于 2500 Mbps 时，每个 owner 才能超过 256 个 bulk 帧。无标签 realm 和 VLAN realm 共用一个端口时，各自的上限仍为 256。独占且报告 10000 Mbps 的 `veth` 也符合条件。该门槛依据 10 GbE 实测结果设定，未在 2.5 GbE 或 5 GbE 上逐档测试。文件缺失、读取失败、格式无效、数值非正或 Linux 返回 `SPEED_UNKNOWN`（`4294967295`）均视为速率未知。速率变化不影响捕获复核。上限 448 为 Port 的 480 个 bulk 帧留出一个 TX 批次（32 帧）。多成员 realm 保留基础额度，巨帧和 TUN 的定容不变。
 
-非本地的共享路径仍仅允许单成员的两个 owner 成对扩窗。三个或四个共享 owner 每人最多保留 8 个 control 帧和 64 个 bulk 帧，较小的 bulk 预算仍然分摊。这些额度不保证硬件吞吐。
+honk 先绑定 Port，再尝试扩窗，不会为此降低 RX 档位。单个 owner 从 32 个 control 帧和 256 个 bulk 帧开始。两个 owner 每人从 16/128 开始，三个或四个则每人从 8/64 开始。每个请求直接生成 UDP 输出的本地 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll）。三个或四个共享 owner 不扩窗。
+
+开放准入前，honk 在适用上限内依次尝试每人 448、384、256 个 bulk 帧。每次尝试超过 256 的档位时，整个 realm 只为协议栈预留一次 `root_limit / 2`，不按 owner 重复预留。预留覆盖所有窗口、本地元数据和 TCP 归属目录的整个替换峰值。256 档无需这笔额外预留，两个 owner 的初始目录已能容纳该档。全组一起切换到每人 32 个 control 帧和选定档位的 bulk 帧。每次失败都保持目录不变，退还全部临时预留后再试。缺少后端或预算不足时保留原窗口，不影响启动。启动日志记录实际 `scope_bulk_frames`、owner 数、是否扩窗和链路速率。协议栈上限不变，窗口大小不保证硬件吞吐。
 
 每个 worker 在每个物理成员上仅用自己的第一个队列发送。其余队列保留相同的 RX/FILL 容量和 64 项完成环，不分配 TX 帧或 TX 环，也不参与 TX 校验和卸载协商。MTU 9000 始终使用软件校验和。
 
@@ -236,6 +244,8 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、TUN guard、回程 link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
 
+独立 TUN 的工作线程默认使用 4 KiB 的 `tcp_chunk`。仅当 IPv4 和 IPv6 均启用 TSO、捕获预算至少为 384 MiB，且该线程的 TCP 池按配置的流数均摊后每流至少有 96 KiB 时，才改用 16 KiB。
+
 单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
@@ -246,9 +256,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
 
-[TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再借用协议栈的头和载荷切片执行一次 `writev`。setup 在每个队列 FD 上回读 10 字节小端 vnet 头，要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；仅普通独立 TUN 协商成对的 USO4/6，基础掩码不受支持则拒绝启动。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
+队列按先进先出的顺序处理就绪流。只有用掉每轮 32 个包额度中的至少 24 个，且已为至少两条已建立的流提交发送（就绪流数的八分之一向上取整后更大时取该值），才会为扩大同流批次而把队尾留到下一轮。只要还有就绪工作，队列就立即调度下一轮，不等新包到达。
 
-每个 scope/class 每轮最多处理 32 次发送或维护。完整记录写成功才提交协议状态。EAGAIN 保留待发报文并重新注册可写唤醒，EINTR 在本轮预算内重试。短写或零写立即终止该设备。就绪和 joined close 期间服务所有 driver。DNS 事实独立于执行域共享。Socket HostFacts 保留原始来源有效期与所有权；plain 不提供进程权威。Direct 新建 dial，不保留原 socket operation 或 pre-NAT/TTL 行为。
+[TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再通过 `poll_transmit_iov` 获取新报文。启动时在每个队列 FD 上回读 10 字节小端 vnet 头，要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；仅普通独立 TUN 协商成对的 USO4/6，基础掩码不受支持则拒绝启动。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
+
+每个 scope/class 每轮最多处理 32 次发送或维护。应用可并发读写时，设备接管报文即提交协议状态，不等待 `writev`。驱动用预付费的快照固定 TCP 载荷，收到 ACK、追加数据或关闭流都不会改变待写记录。同步借用则在完整写入后才提交。EAGAIN 保留待发报文并重新注册可写唤醒，EINTR 在本轮预算内重试。短写或零写立即终止该设备。就绪和 joined close 期间服务所有 driver。DNS 事实独立于执行域共享。Socket HostFacts 保留原始来源有效期与所有权；plain 不提供进程权威。Direct 新建 dial，不保留原 socket operation 或 pre-NAT/TTL 行为。
 
 每个 [Host 出口](./datapath.md#host-来源托管) 使用与辅助 LAN 相同的 `(root_limit / 96).clamp(4 MiB, 32 MiB)` 私有 TUN/Stack 份额，不创建 Copy Port。元数据、设备对象、程序以及重载时两代并存的开销计入同一捕获根预算。两张 socket storage 的动态元素由内核按活动 socket 分配；它们及未来外部创建的 cgroup 的增量不属于 honk 的内存硬上限。流的 PID 和规范化进程名来自其精确 Endpoint 归属记录，不是最近一个发送者或 TUN HostFacts 收据。
 
@@ -267,7 +279,7 @@ qualify；过期或正在关闭的 marker 不会接纳后继 incarnation。捕�
 
 UDP 仅在既有 Ready owner 快路径返回 `Enqueued` 时 qualify，零长度 datagram 同样适用。
 Initializing/慢路径排队、逐查询 DNS 的未知结果以及成功返回的拒绝/no-op 均为 false；
-`Some(QueueFull/Closed/CapacityRejected/IdentityMismatch)` 不代表入队成功。普通、拥有
+`Some(QueueFull/Closed/CapacityRejected/IdentityMismatch)` 不等于入队成功。普通、拥有
 重组包及 split 载荷保留原有分发与压力语义；split 输入仅在每块都 Ready-enqueued 时
 qualify。既有 queue/memory 错误仍原样返回。普通 receive API 使用编译期禁用 reporting
 的路径，没有 reporting 分配、额外 parser、读时钟或跨调用的“上一个包”状态。
@@ -282,7 +294,7 @@ qualify。既有 queue/memory 错误仍原样返回。普通 receive API 使用�
 
 Packet TCP 写半关闭会等待握手完成，不把暂时的 `WouldBlock` 变成 reset。flush 仍是本地 no-op，不承诺 ACK 或交付，但 scope 显式 abort 后会失败。raw/非 DNS UDP/53 的 endpoint 身份包含初始 outbound/mark 和最终性：改变判决不能复用旧 transport，而非最终 fallback 仍保留配置允许的嗅探。有效的非 must DNS 继续走控制器，must 保持固定 raw 路径。
 
-所给预算统计 packet 存储/预留，不是全进程 RSS，也不代表既有 outbound runtime 的全部分配均已计入；内核 socket buffer 另算。该入口是显式 Endpoint 路径，不代表内核转发、抓包 metadata 校验或性能结果。
+所给预算统计 packet 存储/预留，不是全进程 RSS，也不包含既有 outbound runtime 的全部分配；内核 socket buffer 另算。该入口是显式 Endpoint 路径，不等于内核转发、抓包 metadata 校验或性能结果。
 
 ### 实验性 AF_XDP 消费端
 
@@ -319,16 +331,16 @@ UMEM 映射和预算计费一直保留到进程退出。socket close 或 ring �
 
 ### TCP 接纳
 
-未知四元组的普通 SYN 会创建一个处于 `SYN_RECEIVED` 的待定流，且不发送任何内容；流在未决定或被延迟期间忽略所有输入，所以重传的 SYN 被吸收，不会产生第二个流或第二次上报。待定流已持有内存保底，但尚未承诺接收窗口；窗口由 `tcp_accept` 承诺。
+未知四元组的普通 SYN 会创建一个处于 `SYN_RECEIVED` 的待定流，且不发送任何内容；流在未决定或处于延迟接纳期间忽略所有输入，所以重传的 SYN 被吸收，不会产生第二个流或第二次上报。待定流已持有内存保底，但尚未承诺接收窗口；窗口由 `tcp_accept` 承诺。
 
 | 调用 | 约定 |
 | --- | --- |
-| `poll_accept() -> Option<SynInfo>` | 每个新流上报一次：`id`、`client`、`original_dst`、客户端的 `mss`（缺失时 536 或 1220，至少 48）、`wscale`、`sack`、`timestamps`。 |
+| `poll_accept() -> Option<SynInfo>` | 每个新流上报一次：`id`、`client`、`original_dst`、`dscp`、客户端的 `mss`（缺失时 536 或 1220，至少 48）、`wscale`、`sack`、`timestamps`。 |
 | `tcp_accept(id, AcceptOpts)` | `when: AcceptWhen::Now` 排队发送 SYN-ACK；`AcceptWhen::Deferred { deadline }` 持有 SYN-ACK 直到 `tcp_complete`（上游拨号之后）；若 `deadline` 先到，流以 `TimedOut` 失败且不发送任何内容。`max_mss` 在两个方向上限制 MSS（下限 48）；应使用客户端真实的出口 MTU，tun 的 MTU 不能说明它。`keepalive` 启用 [Keepalive](#keepalive)。默认值（`AcceptOpts::default()`）：`Now`、不限制、无 keepalive。流已死亡时返回该流的错误（例如 `TimedOut`），已决定过则返回 `Closed`，旧句柄返回 `Stale`。 |
-| `tcp_complete(id)` | 放行被延迟流的 SYN-ACK。流不在被持有状态时返回 `Closed`。 |
+| `tcp_complete(id)` | 放行处于延迟接纳的流的 SYN-ACK。流不在被持有状态时返回 `Closed`。 |
 | `tcp_refuse(id, Refuse)` | 在 `poll_transmit` 真正输出被动 SYN-ACK 之前有效，包括 `tcp_accept(Now)` 或 `tcp_complete` 之后，以及因 buffer 过小而未能输出之后（输出后和主动打开的流上被忽略，改用 `tcp_abort`）。遗忘该流并释放句柄。`Refuse::Rst` 回 RST\|ACK，`Drop` 什么也不回，`IcmpUnreachable` 回 host unreachable，`IcmpAdminProhibited` 回 administratively prohibited（见 [ICMP 生成](#icmp-生成)）。RST 和 ICMP 回复经过容量 128 的控制队列。 |
 
-`MAX_DEFERRED` 为 25 秒，使栈先于边缘 classifier 自己 30 秒的交接过期放弃。`poll_accept` 从未上报的 SYN 在到达 25 秒后被静默遗忘（客户端会重试）；已上报或被延迟、但到截止时间（不晚于 SYN 之后 25 秒）仍未被接受或完成的流，以 `TimedOut` 失败且不发送任何内容，并产生 `ERROR`，应用仍须关闭自己的句柄。
+`MAX_DEFERRED` 为 25 秒，使栈在边缘 classifier 自身 30 秒的交接过期之前放弃。`poll_accept` 从未上报的 SYN 在到达 25 秒后被静默遗忘（客户端会重试）；已上报或处于延迟接纳、但到截止时间（不晚于 SYN 之后 25 秒）仍未被接受或完成的流，以 `TimedOut` 失败且不发送任何内容，并产生 `ERROR`，应用仍须关闭自己的句柄。
 
 接纳限制：
 
@@ -337,7 +349,7 @@ UMEM 映射和预算计费一直保留到进程退出。socket close 或 ring �
 
 ### 关闭语义
 
-- 先关闭的一方（主动关闭，含同时关闭）经 `FIN_WAIT_1`/`FIN_WAIT_2`/`CLOSING` 进入 TIME_WAIT，保留 60 秒的紧凑墓碑表项（RFC 9293）。后关闭的一方走 `LAST_ACK` 到 `CLOSED`，不保留任何东西。由于先关闭者总会保留 TIME_WAIT，服务端的 TIME_WAIT 绝不会被跳过。
+- 先关闭的一方（主动关闭，含同时关闭）经 `FIN_WAIT_1`/`FIN_WAIT_2`/`CLOSING` 进入 TIME_WAIT，保留 60 秒的紧凑墓碑表项（RFC 9293）。后关闭的一方走 `LAST_ACK` 到 `CLOSED`，不保留任何状态。由于先关闭者总会保留 TIME_WAIT，服务端的 TIME_WAIT 绝不会被跳过。
 - 墓碑对合法的重传 FIN 回 ACK 并重启 60 秒计时。完全位于已消费 FIN 之前的数据段（带 ACK，允许 PSH，无 SYN/RST/FIN，ACK 号与时间戳通过与 FIN 相同的检查）可能是对端在我方最终 ACK 丢失后重传其未确认的尾部：它只换来一个合并的 ACK，使对端离开 `CLOSING`。接收该数据不重置过期时间，也不更新 `ts_recent`。既有的待发送义务仍有效：处理过期时若 ACK 尚未输出，计时器会重新延后 60 秒而非丢弃待发输出，因此 driver 必须继续拉取。其他段被忽略。同一四元组的新 SYN 只有在 RFC 6191 检查通过时才会取代墓碑：其时间戳比最后一次见到的更新，或在没有可用时间戳时，其序号超出旧的 `rcv_nxt`；时间戳更旧的 SYN 被视为游离的重复包并被忽略。新流的 ISS 被强制置于旧 `snd_nxt` 之后。
 - **Driver 约定。** 该表项在最后一次 FIN 交换之后至少在栈内存活 60 秒。这段时间内 driver 必须继续把该四元组的包送给 `receive`：栈前面的任何投递状态（eBPF redirect 表项、流表）都必须比流活得更久，否则客户端重传的 FIN 会到达真实服务器而不是墓碑，并被回以 RST。`StackStats::timewait_entries` 统计存活的墓碑。
 
@@ -403,8 +415,8 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 
 - **TCP RX（GRO）。** `receive_reported` 把 TCP super-packet 作为一个连续段接收。延迟 ACK 和 quickack 节奏按 `ceil(被接受的载荷长度 / size)` 个帧计数，不会把头部当成多个 TCP 输入重放。该 run 只产生一个受正常 ACK 时序约束的累计 ACK 义务，而不是一串可能触发伪丢包恢复的重复 ACK。UDP RX 改为通过 `Rx::TransparentSplit` 暴露数据报边界（[透明 UDP](#透明-udp)）。
 - **TCP TX（TSO）。** `poll_transmit_with(now, out, caps)` 只在透明模式下使用按地址族的 `tso4`/`tso6` 能力。TCP 数据可作为 `GsoKind::Tcp` super-packet 输出，分段大小按 MSS/PMTU，最后一段可较短。当前 emitter 把含头部的聚合包限制在 65535 字节和 `out.len()` 内；拥塞与接收窗口、描述符空间、pacing 令牌和约 1 ms pacing 速率的自动定长进一步限制它。pacing 突发仍不超过 2 ms 流量（至少一个段）。每个被代表的段保留自己的发送描述符；连续丢失的段可以作为一个 TSO 包重传。输出 buffer 较小时退化为普通包；SYN、纯 ACK、控制回复、TIME_WAIT 回复、ICMP 和排队的 UDP IP 分片仍是普通包。Endpoint 模式忽略所有 `TxCaps`；`TxCaps::NONE`（也是默认值）与 `poll_transmit` 输出相同。
-- **UDP TX（USO）。** `udp_send_gso_from((src, dst), payload, size, caps, out)` 把 `payload` 当作连续数据报，在透明模式下使用该地址族的 `uso4`/`uso6` 能力。每个 super-packet 至多 64 个数据报（`MAX_USO_TX`）；每个 `size` 字节数据报加 IP/UDP 头必须装进 MTU，聚合 UDP 长度（IPv4 总长度同理）必须装进 65535。大小为零或超出大小/数量上限为 `TooLarge`；地址族不一致为 `FamilyMismatch`；多数据报 run 缺少透明模式或对应能力时为 `Offload`。载荷至多 `size` 字节时，即使无对应能力也使用普通 `udp_send_from`，包括其分片与唤醒行为。整个 super-packet 直接写入 `out`，不排队；buffer 过小为 `BufferTooSmall`，所有错误都不消耗任何东西。
-- **TX 描述符与 driver 合同。** `Transmit { len, gso, csum, flow }` 描述 `out[..len]`，`flow` 具有上文 Stack 局部寿命。单包的 `gso` 为 `None`。TCP 默认使用 `TxCsum::Full`。透明驱动可以独立启用 `csum4` 或 `csum6`，接收对应地址族的 TCP 部分校验和。卸载包带 `GsoTx { kind, size, hdr_len }` 与 `TxCsum::Partial { start, offset }`，字段保存聚合 L4 长度的未取反伪首部和。Linux TUN 接收 TCPv4/TCPv6 GSO，并通过保留的描述符输出 TSO；内核负责分段并完成首部/校验和。TUN 不宣告 UFO 或 `TUN_F_TSO_ECN`；UDP L4 分段仅用于协商成功的普通独立 TUN；栈的 UDP offload API 仍供明确具备能力的嵌入使用。AF_XDP 生成普通输出，不执行软件 GRO。aggregate 不能当普通 wire packet 发送。
+- **UDP TX（USO）。** `udp_send_gso_from((src, dst), payload, size, caps, out)` 把 `payload` 当作连续数据报，在透明模式下使用该地址族的 `uso4`/`uso6` 能力。每个 super-packet 至多 64 个数据报（`MAX_USO_TX`）；每个 `size` 字节数据报加 IP/UDP 头必须装进 MTU，聚合 UDP 长度（IPv4 总长度同理）必须装进 65535。大小为零或超出大小/数量上限为 `TooLarge`；地址族不一致为 `FamilyMismatch`；多数据报 run 缺少透明模式或对应能力时为 `Offload`。载荷至多 `size` 字节时，即使无对应能力也使用普通 `udp_send_from`，包括其分片与唤醒行为。整个 super-packet 直接写入 `out`，不排队；buffer 过小为 `BufferTooSmall`，所有错误都不消耗任何状态。
+- **TX 描述符与 driver 合同。** `Transmit { len, gso, csum, flow, source }` 描述 `out[..len]`，`flow` 具有上文 Stack 局部寿命，`source` 携带由协议或输出 owner 保留的原始来源快照。单包的 `gso` 为 `None`。TCP 默认使用 `TxCsum::Full`。透明驱动可以独立启用 `csum4` 或 `csum6`，接收对应地址族的 TCP 部分校验和。卸载包带 `GsoTx { kind, size, hdr_len }` 与 `TxCsum::Partial { start, offset }`，字段保存聚合 L4 长度的未取反伪首部和。Linux TUN 接收 TCPv4/TCPv6 GSO，并通过保留的描述符输出 TSO；内核负责分段并完成首部/校验和。TUN 不宣告 UFO 或 `TUN_F_TSO_ECN`；UDP L4 分段仅用于协商成功的普通独立 TUN；栈的 UDP offload API 仍供明确具备能力的嵌入使用。AF_XDP 生成普通输出，不执行软件 GRO。aggregate 不能当普通 wire packet 发送。
 
 ### 内存与 chunk 大小
 
@@ -428,9 +440,7 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 
 ## 尚未实现
 
-以下内容目前不在 `crates/honk-netstack/src` 中，或不在仓库中；这份清单就是本页论断的边界。
-
-- Netmap、Windows 和原 operation custody 仍未实现。TUN 可选提供 socket HostFacts；Direct 新建 dial，不具备原 operation 或 pre-NAT/TTL 等价性。实现不代表 VM 实测、生产或硬件验收。
+- Netmap、Windows 和原 operation custody 仍未实现。TUN 可选提供 socket HostFacts；Direct 新建 dial，不具备原 operation 或 pre-NAT/TTL 等价性。实现不等于 VM 实测、生产或硬件验收。
 - eBPF/TC 一侧：classifier 的投递位、把流导向栈的 steering、必须比 TIME_WAIT 活得更久的投递状态（[关闭语义](#关闭语义)），以及在 TC 层代理非首分片。
 - ICMP 代理：在客户端与真实上游之间转发 echo 或错误。栈只会针对未确认的 TCP 序号消费 ICMP，并生成上文列出的错误。
 - 透明模式的任何性能门槛或实测数字。
@@ -448,7 +458,7 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 - **Allowed IPs（单 peer）。** 拨号或 UDP 关联的目标若在 `wg_allowed_ips` 之外（或所在地址族没有隧道地址），会在发出任何包之前被拒绝；之后对其他不被允许目的地的 UDP 发送是 `Policy` 拒绝；源地址在其之外的入站 inner 包在进入栈之前被丢弃。列表被聚合为有序、不相交的网络并用二分查找。目标始终是数字地址，目标域名不会在远端解析。Allowed IPs 不用于在多个 peer 之间选择，因为 peer 只有一个。
 - **Endpoint。** 所有解析出的地址都是候选（地址族交替；双栈 IPv6 socket 以映射地址承载 IPv4 peer）。会话建立之前 initiation 在 1 秒与再过 2 秒后重发（刻意偏离 boringtun 首次重试在 5 秒，使一个丢失的数据报不会让 3 秒拨号失败），每次发往下一个候选，之后沿用 boringtun 的 5 秒节奏。握手尝试超时会让下一次获取重新解析域名。来自新源地址并通过认证的数据报会移动 outer endpoint（roaming）；cookie reply 不算认证。
 - **UDP。** 每个已准备的 source 一个栈 socket，服务所有目的地（`MultiTargetTransport`）；收到的数据报复制进容量 256 的有界队列，溢出按 socket 缓冲区语义丢弃。confirmed 发送只有在 owner 把数据报交给 socket 之后才完成。
-- **错误归因。** 对 SYN 的 inner RST 或 ICMP unreachable，以及 allowed IPs 之外或所属 IP 族没有隧道地址的目标（TCP 拨号或打开 UDP 关联，在任何握手之前拒绝），是目标失败。SYN 超时仅当对端在拨号期间送达过其他 inner 包时才是目标失败，否则保持为无类型超时，Score 按节点保守处理。握手预算耗尽的等待者得到节点失败，同一次尝试上的等待者共享它，但隧道本身不失败；存在流时 boringtun 会话过期以及 owner 任务意外结束，会让隧道对所有等待者失败一次（同一个共享节点失败事件）。认证失败的数据报被静默丢弃（没有失败阈值：源地址可伪造）。本地耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是 `Capacity` 拒绝。隧道被其所有者关闭（runtime 关闭、设置被替换、进程关闭）时，流以 `RuntimeClosed` 失败，它不是节点失败。handler 自身不报告 Score 或健康。
+- **错误归因。** 对 SYN 的 inner RST 或 ICMP unreachable，以及 allowed IPs 之外或所属 IP 族没有隧道地址的目标（TCP 拨号或打开 UDP 关联，在任何握手之前拒绝），是目标失败。SYN 超时仅当对端在拨号期间送达过其他 inner 包时才是目标失败，否则保持为无类型超时，Score 按节点保守处理。握手预算耗尽的等待者得到节点失败，同一次尝试上的等待者共享它，但隧道本身不失败；存在流时 boringtun 会话过期以及 owner 任务意外结束，会让隧道对所有等待者失败一次（同一个共享节点失败事件）。认证失败的数据报被静默丢弃（没有失败阈值：源地址可伪造）。本地耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是 `Capacity` 拒绝。所有者关闭隧道（runtime 关闭、设置替换、进程关闭）时，流以 `RuntimeClosed` 失败，它不是节点失败。handler 自身不报告 Score 或健康。
 
 ## 验证
 
@@ -468,10 +478,10 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 | IP | Endpoint 模式：无分片与重组（分片被丢弃，超长 UDP 为 `TooLarge`），不生成 ICMP。透明模式在 `FragmentLimits` 内重组并保留 IP ECN，对 UDP 回复分片，至多 64 KiB。发送不带 IPv4 选项。 |
 | TCP | listen/accept 仅在透明模式，供配置 XDP/TUN 使用；accepted-flow keepalive 可选。无 urgent-data API、TCP Fast Open、ECN 协商或 PLPMTUD，仅 CUBIC；忽略未知 option，畸形长度终止解析。 |
 | 接收 | 每流最多 32 个乱序区间；ACK 拉伸受 64 包接收批次限制。 |
-| 规模 | 空闲的已建立流约占 1.4 KiB 堆（无 chunk）；每条隧道 4096 个流，每条被接纳的流从进程预算预留约 33 KiB 的 floor；预算即份额（默认 256 MiB，honk 取内存的 1/8，限制在 64 MiB..4 GiB），所有隧道的栈共同使用，64 MiB / 256 MiB / 1 GiB 下仅 floor 约可容纳 2,000 / 8,000 / 32,000 条流；活动隧道数由其固定开销限制，`share / 4 MiB`，夹在 1..128；`max_flows` 统计 UDP 关联；每条隧道一把锁、一个 owner 任务，因此单条隧道受限于一个核。 |
-| WireGuard | 每条隧道恰好一个 peer；无入站连接；IPv4 与 IPv6 各自需要配置隧道地址；endpoint 域名只在握手尝试超时之后的下一次获取时重新解析，已有会话时端点集合不变；每个 control plane 每个（密钥对，端点）只有一条隧道（不带 runtime 的拨号共用一个单独的进程级 registry），每个 registry 的活动隧道最多 `share / 4 MiB` 条（1..128，见规模）；共享密钥对与端点的节点必须所有隧道设置一致，否则互相替换，主机名与 IP 字面量写法的同一端点是不同的隧道；内层 MTU 至多 65472，使外层数据报装得进一个 UDP 载荷。 |
+| 规模 | 空闲的已建立流约占 1.4 KiB 堆（无 chunk）。每条隧道允许 4096 个流，每条被接纳的流从进程预算预留约 33 KiB 的 floor。预算份额默认 256 MiB；在 honk 中取内存的八分之一，并限制在 64 MiB..4 GiB。所有隧道的栈共同使用这份预算。64 MiB / 256 MiB / 1 GiB 下仅 floor 约可容纳 2,000 / 8,000 / 32,000 条流。活动隧道数受固定开销限制，为 `share / 4 MiB`，夹在 1..128。`max_flows` 统计 UDP 关联。每条隧道一把锁、一个 owner 任务，因此单条隧道受限于一个核。 |
+| WireGuard | 每条隧道恰好一个 peer；无入站连接；IPv4 与 IPv6 各自需要配置隧道地址。endpoint 域名只在握手尝试超时后的下一次获取时重新解析，已有会话时端点集合不变。每个 control plane 每个（密钥对，端点）只有一条隧道；不带 runtime 的拨号共用一个单独的进程级 registry。每个 registry 的活动隧道最多 `share / 4 MiB` 条（1..128，见规模）。共享密钥对与端点的节点必须所有隧道设置一致，否则互相替换。主机名与 IP 字面量写法的同一端点是不同的隧道。内层 MTU 至多 65472，使外层数据报能装进一个 UDP 载荷。 |
 | 透明 | core packet 嵌入与 Linux XDP/TUN Endpoint 后端。暂不支持 netmap、Windows 或 Android/VpnService。TUN 支持 1–8 个队列及 checksum/TCP offload，socket HostFacts 只支持单队列。仅使用守护进程自建的非持久化 FD。Direct 新建出站 socket，使用新的操作与路由语义。第二阶段需要一次性 VM 验证 Linux 设备行为及 1/2/4/8 队列扩展性。 |
-| 验证 | 没有对非 Linux TCP 实现的互通测试，没有 ARM 实测，也没有跑 `test-routing`/`test-netns` 虚拟机门槛。设计阈值在一台 x86-64 4-vCPU 虚拟机上以内核 WireGuard + 内核 TCP 为对照实测（不是设计里的同一外层引擎 + TUN 对照臂，且 honk 一侧多一跳本地中继）：G1–G4 通过，G5 下行公平性按中位数通过，G5 空闲内存（含驱动与中继状态约每流 4 KiB）未达到 1 KiB 目标；证据在 `bench` 分支的 `bench/netstack/results/` 下。 |
+| 验证 | 没有针对非 Linux TCP 实现的互通测试，没有 ARM 实测，也没有运行 `test-routing`/`test-netns` 虚拟机门槛。设计阈值在一台 x86-64 4-vCPU 虚拟机上以内核 WireGuard + 内核 TCP 为对照实测（不是设计里的同一外层引擎 + TUN 对照臂，且 honk 一侧多一跳本地中继）：G1–G4 通过，G5 下行公平性按中位数通过，G5 空闲内存（含驱动与中继状态约每流 4 KiB）未达到 1 KiB 目标；证据在 `bench` 分支的 `bench/netstack/results/` 下。 |
 
 ## 设计验证（P1）
 

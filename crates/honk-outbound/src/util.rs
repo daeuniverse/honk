@@ -3,6 +3,10 @@
 mod network;
 #[cfg(all(test, feature = "socket-protect"))]
 pub(crate) mod protect_tests;
+#[cfg(target_os = "linux")]
+pub(crate) mod receive_limits;
+#[cfg(target_os = "linux")]
+mod receive_window;
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
     open_outbound_socket, socket_protection_refused,
@@ -311,6 +315,8 @@ async fn connect_marked_addr_inner(
 ) -> io::Result<TcpStream> {
     let (socket, admission) = new_tcp_socket(&addr, mark).await?;
     let connect_error = |error| tcp_connect_error(peer, addr, error);
+    #[cfg(target_os = "linux")]
+    let prepared = receive_window::prepare(&socket, addr.ip());
     let stream = match socket.connect(&addr.into()) {
         Ok(()) => {
             let std_stream: std::net::TcpStream = socket.into();
@@ -333,6 +339,8 @@ async fn connect_marked_addr_inner(
         }
         Err(e) => Err(connect_error(e)),
     }?;
+    #[cfg(target_os = "linux")]
+    receive_window::tune(&stream, prepared);
     admission.epoch.check()?;
     Ok(stream)
 }

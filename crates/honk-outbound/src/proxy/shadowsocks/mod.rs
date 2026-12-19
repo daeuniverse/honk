@@ -27,6 +27,8 @@
 
 mod aead2022;
 mod datagram;
+#[cfg(target_os = "linux")]
+mod gro;
 mod stream;
 
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
@@ -559,6 +561,10 @@ impl ShadowsocksHandler {
             server_addr, target
         );
         Ok(SsUdpTransport {
+            #[cfg(target_os = "linux")]
+            gro: Default::default(),
+            #[cfg(target_os = "linux")]
+            gso_refused: Default::default(),
             socket: outbound,
             crypto,
             recv_buf: Default::default(),
@@ -578,6 +584,10 @@ impl ShadowsocksHandler {
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
 struct SsUdpTransport {
+    #[cfg(target_os = "linux")]
+    gro: gro::Receiver,
+    #[cfg(target_os = "linux")]
+    gso_refused: std::sync::atomic::AtomicBool,
     socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
     recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
@@ -638,28 +648,41 @@ fn encode_socks_addr(
 }
 
 impl SsUdpTransport {
-    fn decode(&self, wire: &mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> {
-        let n = wire.len();
-        let datagram = match self.crypto.open(wire) {
-            Ok(d) => d,
-            Err(e) => {
-                debug!(length = n, error = %e, "dropping invalid Shadowsocks UDP datagram");
-                return None;
-            }
+    fn decoder(
+        &self,
+    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
+        let mut batch = match &self.crypto {
+            SsUdpCrypto::V2022(session) => Some(session.rx_batch()),
+            SsUdpCrypto::Legacy(_) => None,
         };
-        // Syntactically valid addresses have already spent their authenticated replay ID.
-        let peer = match datagram.peer {
-            addr::WireAddr::Ip(SocketAddr::V6(v6)) if v6.ip().to_ipv4_mapped().is_some() => {
-                SocketAddr::new(v6.ip().to_canonical(), v6.port())
-            }
-            addr::WireAddr::Ip(peer) => peer,
-            addr::WireAddr::Domain(name, port) => self
-                .reply_ports
-                .bind(self.target_domain.as_deref())
-                .peer(self.target, name, port)?,
-        };
-        let end = n - aead2022::TAG_LEN;
-        Some((end - datagram.payload.len()..end, peer))
+        move |wire| {
+            let n = wire.len();
+            let result = match (&self.crypto, &mut batch) {
+                (_, Some(open)) => open(wire),
+                (SsUdpCrypto::Legacy(c), None) => c.open(wire),
+                _ => unreachable!(),
+            };
+            let datagram = match result {
+                Ok(d) => d,
+                Err(e) => {
+                    debug!(length = n, error = %e, "dropping invalid Shadowsocks UDP datagram");
+                    return None;
+                }
+            };
+            // Syntactically valid addresses have already spent their authenticated replay ID.
+            let peer = match datagram.peer {
+                addr::WireAddr::Ip(SocketAddr::V6(v6)) if v6.ip().to_ipv4_mapped().is_some() => {
+                    SocketAddr::new(v6.ip().to_canonical(), v6.port())
+                }
+                addr::WireAddr::Ip(peer) => peer,
+                addr::WireAddr::Domain(name, port) => self
+                    .reply_ports
+                    .bind(self.target_domain.as_deref())
+                    .peer(self.target, name, port)?,
+            };
+            let end = n - aead2022::TAG_LEN;
+            Some((end - datagram.payload.len()..end, peer))
+        }
     }
 }
 
@@ -675,8 +698,34 @@ impl PacketTransport for SsUdpTransport {
         65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
     }
 
+    #[cfg(target_os = "linux")]
+    fn continue_receive_burst(&self) -> bool {
+        self.gro.take_full() || self.receive_backlog()
+    }
+
     fn receive_backlog(&self) -> bool {
-        super::datagram::backlog(&self.socket)
+        #[cfg(target_os = "linux")]
+        if self.gro.pending() {
+            return true;
+        }
+        wire::backlog(&self.socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn receive_batch_width(
+        &self,
+        funded: usize,
+        credit: &Arc<honk_io::udp::BufferCharge>,
+    ) -> usize {
+        if funded == honk_io::udp::MAX_RECEIVE {
+            self.gro.promote(&self.socket);
+        }
+        if funded > 1 && self.gro.enable(&self.socket) {
+            self.gro.retain(funded, credit);
+            funded / 2
+        } else {
+            funded
+        }
     }
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -697,12 +746,36 @@ impl PacketTransport for SsUdpTransport {
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        super::datagram::receive_packets(
+        #[cfg(target_os = "linux")]
+        self.gro.record_batch(false);
+        #[cfg(target_os = "linux")]
+        if self.gro.active()
+            || (matches!(&slots, PacketSlots::Batch(b) if b.len() > 1)
+                && self.gro.enable(&self.socket))
+        {
+            return self.gro.receive(self, slots);
+        }
+        if let PacketSlots::Batch(slots) = slots {
+            return RecvUdpFuture::new(std::future::poll_fn(move |cx| {
+                if slots.is_empty() {
+                    return std::task::Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+                }
+                wire::poll_readable(&self.socket, cx, &|_| Ok(()), || {
+                    let mut decode = self.decoder();
+                    wire::receive(&self.socket, slots, |packet| Ok(decode(packet))).map(|n| {
+                        #[cfg(target_os = "linux")]
+                        self.gro.record_batch(n == slots.len());
+                        (n, None)
+                    })
+                })
+            }));
+        }
+        wire::receive_packets(
             &self.socket,
             &self.recv_buf,
             slots,
             |_| Ok(()),
-            |wire| Ok(self.decode(wire)),
+            |wire| Ok(self.decoder()(wire)),
             || Ok(()),
         )
     }
@@ -920,28 +993,6 @@ impl<'a> UdpDatagram<'a> {
 enum SsUdpCrypto {
     Legacy(LegacyUdpCrypto),
     V2022(Box<Ss2022UdpSession>),
-}
-
-impl SsUdpCrypto {
-    fn seal(
-        &self,
-        wire: &mut Vec<u8>,
-        socks: &[u8],
-        target_port: u16,
-        payload: &[u8],
-    ) -> io::Result<()> {
-        match self {
-            SsUdpCrypto::Legacy(c) => c.seal(wire, socks, payload),
-            SsUdpCrypto::V2022(s) => s.seal_packet(wire, socks, target_port, payload),
-        }
-    }
-
-    fn open<'a>(&self, packet: &'a mut [u8]) -> anyhow::Result<UdpDatagram<'a>> {
-        match self {
-            SsUdpCrypto::Legacy(c) => c.open(packet),
-            SsUdpCrypto::V2022(s) => s.open_packet_at(packet, aead2022::unix_timestamp()),
-        }
-    }
 }
 
 #[cfg(test)]

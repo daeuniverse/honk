@@ -4,6 +4,7 @@ mod query;
 mod routing_dial;
 mod routing_leaf;
 mod shutdown;
+mod udp_route_retire;
 mod udp_shards;
 
 use std::sync::Arc;

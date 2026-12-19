@@ -3,6 +3,7 @@ use honk_netstack::TxCaps;
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::task::{Wake, Waker};
 
 mod vnet_scatter;
 
@@ -183,8 +184,22 @@ async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
             peer.write_all(&packet).unwrap()
         }
         let before = scope.stats().unwrap();
-        let timer = None;
+        let sentinel = tokio::time::Instant::now() + Duration::from_secs(60);
+        let timer = Some(tokio::time::sleep_until(sentinel));
         tokio::pin!(timer);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            pump.poll_with::<()>(
+                &mut cx,
+                timer.as_mut(),
+                false,
+                true,
+                |_, _| unreachable!(),
+                |_, _, _, _, _, _, _| unreachable!()
+            ),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(timer.as_ref().as_pin_ref().unwrap().deadline(), sentinel);
         poll_fn(|cx| {
             if let Poll::Ready(r) = pump.poll_turn(cx, timer.as_mut()) {
                 r?;
@@ -213,4 +228,108 @@ async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
     })
     .await
     .expect("bare packet pump failed to finish");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn busy_tun_turns_yield_and_recheck_shutdown() {
+    let stop = Arc::new(crate::control::ShutdownIntent::default());
+    let signal = stop.clone();
+    let mut turns = 0usize;
+    let mut polls = 0usize;
+    let shutdown = tokio::spawn(async move {
+        signal.request();
+    });
+    poll_fn(|cx| {
+        polls += 1;
+        poll_turns(cx, |_| {
+            if stop.requested() {
+                return Poll::Ready(Some(()));
+            }
+            turns += 1;
+            assert!(turns < 10000, "busy turns failed to yield");
+            Poll::Ready(None)
+        })
+    })
+    .await;
+    shutdown.await.unwrap();
+    assert!(polls >= 2 && turns > polls, "turns={turns}, polls={polls}");
+}
+
+async fn advance(seconds: u64) {
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::task::yield_now().await;
+}
+
+struct Flag(AtomicBool);
+impl Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn deadline_waker() -> (Arc<Flag>, Waker) {
+    let flag = Arc::new(Flag(false.into()));
+    (flag.clone(), Waker::from(flag))
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_deadline_rearms_current_task_without_reset() {
+    let timer = None;
+    tokio::pin!(timer);
+    let due = Instant::now() + Duration::from_secs(30);
+    let mut cx = Context::from_waker(Waker::noop());
+    let (flag, waker) = deadline_waker();
+    let mut current = Context::from_waker(&waker);
+    let mut poll = |at, cx: &mut Context<'_>| poll_deadline(timer.as_mut(), at, cx);
+    assert!(poll(Some(due), &mut cx).is_pending());
+    let before = RESETS.get();
+    assert!(poll(Some(due), &mut current).is_pending());
+    assert_eq!(RESETS.get(), before, "unchanged target reset");
+    advance(31).await;
+    assert!(flag.0.swap(false, Ordering::Acquire));
+    assert!(poll(Some(due), &mut current).is_ready());
+    let later = due + Duration::from_secs(30);
+    assert!(poll(Some(later), &mut cx).is_pending());
+    assert_eq!(RESETS.get(), before + 1);
+    assert!(poll(None, &mut cx).is_pending());
+    assert!(poll(Some(later), &mut current).is_pending());
+    advance(31).await;
+    assert!(flag.0.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_deadline_replaces_the_short_sleep_without_a_stale_wake() {
+    let (flag, waker) = deadline_waker();
+    let mut cx = Context::from_waker(&waker);
+    let timer = None;
+    tokio::pin!(timer);
+    let soon = Instant::now() + Duration::from_secs(10);
+    let later = soon + Duration::from_secs(60);
+    let before = RESETS.get();
+    for deadline in [soon, later, later] {
+        assert!(poll_deadline(timer.as_mut(), Some(deadline), &mut cx).is_pending());
+    }
+    assert_eq!(
+        timer.as_ref().as_pin_ref().unwrap().deadline().into_std(),
+        later,
+        "stale early sleep"
+    );
+    assert_eq!(RESETS.get(), before + 1);
+    advance(11).await;
+    assert!(
+        !flag.0.load(Ordering::Acquire),
+        "superseded deadline woke owner"
+    );
+    let earlier = soon + Duration::from_secs(10);
+    assert!(poll_deadline(timer.as_mut(), Some(earlier), &mut cx).is_pending());
+    assert_eq!(RESETS.get(), before + 2);
+    advance(10).await;
+    assert!(flag.0.swap(false, Ordering::Acquire));
+    assert!(poll_deadline(timer.as_mut(), Some(earlier), &mut cx).is_ready());
+    assert!(poll_deadline(timer.as_mut(), Some(later), &mut cx).is_pending());
+    assert!(poll_deadline(timer.as_mut(), None, &mut cx).is_pending());
+    assert!(timer.is_none());
+    advance(60).await;
+    assert!(!flag.0.load(Ordering::Acquire));
 }

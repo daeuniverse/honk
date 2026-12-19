@@ -4,7 +4,9 @@
 
 ## XDP Endpoint gateway
 
-D1 follows the authored rule order. Its static pass requires a terminal Direct action: ordinary Direct needs Rule mode, a non-53 destination and direct finality; a statically decidable `direct(must)` can cover port 53. An earlier block/proxy cannot be skipped. At a reachable domain or geosite predicate, the static pass stops. Only [DNS projection](./global.md#xdp-endpoint-dns-projection) from a trusted input can qualify a pure TCP SYN or a complete UDP datagram for native routing, never traffic to port 53. Source MAC, IP, ports, protocol and DSCP are available; LAN pname is Missing, so a positive pname does not match and its negation does. Without Host, pname rules are reported through `pname_routing` degradation and local-origin flows remain kernel traffic. Mode is read at runtime.
+D1 follows the authored rule order. Its static pass requires a terminal Direct action. Ordinary Direct needs Rule mode, a non-53 destination and direct finality; a statically decidable `direct(must)` can cover port 53. The static pass cannot skip an earlier block/proxy.
+
+At a reachable domain or geosite predicate, the static pass stops. Only [DNS projection](./global.md#xdp-endpoint-dns-projection) from a trusted input can qualify a pure TCP SYN or a complete UDP datagram for native routing, never traffic to port 53. Source MAC, IP, ports, protocol and DSCP are available; LAN pname is Missing, so a positive pname does not match and its negation does. Without Host, honk reports pname rules through `pname_routing` degradation, and local-origin flows remain kernel traffic. D1 reads mode at runtime.
 
 After a DNS fact lookup, Rule-mode ordinary unmarked `direct` can use the kernel route in all four dial modes: `ip`, `domain`, `domain+`, and `domain++`. This does not change static decisions or allow a DNS-derived pass to port 53.
 
@@ -62,7 +64,7 @@ Every positive field has a matching list under `RoutingCondition.not`, where the
 
 All pattern forms in one call share one condition, so `domain(geosite: netflix, suffix: imgur.com)` matches either. Separate `domain(...)` calls in one rule fill the same fields and are alternatives too.
 
-`full:`, `suffix:` and `keyword:` are case-sensitive. `full:` matches the whole name: `*` stands for any run of characters, `?` for one character, and every other character is literal. `suffix:` compares raw text, so `suffix: example.com` also matches `notexample.com`. To match a domain and its subdomains on label boundaries, use `domain(regex: '(^|\.)example\.com$')`. Geosite entries compare case-insensitively and match suffixes on label boundaries.
+`full:`, `suffix:` and `keyword:` are case-sensitive. `full:` matches the whole name: `*` stands for any run of characters, `?` for one character, and every other character is literal. `suffix:` compares raw text, so `suffix: example.com` also matches `notexample.com`. To match a domain and its subdomains on label boundaries, use `domain(regex: '(^|\.)example\.com$')`. Geosite `full` and `domain` entries compare case-insensitively; `domain` entries match on label boundaries, while `keyword` and `regex` entries are case-sensitive and `regex` runs against the original name.
 
 `regex:` uses [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax), not glob syntax. An invalid pattern fails when honk builds the router. An empty prefixed value is kept: `domain(suffix: '')` matches every domain, unlike `domain()`.
 
@@ -96,7 +98,7 @@ routing {
 
 Without runtime BTF offsets or verifier-safe kernel argv access, the cgroup hook uses the calling thread's `comm` synchronously. Matches processes on the honk host only, not applications on LAN clients.
 
-For TUN, `pname` and its negation require `host_facts: true` with `queues: 1`. Process facts come from authenticated application-socket Host records when present. Plain input and records with missing facts match only the negated predicate. Plain input may include both Host and Transit traffic. See [Linux TUN Endpoint](./global.md#linux-tun-endpoint).
+For TUN, `pname` and its negation require `host_facts: true` with `queues: 1`. Process facts come from authenticated application-socket Host records when present. Plain input and records with missing facts match only the negated predicate. Plain input may include both Host and Transit traffic. TUN rejects `mac(...)` in positive or negated form. See [Linux TUN Endpoint](./global.md#linux-tun-endpoint).
 
 ```dae
 routing {
@@ -168,7 +170,7 @@ Admission and policy-size limits: [LAN per-source new-flow budget](../design/dat
 
 ## Sniffing
 
-honk sniffs only flows that the datapath hands to the control plane. Flows that the TC hooks keep on the native Linux path are never sniffed.
+honk sniffs only flows that reach the control plane: TC-redirected flows and XDP/TUN Endpoint relays. Packets kept on the TC native Linux path or passed by an XDP gateway's static D1 are never sniffed.
 
 - TCP: honk reads at most 4096 bytes and extracts the TLS SNI or HTTP `Host`. It writes those bytes to the selected outbound before relaying, so sniffing consumes no application data.
 - UDP: honk decrypts QUIC v1/v2 Initial packets and extracts the TLS ClientHello SNI.
@@ -187,9 +189,9 @@ honk skips sniffing in these cases:
 `direct(mark: 512)` and `direct(mark: 0x200)` select the same direct mark.
 Unprefixed numbers are decimal (including leading zeroes); `0x`/`0X` selects
 hexadecimal. Parsing preserves the full `u32` range and distinguishes an omitted
-mark (`Keep`) from an explicit `mark: 0` (`Set(0)`). Backend admission still rejects
-unsupported effects: TC reserves `0xc0000000`, while packet Endpoint paths
-retain their nonzero-mark restrictions. Binary/octal prefixes, underscores, signs,
+mark (`Keep`) from an explicit `mark: 0` (`Set(0)`). Configuration validation
+rejects rule and fallback marks overlapping the reserved bits `0xc0000000`, and
+XDP/TUN reject any nonzero rule or fallback mark. Binary/octal prefixes, underscores, signs,
 overflow, unknown options and duplicate `mark`/`must` options reject the configuration.
 Unlike the global mark scalar, a malformed direct mark never silently becomes zero.
 Marks are supported on `direct`, not proxy/group targets.
@@ -229,7 +231,11 @@ ip -4 rule add pref 10001 fwmark 0x300/0x3fffffff lookup 200
 ip -6 rule add pref 10001 fwmark 0x300/0x3fffffff lookup 200
 ```
 
-Populate tables `100` and `200` with the family-specific connected and default routes, and configure source addresses, NAT and firewall permissions for each WAN. honk does not manage these tables. LAN native direct marks are applied before the Linux forwarding lookup. A nonzero marked host/WAN direct result uses userspace direct relay, so the new socket performs a marked route lookup. This also applies to `must`, including raw port-53 traffic, and it does not preserve the client's original source socket. `must` still bypasses the DNS controller, and unmarked native `direct(must)` keeps its source-preserving path. Changing the global mark requires a restart; traffic rules can be reloaded. The compiled policy admits at most 256 distinct nonzero `direct(mark: ..., must)` values, including a marked `must` fallback. WAN raw UDP/53 carries an immutable mark-table index with its routing generation and never takes a mark from another packet's tuple handoff.
+Populate tables `100` and `200` with the family-specific connected and default routes, and configure source addresses, NAT and firewall permissions for each WAN. honk does not manage these tables.
+
+honk applies LAN native direct marks before the Linux forwarding lookup. A nonzero marked host/WAN direct result uses userspace direct relay, so the new socket performs a marked route lookup. This also applies to `must`, including raw port-53 traffic, and it does not preserve the client's original source socket. `must` still bypasses the DNS controller, and unmarked native `direct(must)` keeps its source-preserving path.
+
+Changing the global mark requires a restart; honk can reload traffic rules. The compiled policy admits at most 256 distinct nonzero `direct(mark: ..., must)` values, including a marked `must` fallback. WAN raw UDP/53 carries an immutable mark-table index with its routing generation and never takes a mark from another packet's tuple handoff.
 
 ## Geo assets
 
@@ -253,8 +259,8 @@ See the [global reference](./global.md) for runtime asset resolution. `geoip: pr
 
 | Family | CIDRs |
 | --- | --- |
-| IPv4 | `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32` |
-| IPv6 | `::1/128`, `fc00::/7`, `fe80::/10` |
+| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32` |
+| IPv6 | `::/128`, `::1/128`, `fc00::/7`, `fe80::/10` |
 
 If a referenced geo asset is missing, the engine logs a warning naming the file and starts with that matcher empty. Unused assets do not produce missing-file warnings. An empty geo matcher matches nothing, so `!domain(geosite: ...)` or `!dip(geoip: ...)` then matches all traffic the rule's other conditions allow. A missing asset therefore widens a negated rule instead of disabling it.
 
@@ -270,7 +276,7 @@ dip(192.168.50.1, fd00:50::1) && !dport(53) -> direct(must)
 
 This is optional user configuration, not an inserted rule. It leaves port `53` available for transparent DNS unless another terminal `must` result takes ownership. Existing non-53 local-socket ownership remains a pre-routing exclusion, including the non-DNS TCP pure-SYN probe skip; the probe uses the packet's current network namespace. There is no unconditional gateway-management reachability guarantee without explicit routing.
 
-With real LAN bindings, honk warns when the compiled rule order cannot confirm unconditional `direct(must)` coverage. The check covers TCP and UDP destination ports `1–65535` except `53`, on the observed addresses of configured LAN/WAN interfaces; a `direct(must)` fallback counts as coverage. honk runs the check at startup, after a successful traffic-policy change and on observed network changes. No-op and node-only reloads skip it. honk reconsiders missing interfaces and unavailable addresses once it discovers them.
+With TC LAN bindings, honk warns when the compiled rule order cannot confirm unconditional `direct(must)` coverage. The check covers TCP and UDP destination ports `1–65535` except `53`, on the observed addresses of configured LAN/WAN interfaces; a `direct(must)` fallback counts as coverage. honk runs the check at startup, after a successful traffic-policy change and on observed network changes. No-op and node-only reloads skip it. honk reconsiders missing interfaces and unavailable addresses once it discovers them.
 
 The warning is advisory: startup, reload, explicit blocking and routing order stay unchanged. Source-, domain- or process-dependent rules and split port coverage can be intentional and still warn as unconfirmed. The check does not prove listener, firewall or end-to-end management reachability.
 

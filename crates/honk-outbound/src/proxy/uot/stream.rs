@@ -5,7 +5,7 @@ use crate::proxy::{
     AsyncReadWrite, FramePoison, MultiTargetTransport, PacketSend, PacketSlots, PacketTransport,
     RecvUdpFuture, SendUdpFuture, chain::UdpExit, packet::frame_storage,
 };
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -34,7 +34,6 @@ async fn refill(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     max: usize,
 ) -> io::Result<()> {
-    use tokio::io::AsyncReadExt;
     let n = max.saturating_sub(buffered.len()).min(16 * 1024);
     if n == 0 {
         return Err(io::Error::new(
@@ -42,21 +41,10 @@ async fn refill(
             super::UotFramingError("UoT stream frame exceeds buffer limit"),
         ));
     }
-    let got = if buffered.is_empty() && !buffered.try_reclaim(1) {
-        // Don't allocate for a reader parked before its first frame. This byte is framing, never payload.
-        let mut first = [0];
-        let got = stream.read(&mut first).await?;
-        if got != 0 {
-            buffered.reserve(1024.min(n));
-            buffered.put_u8(first[0]);
-        }
-        got
-    } else {
-        if buffered.capacity() == buffered.len() {
-            buffered.reserve(n.min(buffered.len().max(1024)));
-        }
-        stream.read_buf(&mut (&mut *buffered).limit(n)).await?
-    };
+    let got = std::future::poll_fn(|cx| {
+        crate::proxy::packet::frames::poll_refill(cx, stream, buffered, n)
+    })
+    .await?;
     if got == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -427,6 +415,7 @@ async fn addressed_uot_batch_preserves_short_tail_and_backlog() {
 
 #[cfg(test)]
 pub(crate) fn encode_packet(data: &[u8], max_payload: usize) -> io::Result<bytes::Bytes> {
+    use bytes::BufMut;
     crate::proxy::uot::validate_packet_len(data, max_payload)?;
     let mut frame = BytesMut::with_capacity(2 + data.len());
     frame.put_u16(data.len() as u16);

@@ -119,11 +119,13 @@ jobs:
                   if len(members) != 1:
                       raise ValueError("report artifact must contain exactly one file")
                   member = members[0]
-                  if PurePosixPath(member.filename).name != expected or member.file_size > 512 * 1024:
+                  if PurePosixPath(member.filename).name != expected:
                       raise ValueError("report artifact has an invalid member")
+                  if member.file_size > 2 * 1024 * 1024:
+                      raise ValueError("report JSON exceeds 2 MiB")
                   payload = source.read(member)
-                  if len(payload) > 512 * 1024:
-                      raise ValueError("report JSON expands beyond 512 KiB")
+                  if len(payload) > 2 * 1024 * 1024:
+                      raise ValueError("report JSON expands beyond 2 MiB")
                   with (destination / expected).open("xb") as output:
                       output.write(payload)
           except (FileExistsError, OSError, ValueError, zipfile.BadZipFile) as error:

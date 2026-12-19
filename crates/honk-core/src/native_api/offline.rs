@@ -297,7 +297,7 @@ fn capture_inner(
     })
     .map_err(|cause| dependency_error(source, "dns", cause))?;
     let mut ech_paths = Vec::new();
-    for node in &config.nodes {
+    for (index, node) in config.nodes.iter().enumerate() {
         if node.uses_tls() {
             honk_outbound::tls::validate_connector_config_with_ech_reader(node, |path| {
                 let reader = DependencyReader::Ech(ech_paths.len(), path.to_owned());
@@ -305,19 +305,22 @@ fn capture_inner(
                 capture.text(path, reader).map_err(anyhow::Error::new)
             })
             .map_err(|cause| {
-                if let Some(io) = cause
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<io::Error>())
-                {
-                    dependency_error(source, "node", io::Error::from(io.kind()))
-                } else {
-                    error(
+                let mut error = match cause.io {
+                    Some(io) => dependency_error(source, "nodes", io),
+                    None => error(
                         source,
-                        "node",
+                        "nodes",
                         "invalid-tls-config",
-                        "TLS configuration is invalid",
-                    )
-                }
+                        "TLS ECH configuration is invalid",
+                    ),
+                };
+                // Name the node the way collection admission does: ordinal and field only.
+                error.diagnostic.setting = SettingPath::new("nodes")
+                    .index(index + 1)
+                    .field("ech_config_path");
+                error.diagnostic.value = SafeValue::Ordinal(index + 1);
+                error.diagnostic.entry_index = Some(index + 1);
+                error
             })?;
         }
     }

@@ -359,13 +359,25 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
 fn open_veth_port(name: &str, queue: u32) -> anyhow::Result<(Port<Retained>, DeviceInfo)> {
     guard();
     let info = DeviceInfo::discover(name)?;
-    let port = Port::open(
-        info.ifindex,
-        queue,
-        BindMode::Copy,
-        device_sizing(info.mtu).0,
-        &MemoryBudget::new(CAPTURE_MEMORY),
-    )?;
+    // The kernel releases a closed AF_XDP queue asynchronously, so an immediate
+    // reopen can see EBUSY; retry that error alone for about 1.5 s. Each failed
+    // open keeps its UMEM mapped, so back off instead of retrying often.
+    let mut attempt = 0;
+    let port = loop {
+        match Port::open(
+            info.ifindex,
+            queue,
+            BindMode::Copy,
+            device_sizing(info.mtu).0,
+            &MemoryBudget::new(CAPTURE_MEMORY),
+        ) {
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(50 << attempt));
+                attempt += 1;
+            }
+            result => break result?,
+        }
+    };
     ensure!(!port.zerocopy());
     Ok((port, info))
 }

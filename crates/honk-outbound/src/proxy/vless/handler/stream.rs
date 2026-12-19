@@ -71,7 +71,7 @@ impl DirectIo for ObservedTcp {
     }
 }
 
-impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
+impl DirectIo for crate::tls::TlsStream<ObservedTcp> {
     const DIRECT_WRITE: bool = true;
 
     fn poll_direct_read(
@@ -79,7 +79,8 @@ impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Option<Poll<io::Result<()>>> {
-        if self.has_buffered_input() {
+        // Drain SSL plaintext first. Any lookahead in RecordReader is already raw.
+        if self.ssl().pending() > 0 {
             return Some(AsyncRead::poll_read(self, cx, buf));
         }
         Some(Pin::new(self.get_mut().get_mut()).poll_read(cx, buf))
@@ -114,7 +115,7 @@ impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
     }
 
     fn has_buffered_input(&self) -> bool {
-        self.ssl().pending() > 0
+        self.ssl().pending() > 0 || !self.get_ref().buffer().is_empty()
     }
 }
 
@@ -340,6 +341,24 @@ pub(super) const VISION_COMMAND_DIRECT: u8 = Terminal::Direct as u8;
 const FRAME_OVERHEAD: usize = 21;
 const FRAME_LIMIT: usize = 8192;
 
+impl ProxyStream {
+    pub(in crate::proxy) fn is_plain_vless_tls(io: &dyn std::any::Any) -> bool {
+        type Tls = crate::tls::BatchRead<crate::tls::TlsStream<ObservedTcp>>;
+        io.is::<ResponseHeaderStrip<
+            crate::proxy::RuntimeOwnedIo<Tls, Option<tokio::sync::OwnedSemaphorePermit>>,
+        >>()
+    }
+}
+
+pub(super) async fn start_plain<S: AsyncReadWrite + 'static>(
+    mut stream: S,
+    header: &[u8],
+) -> io::Result<Box<dyn AsyncReadWrite>> {
+    stream.write_all(header).await?;
+    stream.flush().await?;
+    Ok(Box::new(ResponseHeaderStrip::new(stream)))
+}
+
 /// Sends the VLESS request before the carrier is handed out, so its failures
 /// and deadline stay inside the dial, then wraps `inner` for the response.
 /// A Vision flow adds its first frame to the same write.
@@ -352,9 +371,7 @@ where
     S: AsyncReadWrite + DirectIo + 'static,
 {
     let Some(uuid) = vision else {
-        inner.write_all(header).await?;
-        inner.flush().await?;
-        return Ok(Box::new(ResponseHeaderStrip::new(inner)));
+        return start_plain(inner, header).await;
     };
     inner.write_all(&vision_request(header, uuid)).await?;
     inner.flush().await?;
@@ -775,7 +792,7 @@ impl VisionSplice {
         if !self.stream.raw_ready() {
             return None;
         }
-        Some(self.stream.inner.inner.get_mut().raw_parts())
+        Some(self.stream.inner.inner.get_mut().get_mut().raw_parts())
     }
 
     /// Which directions have switched to Direct: `(uplink, downlink)`.
@@ -834,6 +851,62 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn raw_parts_wait_for_unread_lower_bytes() {
+        use boring::ssl::{SslAcceptor, SslMethod, SslVersion};
+        use tokio::io::AsyncBufReadExt;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        builder
+            .set_certificate(&boring::x509::X509::from_der(cert.der()).unwrap())
+            .unwrap();
+        builder
+            .set_private_key(
+                &boring::pkey::PKey::private_key_from_der(&key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let acceptor = builder.build();
+        let connector = crate::tls::build_dns_connector(true, &[]).unwrap();
+        let (client, server) = tokio::join!(
+            connector.connect("localhost", ObservedTcp::new(tcp)),
+            tokio_boring::accept(&acceptor, peer)
+        );
+        let mut server = server.unwrap();
+        let mut tls = client.unwrap();
+        // Emulate lower-layer lookahead at the Direct boundary, without SSL plaintext.
+        server.get_mut().write_all(b"x").await.unwrap();
+        assert_eq!(tls.get_mut().fill_buf().await.unwrap(), b"x");
+        assert_eq!(tls.ssl().pending(), 0);
+        let mut stream = VisionStream::new(ResponseHeaderStrip::new(tls), [0; 16]);
+        stream.write = WriteState::Direct;
+        stream.state = VisionState::Direct;
+        let mut splice = VisionSplice {
+            stream: Box::new(stream),
+            ready: Arc::default(),
+        };
+        splice.flush().await.unwrap();
+        assert!(
+            splice.raw_parts().is_none(),
+            "unread raw suffix must block handoff"
+        );
+        assert!(!splice.ready_signal().load(Ordering::Relaxed));
+        assert_eq!(splice.read_u8().await.unwrap(), b'x');
+        assert!(splice.ready_signal().load(Ordering::Relaxed));
+        assert!(splice.raw_parts().is_some());
+    }
 
     #[derive(Debug)]
     struct SplitDirectReader {

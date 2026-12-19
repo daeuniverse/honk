@@ -1,7 +1,7 @@
 use super::super::direct::{Buffers, Drive, READ, Socket, Start, Turn, WRITE};
 use super::*;
 use crate::control::netstack::direct_reply::DirectReplySink;
-use honk_io::udp::{Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
+use honk_io::udp::{Buffer, MAX_SEND as TURN};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -45,8 +45,8 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
 }
 
 impl DirectUdpFlow {
-    pub(in crate::control::udp_endpoint) fn memory_bytes() -> usize {
-        size_of::<Self>() + TURN * size_of::<QueuedDatagram>() + BUFFERS * size_of::<Buffer>()
+    pub(in crate::control::udp_endpoint) fn memory_bytes(rx_buffers: usize) -> usize {
+        size_of::<Self>() + TURN * size_of::<QueuedDatagram>() + rx_buffers * size_of::<Buffer>()
     }
 
     pub(in crate::control::udp_endpoint) fn new(
@@ -180,7 +180,7 @@ impl DirectUdpFlow {
         let receipt = drive
             .native
             .as_deref_mut()
-            .map_or(Ok(None), |n| self.ring_before(n, turn));
+            .map_or(Ok(None), |n| self.ring_before(n, turn, drive.counts));
         #[cfg(not(target_os = "linux"))]
         let receipt: io::Result<Option<bool>> = Ok(None);
         let result = match receipt {
@@ -361,6 +361,7 @@ impl DirectUdpFlow {
                 }
                 self.send_batch(drive, turn)
             };
+            drive.sent_established |= self.ack.is_none() && result.is_ok();
             match result {
                 Ok(Submission::Complete(sent, offered)) => {
                     turn.packets -= sent;

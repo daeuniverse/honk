@@ -83,7 +83,7 @@ The five rows whose Key is `— (not settable in dae syntax)` are internal field
 | `bandwidth_max_rx` | `bandwidth_max_rx` | `""` | Compatibility receive-bandwidth hint; the current runtime does not read it. |
 | `preconnect_node_count` | `preconnect_node_count` | `"auto"` | Startup bare-TCP warm-up node count; see [`preconnect_node_count`](#preconnect_node_count). |
 | `udp_warm_node_count` | `udp_warm_node_count` | `0` | Per-group UDP warm-candidate count; see [`udp_warm_node_count`](#udp_warm_node_count). |
-| `max_concurrent_dials` | `max_concurrent_dials` | `64` | Per-generation cap on proxied connects and handshakes; see [`max_concurrent_dials`](#max_concurrent_dials). |
+| `max_concurrent_dials` | `max_concurrent_dials` | `64` | Per-generation cap on physical outbound connects and protocol handshakes; see [`max_concurrent_dials`](#max_concurrent_dials). |
 | — (not settable in dae syntax) | `tproxy_mark` | `0x08000000` | Fixed fwmark shared by userspace policy routing and the compiled eBPF datapath. |
 | — (not settable in dae syntax) | `udphop_interval_secs` | `30s` | Legacy global UDP-hop interval. The current dialers do not read it; protocol-specific hopping uses node fields. |
 | — (not settable in dae syntax) | `connect_timeout_ms` | `3000ms` | Stage timeout used by proxy connects, protocol preparation, preconnect, health probes, and control-plane dials. Transparent TCP candidate races and UDP transport preparation also share an absolute budget of `max(10s, 4 × connect_timeout)`; this adds no configuration key. |
@@ -152,7 +152,7 @@ Explicit values must be 1–255 printable ASCII bytes without spaces, even when 
 
 ### auto_config_kernel_parameter
 
-Compatibility switch for automatic sysctl setup. The runtime does not branch on this field; the real datapath applies its fixed best-effort sysctl setup.
+Compatibility switch for automatic sysctl setup. On TC, the runtime does not branch on this field; the real TC datapath applies its fixed best-effort sysctl setup.
 
 That setup pins `net.ipv6.conf.all.forwarding=1`. It therefore writes `net.ipv6.conf.<wan>.accept_ra=2` for every WAN root interface, including one that is also a LAN interface. The write happens as soon as the interface appears in the interface topology, at startup or later, without waiting for its hooks or for the link to come up. A SLAAC/RA-learned IPv6 default route therefore survives the forwarding pin.
 
@@ -166,7 +166,7 @@ Hosts running systemd-networkd should prefer the explicit `IPv6AcceptRA=yes` in 
 
 Holds ambiguous LAN-forwarded UDP originals in NFQUEUE until userspace reaches a terminal decision. The setting requires the real eBPF backend.
 
-On XDP/TUN, including an embedded bare TUN without a `datapath` section, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+On XDP/TUN, including an embedded bare TUN without a `datapath` section, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `global.nfqueue_enable: false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
 
 On TC, the startup downgrade logs `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled` with a `reason` field: `the mock eBPF backend was selected`, `honk-core was built without the ebpf feature`, or the fixed-queue preflight error. honk leaves the configuration file unchanged and keeps the setting off for the process.
 
@@ -176,7 +176,7 @@ Persistent token-generation recovery failures and [post-admission failures](../d
 
 `experimental.udp_nfqueue.enabled` is deprecated; use `nfqueue_enable` instead. The old spelling is accepted with a migration warning, and on TC `nfqueue_enable` wins when both are present.
 
-A write or reload may still request `nfqueue_enable: true` while the effective value stays disabled, but only after an actual downgrade. A request that omits the key counts too, because its default is `true`. The downgrade is either an early startup downgrade (mock, no `ebpf` feature, or a failed fixed-queue preflight) or a late queue, rules or health downgrade before datapath admission. The requested source stays unchanged, but effective `false` persists for the process lifetime. Nothing retries activation automatically, so a restart is required to try again. Without a downgrade, toggles remain restart-only. [Common reload normalization](../design/control-plane.md#reload-and-runtime-generations) runs before fingerprint/no-op checks; native pre-write checks apply the same rule.
+A write or reload may still request `nfqueue_enable: true` while the effective value stays disabled, but only after an actual downgrade. A request that omits the key counts too, because its default is `true`. An early startup downgrade is a mock backend, a build without `legacy-tc` support (`ebpf` enables it), or a failed fixed-queue preflight. A late downgrade is a queue, rules or health downgrade before datapath admission. The requested source stays unchanged, but effective `false` persists for the process lifetime. Nothing retries activation automatically, so trying again requires a restart. Without a downgrade, toggles remain restart-only. [Common reload normalization](../design/control-plane.md#reload-and-runtime-generations) runs before fingerprint/no-op checks; native pre-write checks apply the same rule.
 
 In `0.1.0-beta.4` and earlier, an actual startup downgrade did not relax the restart-required check for this field. A write or reload that requested `true`, including one that omitted the key, was refused as needing a restart, also after a restart. Setting `nfqueue_enable: false` in the source was the only way to write.
 
@@ -290,7 +290,7 @@ global {
 
 ### preconnect_node_count
 
-Runs one startup-only bare-TCP pass over eligible nodes. `"auto"` selects at most eight and runs four attempts concurrently; an explicit `N` selects up to `N` and runs at most `min(N, 8)` concurrently. Current group picks come first, then node configuration order. `0` disables the pass.
+Runs one startup-only bare-TCP pass over eligible nodes. `"auto"` selects at most eight and runs at most four attempts concurrently; an explicit `N` selects up to `N` and runs at most `min(N, 8)` concurrently. Current group picks come first, then node configuration order. `0` disables the pass.
 
 See [Warm-up and dial budget](#warm-up-and-dial-budget) for the accepted values.
 
@@ -304,11 +304,11 @@ The first pass starts immediately. Later passes wait `max(check_interval, 10s)` 
 
 ### max_concurrent_dials
 
-Requests a generation-local cap on physical proxied connects and protocol handshakes. Runtime resource budgeting can clamp it.
+Requests a generation-local cap on physical outbound connects and protocol handshakes. Runtime resource budgeting can clamp it.
 
 The effective value is at least one and never exceeds `1024`; larger configured values are accepted and clamped. Overlapping reload generations share an additional file-descriptor-derived ceiling.
 
-Ready-pool hits, logical streams on warm transports and `direct`/`block` traffic do not consume permits.
+Ready-pool hits and logical streams opened on an already warm transport do not consume permits. `block` never dials; a new physical `direct` TCP connect does consume one. Datapath-offloaded direct flows and direct UI downloads through the marked HTTP client do not use this gate.
 
 ## List values
 
@@ -473,7 +473,7 @@ datapath {
 Endpoint terminates relayed Direct TCP/UDP locally and opens new outbound sockets; selecting XDP does not make every packet a relay. See [migrating a flat datapath configuration](../../migration/en/datapath-v2.md).
 
 Interface roles are trusted ingress LAN/WAN zones, not execution dispositions;
-every discovered RX queue is required.
+every discovered RX queue is required, and honk refuses foreign XDP programs.
 Do not also set `global.lan_interface` or `global.wan_interface` for XDP.
 The backend, ordered LAN/WAN/Host lists (including LAN `?`) and effective device settings require restart. Unknown settings and unsupported traffic marks are rejected. `wan` is physical only; `lan` accepts physical roots or [auxiliary raw-IP links](#auxiliary-l3-lan).
 
@@ -504,7 +504,7 @@ datapath:
     xsk: auto
 ```
 
-Domain predicates use the shared projection on trusted ingress. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
+Domain predicates use the shared projection on trusted ingress. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint accepts Ethernet and bond interfaces with addresses. At startup it checks that no default route exits through a captured port; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; honk restores VLAN RX stripping bits it changed on normal stop or startup failure, but they stay off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
 
 ### Auxiliary L3 LAN
 
@@ -517,7 +517,8 @@ datapath {
 `xdp.lan` can add a raw-IP ingress alongside at least one physical XDP LAN or WAN.
 Configure up to eight distinct auxiliary names. They do not count as physical
 workers or RX queues. The interface must actually carry bare IP (`ARPHRD_NONE`),
-have an MTU of at least 1280, and not be used by a default route. An Ethernet,
+have no hardware address, have an MTU of 1280–65535, not be used by a default
+route, and not have BIG TCP enabled. An Ethernet,
 PPP or GRE device is not admitted merely because of its name. The role is not
 available with TC or TUN. Host egress interfaces must be distinct. A physical
 interface that fails XDP admission never falls back to TCX.
@@ -539,7 +540,7 @@ Endpoint without an eligible interface require omission. Either explicit boolean
 rejected in those configurations. Duplicate declarations across merged sections
 or includes and explicit null in structured input are also rejected.
 
-LAN, auxiliary L3 LAN, Host, TUN, TC and the configured `dns.bind` listener share DNS routing facts within one control plane. Physical XDP WAN can answer port 53 but neither publishes nor consults these facts; a VLAN inherits its root role.
+LAN, auxiliary L3 LAN, Host, TUN, TC and the configured `dns.bind` listener share DNS routing facts within one control plane. Physical XDP WAN can answer port 53 but neither publishes nor consults these facts or triggers backfill; a VLAN inherits its root role.
 
 A pure TCP SYN or complete UDP datagram to a port other than 53 can take the kernel route when the ordered policy selects unmarked `direct(must)`, or ordinary unmarked `direct` in Rule mode in any `dial_mode`. Missing, expired or conflicting facts do not authorize a new native flow; static D1 rules, including `:53 direct(must)`, are unchanged.
 
@@ -565,7 +566,7 @@ A supported Ethernet, VLAN, bridge or raw-IP egress (for example WireGuard) need
 
 `ARPHRD_RAWIP` accepts an absent, empty or six-byte link address. Each transmitted IP packet may have no link header or one verified 14-byte Ethernet header; replies are always bare IP. Keep any carrier outside the capture tree, including carriers the device does not expose. Point-to-point `ipip`, `ip6tnl`, `sit` and IPv4 `gre` require fixed unicast endpoints and an explicit, nonoverlapping carrier in the same network namespace. `ip6gre`, multipoint or metadata GRE, GRE tap/ERSPAN, automatic SIT and `vti`/`vti6`/`bareudp` are not admitted. These rules do not widen auxiliary raw-IP LAN admission.
 
-Fixed tunnels do not support FOU/GUE. A carrier cannot be loopback, an unverifiable device (including a private TUN), or another configured Host interface; sibling VLANs may share an uncaptured lower interface.
+Fixed tunnels do not support FOU/GUE and require MTU 1280–65535 with no BIG TCP. A carrier cannot be loopback, an unverifiable device (including a private TUN), or another configured Host interface; sibling VLANs may share an uncaptured lower interface.
 
 A PPP egress such as `pppoe0` must report `ARPHRD_PPP`, kind `ppp`, `POINTOPOINT` without `BROADCAST`, no hardware address or separate parent, MTU 1280–65535, and no BIG TCP. Keep its carrier, including its VLAN and master, out of both physical and auxiliary capture: RTNL does not identify the device behind the PPP channel. Deletion/recreation or a change of ifindex, administrative state or MTU triggers rebinding. An IP address change alone does not. Established TCP connections do not migrate to the replacement binding.
 
@@ -641,8 +642,7 @@ escape through P/P+1; replies written to TUN enter the kernel as new interface
 ingress and use P+2/P+3. Missing main routes terminate instead of looping.
 
 Active capture uses metric 1024 for both families because Linux normalizes IPv6
-metric 0 and treats IPv4 delete metric 0 as a wildcard. This is a deliberate
-Linux representation adjustment from the initial metric-0 design. Exclusive
+metric 0 and treats IPv4 delete metric 0 as a wildcard. Exclusive
 creation, readback and deletion use the full route key: table, address family,
 prefix, output interface and metric. Blackhole guards remain metric 32760.
 
@@ -650,14 +650,15 @@ The operator owns main/default routes, WAN/LAN addresses, NAT, firewall and
 forwarding switches, and must keep that topology stable. Each enabled family
 needs a usable source and non-TUN main uplink; main/default paths through TUN,
 extra local rules, rules before P, VRF/l3mdev, unknown selectors/actions and other
-references to T are rejected. Capture/reply legs must preserve the L3 policy
+references to T are rejected. Capture and reply paths must preserve the L3 policy
 input; external NAT equivalence is not established. Topology changes or lost
 notifications close capture; the watcher is not an atomic fence against a
 concurrent privileged route writer. Only the owned TUN gets `rp_filter=0` and
 explicit IPv6 NODAD addresses with automatic address generation/RA disabled.
 
 When IPv4 is enabled, TUN startup reads `net.ipv4.conf.all.rp_filter` before
-creating any resources. Values `0` and `2` are accepted; strict mode (`1`),
+creating the TUN attachment or its setup receipt. With `host_facts: true`, the
+source receipt, pin directory and BPF programs are created first. Values `0` and `2` are accepted; strict mode (`1`),
 unknown values and read failures reject startup. Set it to `0` or `2` before
 starting honk. Linux validates the source of locally delivered replies with a
 reverse lookup using `iif=lo` and the packet's mark (`0` for unmarked physical
@@ -683,7 +684,7 @@ With `host_facts: true`, authenticated application-socket records carry their
 original source facts into a separate Host scope; witnessed unattributed records
 remain plain, not proven Transit. Process names are available only for authenticated
 Host sources when present: Missing does not match a positive predicate but matches
-its negation. Both scopes share one 384 MiB capture budget. Standalone and transparent DNS share routing facts. Source admission requires real support and fails closed;
+its negation. Both scopes share one process capture budget: 384 MiB when effective memory is unreadable, otherwise one eighth of effective memory (the smaller readable host or cgroup limit) clamped to 384 MiB–4 GiB, with further reduction below 768 MiB ([netstack design](../design/netstack.md)). Standalone and transparent DNS share routing facts. Source admission requires real support and fails closed;
 it does not fall back to plain on source errors. The original source expiry is not
 refreshed by read delay. Generated replies provide no original operation or
 pre-NAT/TTL equivalence.
@@ -700,7 +701,7 @@ there is no automatic reopen, adoption or backend fallback.
 `/configs.tun` reports accepted configuration (`enable`, `device`, `mtu`,
 `stack: "honk"`); its IPv6 projection follows `address6`. These fields do not
 prove readiness. Readiness follows `capture_ready()`, lifecycle Running,
-`TUN datapath ready` and sd_notify; native datapath visibility remains unknown.
+`TUN datapath ready` and sd_notify; native datapath `visibility` is `partial` (its `state` can be `unknown`).
 
 ### Bounded adaptive polling
 
@@ -736,9 +737,9 @@ digests is exactly 64 lowercase hexadecimal characters. The consumer expects sch
 reason, rather than being assumed compatible.
 
 For `candidate`, `evidence_manifest_sha256` binds the **already preregistered
-experiment manifest**, not a future empty promise of results. Candidate eligibility
-also requires the explicit process-start calibration-experiment opt-in; configuration
-reload cannot enable it. For `qualified`, the digest binds the reviewed completed
+experiment manifest**. Candidate eligibility
+also requires the process-start `--busy-poll-calibration-experiment` opt-in;
+configuration reload cannot enable it. For `qualified`, the digest binds the reviewed completed
 qualification evidence manifest. Both statuses require exact executable, actual
 device/context and parameter binding. A digest/status is not a signature, fetched
 measurement, or proof of benefit; configuration supplies no manifest path or URL.
@@ -751,9 +752,9 @@ There is no global/top-level calibration alias or per-interface quota.
 Missing tuning/calibration, mismatched evidence, unavailable required context or
 unproven shared process accounting leave normal Event networking available with an
 eligibility reason. Busy additionally requires sustained separately measured RX or
-TX PPS, concrete pollable device obligations and process credit. RX counts proven
-admitted outcomes, not source receipts; TX counts complete producer publications,
-not descriptors/CQ events. One process ledger permits at most one Busy interval,
+TX PPS, concrete pollable device work and process credit. RX counts proven
+admitted outcomes; source receipts do not count. TX counts complete producer
+publications; descriptors and CQ events do not count. One process ledger permits at most one Busy interval,
 starts with zero credit, charges full BOOTTIME elapsed (including stalls), retains
 debt across reloads and forfeits refill grants crossed by an outstanding interval.
 Busy ends at its bounds/deadlines and yields before reevaluation; quota alone never

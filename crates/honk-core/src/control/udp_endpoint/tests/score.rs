@@ -527,7 +527,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
             endpoint: Arc::clone(&endpoint),
             queue_rx,
             reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
-            foreign_replies: ForeignReplySockets::for_one_endpoint(),
+            pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr: client,
             client_dst: target,
             alive_set: Arc::clone(&alive),

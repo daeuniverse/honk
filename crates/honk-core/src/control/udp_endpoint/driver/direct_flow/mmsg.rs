@@ -5,7 +5,7 @@ impl DirectUdpFlow {
     /// classified when it reaches the head, never before the preceding packets are submitted.
     pub(super) fn send_batch(
         &mut self,
-        _drive: &mut Drive<'_>,
+        drive: &mut Drive<'_>,
         turn: &Turn,
     ) -> io::Result<Submission> {
         let limit = if self.single_head { 1 } else { turn.packets };
@@ -28,7 +28,7 @@ impl DirectUdpFlow {
             .then_some(&p.data[..])
         });
         #[cfg(target_os = "linux")]
-        if let Some(n) = _drive.native.as_deref_mut() {
+        if let Some(n) = drive.native.as_deref_mut() {
             let count = parts.count();
             let (sent, bytes) = n.submit(&self.socket, &mut self.tx, count)?;
             return Ok(Submission::Pending(sent, bytes));
@@ -52,7 +52,8 @@ impl DirectUdpFlow {
         {
             self.context.endpoint.refuse_unsubmitted(&self.tx[0], error);
         }
-        let sent = result?;
+        let (sent, segmented) = result?;
+        drive.counts.submitted(sent, segmented);
         Ok(Submission::Complete(sent, count))
     }
 

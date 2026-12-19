@@ -9,6 +9,11 @@ const DIRECTION_BYTES: usize = 256 << 10;
 const SMALL_READ: usize = 4 << 10;
 const CALLS: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Pump {
     pub(super) id: FlowId,
     pub(super) socket: TcpStream,
@@ -62,7 +67,7 @@ impl Pump {
 
     pub(super) fn socket_ready(&mut self, flags: u32) {
         let both = libc::EPOLLERR | libc::EPOLLHUP;
-        let tail = flags & (libc::EPOLLRDHUP | both) as u32 != 0;
+        let tail = flags & (libc::EPOLLRDHUP | libc::EPOLLPRI | both) as u32 != 0;
         self.sock_read |= tail || flags & libc::EPOLLIN as u32 != 0;
         self.sock_read_tail |= tail;
         self.sock_write |= flags & (libc::EPOLLOUT | both) as u32 != 0;
@@ -78,9 +83,11 @@ impl Pump {
     }
 
     pub(super) fn needs_epoll(&self) -> bool {
-        (!self.download_done && !self.sock_read)
-            || self.wants_write_epoll()
-            || (self.download_done && !self.sock_error)
+        (!self.download_done && !self.sock_read) || self.waiting_for_write_or_error()
+    }
+
+    pub(super) fn waiting_for_write_or_error(&self) -> bool {
+        self.wants_write_epoll() || (self.download_done && !self.sock_error)
     }
 
     pub(super) fn done(&self) -> bool {
@@ -201,7 +208,8 @@ impl Pump {
         if self.remote_eof {
             return self.shutdown_download(stack);
         }
-        // A co-reported FIN or error needs a full drain even on a level-triggered watch.
+        // Linux epoll(7): a short stream read exhausts ordinary input. An
+        // urgent mark, FIN or error may instead leave a suffix or EOF to read.
         let level_read = !edge_read && !self.sock_read_tail;
         let mut left = DIRECTION_BYTES;
         for _ in 0..CALLS {
@@ -210,6 +218,8 @@ impl Pump {
                 if level_read {
                     offered = spare.iter().map(|part| part.len()).sum();
                 }
+                #[cfg(test)]
+                READS.update(|n| n + 1);
                 (&self.socket).read_vectored(spare)
             };
             // Each successful read commits its own prefix before another syscall can see EOF

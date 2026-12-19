@@ -32,8 +32,44 @@ fn invalid_pin_fails_closed() {
         "bad pin must be a hard error: {err}"
     );
 
-    let node = Node::from_share_link("trojan://pw@example.com:443?pinSHA256=").unwrap();
+    node.tls_mut().unwrap().pin_sha256 = Some(String::new());
     assert!(build_connector(&node).is_err());
+}
+
+/// Node admission owns the pin, ALPN and transport; preflight must not
+/// re-check them or label a transport failure as an ALPN one.
+#[test]
+fn preflight_checks_only_the_ech_dependency() {
+    let mut node = Node {
+        name: "admitted".into(),
+        host: "example.com".into(),
+        address: "example.com:443".into(),
+        port: 443,
+        outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+        ..Default::default()
+    };
+    node.transport_mut().unwrap().transport = "bogus".into();
+    let tls = node.tls_mut().unwrap();
+    tls.alpn = vec!["h2".into()];
+    tls.pin_sha256 = Some("not-a-pin".into());
+    validate_connector_config_with_ech_reader(&node, |_| unreachable!()).unwrap();
+}
+
+#[test]
+fn hysteria2_empty_pin_placeholder_passes_tls_preflight() {
+    let base = "hysteria2://secret@example.com:443";
+    for query in [
+        "pinSHA256=&insecure=0",
+        "pin_sha256=",
+        "pinSHA256=&insecure=1",
+    ] {
+        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
+        validate_connector_config(&node).unwrap();
+    }
+    // Node validation rejects a malformed pin before preflight sees it.
+    for query in ["pinSHA256=invalid", "pinSHA256=%20"] {
+        assert!(Node::from_share_link(&format!("{base}?{query}")).is_err());
+    }
 }
 
 #[test]

@@ -723,3 +723,76 @@ async fn uot_transport_saturation_retires_stream() {
     let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
     assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
 }
+
+#[tokio::test(start_paused = true)]
+async fn active_uot_bursts_preserve_order_and_sibling_tcp() {
+    const COUNT: usize = 4 * UOT_DRAIN_QUEUE_CAP;
+    // Force descriptor pressure for small packets and byte pressure for large ones.
+    for (size, depth) in [(64, UOT_DRAIN_QUEUE_CAP), (1200, 256)] {
+        let budget = (size + 9) * (depth + 1) - 1;
+        let (udp, mut server) = uot_test_transport_with(sock(A), None, 1 << 17, budget).await;
+        let session = &udp.session;
+        let mut tcp = Arc::clone(session)
+            .open_stream(session.try_reserve().unwrap(), udp.target, None)
+            .await
+            .unwrap_or_else(|_| panic!("TCP open"));
+        let tcp_sid = tcp.sid;
+        let produce = async {
+            let mut frame = packet(&A_ADDR, 5301, &vec![0x5a; size]);
+            for i in 0..COUNT {
+                frame[9..13].copy_from_slice(&(i as u32).to_be_bytes());
+                write_frame(&mut server, CMD_PSH, udp.sid, &frame)
+                    .await
+                    .unwrap();
+                if (i + 1) % 1024 == 0 {
+                    write_frame(&mut server, CMD_PSH, tcp_sid, &[(i / 1024) as u8])
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let consume = async {
+            let mut buf = [0; 1200];
+            for i in 0..COUNT {
+                if i % UOT_DRAIN_QUEUE_CAP == 0 && i + depth < COUNT {
+                    // Let the producer hit the limit, then release in single packets.
+                    while session.inbound_budget_epoch.load(Ordering::SeqCst) & 1 == 0
+                        || udp.receive.lock().await.rx.len() != depth
+                    {
+                        assert!(
+                            session.ensure_stream_registered(udp.sid).is_ok(),
+                            "active UoT stream retired before drain"
+                        );
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(udp.receive.lock().await.rx.len(), depth);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    assert!(
+                        session.ensure_stream_registered(udp.sid).is_ok(),
+                        "active UoT stream retired before drain"
+                    );
+                }
+                let (n, peer) = udp.recv_packet(&mut buf).await.unwrap();
+                assert_eq!((n, peer), (size, sock(A)));
+                assert_eq!(buf[..4], (i as u32).to_be_bytes());
+                assert!(buf[4..n].iter().all(|&b| b == 0x5a));
+                if i % 64 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        let sibling = async {
+            for i in 0..COUNT / 1024 {
+                assert_eq!(tcp.read_u8().await.unwrap(), i as u8);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(produce, consume, sibling);
+        })
+        .await
+        .unwrap();
+        assert!(session.ensure_stream_registered(udp.sid).is_ok());
+        assert!(session.inbound_payload_budget.try_acquire(budget).is_ok());
+        assert!(!session.is_closed());
+    }
+}

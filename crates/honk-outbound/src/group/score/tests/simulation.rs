@@ -1909,6 +1909,81 @@ fn wave_margin_applies_to_repeated_and_pressure_promotions() {
 }
 
 #[test]
+fn cluster_escape_bounds_slow_failover_and_measured_loss_but_not_dial() {
+    let ms = Duration::from_millis;
+    for (same, other, cross) in [
+        (50, 90, true),
+        (50, 91, false),
+        (100, 150, true),
+        (100, 151, false),
+    ] {
+        let nodes: Vec<_> = ["Edge.test.", "edge.test", "other.test"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, host)| Node {
+                host: host.into(),
+                ..node(&i.to_string())
+            })
+            .collect();
+        let [a, b, c] = [nodes[0].id, nodes[1].id, nodes[2].id];
+        let expected = if cross { c } else { b };
+        let setup = || {
+            let s = Sim::with_graph(nodes.clone(), &[group("g", &nodes)], Tcp, Arc::default());
+            s.wave(a, same, same);
+            s.shard().members.get_mut(&c).unwrap().rtt = Some(ms(other));
+            s
+        };
+        let s = setup();
+        for _ in 0..2 {
+            s.flow(a).rate([None, Some(100 << 10)], true, s.now);
+        }
+        assert_eq!(
+            s.shard().winner,
+            Some(expected),
+            "SlowEscape must respect cluster bound"
+        );
+        let s = setup();
+        s.trip(a);
+        assert_eq!(s.shard().winner, Some(expected), "hard failover");
+        let mut s = setup();
+        for i in 0..4 {
+            s.ctx.target = Some(ScoreTarget::domain(&format!("site{i}"), 443));
+            s.flow(a).unanswered(s.now);
+        }
+        assert_eq!(s.shard().winner, Some(expected), "live displacement");
+        let s = setup();
+        let now = s.now + Duration::from_secs(1);
+        let mut shard = s.shard();
+        assert!(shard.pressure(a, Some(now), now));
+        assert!(shard.wave(
+            &[(a, ms(same)), (b, ms(same)), (c, ms(other))],
+            now,
+            now,
+            Default::default()
+        ));
+        assert_eq!(shard.winner, Some(expected), "measured loss escape");
+        drop(shard);
+        // Only measured alternatives inside the incumbent's bound may escape.
+        let s = setup();
+        let now = s.now + Duration::from_secs(1);
+        let mut shard = s.shard();
+        assert!(shard.pressure(a, Some(now), now));
+        let samples = [(a, ms(100)), (b, ms(120)), (c, ms(165))];
+        let len = if cross { 2 } else { 3 };
+        assert!(shard.wave(&samples[..len], now, now, Default::default()));
+        assert_eq!(shard.winner, Some(b));
+        drop(shard);
+        let s = setup();
+        s.shard().dial_only = true;
+        s.flow(a).fresh_dial(ms(10), s.now);
+        s.flow(b).fresh_dial(ms(same), s.now);
+        s.flow(c).fresh_dial(ms(other), s.now);
+        s.flow(a).fresh_dial(ms(300), s.now);
+        assert_eq!(s.shard().winner, Some(b), "dial must keep the fastest leaf");
+    }
+}
+
+#[test]
 fn cold_margin_protects_epoch_but_not_vacancies() {
     let s = Sim::new(5, Tcp);
     let (victim, cold) = (s.nodes[3].id, s.nodes[4].id);
@@ -2679,19 +2754,55 @@ fn live_family_avoidance_needs_unanswered_hosts_not_ports_or_refusals() {
 
 #[test]
 fn live_gigabit_cap_and_long_lived_peak() {
-    for (peak, rate, escape) in [(80, 10, false), (50, 3, true)] {
+    for (peak, rate, same_host, escape) in [
+        (80, 10, false, false),
+        (50, 3, false, true),
+        (50, 3, true, false),
+    ] {
         let mut s = Sim::new(2, Tcp);
         let a = s.nodes[0].id;
         s.wave(a, 10, 40);
         s.flow(a).rate([None, Some(peak << 20)], true, s.now);
         s.now += Duration::from_secs(300);
-        for _ in 0..2 {
+        for host in ["site", if same_host { "site" } else { "other" }] {
+            s.ctx.target = Some(ScoreTarget::domain(host, 443));
             s.flow(a).rate([None, Some(rate << 19)], true, s.now);
         }
         assert_eq!(
             s.pick() != Some(a),
             escape,
-            "80 MiB/s must not poison 5 MiB/s; 1.5 MiB/s must still escape"
+            "peak={peak}, same_host={same_host}"
+        );
+    }
+}
+
+#[test]
+fn live_elevated_slow_escape_respects_recent_fast_progress_only_in_its_direction() {
+    for (rate, delay, fast_dir, escape) in [
+        (512 << 10, 29, 1, false),
+        (512 << 10, 30, 1, true),
+        (512 << 10, 1, 0, true),
+        ((512 << 10) - 1, 1, 1, true),
+    ] {
+        let mut s = Sim::new(2, Tcp);
+        let a = s.nodes[0].id;
+        s.wave(a, 10, 40);
+        s.flow(a).rate([None, Some(32 << 20)], true, s.now);
+        s.now += Duration::from_secs(60);
+        let mut fast = [None; 2];
+        fast[fast_dir] = Some(16 << 20);
+        s.flow(a).rate(fast, false, s.now);
+        s.now += Duration::from_secs(delay);
+        for i in 0..2 {
+            if rate >= 512 << 10 && i == 1 {
+                s.ctx.target = Some(ScoreTarget::domain("other", 443));
+            }
+            s.flow(a).rate([None, Some(rate)], true, s.now);
+        }
+        assert_eq!(
+            s.pick() != Some(a),
+            escape,
+            "recent fast guard: rate={rate}, delay={delay}, dir={fast_dir}"
         );
     }
 }
@@ -2710,6 +2821,8 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
             sampler.observe(CarrierSample {
                 at: clock,
                 rtt: None,
+                snd_mss: None,
+                advmss: None,
                 acknowledged: Some(i * 95),
                 transmitted: Some(i * 100),
                 lost: Some(i * 5),
@@ -2736,6 +2849,169 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
         );
         drop(s);
         assert!(!notified(&alive));
+    }
+}
+
+fn trial_outcomes(s: &Sim) -> [u64; 3] {
+    let b = s.manager.score_runtime_telemetry("g", s.now).budgets[0];
+    assert_eq!(b.trial_starts, 0);
+    [b.trial_success, b.trial_failure, b.trial_cancelled]
+}
+
+fn calibration_flow(s: &Sim) -> ScoreFlow {
+    let relay = || {
+        s.manager
+            .relay_plan("g", &s.ctx)
+            .0
+            .entries
+            .remove(0)
+            .feedback
+            .unwrap()
+            .admit(s.now)
+            .unwrap()
+    };
+    for _ in 0..31 {
+        let f = relay();
+        assert!(!f.is_calibration());
+        f.replied_timed(s.now, Some(Duration::from_millis(300)));
+        f.rate([None, Some(2 << 20)], true, s.now);
+        f.finish(ScoreOutcome::Success, true, true, s.now);
+    }
+    let f = relay();
+    assert!(f.is_calibration());
+    f
+}
+
+#[test]
+fn trial_outcomes_calibration_first_comparison_wins_even_across_close() {
+    for (reply, rate, expected) in [
+        (true, 1, [1, 0, 0]),
+        (false, 1, [0, 1, 0]),
+        (false, 12, [1, 0, 0]),
+    ] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if reply {
+            f.replied_timed(s.now, Some(Duration::from_millis(100)));
+            assert_eq!(trial_outcomes(&s), expected, "first valid timing pair");
+        }
+        f.rate([None, Some(rate << 20)], true, s.now);
+        assert_eq!(trial_outcomes(&s), expected, "first rate verdict");
+        f.finish(ScoreOutcome::Cancelled, true, false, s.now);
+        assert_eq!(trial_outcomes(&s), expected);
+        assert_eq!(s.shard().budget_counters().business_starts, 32);
+    }
+}
+
+#[test]
+fn trial_outcomes_calibration_third_pair_records_its_actual_decision() {
+    for (ms, expected) in [(100, [3, 0, 0]), (350, [2, 1, 0])] {
+        let mut s = Sim::new(2, Tcp);
+        s.now -= Duration::from_secs(32);
+        for _ in 0..3 {
+            let f = calibration_flow(&s);
+            f.replied_timed(s.now, Some(Duration::from_millis(ms)));
+            drop(f);
+            s.now += Duration::from_secs(16);
+        }
+        assert_eq!(trial_outcomes(&s), expected, "three timings at {ms}ms");
+    }
+}
+
+#[test]
+fn trial_outcomes_unscored_calibration_closes_once_without_inventing_faults() {
+    use ScoreOutcome::*;
+    for (outcome, failed) in [
+        (Some(NodeFailure), true),
+        (Some(SharedNodeFailure(42)), true),
+        (Some(Timeout), true),
+        (Some(Io(io::ErrorKind::BrokenPipe)), true),
+        (Some(Other), true),
+        (Some(Cancelled), false),
+        (Some(Shutdown), false),
+        (Some(Success), false),
+        (None, false),
+    ] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if let Some(outcome) = outcome {
+            f.finish(outcome, true, true, s.now);
+        } else {
+            drop(f);
+        }
+        assert_eq!(
+            trial_outcomes(&s),
+            [0, u64::from(failed), u64::from(!failed)],
+            "{outcome:?}"
+        );
+        assert_eq!(
+            s.shard().members[&s.nodes[1].id].failures,
+            u32::from(outcome.is_some_and(ScoreOutcome::is_node_failure))
+        );
+    }
+    let s = Sim::new(2, Tcp);
+    calibration_flow(&s).unanswered(s.now);
+    assert_eq!(trial_outcomes(&s), [0, 1, 0]);
+    for reset in [false, true] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if reset {
+            s.manager.notify_network_change();
+        } else {
+            s.shard().reset_epoch();
+        }
+        f.finish(NodeFailure, true, false, s.now);
+        assert_eq!(trial_outcomes(&s), [0, 0, 1]);
+    }
+}
+
+#[test]
+fn trial_outcomes_timing_decision_failure_and_cancellation_are_exclusive() {
+    for (exit, expected) in [
+        ("win", [1, 0, 0]),
+        ("loss", [0, 1, 0]),
+        ("expiry", [0, 1, 0]),
+        ("fault", [0, 1, 0]),
+        ("epoch", [0, 0, 1]),
+        ("evicted", [0, 0, 1]),
+    ] {
+        let mut s = Sim::new(2, Tcp);
+        let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+        s.wave(a, 30, 90);
+        for i in 0..4 {
+            s.ctx.target = Some(ScoreTarget::domain(&format!("site{i}"), 443));
+            s.flow(a)
+                .replied_timed(s.now, Some(Duration::from_millis(700)));
+        }
+        assert_eq!(s.shard().winner, Some(b));
+        assert_eq!(trial_outcomes(&s), [0; 3]);
+        match exit {
+            "win" | "loss" => {
+                let ms = if exit == "win" { 100 } else { 700 };
+                for _ in 0..5 {
+                    s.flow(b)
+                        .replied_timed(s.now, Some(Duration::from_millis(ms)));
+                }
+            }
+            "fault" => s.fault(b),
+            "expiry" => s
+                .shard()
+                .settle_expired_canary(s.now + Duration::from_secs(30)),
+            "epoch" => s.shard().reset_epoch(),
+            _ => {
+                let mut shard = s.shard();
+                let hot = shard
+                    .hot
+                    .iter()
+                    .filter(|slot| slot.node == a)
+                    .cloned()
+                    .collect();
+                shard.install(hot, None, s.now);
+            }
+        }
+        assert_eq!(trial_outcomes(&s), expected, "timing exit {exit}");
+        s.shard().reset_epoch();
+        assert_eq!(trial_outcomes(&s), expected, "renew after {exit}");
     }
 }
 
@@ -2871,6 +3147,190 @@ fn live_stale_lease_cannot_restore_or_promote_before_settlement() {
     assert_eq!(s.shard().winner, Some(b));
     stale.finish(ScoreOutcome::NodeFailure, true, false, s.now);
     assert_eq!(s.shard().members[&a].failures, 0);
+}
+
+#[test]
+fn live_selector_path_calibrates_and_recovers_a_slow_peer() {
+    for sibling_exit in [false, true] {
+        let nodes = vec![node("a"), node("b"), node("front"), node("land")];
+        let [a, b] = [nodes[0].id, nodes[1].id];
+        let mut root = selector_with_children("root", &[], &["middle"]);
+        if sibling_exit {
+            root.groups.push("other".into());
+        }
+        let groups = [
+            root,
+            selector_with_children("middle", &[], &["g"]),
+            group("g", &nodes[..2]),
+            Group {
+                exit: Some("land".into()),
+                ..group("other", &nodes[2..3])
+            },
+        ];
+        let s = Sim::with_graph(nodes, &groups, Tcp, Arc::default());
+        s.wave(a, 10, 90);
+        // The slow peer's ten-minute cooldown must expire before exploration.
+        let past = s.now - Duration::from_secs(601);
+        for _ in 0..2 {
+            s.flow(a).rate([None, Some(100 << 10)], true, past);
+        }
+        assert_eq!(s.shard().winner, Some(b));
+        let relay = || s.manager.relay_plan("root", &s.ctx).0.entries.remove(0);
+        let fast = [None, Some(8 << 20)];
+        for _ in 0..31 {
+            let e = relay();
+            assert_eq!(e.node.id, b);
+            let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+            f.replied_timed(s.now, Some(Duration::from_millis(90)));
+            f.rate(fast, true, s.now);
+        }
+        let e = relay();
+        assert_eq!(e.node.id, a, "selector path must explore the demoted peer");
+        let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+        assert!(f.is_calibration());
+        f.replied_timed(s.now, Some(Duration::from_millis(40)));
+        assert_eq!(
+            trial_outcomes(&s),
+            [0; 3],
+            "timing cannot cure a slow direction"
+        );
+        f.rate(fast, true, Instant::now());
+        assert_eq!(trial_outcomes(&s), [1, 0, 0]);
+        assert_eq!(s.shard().winner, Some(a));
+    }
+}
+
+#[test]
+fn live_selector_path_rejects_pins_automatic_groups_exits_and_url_checks() {
+    use GroupPolicy::*;
+    for (policy, pin, exit, check) in [
+        (Score, true, false, false),
+        (Fallback, false, false, false),
+        (Fallback, true, false, false),
+        (Selector, false, true, false),
+        (Selector, false, false, true),
+    ] {
+        let nodes = [node("a"), node("b"), node("land")];
+        let parent = Group {
+            policy,
+            exit: exit.then(|| "land".into()),
+            check_url: check.then(|| "https://probe.test/".into()),
+            ..group_with_children("parent", &[], &["child"])
+        };
+        let m = GroupManager::new(&[parent, group("child", &nodes[..2])], &nodes);
+        if pin {
+            m.publish_override(
+                "parent",
+                &SelectorMember::Group("child".into()),
+                SelectorNetworks::Tcp,
+            )
+            .unwrap()
+            .run_callbacks();
+        }
+        let ctx = context("target", IpVersion::V4);
+        let pick = |name| m.relay_plan(name, &ctx).0.entries.remove(0);
+        for _ in 0..31 {
+            let f = pick("child")
+                .feedback
+                .unwrap()
+                .admit(Instant::now())
+                .unwrap();
+            f.replied_timed(Instant::now(), Some(Duration::from_millis(90)));
+        }
+        let e = pick("parent");
+        assert_eq!(e.node.id, nodes[0].id);
+        assert!(
+            !e.feedback
+                .unwrap()
+                .admit(Instant::now())
+                .unwrap()
+                .is_calibration()
+        );
+        assert_eq!(
+            pick("child").node.id,
+            nodes[1].id,
+            "child ticket must remain available"
+        );
+    }
+}
+
+fn check_nested_score_url_health(final_outbound: Option<&str>) {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = [nodes[0].id, nodes[1].id];
+    let url = "https://custom.test/health";
+    let groups = [
+        Group {
+            final_outbound: final_outbound.map(str::to_owned),
+            ..selector_with_children("root", &[], &["child"])
+        },
+        Group {
+            check_url: Some(url.into()),
+            ..group("child", &nodes)
+        },
+    ];
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let m = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
+    let latency = Duration::from_millis(90);
+    for n in &nodes {
+        alive.record_url_probe_success(&n.name, url, latency);
+    }
+    alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+        b,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+    ));
+    assert!(alive.is_alive_for_url("b", url));
+    assert!(!m.is_node_selectable_for_domain(b, ProbeDomain::Tcp, IpVersion::V4));
+    let ctx = context("target", IpVersion::V4);
+    let relay = |name| {
+        let mut plan = m.relay_plan(name, &ctx).0;
+        assert_eq!(
+            plan.entries.len(),
+            1,
+            "healthy winner must remain reachable"
+        );
+        plan.entries.remove(0)
+    };
+    let ordinary = |name| {
+        let e = relay(name);
+        assert_eq!(
+            e.node.id, a,
+            "healthy winner must not fall through to direct"
+        );
+        let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+        assert!(!f.is_calibration());
+        f.replied_timed(Instant::now(), Some(latency));
+    };
+    for _ in 0..32 {
+        ordinary("root");
+    }
+    // Fund the child independently. A nested pick must not even reserve its ticket.
+    for _ in 0..31 {
+        ordinary("child");
+    }
+    ordinary("root");
+    let e = relay("child");
+    assert_eq!(
+        e.node.id, b,
+        "nested pick must leave the child preview free"
+    );
+    assert!(
+        e.feedback
+            .unwrap()
+            .admit(Instant::now())
+            .unwrap()
+            .is_calibration()
+    );
+}
+
+#[test]
+fn nested_score_url_health_preserves_the_winner() {
+    check_nested_score_url_health(None);
+}
+
+#[test]
+fn nested_score_url_health_never_leaks_to_direct() {
+    check_nested_score_url_health(Some("direct"));
 }
 
 #[test]

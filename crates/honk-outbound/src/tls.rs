@@ -24,12 +24,42 @@ use boring::ssl::{
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
+pub use honk_config::node::parse_pin_sha256;
 use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
 };
 
+mod record;
+pub use record::RecordReader;
+
 /// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<S>;
+pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
+
+// BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
+// record header and ciphertext below SSL_read. Vision may lend the raw fd
+// immediately after a record, so even one byte of lookahead would be lost.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordReads {
+    Buffered,
+    Exact,
+}
+
+impl RecordReads {
+    pub(crate) fn for_node(node: &Node) -> Self {
+        if node.vless().is_some_and(|v| v.is_vision()) {
+            Self::Exact
+        } else {
+            Self::Buffered
+        }
+    }
+
+    pub(crate) fn wrap<S>(self, stream: S) -> RecordReader<S> {
+        RecordReader::new(stream, self)
+    }
+}
+
+type RelayWrite<S> =
+    fn(&mut S, &mut std::task::Context<'_>, &[u8]) -> std::task::Poll<io::Result<usize>>;
 
 /// Greedy-read wrapper for TLS streams.
 ///
@@ -37,11 +67,21 @@ pub type TlsStream<S> = tokio_boring::SslStream<S>;
 /// a relay loop with a larger buffer would otherwise run a full
 /// read→write iteration per record. Drain the inner stream until the
 /// caller's buffer is full or the inner stream pends, delivering one
-/// batch per wakeup. Writes pass through unchanged.
+/// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
     inner: S,
     pending_error: Option<io::Error>,
+    write: Option<RelayWrite<S>>,
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
+    pub(crate) fn relay(inner: TlsStream<S>) -> Self {
+        Self {
+            write: Some(record::relay_write),
+            ..Self::new(inner)
+        }
+    }
 }
 
 impl<S> BatchRead<S> {
@@ -49,6 +89,7 @@ impl<S> BatchRead<S> {
         Self {
             inner,
             pending_error: None,
+            write: None,
         }
     }
 
@@ -104,6 +145,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(write) = self.write {
+            return write(&mut self.inner, cx, buf);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
@@ -126,6 +170,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
+        if self.write.is_some() {
+            let first = bufs
+                .iter()
+                .find(|s| !s.is_empty())
+                .map_or(&[][..], |s| &s[..]);
+            return self.poll_write(cx, first);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -182,6 +233,7 @@ impl CertificateCompressor for BrotliCertCompression {
 /// fingerprint mode. Clone-cheap (Arc inside); build once per node.
 #[derive(Clone, Debug)]
 pub struct TlsConnector {
+    reads: RecordReads,
     connector: SslConnector,
     chrome: bool,
     alps: bool,
@@ -243,7 +295,7 @@ impl TlsConnector {
             .map(|list| list.as_slice())
             .or(discovered.as_deref());
         let cfg = self.configuration(ech)?;
-        match tokio_boring::connect(cfg, domain, stream).await {
+        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
             Ok(stream) => {
                 if ech.is_some() {
                     tracing::debug!(
@@ -373,31 +425,36 @@ fn load_ech_config_list_with_reader(
         .context(field)
 }
 
-/// Validate fail-closed per-node TLS inputs without allocating an SSL_CTX or
-/// root store. Runtime registries use this before publication; connectors are
-/// built lazily when a node first enters the active working set.
-pub fn validate_connector_config(node: &Node) -> anyhow::Result<()> {
+/// A rejected ECH configuration. It never carries the raw value or a file
+/// path; a failed dependency read keeps only its I/O error kind.
+#[derive(Debug, thiserror::Error)]
+#[error("TLS ECH configuration rejected")]
+pub struct TlsPreflightError {
+    #[source]
+    pub io: Option<io::Error>,
+}
+
+/// Check the TLS input node admission cannot see, the `ech_config_path` file,
+/// without allocating an SSL_CTX or root store. Callers admit the node
+/// collection first, which rejects malformed pins, ALPN and inline ECH.
+/// Connectors are built lazily when a node first enters the active working set.
+pub fn validate_connector_config(node: &Node) -> Result<(), TlsPreflightError> {
     validate_connector_config_with_ech_reader(node, read_dependency)
 }
 
-/// Validate the same TLS inputs using caller-authorized, captured ECH bytes.
+/// Check the same input using caller-authorized, captured ECH bytes.
 /// Inline ECH takes precedence; this never performs discovery or constructs a connector.
 pub fn validate_connector_config_with_ech_reader(
     node: &Node,
     read: impl FnOnce(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<()> {
-    if node.tls().is_some_and(|tls| !tls.alpn.is_empty()) {
-        node.validate_protocol()?;
-    }
-    load_ech_config_list_with_reader(node, read)?;
-    if let Some(pin) = node.tls().and_then(|tls| tls.pin_sha256.as_deref())
-        && parse_pin_sha256(pin).is_none()
-    {
-        anyhow::bail!(
-            "node '{}': invalid tls_pin_sha256 (expected 64 hex chars)",
-            node.name
-        );
-    }
+) -> Result<(), TlsPreflightError> {
+    load_ech_config_list_with_reader(node, read).map_err(|cause| TlsPreflightError {
+        io: cause.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .map(|error| io::Error::from(error.kind()))
+        }),
+    })?;
     Ok(())
 }
 
@@ -574,22 +631,6 @@ fn shared_connector(
     Ok(connector)
 }
 
-/// Parse a `pinSHA256` value (hex, optionally colon-separated) into 32 bytes.
-pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
-    let hex: String = s
-        .chars()
-        .filter(|c| *c != ':' && !c.is_whitespace())
-        .collect();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// Custom verify callback matching the peer leaf certificate's SHA-256
 /// against a configured pin (`pinSHA256` semantics: replaces PKI chain and
 /// hostname verification entirely).
@@ -701,6 +742,7 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
         connector,
         chrome,
         alps,
+        reads: RecordReads::for_node(node),
         ech_discovery: tls.uses_ech_discovery(),
         ech_config_list: ech_config_list.map(Arc::new),
     })
@@ -735,6 +777,7 @@ pub fn build_dns_connector(
         chrome,
         alps: chrome && alpn_wire.windows(3).any(|proto| proto == b"\x02h2"),
         ech_config_list: None,
+        reads: RecordReads::Buffered,
         ech_discovery: false,
     })
 }

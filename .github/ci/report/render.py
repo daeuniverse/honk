@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-MAX_JSON_BYTES = 512 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_REPORTS = 64
 MAX_BODY_BYTES = 60_000
 MAX_FAILURE_LINES = 20
@@ -124,7 +124,7 @@ def require_integer(value: Any, field: str) -> int:
 
 def load_json(path: Path) -> Any:
     require(path.is_file(), f"missing {path.name}")
-    require(path.stat().st_size <= MAX_JSON_BYTES, f"{path.name} exceeds 512 KiB")
+    require(path.stat().st_size <= MAX_JSON_BYTES, f"{path.name} exceeds {MAX_JSON_BYTES // (1024 * 1024)} MiB")
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, RecursionError) as error:
@@ -136,7 +136,7 @@ def validate_strings(value: Any, field: str, depth: int = 0) -> None:
     if isinstance(value, str):
         require_string(value, field, 12_000)
     elif isinstance(value, list):
-        require(len(value) <= 10_000, f"{field} has too many entries")
+        require(len(value) <= 50_000, f"{field} has too many entries")
         for index, item in enumerate(value):
             validate_strings(item, f"{field}[{index}]", depth + 1)
     elif isinstance(value, dict):
@@ -151,6 +151,9 @@ def validate_report(raw: Any, source: Path) -> dict[str, Any]:
         "schema_version", "run_id", "run_attempt", "lane", "matrix",
         "measured_sha", "baseline_sha", "units", "values", "signals", "failure",
     }
+    if isinstance(raw, dict) and set(raw) == {"artifact_validation_error"}:
+        reason = require_string(raw["artifact_validation_error"], "artifact_validation_error", 300)
+        raise InvalidInput(f"{source.name}: {reason}")
     require(isinstance(raw, dict) and set(raw) == required, f"{source.name} has an invalid schema")
     require(raw["schema_version"] == SCHEMA_VERSION, f"{source.name} has an unsupported schema")
     require_integer(raw["run_id"], "run_id")
@@ -822,7 +825,7 @@ def self_test_json_size(root: Path) -> None:
     original_names = report["values"]["test_inventory"]["value"]["names"]
     names = [
         f"honk_core::native_api::tests::case_{index:04d}::{original_names[index % len(original_names)]}"
-        for index in range(4000)
+        for index in range(12000)
     ]
     report["values"]["test_inventory"]["value"] = {"total": len(names), "names": names}
     report["failure"] = {
@@ -830,15 +833,16 @@ def self_test_json_size(root: Path) -> None:
         "detail_lines": [f"{names[-1]}: assertion failed"],
     }
     payload = (json.dumps(report, indent=2) + "\n").encode("utf-8")
-    assert 256 * 1024 < len(payload) < 512 * 1024
+    cap = MAX_JSON_BYTES
+    assert 1024 * 1024 < len(payload) < cap
     provenance = {(report["run_id"], report["run_attempt"], report["measured_sha"])}
     workflow = (root.parents[2] / "workflows" / "report.yml").read_text(encoding="utf-8")
     importer = textwrap.dedent(workflow.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
     with tempfile.TemporaryDirectory() as temporary:
         for name, data, accepted in (
             ("expanded-inventory", payload, True),
-            ("at-cap", payload.ljust(512 * 1024, b" "), True),
-            ("over-cap", payload.ljust(512 * 1024 + 1, b" "), False),
+            ("at-cap", payload.ljust(cap, b" "), True),
+            ("over-cap", payload.ljust(cap + 1, b" "), False),
         ):
             case = Path(temporary) / name
             direct = case / "direct"
@@ -864,6 +868,19 @@ def self_test_json_size(root: Path) -> None:
                 assert not (imported / "test.json").exists()
                 marker = load_json(imported / "invalid-report.json")
                 assert "artifact_validation_error" in marker, marker
+                assert marker["artifact_validation_error"] in " ".join(load_reports(imported, provenance)[1]), errors
+
+        # Short names isolate the renderer's list limit from the JSON byte limit.
+        for count in (50_000, 50_001):
+            report["values"]["test_inventory"]["value"] = {"total": count, "names": [str(i) for i in range(count)]}
+            path = Path(temporary) / "test.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            assert path.stat().st_size < cap
+            reports, errors = load_reports(path.parent, provenance)
+            if count == 50_000:
+                assert not errors and reports == {"test": report}, errors
+            else:
+                assert not reports and errors == ["values.test_inventory.value.names has too many entries"], errors
 
 
 def self_test() -> int:
@@ -895,7 +912,7 @@ def self_test() -> int:
         for failure in failures:
             print(failure, file=sys.stderr)
         return 1
-    print("9 report fixtures and report JSON size boundary passed")
+    print("9 report fixtures, 2 MiB JSON and 50,000-entry list boundaries passed")
     return 0
 
 

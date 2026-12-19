@@ -41,9 +41,28 @@ fn fake<L>(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<L> {
         tx_free: [config.control_frames, config.bulk_frames],
         closed: Cell::new(false),
         tx_batch_active: false,
+        rx_wake: RxWake::default(),
         counters: PortCounters::default(),
+        wakeups: Wakeups::default(),
+        tx_counts: Default::default(),
         _bookkeeping: Some(bookkeeping),
     }
+}
+
+const RETRYABLE_WAKE_ERRORS: [i32; 4] = [libc::EAGAIN, libc::EBUSY, libc::ENOBUFS, libc::EINTR];
+
+fn retryable_tx_errors<L>(port: &mut Port<L>) {
+    for errno in RETRYABLE_WAKE_ERRORS {
+        let error = io::Error::from_raw_os_error(errno);
+        port.wakeup_result(KickSite::Standalone, true, Err(error))
+            .unwrap();
+    }
+}
+
+fn post_first_completion<L>(port: &mut Port<L>) {
+    let addr = port.rings.tx.as_ref().unwrap().read(0).addr;
+    port.rings.cq.write(0, addr);
+    port.rings.cq.publish_producer(1);
 }
 
 fn queue_rx<L>(port: &mut Port<L>, lengths: &[usize], metadata_len: usize) {
@@ -154,7 +173,7 @@ fn rx_only_rejects_tx_before_generating_or_waking() {
     p.settle_deferred_tx().unwrap();
     p.kick().unwrap();
     p.rings.fill.set_wakeup();
-    unsupported(p.kick_tx().unwrap_err());
+    unsupported(p.kick_tx(KickSite::Standalone).unwrap_err());
     unsupported(p.reserve_single_tx(c).err().unwrap());
     unsupported(p.transmit(c, &[0; 14], &[0; 1501], vec![]).unwrap_err());
     unsupported(p.transmit_retained(c, &[0; 14], vec![0; 1501]).unwrap_err());
@@ -240,29 +259,16 @@ fn retained_rx_whole_chain_credit_precedes_first_lease() {
     port.complete_retained_rx(second_done).unwrap();
     port.complete_retained_rx(first_done).unwrap();
 
-    let mut port = fake::<()>(config(), &budget);
-    port.scatter_gather = true;
-    port.refill().unwrap();
-    let mut completions = Vec::new();
-    for _ in 0..2 {
-        queue_rx(&mut port, &[60], 0);
-        let handle = retain_rx(&mut port, 0);
-        completions.push(port.release_retained_rx(handle).unwrap());
-    }
-    assert_eq!(port.retained_rx.free, NO_RX_SLOT);
+    let mut port = sg_port(config(), &budget);
+    let [first, last] = fill_completion_slots(&mut port);
     assert_eq!(port.ledger.rx_credit(), 2);
     queue_rx(&mut port, &[60, 60], 0);
     let consumer = port.rings().rx_consumer;
-    assert_eq!(
-        port.receive_segments_owned(1, 0, |_, _, _, _| panic!("slot full"))
-            .unwrap(),
-        0
-    );
+    no_owned_delivery(&mut port);
     assert_eq!(port.rings().rx_consumer, consumer);
     assert_eq!(port.drain_state().rx_leased, 0);
     assert_eq!(port.rx_completion_count(), 2);
-    port.complete_retained_rx(completions.pop().unwrap())
-        .unwrap();
+    port.complete_retained_rx(last).unwrap();
     let handle = retain_rx(&mut port, 0);
     let done = port.release_retained_rx(handle).unwrap();
     queue_rx(&mut port, &[60, 60], 0);
@@ -274,10 +280,9 @@ fn retained_rx_whole_chain_credit_precedes_first_lease() {
     assert_eq!(port.rx_completion_count(), 2);
     assert_eq!(port.retained_rx.free, NO_RX_SLOT);
     port.complete_retained_rx(done).unwrap();
-    port.complete_retained_rx(completions.pop().unwrap())
-        .unwrap();
+    port.complete_retained_rx(first).unwrap();
 
-    let mut port = fake::<()>(
+    let mut port = sg_port(
         PortConfig {
             rx_frames: 4,
             control_frames: 2,
@@ -286,8 +291,6 @@ fn retained_rx_whole_chain_credit_precedes_first_lease() {
         },
         &budget,
     );
-    port.scatter_gather = true;
-    port.refill().unwrap();
     queue_rx(&mut port, &[60; 4], 0);
     for index in 0..4 {
         let mut descriptor = port.rings.rx.read(index);
@@ -318,11 +321,9 @@ fn retained_rx_whole_chain_credit_precedes_first_lease() {
 fn retained_rx_generation_survives_completion_and_callback_panic() {
     for panic_on_borrow in [false, true] {
         let budget = MemoryBudget::new(1 << 20);
-        let mut port = fake::<()>(config(), &budget);
+        let mut port = sg_port(config(), &budget);
         port.mtu = 9000;
-        port.scatter_gather = true;
         port.metadata_len = 64;
-        port.refill().unwrap();
         queue_rx(&mut port, &[3000, 3000], 64);
         let fill = port.rings().fill_producer;
         let mut handle = None;
@@ -609,6 +610,48 @@ fn retained_rx_reserves_layout_before_umem() {
     );
 }
 
+fn sg_port(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<()> {
+    let mut port = fake(config, budget);
+    port.scatter_gather = true;
+    let frames = config.rx_frames.min(config.ring_size as usize);
+    assert_eq!(port.refill().unwrap(), frames);
+    port
+}
+
+fn fill_completion_slots(port: &mut Port<()>) -> [RxCompletion; 2] {
+    let pending = std::array::from_fn(|_| {
+        queue_rx(port, &[60], 0);
+        let handle = retain_rx(port, 0);
+        port.release_retained_rx(handle).unwrap()
+    });
+    assert_eq!(port.retained_rx.free, NO_RX_SLOT);
+    pending
+}
+
+#[track_caller]
+fn assert_invalid_rx(port: &Port<()>, error: &io::Error, consumer: u32, drops: u64) {
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(port.drain_state().closed);
+    assert_eq!(port.rings.rx.consumer(), consumer);
+    assert_eq!(
+        port.drain_state().rx_leased,
+        0,
+        "lease before validation: {error}"
+    );
+    assert_eq!(
+        (port.counters().invalid, port.rx_oversize_drops()),
+        (1, drops)
+    );
+}
+
+#[track_caller]
+fn no_owned_delivery(port: &mut Port<()>) {
+    let n = port
+        .receive_segments_owned(1, 0, |_, _, _, _| panic!("unexpected RX delivery"))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
 #[test]
 fn native_metadata64_sg_capacity_rejects_48() {
     assert_eq!(rx_frame_capacity(64).unwrap(), 3776);
@@ -627,11 +670,9 @@ fn native_metadata64_sg_capacity_rejects_48() {
         bulk_frames: 18,
         ring_size: 64,
     };
-    let mut port = fake::<()>(config, &budget);
+    let mut port = sg_port(config, &budget);
     port.mtu = 65535;
-    port.scatter_gather = true;
     port.metadata_len = 64;
-    port.refill().unwrap();
     let mut lengths = [3776; MAX_SEGMENTS];
     lengths[MAX_SEGMENTS - 1] = 65535 + 22 - 3776 * (MAX_SEGMENTS - 1);
     queue_rx(&mut port, &lengths, 64);
@@ -656,13 +697,11 @@ fn native_metadata64_sg_capacity_rejects_48() {
     let completion = port.release_retained_rx(handle).unwrap();
     port.complete_retained_rx(completion).unwrap();
 
-    for malformed in ["metadata", "frame", "mtu", "segments", "duplicate", "sg"] {
+    for malformed in ["metadata", "frame", "segments", "duplicate", "sg"] {
         let budget = MemoryBudget::new(1 << 20);
-        let mut port = fake::<()>(config, &budget);
+        let mut port = sg_port(config, &budget);
         port.mtu = 65535;
-        port.scatter_gather = true;
         port.metadata_len = 64;
-        port.refill().unwrap();
         let lengths = if malformed == "segments" {
             &[60; 19][..]
         } else {
@@ -673,10 +712,6 @@ fn native_metadata64_sg_capacity_rejects_48() {
         match malformed {
             "metadata" => first.addr = first.addr / FRAME_SIZE as u64 * FRAME_SIZE as u64 + 48,
             "frame" => first.len = 3777,
-            "mtu" => {
-                port.mtu = 68;
-                first.len = 60;
-            }
             "segments" => {}
             "duplicate" => {
                 let mut second = port.rings.rx.read(1);
@@ -687,17 +722,323 @@ fn native_metadata64_sg_capacity_rejects_48() {
             _ => unreachable!(),
         }
         port.rings.rx.write(0, first);
+        let error = port
+            .receive_segments_owned(1, 64, |_, _, _, _| panic!("{malformed} admitted"))
+            .unwrap_err();
+        assert_eq!(port.rings().rx_consumer, 0);
+        assert_eq!(port.retained_rx_count(), 0);
+        assert_invalid_rx(&port, &error, 0, 0);
+    }
+}
+
+#[track_caller]
+fn assert_oversize_rx(port: &Port<()>, drops: u64, delivered: u64, consumer: u32) {
+    let counters = port.counters();
+    assert_eq!(counters.rx_oversize_drops, drops);
+    assert_eq!(port.rx_oversize_drops(), drops);
+    assert_eq!((counters.rx, counters.invalid), (delivered, 0));
+    assert_eq!(port.rx_consumer, consumer);
+    assert_eq!(port.rings.rx.consumer(), consumer);
+    assert!(!port.drain_state().closed);
+    assert_eq!(port.drain_state().rx_leased, 0);
+    assert_eq!(
+        port.ledger.rx_credit(),
+        port.config.frame_config().rx_capacity
+    );
+    assert_eq!(port.retained_rx_count(), 0);
+    assert_eq!(port.rx_completion_count(), 0);
+}
+
+#[test]
+fn oversize_rx_drops_mtu_plus_23_and_delivers_mtu_plus_22() {
+    for (mtu, oversized, legal) in [
+        (1500, &[1523][..], &[1522][..]),
+        (1500, &[1500, 23], &[1500, 22]),
+        (1500, &[1523, 60], &[1522]),
+        (68, &[60, 60], &[60, 30]),
+    ] {
+        for owned in [false, true] {
+            let budget = MemoryBudget::new(1 << 20);
+            let mut port = sg_port(PortConfig::rx_only(4, 4), &budget);
+            port.mtu = mtu;
+            port.metadata_len = 64;
+            let charge = budget.used();
+            queue_rx(&mut port, oversized, 64);
+            queue_rx(&mut port, legal, 64);
+            let end = (oversized.len() + legal.len()) as u32;
+            let mut calls = 0;
+            let mut check = |parts: &[&[u8]], meta: &[u8], tx: &mut TxSink<'_, ()>| {
+                calls += 1;
+                let lengths = parts.iter().map(|part| part.len());
+                assert!(lengths.eq(legal.iter().copied()));
+                assert_eq!(meta, &[0xa5; 64]);
+                assert_eq!(tx.port.rings.rx.consumer(), if owned { end } else { 0 });
+                assert_eq!(tx.port.rings.fill.producer(), 4);
+                assert_eq!(tx.port.ledger.drain_state().rx_leased, legal.len());
+                assert_eq!(tx.port.rx_oversize_drops(), 1);
+            };
+            let delivered = if owned {
+                port.receive_segments_owned(2, 64, |handle, parts, meta, tx| {
+                    assert_eq!((handle.slot, handle.generation), (0, 1));
+                    check(parts, meta, tx);
+                    RxDisposition::Release
+                })
+            } else {
+                port.receive_segments_with(2, 64, check)
+            };
+            assert_eq!((delivered.unwrap(), calls), (1, 1));
+            assert_oversize_rx(&port, 1, 1, end);
+            assert_eq!(port.rings.fill.producer(), 4 + end);
+            assert_eq!(budget.used(), charge);
+            let retained_umem = port.umem_bytes();
+            drop(port);
+            assert_eq!(budget.used(), retained_umem);
+        }
+    }
+}
+
+#[test]
+fn oversize_rx_single_buffer_still_refuses_chains() {
+    let mut port = sg_port(config(), &MemoryBudget::new(1 << 20));
+    queue_rx(&mut port, &[1523], 0);
+    queue_rx(&mut port, &[1522], 0);
+    assert_eq!(
+        port.receive(1, |_| panic!("oversize delivered")).unwrap(),
+        0
+    );
+    assert_oversize_rx(&port, 1, 0, 1);
+    assert_eq!(port.retained_rx.slots[0].generation, 0);
+    assert_eq!(
+        port.receive(1, |frame| assert_eq!(frame.len(), 1522))
+            .unwrap(),
+        1
+    );
+    assert_oversize_rx(&port, 1, 1, 2);
+    queue_rx(&mut port, &[1523, 1], 0);
+    let error = port.receive(1, |_| panic!("SG admitted")).unwrap_err();
+    assert_invalid_rx(&port, &error, 2, 1);
+}
+
+#[test]
+fn oversize_rx_spends_one_packet_per_chain_across_wrap() {
+    for owned in [false, true] {
+        let mut port = fake::<()>(PortConfig::rx_only(4, 4), &MemoryBudget::new(1 << 20));
+        port.scatter_gather = true;
+        let mut cursor = u32::MAX;
+        port.rx_consumer = cursor;
+        port.rings.rx.publish_consumer(cursor);
+        port.rings.rx.publish_producer(cursor);
+        port.fill_consumer = cursor;
+        port.fill_producer = cursor;
+        port.rings.fill.publish_consumer(cursor);
+        port.rings.fill.publish_producer(cursor);
+        port.refill().unwrap();
+        let mut drops = 0;
+        for i in 1..=12 {
+            queue_rx(&mut port, &[1523, 1], 0);
+            let last = i == 12;
+            queue_rx(&mut port, &[if last { 60 } else { 1523 }], 0);
+            for count in [2, 1] {
+                let delivered = if owned {
+                    port.receive_segments_owned(1, 0, |_, parts, _, _| {
+                        assert_eq!(parts, &[&[1; 60][..]]);
+                        RxDisposition::Release
+                    })
+                } else {
+                    port.receive_segments(1, 0, |parts, _| assert_eq!(parts, &[&[1; 60][..]]))
+                };
+                let normal = last && count == 1;
+                assert_eq!(delivered.unwrap(), usize::from(normal));
+                cursor = cursor.wrapping_add(count);
+                drops += u64::from(!normal);
+                assert_oversize_rx(&port, drops, u64::from(normal), cursor);
+                assert_eq!(port.rings.fill.producer(), cursor.wrapping_add(4));
+            }
+        }
+        port.counters.rx_oversize_drops = u64::MAX - 1;
+        for _ in 0..2 {
+            queue_rx(&mut port, &[1523], 0);
+        }
         assert_eq!(
-            port.receive_segments_owned(1, 64, |_, _, _, _| panic!("{malformed} admitted"))
+            port.receive(2, |_| panic!("saturated drop delivered"))
+                .unwrap(),
+            0
+        );
+        assert_oversize_rx(&port, u64::MAX, 1, cursor.wrapping_add(2));
+    }
+}
+
+#[test]
+fn oversize_rx_bypasses_full_completion_slots() {
+    let mut port = sg_port(config(), &MemoryBudget::new(1 << 20));
+    let pending = fill_completion_slots(&mut port);
+    queue_rx(&mut port, &[1523, 60], 0);
+    no_owned_delivery(&mut port);
+    assert_eq!(port.rings.rx.consumer(), 4);
+    assert_eq!(port.rings.fill.producer(), 6);
+    assert_eq!(port.rx_oversize_drops(), 1);
+    assert_eq!(port.retained_rx.free, NO_RX_SLOT);
+    assert_eq!(port.rx_completion_count(), 2);
+    assert_eq!(port.ledger.rx_credit(), 2);
+    for done in pending {
+        port.complete_retained_rx(done).unwrap();
+    }
+    assert_oversize_rx(&port, 1, 2, 4);
+}
+
+#[test]
+fn oversize_rx_waits_for_terminal_descriptor_fill_and_credit() {
+    let budget = MemoryBudget::new(1 << 20);
+    let mut port = sg_port(config(), &budget);
+    let end = stage_rx(&mut port, &[1523, 60], METADATA_SIZE);
+    port.rings.fill.publish_consumer(0);
+    port.rings.rx.publish_producer(end - 1);
+    for len in [48, 64] {
+        assert_eq!(
+            port.receive_segments(1, len, |_, _| panic!())
                 .unwrap_err()
                 .kind(),
-            io::ErrorKind::InvalidData
+            io::ErrorKind::InvalidInput
         );
-        assert_eq!(port.rings().rx_consumer, 0);
-        assert_eq!(port.drain_state().rx_leased, 0);
-        assert_eq!(port.retained_rx_count(), 0);
-        assert!(port.drain_state().closed);
     }
+    for (rx, fill) in [(end - 1, 1), (end, 1), (end, 2)] {
+        port.rings.rx.publish_producer(rx);
+        port.rings.fill.publish_consumer(fill);
+        assert_eq!(
+            port.receive_segments(1, METADATA_SIZE, |_, _| panic!())
+                .unwrap(),
+            0
+        );
+        let ready = fill == 2;
+        assert_oversize_rx(&port, u64::from(ready), 0, if ready { 2 } else { 0 });
+        assert_eq!(port.has_pending_rx(), !ready);
+        assert_eq!(port.rings.fill.producer(), if ready { 4 } else { 2 });
+    }
+
+    // Three frames but only two RX credits. A held frame leaves one for a two-frame chain.
+    let mut port = sg_port(PortConfig::rx_only(3, 2), &budget);
+    queue_rx(&mut port, &[60], 0);
+    let held = retain_rx(&mut port, 0);
+    queue_rx(&mut port, &[1523, 1], 0);
+    assert_eq!(port.ledger.rx_credit(), 1);
+    no_owned_delivery(&mut port);
+    assert_eq!(port.rx_consumer, 1);
+    assert_eq!(port.rings.rx.consumer(), 1);
+    assert_eq!(port.drain_state().rx_leased, 1);
+    assert_eq!(port.rx_oversize_drops(), 0);
+    let done = port.release_retained_rx(held).unwrap();
+    port.complete_retained_rx(done).unwrap();
+    no_owned_delivery(&mut port);
+    assert_oversize_rx(&port, 1, 1, 3);
+}
+
+#[test]
+fn oversize_rx_rejects_duplicate_frame_before_leasing() {
+    let mut port = sg_port(config(), &MemoryBudget::new(1 << 20));
+    queue_rx(&mut port, &[1523, 60], 0);
+    let mut tail = port.rings.rx.read(1);
+    tail.addr = port.rings.rx.read(0).addr + 1;
+    port.rings.rx.write(1, tail);
+    let error = port
+        .receive_segments(1, 0, |_, _| panic!("duplicate delivered"))
+        .unwrap_err();
+    assert_invalid_rx(&port, &error, 0, 0);
+    assert_eq!(error.to_string(), "duplicate RX frame in chain");
+}
+
+#[test]
+fn oversize_rx_validates_every_extent_and_chain_limit() {
+    for (case, n, size) in [
+        ("options", 2, 32),
+        ("zero", 2, 32),
+        ("address", 2, 32),
+        ("extent", 2, 32),
+        ("metadata", 2, 32),
+        ("full", 2, 2),
+        ("limit", 18, 32),
+        ("over", 19, 32),
+    ] {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut port = sg_port(PortConfig::rx_only(n, size), &budget);
+        let mut lengths = [60; 19];
+        lengths[0] = 1523;
+        queue_rx(&mut port, &lengths[..n], METADATA_SIZE);
+        let mut first = port.rings.rx.read(0);
+        let mut tail = port.rings.rx.read(1);
+        match case {
+            "options" => tail.options = 2,
+            "zero" => tail.len = 0,
+            "address" => {
+                port.rings.fill.publish_consumer(0);
+                tail.addr = u64::MAX;
+            }
+            // Valid ledger address, but the second frame is outside the mapping.
+            "extent" => port.umem = Umem::fake(FRAME_SIZE, &budget),
+            "metadata" => first.addr = first.addr / FRAME_SIZE as u64 * FRAME_SIZE as u64 + 31,
+            "full" => tail.options = 1,
+            "limit" | "over" => {}
+            _ => unreachable!(),
+        }
+        port.rings.rx.write(0, first);
+        port.rings.rx.write(1, tail);
+        let result =
+            port.receive_segments_owned(1, METADATA_SIZE, |_, _, _, _| panic!("{case} admitted"));
+        if case == "limit" {
+            assert_eq!(result.unwrap(), 0);
+            assert_oversize_rx(&port, 1, 0, 18);
+            assert_eq!(port.rings.fill.producer(), 36);
+        } else {
+            let error = result.unwrap_err();
+            assert_invalid_rx(&port, &error, 0, 0);
+            if case == "extent" {
+                assert_eq!(error.to_string(), "descriptor escapes UMEM");
+            }
+        }
+    }
+}
+
+#[test]
+fn oversize_rx_observation_does_not_publish_or_settle_tx() {
+    let mut port = fake::<()>(
+        PortConfig {
+            rx_frames: 64,
+            ring_size: 64,
+            ..config()
+        },
+        &MemoryBudget::new(1 << 20),
+    );
+    port.refill().unwrap();
+    for _ in 0..64 {
+        queue_rx(&mut port, &[1523], 0);
+    }
+    let ((), kick) = port.transmit_batch(|port| {
+        port.transmit_segments(TxClass::Bulk, &[&[0; 60]], ())
+            .unwrap();
+        assert_eq!(port.rx_oversize_drops(), 0);
+        assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 0);
+        assert!(port.tx_unpublished.get());
+    });
+    kick.unwrap();
+    for end in [32, 64] {
+        let before = port.rx_oversize_drops();
+        let (received, kick, deferred) =
+            port.receive_tx_batch(TxBatchWake::DeferUnchanged, |port| {
+                port.receive_segments_with(32, 0, |_, _, _| {
+                    panic!("oversize reached qualification")
+                })
+            });
+        kick.unwrap();
+        assert_eq!(received.unwrap(), 0);
+        assert!(deferred);
+        assert_eq!(port.rx_oversize_drops(), before + 32);
+        assert_oversize_rx(&port, end, 0, end as u32);
+        assert_eq!(port.has_pending_rx(), end == 32);
+        assert_eq!(port.wakeups().rx_batch_exit[1].checks, 0);
+        port.settle_deferred_tx().unwrap();
+    }
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
+    post_first_completion(&mut port);
+    assert_eq!(port.complete(|_| {}).unwrap(), 1);
 }
 
 #[test]
@@ -722,10 +1063,7 @@ fn packet_count_overflow_never_rolls_back_publication() {
         assert_eq!(port.counters().published_packets, u64::MAX);
         assert!(port.counters().publication_count_unavailable);
         port.rings.tx.as_mut().unwrap().publish_consumer(1);
-        port.rings
-            .cq
-            .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-        port.rings.cq.publish_producer(1);
+        post_first_completion(&mut port);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
         assert!(port.counters().publication_count_unavailable);
         assert!(port.close().ready_for_backend_teardown());
@@ -1164,10 +1502,7 @@ fn udp_prefix_visible_before_confirmation_and_failed_kick() {
         port.complete(|owners| assert!(owners.is_empty())).unwrap(),
         0
     );
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.iter().flatten().count(), 1))
             .unwrap(),
@@ -1213,10 +1548,7 @@ fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
         port.complete(|owners| assert!(owners.is_empty())).unwrap(),
         0
     );
-    for errno in [libc::EAGAIN, libc::EBUSY, libc::ENOBUFS, libc::EINTR] {
-        port.wakeup_result(Err(io::Error::from_raw_os_error(errno)))
-            .unwrap();
-    }
+    retryable_tx_errors(&mut port);
     port.close_socket();
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(port.umem.frame(descriptor.addr, 42).unwrap(), &[4; 42]);
@@ -1604,6 +1936,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
             _ => unreachable!(),
         }
         let before = port.counters();
+        let blocked = port.tx_counters(TxClass::Bulk).port_would_block;
         let mut unsent = Some([0x5a; 60]);
         let error = port
             .transmit_generated(TxClass::Bulk, 60, |frame| {
@@ -1620,6 +1953,10 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
             );
         }
         assert_eq!(unsent, Some([0x5a; 60]));
+        assert_eq!(
+            port.tx_counters(TxClass::Bulk).port_would_block,
+            blocked + 1
+        );
         assert_eq!(port.counters(), before);
         assert!(!port.drain_state().closed);
         match shortage {
@@ -1634,10 +1971,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
                 if let Some(lease) = held {
                     port.ledger.cancel_tx(lease).unwrap();
                 } else {
-                    port.rings
-                        .cq
-                        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-                    port.rings.cq.publish_producer(1);
+                    post_first_completion(&mut port);
                     assert_eq!(
                         port.complete(|owners| assert_eq!(owners.len(), 1)).unwrap(),
                         1
@@ -2056,6 +2390,13 @@ fn generated_burst_publishes_only_completed_prefix_on_stop_error_or_unwind() {
             assert_eq!(port.rings.tx.as_ref().unwrap().producer(), stop as u32);
             assert_eq!(port.closed.get(), stop < n && outcome == 2);
             assert_eq!(port.outstanding().count(), stop);
+            let bulk = port.tx_counters(TxClass::Bulk);
+            assert_eq!(bulk.published, stop as u64);
+            assert_eq!(
+                bulk.published + bulk.burst_empty_or_short_cancelled,
+                n as u64
+            );
+            assert_eq!(port.tx_counters(TxClass::Control), TxCounters::default());
             assert_eq!(drops.load(Ordering::Relaxed), 0);
             for i in 0..stop {
                 let desc = port.rings.tx.as_ref().unwrap().read(i as u32);
@@ -2203,11 +2544,10 @@ fn retryable_wakeup_errors_never_complete_or_dispose_tx() {
     let mut port = fake(config(), &budget);
     port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
         .unwrap();
-    for errno in [libc::EAGAIN, libc::EBUSY, libc::ENOBUFS, libc::EINTR] {
-        port.wakeup_result(Err(io::Error::from_raw_os_error(errno)))
-            .unwrap();
-    }
+    retryable_tx_errors(&mut port);
     assert_eq!(port.counters().wakeup_errors, 4);
+    let tx = port.wakeups().standalone_or_drain[1];
+    assert_eq!((tx.eagain, tx.ebusy, tx.enobufs, tx.eintr), (1, 1, 1, 1));
     assert_eq!(port.counters().completed, 0);
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
@@ -2218,9 +2558,7 @@ fn retryable_wakeup_errors_never_complete_or_dispose_tx() {
     assert_eq!(kick.unwrap_err().raw_os_error(), Some(libc::EBADF));
     assert_eq!(port.counters().submitted, 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    let address = port.rings.tx.as_ref().unwrap().read(0).addr;
-    port.rings.cq.write(0, address);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
@@ -2236,10 +2574,7 @@ fn outstanding_tx_kick_follows_cq_debt_and_skips_rx_wakeup() {
     }
     port.close();
     port.rings.tx.as_mut().unwrap().publish_consumer(2);
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 1)).unwrap(),
         1
@@ -2381,10 +2716,7 @@ fn completion_callback_unwind_disposes_only_proven_owners() {
             .unwrap();
     }
     port.rings.tx.as_mut().unwrap().publish_consumer(2);
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         port.complete(|owners| {
             assert_eq!(owners.len(), 1);
@@ -2528,42 +2860,47 @@ fn port_indices_wrap_without_repeating_fill_rx_or_cq_ownership() {
     assert_eq!(port.counters().fill, 3);
 }
 
-#[test]
-fn sg_receive_defers_the_whole_chain_until_fill_consumer_publication() {
-    let budget = MemoryBudget::new(1 << 20);
-    let mut port = fake::<()>(
-        PortConfig {
-            rx_frames: 4,
-            control_frames: 4,
-            bulk_frames: 4,
-            ring_size: 8,
-        },
-        &budget,
-    );
+fn jumbo_port() -> Port<()> {
+    let config = PortConfig {
+        rx_frames: 4,
+        control_frames: 4,
+        bulk_frames: 4,
+        ring_size: 8,
+    };
+    let mut port = sg_port(config, &MemoryBudget::new(1 << 20));
     port.mtu = 9000;
-    port.scatter_gather = true;
-    assert_eq!(port.refill().unwrap(), 4);
+    port
+}
+
+// Leave the terminal descriptor and both ring publications under test control.
+fn stage_jumbo_rx(port: &mut Port<()>) -> Descriptor {
     let first = port.rings.fill.read(0);
     let second = port.rings.fill.read(1);
     port.umem.write_bytes(first, &[9; METADATA_SIZE]);
     port.umem.write_bytes(first + 32, &[1; 3000]);
     port.umem.write_bytes(second + 32, &[2; 3000]);
+    let tail = Descriptor {
+        addr: second + 32,
+        len: 3000,
+        options: 0,
+    };
     port.rings.rx.write(
         0,
         Descriptor {
             addr: first + 32,
-            len: 3000,
             options: 1,
+            ..tail
         },
     );
-    port.rings.rx.write(
-        1,
-        Descriptor {
-            addr: second + 32,
-            len: 3000,
-            options: 0,
-        },
-    );
+    tail
+}
+
+#[test]
+fn sg_receive_defers_the_whole_chain_until_fill_consumer_publication() {
+    let mut port = jumbo_port();
+    let [first, second] = [port.rings.fill.read(0), port.rings.fill.read(1)];
+    let tail = stage_jumbo_rx(&mut port);
+    port.rings.rx.write(1, tail);
     port.rings.rx.publish_producer(2);
     assert_eq!(
         port.receive_segments_with(1, METADATA_SIZE, |_, _, _| panic!(
@@ -2639,75 +2976,36 @@ fn sg_receive_defers_the_whole_chain_until_fill_consumer_publication() {
 #[test]
 fn sg_receive_rejects_invalid_chains_before_waiting_or_leasing() {
     for invalid in 0..8 {
-        let budget = MemoryBudget::new(1 << 20);
-        let mut port = fake::<()>(
-            PortConfig {
-                rx_frames: 4,
-                control_frames: 4,
-                bulk_frames: 4,
-                ring_size: 8,
-            },
-            &budget,
-        );
-        port.mtu = 9000;
-        port.scatter_gather = true;
-        port.refill().unwrap();
+        let mut port = jumbo_port();
         let mut first = port.rings.fill.read(0) + 32;
         let second = port.rings.fill.read(1) + 32;
-        let descriptor = match invalid {
-            0 => Descriptor {
-                addr: u64::MAX,
-                len: 1,
-                options: 0,
-            },
-            1 => Descriptor {
-                addr: (port.config().rx_frames * FRAME_SIZE) as u64 + 32,
-                len: 1,
-                options: 0,
-            },
-            2 => Descriptor {
-                addr: first + 64,
-                len: 1,
-                options: 0,
-            },
-            3 => Descriptor {
-                addr: second + FRAME_SIZE as u64 - 33,
-                len: 2,
-                options: 0,
-            },
+        let mut tail = Descriptor {
+            addr: second,
+            len: 1,
+            options: 0,
+        };
+        match invalid {
+            0 => tail.addr = u64::MAX,
+            1 => tail.addr = (port.config().rx_frames * FRAME_SIZE) as u64 + 32,
+            2 => tail.addr = first + 64,
+            3 => {
+                tail.addr += FRAME_SIZE as u64 - 33;
+                tail.len = 2;
+            }
             4 => {
                 port.rings.fill.publish_consumer(1);
                 port.observe_fill().unwrap();
                 let lease = port.ledger.receive_rx(first, 64).unwrap();
                 port.ledger.relinquish_rx(lease).unwrap();
-                let free = first;
+                tail.addr = first;
+                tail.len = 64;
                 first = port.rings.fill.read(2) + 32;
-                Descriptor {
-                    addr: free,
-                    len: 64,
-                    options: 0,
-                }
             }
-            5 => Descriptor {
-                addr: second,
-                len: 1,
-                options: 2,
-            },
-            6 => Descriptor {
-                addr: second,
-                len: 0,
-                options: 0,
-            },
-            7 => {
-                first -= 1;
-                Descriptor {
-                    addr: second,
-                    len: 1,
-                    options: 0,
-                }
-            }
+            5 => tail.options = 2,
+            6 => tail.len = 0,
+            7 => first -= 1,
             _ => unreachable!(),
-        };
+        }
         port.rings.rx.write(
             0,
             Descriptor {
@@ -2716,19 +3014,16 @@ fn sg_receive_rejects_invalid_chains_before_waiting_or_leasing() {
                 options: 1,
             },
         );
-        port.rings.rx.write(1, descriptor);
+        port.rings.rx.write(1, tail);
         port.rings.rx.publish_producer(2);
-        assert!(
-            port.receive_segments_with(1, METADATA_SIZE, |_, _, _| panic!(
-                "invalid RX chain borrowed"
-            ))
-            .is_err()
-        );
+        let error = port
+            .receive_segments_with(1, METADATA_SIZE, |_, _, _| {
+                panic!("invalid RX chain {invalid} borrowed")
+            })
+            .unwrap_err();
+        assert_invalid_rx(&port, &error, 0, 0);
         assert_eq!(port.rings().rx_consumer, 0);
-        assert_eq!(port.drain_state().rx_leased, 0);
         assert_eq!(port.counters().rx, 0);
-        assert_eq!(port.counters().invalid, 1);
-        assert!(port.drain_state().closed);
     }
 }
 
@@ -2736,15 +3031,13 @@ fn sg_receive_rejects_invalid_chains_before_waiting_or_leasing() {
 fn borrowed_rx_batch_matches_single_packets_across_a_partial_chain() {
     let run = |batch, expected_counts: &[usize]| {
         let budget = MemoryBudget::new(1 << 20);
-        let mut port = fake::<()>(
+        let mut port = sg_port(
             PortConfig {
                 rx_frames: 4,
                 ..config()
             },
             &budget,
         );
-        port.scatter_gather = true;
-        port.refill().unwrap();
         queue_rx(&mut port, &[60], METADATA_SIZE);
         queue_rx(&mut port, &[61], METADATA_SIZE);
         let end = stage_rx(&mut port, &[62, 63], METADATA_SIZE);
@@ -2796,9 +3089,7 @@ fn borrowed_rx_drops_callback_before_refilling_a_partial_chain() {
     }
 
     let budget = MemoryBudget::new(1 << 20);
-    let mut port = fake::<()>(config(), &budget);
-    port.scatter_gather = true;
-    port.refill().unwrap();
+    let mut port = sg_port(config(), &budget);
     let end = stage_rx(&mut port, &[60, 60], 0);
     port.rings.rx.publish_producer(end - 1);
     port.rings.fill.set_wakeup();
@@ -2822,33 +3113,9 @@ fn borrowed_rx_drops_callback_before_refilling_a_partial_chain() {
 
 #[test]
 fn sg_receive_waits_for_terminal_descriptor_and_can_transmit_same_port() {
-    let budget = MemoryBudget::new(1 << 20);
-    let mut port = fake::<()>(
-        PortConfig {
-            rx_frames: 4,
-            control_frames: 4,
-            bulk_frames: 4,
-            ring_size: 8,
-        },
-        &budget,
-    );
-    port.mtu = 9000;
-    port.scatter_gather = true;
-    port.refill().unwrap();
+    let mut port = jumbo_port();
     port.rings.fill.publish_consumer(2);
-    let first = port.rings.fill.read(0);
-    let second = port.rings.fill.read(1);
-    port.umem.write_bytes(first, &[9; METADATA_SIZE]);
-    port.umem.write_bytes(first + 32, &[1; 3000]);
-    port.umem.write_bytes(second + 32, &[2; 3000]);
-    port.rings.rx.write(
-        0,
-        Descriptor {
-            addr: first + 32,
-            len: 3000,
-            options: 1,
-        },
-    );
+    let tail = stage_jumbo_rx(&mut port);
     port.rings.rx.publish_producer(1);
     assert_eq!(
         port.receive_segments(1, METADATA_SIZE, |_, _| panic!("partial RX packet"))
@@ -2860,14 +3127,7 @@ fn sg_receive_waits_for_terminal_descriptor_and_can_transmit_same_port() {
         "partial RX chains retain a retry obligation"
     );
     assert_eq!(port.rings().rx_consumer, 0);
-    port.rings.rx.write(
-        1,
-        Descriptor {
-            addr: second + 32,
-            len: 3000,
-            options: 0,
-        },
-    );
+    port.rings.rx.write(1, tail);
     port.rings.rx.publish_producer(2);
     assert_eq!(
         port.receive_segments_with(1, METADATA_SIZE, |parts, metadata, tx| {
@@ -3314,23 +3574,94 @@ fn batch_writer_errors_and_credit_pressure_keep_the_final_kick_separate() {
         assert_eq!(port.counters().published_packets, 1);
         assert_eq!(port.outstanding().count(), 1);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        port.rings
-            .cq
-            .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-        port.rings.cq.publish_producer(1);
+        post_first_completion(&mut port);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
         assert_eq!(port.counters().published_packets, 1);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 }
 
+fn wakeup_port(config: PortConfig) -> (Port<()>, std::os::unix::net::UnixDatagram) {
+    let mut port = fake(config, &MemoryBudget::new(1 << 20));
+    let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    port.socket = Some(fd.into());
+    (port, peer)
+}
+
+#[test]
+fn worker_rx_wakeup_once_per_turn() {
+    let (mut port, _peer) = wakeup_port(config());
+    port.refill().unwrap();
+    queue_rx(&mut port, &[60], 0);
+    port.rings.fill.set_wakeup();
+    for (turn, expected) in [(1, 1), (2, 0)] {
+        port.begin_turn();
+        let (rx, kick, _) = port.receive_tx_batch(TxBatchWake::Immediate, |p| {
+            p.receive_segments_with(1, 0, |_, _, _| {})
+        });
+        assert_eq!(rx.unwrap(), expected);
+        kick.unwrap();
+        port.transmit_after_rx(TxBatchWake::Immediate, |_| ())
+            .1
+            .unwrap();
+        assert_eq!(port.counters().rx_kicks, turn);
+        assert!(!port.needs_service_retry());
+    }
+    let w = port.wakeups();
+    assert_eq!(w.rx_batch_exit[0].issued, 2);
+    assert_eq!((w.refill[0].checks, w.tx_batch_exit[0].checks), (1, 0));
+}
+
+#[test]
+fn next_turn_rechecks_after_an_attempted_rx_wakeup() {
+    let (mut port, _peer) = wakeup_port(config());
+    port.rings.fill.set_wakeup();
+    port.begin_turn();
+    port.receive_tx_batch(TxBatchWake::Immediate, |_| ())
+        .1
+        .unwrap();
+    port.begin_turn();
+    port.transmit_after_rx(TxBatchWake::Immediate, |_| ())
+        .1
+        .unwrap();
+    assert_eq!(port.counters().rx_kicks, 2);
+}
+
+#[test]
+fn output_catches_a_late_fill_wakeup() {
+    let (mut port, _peer) = wakeup_port(config());
+    port.receive_tx_batch(TxBatchWake::Immediate, |_| ())
+        .1
+        .unwrap();
+    port.rings.fill.set_wakeup();
+    for wake in [TxBatchWake::Settle, TxBatchWake::Immediate] {
+        port.transmit_after_rx(wake, |_| ()).1.unwrap();
+    }
+    assert_eq!(port.wakeups().tx_batch_exit[0].issued, 1);
+}
+
+#[test]
+fn transient_rx_wakeup_retries_before_parking() {
+    let (mut port, _peer) = wakeup_port(PortConfig::rx_only(8, 128));
+    port.rings.fill.set_wakeup();
+    for errno in RETRYABLE_WAKE_ERRORS {
+        let error = io::Error::from_raw_os_error(errno);
+        port.wakeup_result(KickSite::RxBatch, false, Err(error))
+            .unwrap();
+        assert!(port.needs_service_retry());
+        port.receive_tx_batch(TxBatchWake::Immediate, |_| ())
+            .1
+            .unwrap();
+        assert!(!port.needs_service_retry());
+    }
+    assert_eq!(port.wakeups().rx_batch_exit[0].issued, 4);
+}
+
 #[test]
 fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
     for coalesce in [false, true] {
         for early_exit in [false, true] {
-            let mut port = fake(config(), &MemoryBudget::new(1 << 20));
-            let (fd, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-            port.socket = Some(fd.into());
+            let (mut port, _peer) = wakeup_port(config());
             port.transmit_segments(TxClass::Bulk, &[&[0; 60]], ())
                 .unwrap();
             port.rings.fill.set_wakeup();
@@ -3340,10 +3671,16 @@ fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
             } else {
                 TxBatchWake::Immediate
             };
-            let ((), kick, debt) = port.transmit_batch_with(rx, |_| ());
+            let ((), kick, debt) = port.receive_tx_batch(rx, |_| ());
             kick.unwrap();
             assert_eq!(port.counters().rx_kicks, 1);
             assert_eq!(debt, coalesce);
+            let [rx, tx] = port.wakeups().rx_batch_exit;
+            assert_eq!((rx.checks, rx.flag_set, rx.issued), (1, 1, 1));
+            assert_eq!(
+                [tx.checks, tx.flag_set, tx.issued],
+                [u64::from(!coalesce); 3]
+            );
             if early_exit {
                 if debt {
                     port.settle_deferred_tx().unwrap();
@@ -3362,10 +3699,7 @@ fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
             port.settle_deferred_tx().unwrap();
             assert_eq!(port.counters(), before);
             port.rings.tx.as_mut().unwrap().publish_consumer(1);
-            port.rings
-                .cq
-                .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-            port.rings.cq.publish_producer(1);
+            post_first_completion(&mut port);
             assert_eq!(port.complete(|_| {}).unwrap(), 1);
         }
     }
@@ -3432,10 +3766,7 @@ fn empty_tx_batch_only_wakes_fill_after_the_last_completion() {
     port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
         .unwrap();
     port.rings.tx.as_mut().unwrap().publish_consumer(1);
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     port.rings.tx.as_mut().unwrap().set_wakeup();
     port.transmit_batch(|_| ()).1.unwrap();
@@ -3591,10 +3922,7 @@ fn borrowed_rx_rejects_a_second_packet_in_the_released_prefix_frame() {
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     port.rings.tx.as_mut().unwrap().publish_consumer(1);
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
@@ -3627,7 +3955,7 @@ fn rx_fault_keeps_the_failing_sg_segment_across_u32_wrap() {
 
 #[test]
 fn rx_fault_keeps_only_the_last_32_descriptors_including_the_bad_segment() {
-    let mut port = fake::<()>(
+    let mut port = sg_port(
         PortConfig {
             rx_frames: 33,
             ring_size: 64,
@@ -3635,8 +3963,6 @@ fn rx_fault_keeps_only_the_last_32_descriptors_including_the_bad_segment() {
         },
         &MemoryBudget::new(1 << 20),
     );
-    port.scatter_gather = true;
-    port.refill().unwrap();
     for len in 1..=31 {
         queue_rx(&mut port, &[len], 0);
     }
@@ -3787,7 +4113,7 @@ fn retained_rx_stops_on_a_fatal_same_port_tx_kick() {
 #[test]
 fn borrowed_rx_callback_panic_keeps_whole_chain_and_tx_prefix() {
     let budget = MemoryBudget::new(1 << 20);
-    let mut port = fake::<()>(
+    let mut port = sg_port(
         PortConfig {
             rx_frames: 5,
             ring_size: 8,
@@ -3795,8 +4121,6 @@ fn borrowed_rx_callback_panic_keeps_whole_chain_and_tx_prefix() {
         },
         &budget,
     );
-    port.scatter_gather = true;
-    port.refill().unwrap();
     queue_rx(&mut port, &[59], METADATA_SIZE);
     queue_rx(&mut port, &[60, 61], METADATA_SIZE);
     queue_rx(&mut port, &[62], METADATA_SIZE);
@@ -3934,10 +4258,7 @@ fn batch_is_finalized_before_the_owning_future_can_suspend_and_be_cancelled() {
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(port.counters().completed, 0);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    port.rings
-        .cq
-        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
-    port.rings.cq.publish_producer(1);
+    post_first_completion(&mut port);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
@@ -4027,4 +4348,41 @@ fn batch_close_and_socket_close_do_not_retire_a_partial_sg_completion() {
         assert_eq!(drops.load(Ordering::Relaxed), usize::from(index == 2));
         assert_eq!(port.drain_state().ready_for_backend_teardown(), index == 2);
     }
+}
+
+#[test]
+fn wakeup_checks_reconcile_per_call_site_even_when_revoked() {
+    let (mut port, _peer) = wakeup_port(config());
+    let gate = Arc::new(KickGate::default());
+    port.install_kick_gate(gate.clone());
+    port.refill().unwrap();
+    port.rings.fill.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
+    port.refill().unwrap();
+    port.transmit_batch(|p| p.transmit_segments(TxClass::Bulk, &[&[1; 60]], ()).unwrap())
+        .1
+        .unwrap();
+    gate.revoke();
+    port.kick().unwrap();
+    let w = port.wakeups();
+    assert_eq!(
+        (w.refill[0].checks, w.refill[0].flag_set, w.refill[0].issued),
+        (2, 1, 1)
+    );
+    for dir in 0..2 {
+        assert_eq!(w.tx_batch_exit[dir].issued, 1);
+        assert_eq!(w.standalone_or_drain[dir].gate_suppressed, 1);
+        for edge in [
+            w.refill,
+            w.rx_batch_exit,
+            w.tx_batch_exit,
+            w.standalone_or_drain,
+        ] {
+            let e = edge[dir];
+            assert!(e.checks >= e.flag_set);
+            assert_eq!(e.flag_set, e.issued + e.gate_suppressed);
+        }
+    }
+    post_first_completion(&mut port);
+    port.complete(|_| {}).unwrap();
 }

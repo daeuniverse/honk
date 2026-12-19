@@ -14,7 +14,9 @@ global {
 
 改動這個開關通常要重啟行程。除了確實記錄過資料路徑 admission 之前的啟動降級以外，reload 會拒絕開關變更，例外見[全域設定參考](../reference/global.md)。降級之後，reload 也不會重試啟用。
 
-啟動階段 NFQUEUE 是 best-effort。遇到以下情況時只記錄 warning，並在本行程內關閉暫存，不改寫設定檔：mock 模式；建置裡沒有 `ebpf`；固定佇列的前置檢查失敗；資料路徑 admission 之前的佇列、規則或健康檢查失敗。持久化 token generation 恢復失敗仍是 fatal，因為分配器狀態已經無法確定。真實模式先取得單一實例鎖，再做前置檢查，所以正常交接會等舊佇列 owner 退出，不會誤降級。繫結佇列之後，安裝階段會回收保留的 nftables table。服務 admission 之後，listener、queue、watchdog、verdict、cleanup 和 retirement 的失敗都是 fatal。
+啟動階段 NFQUEUE 是 best-effort。以下任一情況只記錄 warning，並在本行程內關閉暫存，不改寫設定檔：mock 模式、建置裡沒有 `legacy-tc`（`ebpf` 會啟用它）、固定佇列的前置檢查失敗，以及資料路徑 admission 之前的佇列、規則或健康檢查失敗。持久化 token generation 恢復失敗仍是 fatal，因為分配器狀態已經無法確定。
+
+真實模式先取得單一實例鎖，再做前置檢查，所以正常交接會等舊佇列 owner 退出，不會誤降級。繫結佇列之後，安裝階段會回收保留的 nftables table。服務 admission 之後，listener、queue、watchdog、verdict、cleanup 和 retirement 的失敗都是 fatal。
 
 這個 hook 依流量型別和狀態決定要不要暫存：
 
@@ -54,7 +56,7 @@ flowchart LR
 
 服務先繫結佇列 `320`，再發布 nftables 交易。安裝階段在單一實例鎖保護下回收殘留的保留 table。最終有序關閉時，它先 drain 所有已分派的 guard，再關閉佇列，最後刪除自有 table。同一網路命名空間裡的防火牆管理器不得在 honk 執行期間修改這些保留的 nftables 物件。
 
-這套 Linux 機制只在 `honk-core` 的 `ebpf` feature 下使用。解析時只分配一份和 datagram 同樣大小的緩衝區。core 取樣器和 `StatsManager` 會區分目前實例的佇列深度與跨 hard rebind 累積的行程級丟包數，回報最近一次核心讀取是否成功以及錯誤內容，並始終更新 held-guard/effective-buffer gauge。
+這套 Linux 機制只在 `honk-core` 的 `legacy-tc` feature（`ebpf` 會啟用它）下使用。解析時只分配一份和 datagram 同樣大小的緩衝區。core 取樣器和 `StatsManager` 會區分目前實例的佇列深度與跨 hard rebind 累積的行程級丟包數。它們還會回報最近一次核心讀取是否成功以及錯誤內容，並始終更新 held-guard/effective-buffer gauge。
 
 每次取樣核心統計時，先開啟呼叫執行緒所在佇列網路命名空間的 procfs 檔案，再透過繫結到該命名空間的檔案描述符非同步讀取。取樣哪個命名空間，取決於佇列所在的 netns，而不是行程主執行緒或阻塞 worker 的 netns。
 
@@ -92,17 +94,17 @@ Token 表示所有權，不只是用來關聯的後設資料。它必須在這�
 | Block | 提交 token-bound `Block` → 丟棄所有原始 skb → 以 kernel handoff 方式退役 initializer |
 | Cancel 或過期 | 只 abort 匹配的 Pending incarnation → 丟棄所有原始 skb，並退役其 lease identity |
 
-Direct 不建立使用者態 UDP socket，也不複製或重放 payload，不建立 `Ready` endpoint 或 `/connections` 條目。最終的 verdict mark 保留 classified 狀態，去掉 Pending/token carrier。如果該流的另一個封包在 Arm 之後到達，correlator 只追加它的 verdict guard，丟棄 payload 和 slow permit，並在 activation 之前回到 FIFO accept 迴圈。
+Direct 不建立使用者態 UDP socket，也不複製或重放 payload，不建立 `Ready` endpoint 或 `/connections` 條目。最終的 verdict mark 保留 classified 狀態，去掉 Pending/token carrier。如果該流的另一個封包在 Arm 之後到達，correlator 只追加它的 verdict guard 並丟棄 payload 和 slow permit；pump 會在持有 cell 鎖時依 FIFO 順序排空這些遲到的 follower，隨即呼叫 `ActivateDirect` 並將 cell 切為 `ActiveDirect`，避免 follower 活鎖。
 
 Proxy 不建立第二條路由路徑。它重用普通透明 UDP 的同一個 `UdpInitLease` 和 `UdpEndpointPool` initializer。撥號或傳送之前先發布最終核心狀態，可以避免 reply race。只轉移保留的 payload，丟掉原始包，就能保證只傳送一次，也沒有 replay fallback。
 
 ## 截止時間與 fatal 策略
 
-每個封包只有一個 3 秒的絕對 deadline，從 raw-netlink listener 收到封包算起，到 verdict 為止。actor 延遲、commit 佇列等待和每一次後端鎖等待都消耗同一份預算，包括 Direct Arm 與 Activate 之間第二次取鎖。佇列、correlator 或 slow path 飽和，或者 deadline 到期時，一律依 fail-closed 丟包：不延長所有權，也不再增加記憶體佔用。
+每個封包只有一個 3 秒的絕對 deadline，從 raw-netlink listener 收到封包算起，到 verdict 為止。actor 延遲、commit 佇列等待和 Arm 之前的後端鎖等待消耗同一份預算。佇列、correlator 或 slow path 飽和，或者在流提交或 Arm 之前 deadline 到期時，一律依 fail-closed 丟包：不延長所有權，也不再增加記憶體佔用。
 
-`PendingUdpVerdicts` 持有一個 joined pump，每批最多處理 1,024 筆終態請求。取鎖順序是先取後端寫鎖，再取 correlator cell；釋放後端鎖之後，才把 endpoint 交給核心。同步的後端工作在多執行緒 runtime 上用 `block_in_place`，在 current-thread runtime 上直接內嵌執行。呼叫方取消之後，pump 仍持有 direct/block lease，並在四個時點重新驗證原始 deadline：出隊時、取得後端鎖後、grace 結束後、每一項執行前。過期請求不會修改 conn。取消會等待已 Arm 的 Direct 在同一期限內完成。
+`PendingUdpVerdicts` 持有一個 joined pump，每批最多處理 1,024 筆終態請求。取鎖順序是先取後端寫鎖，再取 correlator cell，並在同一次後端寫鎖持有期內完成 `ArmDirect` → 依 FIFO 順序發出 `NF_ACCEPT` → 無 grace 的 `ActivateDirect`；釋放後端鎖之後，才拒絕過期請求、丟棄 `Proxy`/`Block` 原始封包或將 endpoint 交給核心。同步的後端工作在多執行緒 runtime 上用 `block_in_place`，在 current-thread runtime 上直接內嵌執行。呼叫方取消之後，pump 仍持有 direct/block lease，並在四個時點重新驗證原始 deadline：出隊時、取得後端鎖後、grace 結束後、每一項執行前。過期請求不會修改 conn。Direct 一旦完成 Arm，在啟用期間越過 3 秒牆鐘不再觸發行程 fatal；取消會等待已 Arm 的 Direct 完成，而不是靠計時器搶殺。
 
-watchdog 獨立檢查保留的 cell，強制執行硬保留上限。token、endpoint generation 或後端狀態不匹配時，它丟掉這個封包，也不改動更新的 incarnation。verdict 失敗，或 Direct 已經 Arm 之後的任何失敗，都會讓行程 fatal，因為使用者態已經無法安全判斷核心接受了哪些原始封包。
+watchdog 獨立檢查保留的 cell，無須等待後端寫鎖即可立即釋放已過期的未 Arm verdict，並以非阻塞方式依最多 1,024 筆一批排空 scheduled cleanup。token、endpoint generation 或後端狀態不匹配時，它丟掉這個封包，也不改動更新的 incarnation。verdict 失敗、Direct 已 Arm 之後的後端啟用失敗或拒絕，以及 commit pump panic 仍然保持行程 fatal，因為使用者態已經無法安全判斷核心接受了哪些原始封包；unwind 清理會將未完成啟用的已 Arm cell 轉為 `Dead`，drop 全部持有的 verdict guard 並喚醒等待者。
 
 ## fence 與生命週期
 
@@ -112,14 +114,16 @@ reload 和 shutdown 共用同一套 producer fence：
 
 1. 發布 `DATAPATH_FLAG_NFQ_READY=false`。此時需要暫存的新流會 fail-closed。
 2. 完成同步的 `RETIRE_GRACE_ROOT` barrier，再用有界、檢查 incarnation 的 tuple-fence batch 移除殘留的 `Preparing`、`Pending`、`Aborted` 狀態。之後延遲到達的 queue delivery 會因 token lookup 失敗而終止。descriptor generation 發布仍會對排隊的 DNS fragment 套用 fence。
-3. 關閉 correlator admission，並在改動 runtime 所有權之前 drain 或 cancel 這些工作：verdict guard、initializer lease、scheduled token cleanup、endpoint tombstone、retirement work，以及已通過 admission 的 commit。最終 shutdown 會停止並 join pump；reload 保留 pump。已 Arm 的 Direct 會讓 reload 延遲到它原來的三秒[收包至 verdict deadline](#截止時間與-fatal-策略)；取消既不會提前中止，也不會重新計時。
+3. 關閉 correlator admission。在改動 runtime 所有權之前，先等待正在啟用的已 Arm Direct commit，在後端寫鎖內複檢 cell 狀態後批次退役未 Arm 的 pending 流，以阻塞方式取得後端寫鎖徹底排空 scheduled cleanup，並完成 verdict guard、initializer lease、endpoint tombstone、retirement work 與已通過 admission 的 commit 清理。最終 shutdown 會停止並 join pump；reload 保留 pump。取消會等待已 Arm 的 Direct 在其單次後端寫鎖內完成，而不會因[保留 deadline](#截止時間與-fatal-策略)提前中止。
 4. 成功 reload 會發布 replacement runtime generation，最後才重開 correlator admission 和 readiness。Shutdown 先 detach producer，釋放 queue 所有權，最後刪除 `inet honk_nfqueue`。
 
 listener、queue、watchdog、cleanup、verdict 或 retirement 生命週期中的失敗或歧義都是 fatal。所有權不確定時，runtime 絕不會重新開放暫存。
 
 ### 精確 tuple 退役
 
-retirement 先發布 `RETIRE_ACTIVE`，再用 `BPF_NOEXIST` 插入 `RETIRE_FENCE[tuple]`，分別保留操作 owner 和 decision token。成功重新載入 `RETIRE_GRACE_ROOT` 的同一 inner map，會排空 fence 之前的 non-sleepable 讀者。之後後端重新驗證 incarnation、token、state 和輔助項所有權，通過後才執行刪除。batch 會對 fence 去重，保留每個請求的結果、部分刪除計數以及操作和釋放錯誤。釋放時檢查精確的 owner；所有權沒有解決時禁止 admission。初始的 `ArmDirect`、`ActivateProxy`、`Block` commit 共用這套協定，每批一次 grace。只有 `ActivateDirect` 在原生鎖下原地更新不可變的 `DirectArmed`，標誌為 `BPF_EXIST | BPF_F_LOCK`，不取 fence 或 grace：後端寫鎖排除了其他寫者，核心也從不續期 `Pending`/`DirectArmed` 時間戳記。
+retirement 先發布 `RETIRE_ACTIVE`，再用 `BPF_NOEXIST` 插入 `RETIRE_FENCE[tuple]`，分別保留操作 owner 和 decision token。成功重新載入 `RETIRE_GRACE_ROOT` 的同一 inner map，會排空 fence 之前的 non-sleepable 讀者。之後後端重新驗證 incarnation、token、state 和輔助項所有權，通過後才執行刪除。batch 會對 fence 去重，保留每個請求的結果、部分刪除計數以及操作和釋放錯誤。釋放時檢查精確的 owner；所有權沒有解決時禁止 admission。
+
+初始的 `ArmDirect`、`ActivateProxy`、`Block` commit 共用這套協定，每批一次 grace。只有 `ActivateDirect` 在原生鎖下原地更新不可變的 `DirectArmed`，標誌為 `BPF_EXIST | BPF_F_LOCK`，不取 fence 或 grace：後端寫鎖排除了其他寫者，核心也從不續期 `Pending`/`DirectArmed` 時間戳記。
 
 WAN 和 LAN 的使用者態 UDP 即使 token 為零也共用同一套 fence。endpoint 保留 admission incarnation，WAN ownership bit 區分帶 mark 的 direct/must 與原生直連。回收順序是先處理匹配的輔助項，再處理 conn；過期清理也走同一順序。外來後設資料會保留；所有權缺失或已被替代時則拒絕。使用者態 [endpoint 退役](./control-plane.md#tcp-中繼與-conn-state-所有權)要求提供實際刪除 conn 的證據。
 
@@ -151,7 +155,7 @@ WAN 和 LAN 的使用者態 UDP 即使 token 為零也共用同一套 fence。en
 
 ## 可觀測性
 
-啟用 API 後，`GET /stats` 會公開 `udp.nfqueue` 段，文件裡寫作 `/stats.udp.nfqueue`。內容包括 listener 和 correlator 的計數、actor 深度與位元組數、最舊項目的 age、核心佇列與 drop/read 狀態、held/peak guard 和實際接收緩衝區、終態 verdict 與 token 計數、verdict 錯誤，以及從收包到 verdict 成功的延遲。欄位清單見 [API 參考](../reference/api.md)。
+啟用 API 後，`GET /stats` 會公開 `udp.nfqueue` 段，文件裡寫作 `/stats.udp.nfqueue`。內容包括 listener 和 correlator 的計數、actor 深度與位元組數、最舊項目的 age、核心佇列與 drop/read 狀態、held/peak guard、實際接收緩衝區、終態 verdict 與 token 計數、verdict 錯誤，以及從收包到 verdict 成功的延遲。欄位清單見 [API 參考](../reference/api.md)。
 
 `EVENT_RINGBUF` 會發出受速率限制的 `udp_decision_token_exhausted` warning，作為即時的耗盡提示。恢復不靠這個有損通道。supervisor 會定期加鎖讀取 `UDP_DECISION_SEQUENCE`，事件遺失也能發現耗盡；這個 backstop 失敗就是 fatal。
 

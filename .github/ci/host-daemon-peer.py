@@ -2341,7 +2341,7 @@ def gate(value, path):
 
     signal.signal(signal.SIGTERM, timed_out)
     assert not any(Path('/run/netns').iterdir())
-    work = Path(tempfile.mkdtemp(dir=path.parent, prefix='host-daemon.'))
+    work = Path(tempfile.mkdtemp(dir=os.environ.get('HONK_HOST_ARTIFACT_ROOT', path.parent), prefix='host-daemon.'))
     record('host-guest', output=str(work), lane=value['lane'], source=value['source'],
            sha256=value['hashes'][value['daemon']], selection=value['selection'])
     selected = SELECTIONS[value['selection']]

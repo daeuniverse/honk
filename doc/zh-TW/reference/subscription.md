@@ -268,7 +268,7 @@ Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_disco
 
 完整設定或 provider 正文必須包含頂層 `proxies` 序列。缺少受支援的 `type`、伺服器位址、有效非零埠或必需憑據的條目，honk 會略過。埠可以是整數，也可以是數字字串。JSON 用原生解碼，支援顯示名稱裡的 UTF-16 代理對跳脫。
 
-可接受的 `type` 有 `socks5`、`ss`/`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`/`hysteria`、`tuic`、`juicity` 和 `anytls`。無關的用戶端中繼資料，honk 會忽略；不支援的傳輸方式、代理外掛，以及相互矛盾的安全設定，也不會被悄悄替換。
+可接受的 `type` 有 `socks5`、`ss`/`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`/`hysteria`、`tuic`、`juicity`、`anytls` 和 `wireguard`。無關的用戶端中繼資料，honk 會忽略；不支援的傳輸方式、代理外掛，以及相互矛盾的安全設定，也不會被悄悄替換。
 
 #### 通用代理欄位
 
@@ -291,6 +291,22 @@ Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_disco
 #### 協定專屬選項
 
 支援的拼寫別名會在派生節點身分前正規化。
+
+WireGuard 使用獨立的單 peer adapter，接受僅含一個元素的 Mihomo `peers` 陣列。父條目與 peer 宣告在類型轉換後必須相同；空/多 peer、無效 key/位址/MTU/reserved 及空 allowed-IP 清單只拒絕該條目。`udp: false` 對映為 `network: tcp`。WARP `reserved` 接受三個整數位元組或 base64，不會丟棄該值。有效的 AmneziaWG 參數、stream/TLS wrapper 和 `dialer-proxy` 鏈式代理會遭拒絕，不會替換成普通 WireGuard 或直連。
+
+| 含義 | Clash/Mihomo | sing-box 舊 outbound | sing-box endpoint |
+| --- | --- | --- | --- |
+| 本機私鑰 | `private-key` | `private_key` | `private_key` |
+| Peer 端點 | 父條目或唯一 peer 的 `server`、`port` | 父條目或唯一 peer 的 `server`、`server_port` | 唯一 peer 的 `address`、`port` |
+| Peer 公鑰 / PSK | 父條目或唯一 peer 的 `public-key`、`pre-shared-key` | `peer_public_key`、`pre_shared_key`，或唯一 peer 的 `public_key`、`pre_shared_key` | 唯一 peer 的 `public_key`、`pre_shared_key` |
+| 本機位址 | `ip`、`ipv6`，或 `local-address`/`local_address`/`address` 字串/清單 | `local_address` 字串/清單 | `address` 字串/清單 |
+| MTU | `mtu` | `mtu` | `mtu` |
+| Keepalive 秒數 | 父條目或唯一 peer 的 `persistent-keepalive` | 父條目或唯一 peer 的 `persistent_keepalive_interval` | 唯一 peer 的 `persistent_keepalive_interval` |
+| WARP 用戶端識別碼 | 父條目或唯一 peer 的 `reserved` | 父條目或唯一 peer 的 `reserved` | 唯一 peer 的 `reserved` |
+| Allowed IPs | 父條目或唯一 peer 的 `allowed-ips` | 父條目或唯一 peer 的 `allowed_ips` | 唯一 peer 的 `allowed_ips` |
+| UDP 權限 | `udp`，或與其一致的封包 `network` | 封包 `network` | 封包 `network` |
+
+Key 解碼、隧道位址前綴移除、allowed-IP 規範化與 MTU 範圍，都與 [WireGuard 分享連結及扁平節點](./nodes.md#wireguard) 共用同一實作。省略 allowed IPs 時使用兩個全路由前綴；不會合成隧道位址。URI 清單呼叫同一個規範解析器。Surge 的 WireGuard section 引用不是 URI 分享連結，仍不受支援。
 
 | 協定 | 匯入的選項 |
 | --- | --- |
@@ -419,6 +435,8 @@ TLS/SNI、REALITY、WebSocket/gRPC 升級 header、VLESS 封包選項，以及�
 | 節點級 uTLS 指紋提示 | 不覆寫 honk 的行程級 TLS 選擇。 |
 
 不支援的鏈式代理、wire feature 或認證要求，honk 會報錯，不會直接忽略。
+
+WireGuard 還可從舊 `type: wireguard` outbound 和新的 `endpoints` 陣列匯入。一個設定可以同時包含 `outbounds` 與 `endpoints`；即使其他條目無效，兩個清單中的有效條目仍會保留，診斷會保留原 section 和從 1 開始的位置。Endpoint 必須恰好包含一個 peer。`system: true`、`system_interface: true`、非零 `listen_port`、peer 線協定擴充及 detour 鏈式代理不受支援；honk 隧道由使用者空間管理。Worker 數量提示不改變協定模型。
 
 在 sing-box 輸入裡，`network` 表示封包網路 capability，不是流傳輸型別；流傳輸方式由 `transport.type` 選擇。`h2` 這類不支援的名稱，honk 會拒絕，不會把它當成裸 TCP。
 

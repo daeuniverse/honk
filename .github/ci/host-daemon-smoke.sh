@@ -69,5 +69,15 @@ mount -t bpf bpf /run/honk-host-bpf
 [[ $(stat -f -c %T /run/honk-host-bpf) == bpf_fs ]] || fail 'actual private bpffs unavailable'
 modprobe -a nf_conntrack wireguard
 export HONK_XDP_PARENT_NETNS="$HONK_HOST_PARENT_NETNS"
-exec timeout --signal=TERM --kill-after=20s 440s \
-    python3 -I -B -u "$script_dir/host-daemon-peer.py" gate "$1" "$2"
+# Written on guest tmpfs: the shared workspace refuses reads of a file that is still being
+# appended (ENODATA) and refuses chown. The tree is copied beside the manifest when the gate ends.
+mkdir -m 700 /run/honk-host-artifacts
+export HONK_HOST_ARTIFACT_ROOT=/run/honk-host-artifacts
+status=0
+timeout --signal=TERM --kill-after=20s 440s \
+    python3 -I -B -u "$script_dir/host-daemon-peer.py" gate "$1" "$2" || status=$?
+for artifacts in /run/honk-host-artifacts/host-daemon.*; do
+    cp -R --preserve=mode,timestamps "$artifacts" "$(dirname -- "$1")/" ||
+        printf 'WARNING: host smoke artifacts not copied: %s\n' "$artifacts" >&2
+done
+exit "$status"
