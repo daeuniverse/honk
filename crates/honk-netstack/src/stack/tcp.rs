@@ -77,6 +77,77 @@ impl Stack {
         self.tcp_write_with(id, |t, pool| t.write(pool, data), |&n| n != 0)
     }
 
+    /// Allocation size for [`Self::tcp_write_chunk`].
+    pub fn tcp_chunk_size(&self) -> usize {
+        self.pool.chunk()
+    }
+
+    /// Fund a reusable transmit snapshot for an accounted transparent device.
+    /// Pinning storage is opt-in: other drivers keep their original pool.
+    pub fn tcp_output_pins(&mut self, max_len: usize) -> Option<Box<crate::TcpPayload>> {
+        if !self.transparent() {
+            return None;
+        }
+        self.overhead.as_ref()?;
+        crate::TcpPayload::new(self.cfg.shared_budget.as_ref()?, self.pool.chunk(), max_len)
+            .map(Box::new)
+    }
+
+    /// Pin a TCP data range from the just-accepted iovec on this stack,
+    /// before the next ingress or application call. Release before bank reuse.
+    /// Returns false for a stale transmitter or an invalid range or bank.
+    #[must_use]
+    pub fn pin_tcp_payload(
+        &mut self,
+        id: FlowId,
+        seq: u32,
+        len: usize,
+        out: &mut crate::TcpPayload,
+    ) -> bool {
+        self.release_tcp_payload(out);
+        let Some(Flow::Tcp(t)) = self.table.transmitter(id) else {
+            return false;
+        };
+        if !t.tx.pin(seq.wrapping_sub(t.snd_una) as usize, len, out) {
+            return false;
+        }
+        out.owner = Some(id);
+        true
+    }
+
+    /// Return only the still-live, unchanged range. ACK, retirement or a
+    /// slot's next generation can already have taken its place.
+    pub fn release_tcp_payload(&mut self, out: &mut crate::TcpPayload) {
+        if let Some(id) = out.owner.take()
+            && let Some(Flow::Tcp(t)) = self.table.transmitter(id)
+        {
+            t.tx.unpin(out);
+        }
+        out.len = 0;
+    }
+
+    /// Write a prefix, exchanging the caller's allocation with a funded ring
+    /// chunk where possible. Only a complete write may replace the box; its
+    /// returned contents are unspecified. A short write preserves the suffix.
+    /// The second result bounds the next read up to a chunk boundary.
+    pub fn tcp_write_chunk(
+        &mut self,
+        id: FlowId,
+        bytes: &mut Box<[u8]>,
+        len: usize,
+    ) -> Result<(usize, usize), StreamError> {
+        assert!(len <= bytes.len());
+        self.tcp_write_with(
+            id,
+            |t, pool| {
+                let n = t.write_chunk(pool, bytes, len)?;
+                let tail = t.tx.tail_room(pool);
+                Ok((n, if tail == 0 { pool.chunk() } else { tail }))
+            },
+            |&(n, _)| n != 0,
+        )
+    }
+
     /// Lends up to 17 send-ring slices with at most `limit` bytes of spare capacity.
     ///
     /// The callback fills a prefix and returns its length to commit it. Zero, an error or

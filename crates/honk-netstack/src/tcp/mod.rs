@@ -373,8 +373,25 @@ impl Tcb {
 
     pub fn write(&mut self, pool: &mut Pool, data: &[u8]) -> Result<usize, StreamError> {
         let limit = self.write_room(pool, data.len())?;
-        let n = self.tx.write(pool, &data[..limit]);
-        if n == 0 && limit != 0 {
+        self.copy_to_ring(pool, &data[..limit])
+    }
+
+    pub fn write_chunk(
+        &mut self,
+        pool: &mut Pool,
+        bytes: &mut Box<[u8]>,
+        len: usize,
+    ) -> Result<usize, StreamError> {
+        let limit = self.write_room(pool, len)?;
+        if limit != 0 && limit == len && self.tx.exchange(pool, bytes, len) {
+            return Ok(len);
+        }
+        self.copy_to_ring(pool, &bytes[..limit])
+    }
+
+    fn copy_to_ring(&mut self, pool: &mut Pool, data: &[u8]) -> Result<usize, StreamError> {
+        let n = self.tx.write(pool, data);
+        if n == 0 && !data.is_empty() {
             self.write_blocked = true;
             return Err(StreamError::WouldBlock);
         }
