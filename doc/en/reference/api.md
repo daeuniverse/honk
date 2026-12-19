@@ -44,6 +44,7 @@ Over the HTTP listener, source administration needs a captured `.dae` startup. W
 | PUT | `/api/v1/groups/{groupId}/selection` | Select one direct member for `tcp`, `udp` or `both`. |
 | DELETE | `/api/v1/groups/{groupId}/selection` | Clear an automatic group's pin for `tcp`, `udp` or `both`. |
 | PATCH | `/api/v1/groups/{groupId}/config` | Restricted source-owned JSON Patch with the group's accepted revision. |
+| DELETE | `/api/v1/groups/{groupId}` | Remove the group's declaration from its source; return `{deleted:0\|1}` after activation. |
 | POST | `/api/v1/probes` | Queue bounded typed measurements of configured nodes/groups. |
 | GET | `/api/v1/providers`, `/api/v1/providers/{id}` | Accepted node counts and real subscription-owner status. |
 | POST | `/api/v1/providers/{id}/refresh` | Fetch, admit and publish a configured provider through an operation. |
@@ -434,7 +435,7 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `4680dfac27447daa768b178c4a9034edf58787292d48e5e67b249b28800ff532`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -1227,6 +1228,8 @@ DELETE takes no body or query. Sending one returns `400 invalid_request`, and a 
 Successful removal returns `{"deleted":1}` only after activation. A main-source inline node or chain can be deleted. Builtins, subscription-derived nodes, declarations outside the main source and unsupported or ambiguous ownership return `404 capability_not_supported`. Static includes remain visible under `inline`.
 
 The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node referenced by a group's `final` or `exit`, or used as a chain hop, returns `409 state_conflict`. `details.groups` lists the groups and `details.chains` lists any referring chains. Other still-referenced entries fail validation before writing.
+
+`DELETE /api/v1/groups/{groupId}` handles bodies, queries and unknown IDs the same way. It requires `resources.groups.can_delete`, advertised on the same terms as `resources.nodes.can_manage`, and removes the declaration from whichever source declares it. A group no source declares returns `403 permission_denied` with `details.reason` set to `not_source_owned`; a declaring source the API cannot write returns the same status with `details.reason` set to `listener_secret_source` or `listener_secret_in_content`, as `read_only_reason` defines them. A group declared more than once returns `409 state_conflict` with `details.reason` set to `declared_more_than_once` and `details.sources` listing the declaring sources' paths, because removing one declaration would let another take effect. While a routing rule, the routing fallback, a DNS upstream, another group (`group('<name>')`, `final` or `default`), a download route (`assets.route`, `assets.geodata.route`, `assets.ui.route`, or the stored geodata route `geodata.download` in `/api/v1/runtime/settings`) or a subscription's `route` names the group, it returns `409 state_conflict` and removes nothing. `details.routing_fallback` is always present; each list appears only when it is not empty: `details.routing_rules` (1-based rule ordinals), `details.dns_upstreams` (upstream names, listener secrets masked), `details.groups` (group IDs), `details.download_routes` (setting paths) and `details.providers` (provider IDs). An unset `assets.geodata.route`, `assets.ui.route` or subscription `route` inherits `assets.route`, so it is listed alongside it.
 
 A main source changed on disk after it was read returns `409 state_conflict`. Edit existing nodes and subscription URLs through source PUT. `PATCH /api/v1/x-honk/providers/{provider_id}` edits the other supported main-source subscription fields.
 
