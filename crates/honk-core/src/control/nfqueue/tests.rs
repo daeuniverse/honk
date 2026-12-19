@@ -418,7 +418,21 @@ async fn correlator_flow_slots_fail_closed_at_the_hard_cap() {
 }
 
 #[tokio::test]
-async fn armed_direct_backend_wait_is_bounded_by_hold_deadline() {
+async fn armed_direct_activates_atomically_under_competing_backend_writer() {
+    let mut mock = crate::ebpf::mock::MockEbpfBackend::new();
+    let trace = Arc::clone(&mock.commit_trace);
+    let key = identity(26, 0).key;
+    mock.seed_staged_udp_flow(
+        &key.tuples(),
+        ConnState {
+            state: UdpDecisionState::Pending as u8,
+            decision_token: 26,
+            meta: RoutingMeta {
+                raw: ROUTING_META_FLAG_PUBLISHED,
+            },
+            ..ConnState::default()
+        },
+    );
     let DecisionFixture {
         pending,
         backend,
@@ -427,7 +441,7 @@ async fn armed_direct_backend_wait_is_bounded_by_hold_deadline() {
         sink,
         mut fatal,
         ..
-    } = pending_fixture(26);
+    } = staged_decision_fixture(26, mock);
     let initial_reader =
         tokio::sync::RwLockReadGuard::map(backend.read().await, |backend| backend.tc().unwrap());
     let activation_pending = Arc::clone(&pending);
@@ -440,57 +454,58 @@ async fn armed_direct_backend_wait_is_bounded_by_hold_deadline() {
 
     let blocked_backend = Arc::clone(&backend);
     let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let blocker = tokio::spawn(async move {
-        let _backend = blocked_backend.write().await;
-        let _ = blocked_tx.send(());
-        tokio::time::sleep(HARD_HOLD_TIMEOUT + Duration::from_secs(1)).await;
+        let guard = blocked_backend.write().await;
+        let state = guard
+            .tc()
+            .unwrap()
+            .conn_state_lookup(&identity.tuples())
+            .unwrap()
+            .unwrap();
+        let _ = blocked_tx.send(state);
+        let _ = release_rx.await;
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
     drop(initial_reader);
-    tokio::time::timeout(Duration::from_secs(1), blocked_rx)
+
+    let observed = tokio::time::timeout(Duration::from_secs(1), blocked_rx)
         .await
-        .expect("second backend writer must acquire after ArmDirect")
-        .expect("second backend writer signal");
+        .expect("competing writer must acquire after atomic direct activation")
+        .expect("competing writer snapshot");
+    let raw = unsafe { observed.meta.raw };
+    assert_eq!(
+        observed.state,
+        UdpDecisionState::None as u8,
+        "competing writer must not interleave between ArmDirect and ActivateDirect"
+    );
+    assert_ne!(raw & ROUTING_META_FLAG_OFFLOAD, 0);
     assert_eq!(
         *sink.lock(),
         vec![TestVerdict::Accept {
             id: 1,
             mark: CLASSIFIED_MARK | 0x1200,
-        }],
-        "the competing writer must acquire between ArmDirect and ActivateDirect"
+        }]
     );
-    let cell = Arc::clone(pending.cells.get(&identity.key).unwrap().value());
-    assert!(matches!(
-        pending.ingest_existing(
-            cell,
-            identity.owner.token,
-            bytes::Bytes::from_static(b"armed follower"),
-            HeldVerdict::test(2, Instant::now(), Arc::clone(&sink)),
-            None,
-        ),
-        NfqueueIngest::Queued
-    ));
-
-    assert!(matches!(
-        activation.await.expect("activation task"),
-        Err(PendingUdpDecisionError::ArmedInProgress)
-    ));
     assert_eq!(
-        *sink.lock(),
+        *trace.lock(),
         vec![
-            TestVerdict::Accept {
-                id: 1,
-                mark: CLASSIFIED_MARK | 0x1200,
-            },
-            TestVerdict::Drop { id: 2 },
+            (26, UdpDecisionTransition::ArmDirect(0x1200)),
+            (26, UdpDecisionTransition::ActivateDirect(0x1200)),
         ]
     );
-    let fatal = tokio::time::timeout(Duration::from_secs(1), fatal.recv())
+
+    let _ = release_tx.send(());
+    blocker.await.expect("competing writer task");
+    activation
         .await
-        .expect("armed timeout must report fatal")
-        .expect("armed timeout fatal channel");
-    assert_eq!(fatal.operation, "armed flow cancellation");
-    blocker.abort();
+        .expect("activation task")
+        .expect("atomic direct activation must succeed");
+    assert!(matches!(
+        fatal.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    pending.shutdown_commit_pump().await.unwrap();
 }
 
 #[tokio::test]
@@ -1009,4 +1024,52 @@ async fn verification_udp_debug_staged_reports_only_committed_verdicts() -> anyh
         assert!(handle.udp_pool.shutdown().await.joined);
     }
     Ok(())
+}
+
+#[test]
+fn nfqueue_runtime_fatal_pending_formats_without_duplication() {
+    let fatal = crate::control::nfqueue_runtime::NfqueueRuntimeFatal::Pending(
+        PendingUdpFatal::new("activate direct", "backend rejected armed transition"),
+    );
+    let error = anyhow::Error::new(fatal);
+    let expected = "UDP NFQUEUE activate direct failed: backend rejected armed transition";
+    assert_eq!(format!("{error}"), expected);
+    assert_eq!(format!("{error:#}"), expected);
+}
+
+#[tokio::test]
+async fn notify_waiters_registration_never_misses_synchronous_transitions() {
+    let fixture = pending_fixture(61);
+    let cell = fixture.pending.matching_cell(fixture.identity).unwrap();
+    {
+        let mut state = cell.state.lock();
+        let CellState::Pending { armed, .. } = &mut *state else {
+            panic!("pending");
+        };
+        *armed = true;
+    }
+    let mut waiting_armed = Box::pin(fixture.pending.wait_armed(&cell));
+    assert!(futures::poll!(&mut waiting_armed).is_pending());
+    *cell.state.lock() = CellState::dead();
+    cell.changed.notify_waiters();
+    tokio::time::timeout(Duration::from_millis(100), waiting_armed)
+        .await
+        .expect("wait_armed must not lose wakeup fired immediately after first poll");
+
+    let gate = AdmissionGate::new();
+    gate.open();
+    let ticket = gate.try_enter().unwrap();
+    let mut closing = Box::pin(gate.close_and_wait());
+    assert!(futures::poll!(&mut closing).is_pending());
+    drop(ticket);
+    tokio::time::timeout(Duration::from_millis(100), closing)
+        .await
+        .expect("close_and_wait must not lose wakeup fired immediately after first poll");
+
+    let mut waiting_empty = Box::pin(fixture.pending.wait_empty());
+    assert!(futures::poll!(&mut waiting_empty).is_pending());
+    assert!(fixture.pending.remove_cell_now(fixture.identity.key, &cell));
+    tokio::time::timeout(Duration::from_millis(100), waiting_empty)
+        .await
+        .expect("wait_empty must not lose wakeup fired immediately after first poll");
 }
