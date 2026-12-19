@@ -593,9 +593,9 @@ TCP 和 XUDP record。一個有序 writer 序列化所有 child frame。每條 c
 carrier 進入 draining，由 replacement 接納新工作。這裡沒有逐節點兩 carrier 上限；
 行程級 VLESS-carrier FD gate 才是權威邊界。
 
-接收 payload 共用每 carrier 8 MiB 的預算。TCP delivery 在瞬時預算或佇列壓力下保
-留 100 ms 寬限；逾時只 reset 停滯的 child。UDP 在仍然滿載時丟包。池化的 Mux.Cool
-packet 保持 8 KiB 上限；Single XUDP 保持 7,526 位元組上限。
+每條承載連線有 8 MiB 接收額度，其中 UDP 最多占用 2 MiB，額滿時捨棄封包。TCP 最多等候
+100 ms 取得額度或佇列空間，逾時只重設受阻的子串流。XUDP 先傳遞已排入佇列的資料報，再回報
+承載連線故障。集區內的 Mux.Cool 單一封包上限仍為 8 KiB，Single XUDP 為 7,526 位元組。
 
 ### Source/session ownership and capacity
 
@@ -910,12 +910,9 @@ terminal，不會繼續增長記憶體。
 位元組的 frame。stream 的 SYN 和第一個 PSH 作為一個 atomic batch 插入，其他 stream
 不能插在兩者之間。開啟流的註冊被中途放棄時，會傳送 FIN，不會終止 session。
 
-一次 blocking pop 完成後，writer 只收集已經排隊的 frame，最多 63 frame 或 256 KiB，
-兩者都不含首幀，然後執行一次 `flush`，不等待湊滿 batch。data frame 在接納
-payload 的那次複製中連同 header 一起序列化。不加 padding 時，writer 直接從這個緩
-衝區寫出完整的 TLS record，只複製 control frame 和不足一個 record 的 data 位元組，
-所以 batch 的 record 邊界與一次連續寫入相同。只有實體 batch 成功，或者 session
-變成 terminal，才釋放 data permit 和 confirmed-write completion。
+停止填補後，寫入工作取出第一個訊框，再從佇列取出最多 63 個訊框或 256 KiB，不等候湊滿一批。
+完整的 TLS 記錄直接從訊框緩衝區寫出，較短的尾端與下一個訊框合併。每批只呼叫一次 `flush`。
+只有整批寫入成功或工作階段失敗，才釋出資料許可並通知等候寫入確認的呼叫端。
 
 只含控制幀的 batch 有 5 秒 deadline，與 sing-anytls 的 `writeControlFrame` 一致；到期會讓 session 失敗。含資料幀的 batch 沒有 deadline：擁塞只對容量上限施加背壓，不會終止同一 session 中的其他流。
 
@@ -941,12 +938,10 @@ admission 會立即 reap 它。否則 demultiplexer 以有界 100 ms 的
 的首次 flush 透過 `overflow_notify` 喚醒等待。每次移除都把對應的 overflow
 counter 歸零。
 
-同一節點 pool 中所有 current 和 draining session，對 TCP 和 UoT 的 retained
-payload 各使用 12 MiB 的 pool-wide byte budget，合計上限 24 MiB。把 drop-on-full
-的 UoT class 分開，可以防止 stalled datagram consumer 阻塞 TCP recovery。TCP
-budget 覆蓋主 delivery queue 和 overflow；達到上限後同樣按 100 ms 輪次等待。最舊
-的 TCP retained payload 如果整整 3 秒沒有 application-read progress，就只 reset
-該 stream，丟掉它的 retained payload。reader 持續有進展會重新開始 grace。
+同一節點集區中使用中及排空中的工作階段共用接收預算。TCP 與 UoT 各有 12 MiB，合計
+24 MiB。讀取緩慢的 UoT 串流不會耗盡 TCP 額度。TCP 預算涵蓋傳遞佇列和溢位佇列。
+額度用盡時，每輪等候 100 ms。只有最早累積資料的 TCP 串流連續 3 秒沒有讀取進度，才重設該串流並捨棄
+它保留的資料。每次讀取有進展都會重新計時。
 
 一個被放棄的主佇列不會耗盡 pool 中所有 sibling session 的容量。
 
@@ -961,9 +956,9 @@ admitted 的 data。pool-budget recovery 是 fail-safe 例外，只丟棄 stalle
 deferred error 的大小。TCP stream 在交付終止讀取結果時釋放容量 permit，包括先交
 付緩衝資料、再交付 deferred error 的路徑；drop stream 也會釋放 permit。
 
-UoT delivery 使用非阻塞的 `try_send`。UoT sink 滿時，會移除該 sink 並退役對應的
-SID，不會阻塞 session demux，也不會丟掉任意 chunk 後繼續使用已經損壞的長度分隔字
-節流。
+同一工作階段的所有 UoT 串流共用 100 ms 等候額度，用於等候佇列空間或位元組額度。
+等候以外的時間每滿 20 ms 恢復 1 ms，最多恢復到上限。逾時只停用受阻的 SID，
+不略過位元組，以免破壞後續訊框的長度邊界。
 
 ### Lazy UoT 建立
 

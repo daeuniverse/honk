@@ -7,6 +7,10 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 const RECORD: usize = 18 * 1024 + 5;
 const BULK: usize = 64 * 1024;
 
+thread_local! {
+    static READ_SPARE: std::cell::RefCell<Vec<Box<[u8]>>> = const {std::cell::RefCell::new(Vec::new())};
+}
+
 /// Below BoringSSL, grow only after consecutive saturated carrier reads.
 #[derive(Debug)]
 pub struct RecordReader<S> {
@@ -15,6 +19,9 @@ pub struct RecordReader<S> {
     pos: usize,
     end: usize,
     full: u8,
+    flight: Flight,
+    #[cfg(test)]
+    pub(super) test_flight_limit: Option<usize>,
 }
 
 impl<S> RecordReader<S> {
@@ -29,8 +36,30 @@ impl<S> RecordReader<S> {
             pos: 0,
             end: 0,
             full: 0,
+            flight: Flight::default(),
+            #[cfg(test)]
+            test_flight_limit: None,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn flight_capacity(&self) -> usize {
+        self.flight.bytes.capacity()
+    }
+
+    fn park_bulk(&mut self) {
+        debug_assert!(self.buffer().is_empty() && self.buf.len() == BULK);
+        self.pos = 0;
+        self.end = 0;
+        self.full = 2;
+        let buf = std::mem::take(&mut self.buf);
+        READ_SPARE.with_borrow_mut(|pool| {
+            if pool.len() < 4 {
+                pool.push(buf);
+            }
+        });
+    }
+
     pub fn get_ref(&self) -> &S {
         &self.inner
     }
@@ -47,11 +76,19 @@ impl<S: AsyncRead + Unpin> AsyncBufRead for RecordReader<S> {
         let this = self.get_mut();
         if this.pos == this.end {
             if this.full == 2 {
-                this.buf = vec![0; BULK].into_boxed_slice();
+                this.buf = READ_SPARE
+                    .with_borrow_mut(Vec::pop)
+                    .unwrap_or_else(|| vec![0; BULK].into_boxed_slice());
                 this.full = 0;
             }
             let mut buf = ReadBuf::new(&mut this.buf);
-            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut buf))?;
+            match Pin::new(&mut this.inner).poll_read(cx, &mut buf) {
+                Poll::Pending if buf.capacity() == BULK => {
+                    this.park_bulk();
+                    return Poll::Pending;
+                }
+                poll => ready!(poll)?,
+            }
             this.end = buf.filled().len();
             this.pos = 0;
             if this.buf.len() == RECORD {
@@ -76,8 +113,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordReader<S> {
             return Poll::Ready(Ok(()));
         }
         // Vision always bypasses the buffer for a nonempty read.
-        if self.buffer().is_empty() && out.remaining() >= self.buf.len() {
-            return Pin::new(&mut self.inner).poll_read(cx, out);
+        if !self.buf.is_empty() && self.buffer().is_empty() && out.remaining() >= self.buf.len() {
+            let poll = Pin::new(&mut self.inner).poll_read(cx, out);
+            if poll.is_pending() && self.buf.len() == BULK {
+                self.park_bulk();
+            }
+            return poll;
         }
         let data = ready!(self.as_mut().poll_fill_buf(cx))?;
         let n = out.remaining().min(data.len());
@@ -89,18 +130,78 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordReader<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let f = &mut this.flight;
+        let limit = MAX_FLIGHT;
+        #[cfg(test)]
+        let limit = this.test_flight_limit.unwrap_or(limit);
+        // Force two BIO callbacks in the final SSL_write without changing
+        // the ciphertext: BoringSSL retries the rest of this short write.
+        #[cfg(test)]
+        let buf = if this.test_flight_limit.is_some()
+            && f.last
+            && !f.armed
+            && this.inner.is_write_vectored()
+        {
+            &buf[..buf.len().min(1)]
+        } else {
+            buf
+        };
+        if f.collecting && f.bytes.len() + buf.len() <= limit {
+            // Borrow the last record while the BIO still owns it. A short
+            // write transfers the remainder into the same owned flight.
+            if f.last && !f.armed && !f.bytes.is_empty() && this.inner.is_write_vectored() {
+                let slices = [io::IoSlice::new(&f.bytes[f.sent..]), io::IoSlice::new(buf)];
+                match Pin::new(&mut this.inner).poll_write_vectored(cx, &slices) {
+                    Poll::Ready(Ok(0)) => {
+                        f.clear_bytes();
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        f.sent += n;
+                        if f.sent >= f.bytes.len() {
+                            let consumed = f.sent - f.bytes.len();
+                            f.clear_bytes();
+                            f.bytes.extend_from_slice(&buf[consumed..]);
+                            return Poll::Ready(Ok(buf.len()));
+                        }
+                    }
+                    // Raw WouldBlock has no registered waiter. Drain both slices.
+                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Poll::Ready(Err(e)) => {
+                        f.clear_bytes();
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => f.armed = true,
+                }
+            }
+            f.bytes.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
+        }
+        ready!(this.drain(cx))?;
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            // A raw WouldBlock need not have registered a waiter.
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            poll => poll,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain(cx))?;
+        self.flight.finish()?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain(cx))?;
+        self.flight.finish()?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
@@ -109,10 +210,245 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        ready!(self.drain(cx))?;
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
     }
+}
+
+// Only a relay poll owns a flight. Handshakes, reads (including alerts),
+// ordinary TlsStream users and Vision never enable collection.
+const PLAIN: usize = 16 << 10;
+const MAX_FLIGHT: usize = 4 * RECORD;
+thread_local! {
+    static SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Default, Debug)]
+struct Flight {
+    bytes: Vec<u8>,
+    sent: usize,
+    collecting: bool,
+    last: bool,
+    armed: bool,
+    retry: Option<std::ops::Range<usize>>,
+    completion: Option<io::Result<usize>>,
+    failed: bool,
+}
+
+impl Flight {
+    fn clear_bytes(&mut self) {
+        self.bytes.clear();
+        self.sent = 0;
+    }
+
+    // An explicit flush or shutdown after an abandoned write consumes its receipt.
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.collecting
+            && let Some(result) = self.completion.take()
+        {
+            self.failed = result.is_err();
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncWrite + Unpin> RecordReader<S> {
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let f = &mut self.flight;
+        // Repolling the carrier supersedes a previous vectored registration.
+        f.armed = false;
+        if f.failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        while f.sent < f.bytes.len() {
+            match ready!(Pin::new(&mut self.inner).poll_write(cx, &f.bytes[f.sent..])) {
+                Ok(n) if n > 0 => f.sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Unlike Pending, the adapter may not have armed a waker.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                result => {
+                    f.failed = true;
+                    return Poll::Ready(Err(result
+                        .err()
+                        .unwrap_or_else(|| io::ErrorKind::WriteZero.into())));
+                }
+            }
+        }
+        if f.bytes.capacity() != 0 {
+            f.clear_bytes();
+            SPARE.set(std::mem::take(&mut f.bytes));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// The connector enables partial SSL writes. Advance by SSL's actual return
+// value, not by counting BIO callbacks (KeyUpdate may add another record).
+// On backpressure retry only the ciphertext suffix, never the encryption.
+pub(super) fn relay_write<S: AsyncRead + AsyncWrite + Unpin>(
+    tls: &mut super::TlsStream<S>,
+    cx: &mut Context<'_>,
+    src: &[u8],
+) -> Poll<io::Result<usize>> {
+    let io = tls.get_mut();
+    // WANT_WRITE requires the same slice before acknowledging any prefix.
+    if let Some(range) = &io.flight.retry {
+        let accepted = range.start;
+        let Some(chunk) = src.get(range.clone()) else {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        };
+        let result = ready!(Pin::new(&mut *tls).poll_write(cx, chunk));
+        let f = &mut tls.get_mut().flight;
+        f.retry = None;
+        f.failed = result.is_err();
+        return Poll::Ready(result.map(|n| accepted + n));
+    }
+    if io.flight.completion.is_none() {
+        ready!(io.drain(cx))?;
+        if src.len() < 2 * PLAIN || io.buf.len() == 1 {
+            return Pin::new(tls).poll_write(cx, src);
+        }
+        // A short spill (e.g. four maximum AnyTLS PSHs leave 24 bytes)
+        // fits the existing ciphertext bound. Keep longer runs aligned.
+        const SPILL: usize = 64;
+        let src = if src.len() <= BULK + SPILL {
+            src
+        } else {
+            &src[..BULK]
+        };
+        io.flight.bytes = SPARE.take();
+        io.flight
+            .bytes
+            .reserve_exact(src.len().min(BULK) + 4 * (RECORD - PLAIN));
+        io.flight.collecting = true;
+        let mut accepted = 0;
+        let result = loop {
+            let rest = &src[accepted..];
+            tls.get_mut().flight.last = rest.len() <= PLAIN;
+            // Five records are unavoidable past 64 KiB. Split the final
+            // record and spill evenly, borrowing the last half for writev.
+            let chunk = if src.len() > BULK && rest.len() > PLAIN && rest.len() <= PLAIN + SPILL {
+                &rest[..rest.len() / 2]
+            } else {
+                rest
+            };
+            match Pin::new(&mut *tls).poll_write(cx, chunk) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    accepted += n;
+                    if accepted == src.len() {
+                        break Ok(accepted);
+                    }
+                }
+                Poll::Ready(Ok(_)) => break Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Err(e)) => break Err(e),
+                Poll::Pending => {
+                    let f = &mut tls.get_mut().flight;
+                    f.collecting = false;
+                    f.retry = Some(accepted..accepted + chunk.len());
+                    return Poll::Pending;
+                }
+            }
+        };
+        let f = &mut tls.get_mut().flight;
+        f.collecting = false;
+        f.completion = Some(result);
+        // The vectored poll already registered this waker. Keep the BIO
+        // receipt and owned suffix; the next write/flush/shutdown drains it.
+        if std::mem::take(&mut f.armed) {
+            return Poll::Pending;
+        }
+    }
+    let io = tls.get_mut();
+    ready!(io.drain(cx))?;
+    let result = io.flight.completion.take().expect("completed SSL write");
+    let result = result.and_then(|n| {
+        if n <= src.len() {
+            Ok(n)
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
+    });
+    io.flight.failed = result.is_err();
+    Poll::Ready(result)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parked_bulk_tls_reader_releases_window_and_resumes() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (mut tx, rx) = tokio::io::duplex(128 << 10);
+    let mut read = RecordReads::Buffered.wrap(rx);
+    tx.write_all(&vec![8; 2 * RECORD + BULK]).await.unwrap();
+    for len in [RECORD, RECORD, BULK] {
+        assert_eq!(read.fill_buf().await.unwrap().len(), len);
+        read.consume(len);
+    }
+    assert!(futures_util::poll!(std::pin::pin!(read.read_u8())).is_pending());
+    assert!(read.buf.is_empty());
+    tx.write_all(b"ok").await.unwrap();
+    assert_eq!(read.read_u8().await.unwrap(), b'o');
+    assert_eq!(read.buffer(), b"k");
+    read.consume(1);
+    let mut dst = vec![0; BULK];
+    assert!(futures_util::poll!(std::pin::pin!(read.read(&mut dst))).is_pending());
+    assert!(read.buf.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn flush_reports_deferred_failure_and_poisons_later_writes() {
+    let mut reader = RecordReads::Buffered.wrap(tokio::io::sink());
+    reader.flight.completion = Some(Err(io::ErrorKind::ConnectionReset.into()));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut reader = Pin::new(&mut reader);
+    assert!(
+        matches!(reader.as_mut().poll_flush(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+    );
+    assert!(
+        matches!(reader.poll_write(&mut cx, b"!"), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parked_tls_readers_share_four_reusable_windows() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let input = vec![9; 2 * RECORD + BULK];
+    let mut streams = Vec::new();
+    let mut windows = Vec::new();
+    for _ in 0..4 {
+        let (mut tx, rx) = tokio::io::duplex(input.len());
+        let mut read = RecordReads::Buffered.wrap(rx);
+        tx.write_all(&input).await.unwrap();
+        for n in [RECORD, RECORD, BULK] {
+            assert_eq!(read.fill_buf().await.unwrap().len(), n);
+            read.consume(n);
+        }
+        windows.push(read.buf.as_ptr());
+        streams.push((tx, read));
+    }
+    for _ in 0..6 {
+        for (_, read) in &mut streams {
+            assert!(futures_util::poll!(std::pin::pin!(read.fill_buf())).is_pending());
+            assert!(read.buf.is_empty());
+        }
+        for (tx, read) in &mut streams {
+            tx.write_all(&input[..BULK]).await.unwrap();
+            assert_eq!(read.fill_buf().await.unwrap().len(), BULK);
+            assert!(windows.contains(&read.buf.as_ptr()));
+            read.consume(BULK);
+        }
+    }
+
+    for (_, read) in &mut streams {
+        assert!(futures_util::poll!(std::pin::pin!(read.fill_buf())).is_pending());
+    }
+    assert_eq!(READ_SPARE.with_borrow(Vec::len), 4);
 }

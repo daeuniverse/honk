@@ -602,9 +602,9 @@ TCP 和 XUDP record。一个有序 writer 串行化所有 child frame。每条 c
 carrier 进入 draining，由 replacement 接纳新工作。这里没有逐节点两 carrier 上限；
 进程级 VLESS-carrier FD gate 才是权威边界。
 
-接收 payload 共用每 carrier 8 MiB 的预算。TCP delivery 在瞬时预算或队列压力下保
-留 100 ms 宽限；超时只 reset 停滞的 child。UDP 在仍然满载时丢包。池化的 Mux.Cool
-packet 保持 8 KiB 上限；Single XUDP 保持 7,526 字节上限。
+每条承载连接有 8 MiB 接收额度，其中 UDP 最多占用 2 MiB，满时丢包。TCP 最多等待
+100 ms 获取额度或队列空间，超时只重置受阻的子流。XUDP 先交付已排队的数据报，再报告
+承载连接故障。池化 Mux.Cool 的单包上限仍为 8 KiB，Single XUDP 为 7,526 字节。
 
 ### Source/session ownership and capacity
 
@@ -919,12 +919,9 @@ terminal，不会继续增长内存。
 字节的 frame。stream 的 SYN 和第一个 PSH 作为一个 atomic batch 插入，其他 stream
 不能插在两者之间。打开流的注册被中途放弃时，会发送 FIN，不会终止 session。
 
-一次 blocking pop 完成后，writer 只收集已经排队的 frame，最多 63 frame 或 256 KiB，
-两者都不含首帧，然后执行一次 `flush`，不等待凑满 batch。data frame 在接纳
-payload 的那次复制中连同 header 一起序列化。不加 padding 时，writer 直接从这个缓
-冲区写出完整的 TLS record，只复制 control frame 和不足一个 record 的 data 字节，
-所以 batch 的 record 边界与一次连续写入相同。只有物理 batch 成功，或者 session
-变成 terminal，才释放 data permit 和 confirmed-write completion。
+停止填充后，写入任务取出首帧，再从队列中取最多 63 帧或 256 KiB，不等待凑批。
+完整的 TLS 记录直接从帧缓冲区写出，短尾与下一帧合并。每批只调用一次 `flush`。
+只有整批写入成功或会话失败，才释放数据许可并通知等待写入确认的调用方。
 
 只含控制帧的 batch 有 5 秒 deadline，与 sing-anytls 的 `writeControlFrame` 一致；到期会让 session 失败。含数据帧的 batch 没有 deadline：拥塞只对容量上限施加背压，不会终止同一 session 中的其他流。
 
@@ -950,12 +947,10 @@ admission 会立即 reap 它。否则 demultiplexer 以有界 100 ms 的
 的首次 flush 通过 `overflow_notify` 唤醒等待。每次移除都把对应的 overflow
 counter 归零。
 
-同一节点 pool 中所有 current 和 draining session，对 TCP 和 UoT 的 retained
-payload 各使用 12 MiB 的 pool-wide byte budget，合计上限 24 MiB。把 drop-on-full
-的 UoT class 分开，可以防止 stalled datagram consumer 阻塞 TCP recovery。TCP
-budget 覆盖主 delivery queue 和 overflow；达到上限后同样按 100 ms 轮次等待。最旧
-的 TCP retained payload 如果整整 3 秒没有 application-read progress，就只 reset
-该 stream，丢掉它的 retained payload。reader 持续有进展会重新开始 grace。
+同一节点池中正在使用和排空的会话共享接收预算。TCP 与 UoT 各有 12 MiB，合计
+24 MiB。读取缓慢的 UoT 流不会耗尽 TCP 额度。TCP 预算覆盖交付队列和溢出队列。
+额度用尽时，每轮等待 100 ms。只有最早积压的 TCP 流连续 3 秒没有读取进展，才重置该流并丢弃
+它保留的数据。每次读取有进展都会重新计时。
 
 一个被放弃的主队列不会耗尽 pool 中所有 sibling session 的容量。
 
@@ -970,9 +965,9 @@ admitted 的 data。pool-budget recovery 是 fail-safe 例外，只丢弃 stalle
 deferred error 的大小。TCP stream 在交付终止读取结果时释放容量 permit，包括先交
 付缓冲数据、再交付 deferred error 的路径；drop stream 也会释放 permit。
 
-UoT delivery 使用非阻塞的 `try_send`。UoT sink 满时，会移除该 sink 并退役对应的
-SID，不会阻塞 session demux，也不会丢掉任意 chunk 后继续使用已经损坏的长度分隔字
-节流。
+同一会话的所有 UoT 流共享 100 ms 等待额度，用于等待队列空间或字节额度。
+等待以外的时间每满 20 ms 恢复 1 ms，最多恢复到上限。超时只停用受阻的 SID，
+不跳过字节，以免破坏后续帧的长度边界。
 
 ### Lazy UoT 创建
 

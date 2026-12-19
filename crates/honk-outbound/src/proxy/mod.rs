@@ -314,6 +314,20 @@ impl ProxyStream {
             .or_else(|| project::<crate::transport_quality::tcp::ObservedTcp>(io))
     }
 
+    /// Only known physical TLS readers can reuse spare memory from another
+    /// packet flow. Never expose it to an opaque transport or custom handler.
+    pub fn reads_tls_records(&self) -> bool {
+        type Tls = crate::tls::BatchRead<
+            crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
+        >;
+        let stream = (*self.stream).as_any();
+        #[cfg(feature = "rprx")]
+        if Self::is_plain_vless_tls(stream) {
+            return true;
+        }
+        stream.is::<Tls>()
+    }
+
     /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.
     pub fn buffered_duplex_mut(&mut self) -> Option<&mut dyn BufferedDuplex> {
         shadowsocks::buffered_duplex(&mut *self.stream)

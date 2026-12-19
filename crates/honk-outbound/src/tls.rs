@@ -58,17 +58,30 @@ impl RecordReads {
     }
 }
 
+type RelayWrite<S> =
+    fn(&mut S, &mut std::task::Context<'_>, &[u8]) -> std::task::Poll<io::Result<usize>>;
+
 /// Greedy-read wrapper for TLS streams.
 ///
 /// BoringSSL `SSL_read` returns at most one record (~16 KiB) per call, so
 /// a relay loop with a larger buffer would otherwise run a full
 /// read→write iteration per record. Drain the inner stream until the
 /// caller's buffer is full or the inner stream pends, delivering one
-/// batch per wakeup. Writes pass through unchanged.
+/// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
     inner: S,
     pending_error: Option<io::Error>,
+    write: Option<RelayWrite<S>>,
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
+    pub(crate) fn relay(inner: TlsStream<S>) -> Self {
+        Self {
+            write: Some(record::relay_write),
+            ..Self::new(inner)
+        }
+    }
 }
 
 impl<S> BatchRead<S> {
@@ -76,6 +89,7 @@ impl<S> BatchRead<S> {
         Self {
             inner,
             pending_error: None,
+            write: None,
         }
     }
 
@@ -131,6 +145,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(write) = self.write {
+            return write(&mut self.inner, cx, buf);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
@@ -153,6 +170,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
+        if self.write.is_some() {
+            let first = bufs
+                .iter()
+                .find(|s| !s.is_empty())
+                .map_or(&[][..], |s| &s[..]);
+            return self.poll_write(cx, first);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 

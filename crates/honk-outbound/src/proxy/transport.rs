@@ -163,7 +163,7 @@ pub(crate) enum MaybeTls {
 impl MaybeTls {
     fn boxed(self) -> Box<dyn AsyncReadWrite> {
         match self {
-            Self::Tls(stream) => Box::new(crate::tls::BatchRead::new(stream)),
+            Self::Tls(stream) => Box::new(crate::tls::BatchRead::relay(stream)),
             Self::Plain(stream) => stream,
         }
     }
@@ -321,7 +321,7 @@ pub(crate) async fn wrap_tunnel(
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "REALITY setup timeout")
                 })??;
-            Box::new(crate::tls::BatchRead::new(tls_stream))
+            Box::new(crate::tls::BatchRead::relay(tls_stream))
         } else if tls.enabled {
             let connector = crate::tls::build_connector(node)?;
             let server_name = node.tls_server_name();
@@ -331,7 +331,7 @@ pub(crate) async fn wrap_tunnel(
                 return Err(crate::proxy::TunnelUnsupported("tls ech discovery").into());
             }
             let tls_stream = connector.connect(&server_name, carrier).await?;
-            Box::new(crate::tls::BatchRead::new(tls_stream))
+            Box::new(crate::tls::BatchRead::relay(tls_stream))
         } else {
             carrier
         };
