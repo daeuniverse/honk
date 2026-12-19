@@ -245,7 +245,15 @@ async fn handle_server_stream(
     };
     match frame_type {
         H3_FRAME_HEADERS => {
-            handle_auth_request(&mut send, &mut recv, authenticated, password, udp_enabled).await
+            handle_auth_request(
+                &mut send,
+                &mut recv,
+                authenticated,
+                password,
+                udp_enabled,
+                Some("0"),
+            )
+            .await
         }
         FRAME_TYPE_TCP_REQUEST if authenticated.load(Ordering::Relaxed) => {
             handle_tcp_request(&mut send, &mut recv, response_delay, response_status).await
@@ -254,12 +262,13 @@ async fn handle_server_stream(
     }
 }
 
-async fn handle_auth_request(
+pub(super) async fn handle_auth_request(
     send: &mut crate::quic::QuicSendStream,
     recv: &mut crate::quic::QuicRecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     server_udp_enabled: bool,
+    server_rx: Option<&str>,
 ) {
     let Ok(len) = read_varint_stream(recv).await else {
         return;
@@ -294,13 +303,14 @@ async fn handle_auth_request(
     }
     let padding = random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX);
     let status_str = status.to_string();
-    let section = qpack_test_encode(&[
+    let mut fields = vec![
         (":status", status_str.as_str()),
         (HEADER_UDP, if udp_enabled { "true" } else { "false" }),
-        (HEADER_CC_RX, "0"),
         (HEADER_PADDING, padding.as_str()),
         ("content-length", "0"),
-    ]);
+    ];
+    fields.extend(server_rx.map(|rate| (HEADER_CC_RX, rate)));
+    let section = qpack_test_encode(&fields);
     if send.write_all(&h3_headers_frame(&section)).await.is_err() {
         return;
     }
@@ -1657,7 +1667,15 @@ async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_dat
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             assert_eq!(read_varint_stream(&mut rx).await.unwrap(), 1);
             let authenticated = Arc::new(AtomicBool::new(false));
-            handle_auth_request(&mut tx, &mut rx, authenticated.clone(), TEST_PASSWORD, true).await;
+            handle_auth_request(
+                &mut tx,
+                &mut rx,
+                authenticated.clone(),
+                TEST_PASSWORD,
+                true,
+                Some("0"),
+            )
+            .await;
             assert!(authenticated.load(Ordering::Relaxed));
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             assert_eq!(

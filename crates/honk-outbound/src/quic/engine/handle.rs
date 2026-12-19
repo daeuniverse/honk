@@ -106,6 +106,25 @@ impl QuicConnection {
     pub(crate) fn stable_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
+
+    pub(crate) fn enable_brutal(&self, bytes_per_sec: u64) -> anyhow::Result<()> {
+        let shared = self.shared();
+        shared
+            .core
+            .lock()
+            .conn
+            .enable_brutal(bytes_per_sec)
+            .map_err(|err| {
+                anyhow::anyhow!("QUIC: failed to enable Brutal congestion control: {err}")
+            })?;
+        shared.tx_wake.notify_one();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.shared().core.lock().conn.brutal_rate_bytes_per_sec()
+    }
     pub async fn connect_marked(
         remote: SocketAddr,
         config: Arc<QuicClientConfig>,
