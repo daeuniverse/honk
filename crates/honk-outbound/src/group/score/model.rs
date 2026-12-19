@@ -166,6 +166,12 @@ impl Slot {
     }
 }
 
+pub(super) enum TrialOutcome {
+    Success,
+    Failure,
+    Cancelled,
+}
+
 struct Canary {
     kind: CanaryKind,
     id: u64,
@@ -196,6 +202,9 @@ pub struct Score {
     last_switch: Option<Instant>,
     last_switch_event: Option<ScoreSwitchEvent>,
     canary_rollbacks: u64,
+    trial_success: u64,
+    trial_failure: u64,
+    trial_cancelled: u64,
     pub(super) pressure_fence: Instant,
     pressure_at: Option<Instant>,
     slow_trial: Option<Uuid>,
@@ -269,6 +278,9 @@ impl Score {
             last_switch: None,
             last_switch_event: None,
             canary_rollbacks: 0,
+            trial_success: 0,
+            trial_failure: 0,
+            trial_cancelled: 0,
             pressure_at: None,
             slow_trial: None,
             origin_hold_until: None,
@@ -585,7 +597,7 @@ impl Score {
         self.epoch += 1;
         self.challenger = None;
         if self.winner.is_some_and(|id| !self.contains(id)) && self.canary.is_some() {
-            let c = self.canary.take().unwrap();
+            let c = self.take_canary(TrialOutcome::Cancelled).unwrap();
             self.rollback(*c, now, true);
         } else if self.winner.is_none_or(|id| !self.contains(id)) {
             if let Some(p) = preferred
@@ -681,6 +693,23 @@ impl Score {
         self.fence_pressure(now);
         self.last_switch = Some(self.last_switch.map_or(now, |at| at.max(now)));
     }
+    pub(super) fn record_trial(&mut self, outcome: TrialOutcome) {
+        let counter = match outcome {
+            TrialOutcome::Success => &mut self.trial_success,
+            TrialOutcome::Failure => &mut self.trial_failure,
+            TrialOutcome::Cancelled => &mut self.trial_cancelled,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    fn take_canary(&mut self, outcome: TrialOutcome) -> Option<Box<Canary>> {
+        let c = self.canary.take()?;
+        if matches!(c.kind, CanaryKind::Ttfb { .. }) {
+            self.record_trial(outcome);
+        }
+        Some(c)
+    }
+
     fn renew(&mut self) {
         self.tenure = self.next();
         self.faults.clear();
@@ -689,7 +718,7 @@ impl Score {
         self.live.loss = None;
         self.slow_trial = None;
         self.challenger = None;
-        self.canary = None;
+        self.take_canary(TrialOutcome::Cancelled);
     }
     pub(in crate::group) fn reset_epoch(&mut self) {
         self.epoch += 1;
@@ -890,6 +919,20 @@ impl Score {
         }
         self.settle_expired_canary(now);
         let current = scope.tenure == self.tenure;
+        if scope.calibration.is_some() {
+            let failed = current
+                && (unanswered
+                    || outcome.is_node_failure()
+                    || matches!(outcome, Timeout | Io(_) | Other));
+            scope.settle_trial(
+                self,
+                if failed {
+                    TrialOutcome::Failure
+                } else {
+                    TrialOutcome::Cancelled
+                },
+            );
+        }
         let m = self.members.get_mut(&id).unwrap();
         let fresh = m.fence.is_none_or(|f| started >= f);
         if half_open && (m.closed() || !fresh) {
@@ -952,7 +995,7 @@ impl Score {
             .as_ref()
             .is_some_and(|c| Some(c.id) == canary && now < c.opened + CANARY)
         {
-            let c = self.canary.take().unwrap();
+            let c = self.take_canary(TrialOutcome::Failure).unwrap();
             self.rollback(*c, now, true);
         } else if self.winner == Some(id) && !self.members[&id].closed() {
             self.counts.incumbent_ineligible += 1;
@@ -1392,6 +1435,9 @@ impl Score {
         ScoreBudgetCounters {
             business_starts: self.starts,
             recovery_starts: self.recovery_starts,
+            trial_success: self.trial_success,
+            trial_failure: self.trial_failure,
+            trial_cancelled: self.trial_cancelled,
             ..Default::default()
         }
     }

@@ -2793,6 +2793,169 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
     }
 }
 
+fn trial_outcomes(s: &Sim) -> [u64; 3] {
+    let b = s.manager.score_runtime_telemetry("g", s.now).budgets[0];
+    assert_eq!(b.trial_starts, 0);
+    [b.trial_success, b.trial_failure, b.trial_cancelled]
+}
+
+fn calibration_flow(s: &Sim) -> ScoreFlow {
+    let relay = || {
+        s.manager
+            .relay_plan("g", &s.ctx)
+            .0
+            .entries
+            .remove(0)
+            .feedback
+            .unwrap()
+            .admit(s.now)
+            .unwrap()
+    };
+    for _ in 0..31 {
+        let f = relay();
+        assert!(!f.is_calibration());
+        f.replied_timed(s.now, Some(Duration::from_millis(300)));
+        f.rate([None, Some(2 << 20)], true, s.now);
+        f.finish(ScoreOutcome::Success, true, true, s.now);
+    }
+    let f = relay();
+    assert!(f.is_calibration());
+    f
+}
+
+#[test]
+fn trial_outcomes_calibration_first_comparison_wins_even_across_close() {
+    for (reply, rate, expected) in [
+        (true, 1, [1, 0, 0]),
+        (false, 1, [0, 1, 0]),
+        (false, 12, [1, 0, 0]),
+    ] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if reply {
+            f.replied_timed(s.now, Some(Duration::from_millis(100)));
+            assert_eq!(trial_outcomes(&s), expected, "first valid timing pair");
+        }
+        f.rate([None, Some(rate << 20)], true, s.now);
+        assert_eq!(trial_outcomes(&s), expected, "first rate verdict");
+        f.finish(ScoreOutcome::Cancelled, true, false, s.now);
+        assert_eq!(trial_outcomes(&s), expected);
+        assert_eq!(s.shard().budget_counters().business_starts, 32);
+    }
+}
+
+#[test]
+fn trial_outcomes_calibration_third_pair_records_its_actual_decision() {
+    for (ms, expected) in [(100, [3, 0, 0]), (350, [2, 1, 0])] {
+        let mut s = Sim::new(2, Tcp);
+        s.now -= Duration::from_secs(32);
+        for _ in 0..3 {
+            let f = calibration_flow(&s);
+            f.replied_timed(s.now, Some(Duration::from_millis(ms)));
+            drop(f);
+            s.now += Duration::from_secs(16);
+        }
+        assert_eq!(trial_outcomes(&s), expected, "three timings at {ms}ms");
+    }
+}
+
+#[test]
+fn trial_outcomes_unscored_calibration_closes_once_without_inventing_faults() {
+    use ScoreOutcome::*;
+    for (outcome, failed) in [
+        (Some(NodeFailure), true),
+        (Some(SharedNodeFailure(42)), true),
+        (Some(Timeout), true),
+        (Some(Io(io::ErrorKind::BrokenPipe)), true),
+        (Some(Other), true),
+        (Some(Cancelled), false),
+        (Some(Shutdown), false),
+        (Some(Success), false),
+        (None, false),
+    ] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if let Some(outcome) = outcome {
+            f.finish(outcome, true, true, s.now);
+        } else {
+            drop(f);
+        }
+        assert_eq!(
+            trial_outcomes(&s),
+            [0, u64::from(failed), u64::from(!failed)],
+            "{outcome:?}"
+        );
+        assert_eq!(
+            s.shard().members[&s.nodes[1].id].failures,
+            u32::from(outcome.is_some_and(ScoreOutcome::is_node_failure))
+        );
+    }
+    let s = Sim::new(2, Tcp);
+    calibration_flow(&s).unanswered(s.now);
+    assert_eq!(trial_outcomes(&s), [0, 1, 0]);
+    for reset in [false, true] {
+        let s = Sim::new(2, Tcp);
+        let f = calibration_flow(&s);
+        if reset {
+            s.manager.notify_network_change();
+        } else {
+            s.shard().reset_epoch();
+        }
+        f.finish(NodeFailure, true, false, s.now);
+        assert_eq!(trial_outcomes(&s), [0, 0, 1]);
+    }
+}
+
+#[test]
+fn trial_outcomes_timing_decision_failure_and_cancellation_are_exclusive() {
+    for (exit, expected) in [
+        ("win", [1, 0, 0]),
+        ("loss", [0, 1, 0]),
+        ("expiry", [0, 1, 0]),
+        ("fault", [0, 1, 0]),
+        ("epoch", [0, 0, 1]),
+        ("evicted", [0, 0, 1]),
+    ] {
+        let mut s = Sim::new(2, Tcp);
+        let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+        s.wave(a, 30, 90);
+        for i in 0..4 {
+            s.ctx.target = Some(ScoreTarget::domain(&format!("site{i}"), 443));
+            s.flow(a)
+                .replied_timed(s.now, Some(Duration::from_millis(700)));
+        }
+        assert_eq!(s.shard().winner, Some(b));
+        assert_eq!(trial_outcomes(&s), [0; 3]);
+        match exit {
+            "win" | "loss" => {
+                let ms = if exit == "win" { 100 } else { 700 };
+                for _ in 0..5 {
+                    s.flow(b)
+                        .replied_timed(s.now, Some(Duration::from_millis(ms)));
+                }
+            }
+            "fault" => s.fault(b),
+            "expiry" => s
+                .shard()
+                .settle_expired_canary(s.now + Duration::from_secs(30)),
+            "epoch" => s.shard().reset_epoch(),
+            _ => {
+                let mut shard = s.shard();
+                let hot = shard
+                    .hot
+                    .iter()
+                    .filter(|slot| slot.node == a)
+                    .cloned()
+                    .collect();
+                shard.install(hot, None, s.now);
+            }
+        }
+        assert_eq!(trial_outcomes(&s), expected, "timing exit {exit}");
+        s.shard().reset_epoch();
+        assert_eq!(trial_outcomes(&s), expected, "renew after {exit}");
+    }
+}
+
 #[test]
 fn live_ttfb_trial_holds_udp_and_counts_only_real_rollback() {
     for proven in [false, true] {
@@ -2966,7 +3129,14 @@ fn live_selector_path_calibrates_and_recovers_a_slow_peer() {
         assert_eq!(e.node.id, a, "selector path must explore the demoted peer");
         let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
         assert!(f.is_calibration());
+        f.replied_timed(s.now, Some(Duration::from_millis(40)));
+        assert_eq!(
+            trial_outcomes(&s),
+            [0; 3],
+            "timing cannot cure a slow direction"
+        );
         f.rate(fast, true, Instant::now());
+        assert_eq!(trial_outcomes(&s), [1, 0, 0]);
         assert_eq!(s.shard().winner, Some(a));
     }
 }
