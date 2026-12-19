@@ -1,32 +1,24 @@
-//! TCP relay engine.
-//!
-//! Handles bidirectional data relay between a client connection and a
-//! proxy connection. Wrapped streams (TLS/protocol) use async I/O with
-//! a pair of frame-sized async copy loops; when both ends are plain `TcpStream`s
-//! (direct connections), the `splice` module relays them zero-copy via
-//! `splice(2)` with automatic fallback to the copy path. An unencrypted Vision
-//! carrier starts in the copy loops and may lend its socket to the same
-//! splice engine once both directions are Direct (`vision`).
-//!
-//! ## Architecture
-//!
-//! ```text
-//! Client ◄═══════► honk-core ◄═══════► Proxy Server ◄═══════► Target
-//!          (TCP)              (SOCKS5)                  (TCP)
-//! ```
+//! One task drives both directions of a wrapped stream. Plain sockets can splice;
+//! Vision can hand off to splice once both directions are Direct.
 
 mod drain;
+mod transfer;
+use transfer::copy_phase;
+#[cfg(test)]
+use transfer::copy_way;
 pub mod splice;
 #[cfg(feature = "rprx")]
 mod vision;
 
 #[cfg(test)]
 mod progress_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod remote_memory_tests;
 
 use self::drain::{CopyProgress, drain_idle};
 use futures::FutureExt;
+#[cfg(packet_datapath)]
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::{
@@ -286,25 +278,29 @@ struct IdleShrink {
 
 fn poll_idle_shrink(
     idle_shrink: &mut Option<IdleShrink>,
-    buffer: &mut Vec<u8>,
+    buffer: &mut Box<[u8]>,
     read_total: u64,
     cx: &mut std::task::Context<'_>,
 ) {
-    use std::future::Future;
-
-    if buffer.len() <= RELAY_BUF_MIN {
-        return;
+    if buffer.len() > RELAY_BUF_MIN && idle_elapsed(idle_shrink, read_total, cx) {
+        *buffer = vec![0; RELAY_BUF_MIN].into_boxed_slice();
     }
+}
+
+fn idle_elapsed(
+    idle_shrink: &mut Option<IdleShrink>,
+    read_total: u64,
+    cx: &mut Context<'_>,
+) -> bool {
     let shrink = idle_shrink.get_or_insert_with(|| IdleShrink {
         sleep: Box::pin(tokio::time::sleep(RELAY_BUF_IDLE_SHRINK)),
         armed_read: read_total,
     });
-    let mut should_shrink = false;
     // Re-poll after reset so the task waker is registered for the new deadline.
     while shrink.sleep.as_mut().poll(cx).is_ready() {
         if read_total == shrink.armed_read {
-            should_shrink = true;
-            break;
+            *idle_shrink = None;
+            return true;
         }
         shrink.armed_read = read_total;
         shrink
@@ -312,19 +308,11 @@ fn poll_idle_shrink(
             .as_mut()
             .reset(tokio::time::Instant::now() + RELAY_BUF_IDLE_SHRINK);
     }
-    if should_shrink {
-        *idle_shrink = None;
-        *buffer = vec![0; RELAY_BUF_MIN];
-    }
+    false
 }
 
-/// Stops both copy directions where neither holds unwritten bytes, so the
-/// relay can hand the connection to another engine without cancelling a
-/// write.
-///
-/// A direction parks only at its read boundary and only while the other is
-/// suspended in a read, which drops nothing. Both copy futures run in one
-/// task, so the flags change only between their polls.
+/// Hand off only at a read boundary while the other direction is waiting
+/// for input. Neither side may have an outstanding write or flush.
 struct Park<'a> {
     /// The owner's own condition for handing over, on top of the read boundary.
     gate: &'a (dyn Fn() -> bool + Sync),
@@ -355,96 +343,6 @@ impl Park<'_> {
     fn taken(&self) -> bool {
         self.taken.load(Ordering::Relaxed)
     }
-}
-
-/// Copy one direction until EOF, then half-close the destination's write
-/// side. The drain starts at source EOF, before a buffered final flush or
-/// shutdown can block. A taken `park` returns without closing either side.
-async fn copy_way<R, W>(
-    rd: &mut R,
-    wr: &mut W,
-    progress: &CopyProgress,
-    eof: &Eof<'_>,
-    upload: bool,
-    park: Option<&Park<'_>>,
-) -> Result<(), RelayError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut source = RelayIo::direction(rd, eof.live, upload);
-    let read_error = |error| RelayError::new(error, upload);
-    let write_error = |error| RelayError::new(error, !upload);
-    // Sniffing or protocol setup may already have buffered bytes before the
-    // relay starts, independently of bytes read by this copy loop.
-    wr.flush().await.map_err(write_error)?;
-    {
-        let mut buffer = vec![0; RELAY_BUF_MIN];
-        #[cfg(test)]
-        if !upload {
-            progress_tests::DOWNLINK_COPY_ALLOCS
-                .set(progress_tests::DOWNLINK_COPY_ALLOCS.get() + 1);
-        }
-        let mut idle_shrink: Option<IdleShrink> = None;
-        let mut n = 0;
-        loop {
-            if park.is_some_and(|park| park.take(upload)) {
-                return Ok(());
-            }
-            let read = std::future::poll_fn(|cx| {
-                use std::pin::Pin;
-                use std::task::{Poll, ready};
-
-                let mut chunk = tokio::io::ReadBuf::new(&mut buffer);
-                match Pin::new(&mut *source.inner).poll_read(cx, &mut chunk) {
-                    Poll::Ready(result) => {
-                        if let Some(park) = park {
-                            park.set_waiting(upload, false);
-                        }
-                        Poll::Ready(result.map(|()| chunk.filled().len()).map_err(read_error))
-                    }
-                    Poll::Pending => {
-                        // copy_buf waits here without flushing buffered protocol writes.
-                        let flushed = Pin::new(&mut *wr).poll_flush(cx);
-                        if let Some(park) = park {
-                            park.set_waiting(upload, matches!(flushed, Poll::Ready(Ok(()))));
-                        }
-                        ready!(flushed).map_err(write_error)?;
-                        poll_idle_shrink(&mut idle_shrink, &mut buffer, n, cx);
-                        Poll::Pending
-                    }
-                }
-            })
-            .await?;
-            if read == 0 {
-                eof.record(upload);
-                break;
-            }
-            source.read_bytes(read as u64);
-            progress.read.store(n + read as u64, Ordering::Relaxed);
-            let mut rest = &buffer[..read];
-            while !rest.is_empty() {
-                let written = wr.write(rest).await.map_err(write_error)?;
-                if written == 0 {
-                    return Err(write_error(std::io::ErrorKind::WriteZero.into()));
-                }
-                rest = &rest[written..];
-                n += written as u64;
-                source.transferred(written);
-                progress.written.store(n, Ordering::Relaxed);
-            }
-            if read == buffer.len() && read < RELAY_BUF_SIZE {
-                buffer = vec![0; RELAY_BUF_SIZE];
-                #[cfg(test)]
-                if !upload {
-                    progress_tests::DOWNLINK_COPY_ALLOCS
-                        .set(progress_tests::DOWNLINK_COPY_ALLOCS.get() + 1);
-                }
-            }
-        }
-    }
-    wr.flush().await.map_err(write_error)?;
-    wr.shutdown().await.map_err(write_error)
 }
 
 /// Copies directly from the source's retained slice and advances it only for
@@ -510,13 +408,7 @@ where
     wr.shutdown().await.map_err(write_error)
 }
 
-/// Relay a TCP connection between client and proxy.
-///
-/// This is the core forwarding function. It reads from the client and
-/// writes to the proxy, and vice versa, until either side closes.
-///
-/// Both sides are generic over the async I/O traits so they can be plain
-/// TCP sockets or TLS-wrapped streams (or boxed trait objects).
+/// Relay both directions through independent half-close.
 pub async fn relay_tcp<S1, S2>(
     client: S1,
     proxy: S2,
@@ -529,6 +421,13 @@ where
 {
     splice::relay_auto(client, proxy, client_addr, target_addr, None).await
 }
+
+fn anytls_stream(
+    proxy: &mut honk_outbound::ProxyStream,
+) -> Option<&mut honk_outbound::proxy::anytls::AnyTlsStream> {
+    proxy.io_mut().as_any_mut()?.downcast_mut()
+}
+
 pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client: C,
     mut proxy: honk_outbound::ProxyStream,
@@ -538,106 +437,109 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
 ) -> anyhow::Result<RelayStats> {
     if let Some(buffered) = proxy.buffered_duplex_mut() {
         relay_buffered(client, buffered, client_addr, target_addr, &progress).await
+    } else if let Some(stream) = anytls_stream(&mut proxy) {
+        relay_with(
+            client,
+            stream,
+            client_addr,
+            target_addr,
+            &progress,
+            transfer::anytls,
+        )
+        .await
     } else {
-        let (stream, _owner) = proxy.into_parts();
-        splice::relay_auto(client, stream, client_addr, target_addr, Some(progress)).await
+        splice::relay_auto(
+            client,
+            proxy.io_mut(),
+            client_addr,
+            target_addr,
+            Some(progress),
+        )
+        .await
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn relay_tun_proxy(
+    client: &mut crate::control::netstack::FlowIo,
+    mut proxy: honk_outbound::ProxyStream,
+    client_addr: SocketAddr,
+    target_addr: SocketAddr,
+    progress: RelayProgress,
+) -> anyhow::Result<RelayStats> {
+    if let Some(stream) = anytls_stream(&mut proxy) {
+        let chunk = client
+            .tx_chunk_size()
+            .map_err(|e| RelayError::new(e, true).into_anyhow())?;
+        stream.set_tx_chunk_size(chunk);
+        return relay_with(
+            client,
+            stream,
+            client_addr,
+            target_addr,
+            &progress,
+            |way, cx, rd, wr| transfer::anytls_tun(way, cx, rd, wr, chunk),
+        )
+        .await;
+    }
+    if !proxy.reads_tls_records() {
+        return relay_plain_proxy(client, proxy, client_addr, target_addr, progress).await;
+    }
+    let chunk = client
+        .tx_chunk_size()
+        .map_err(|e| RelayError::new(e, true).into_anyhow())?;
+    let mut buffer = transfer::TlsBatch::new(chunk);
+    relay_with(
+        client,
+        proxy.io_mut(),
+        client_addr,
+        target_addr,
+        &progress,
+        |way, cx, rd, wr| buffer.exchange(way, cx, rd, wr),
+    )
+    .await
+}
+
 async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
-    mut client: C,
+    client: C,
     proxy: &mut dyn honk_outbound::proxy::BufferedDuplex,
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: &RelayProgress,
 ) -> anyhow::Result<RelayStats> {
-    let start = tokio::time::Instant::now();
-    let proxy = Mutex::new(proxy);
-    let result = {
-        let (mut cr, mut cw) = tokio::io::split(&mut client);
-        let mut pw = ProxyWrite(&proxy);
-        let (up, down) = (CopyProgress::default(), CopyProgress::default());
-        let eof = Eof {
-            live: Some(progress),
-            ..Default::default()
-        };
-        let upload = copy_way(&mut cr, &mut pw, &up, &eof, true, None);
-        let download = buffered_download(&proxy, &mut cw, &down, &eof, progress);
-        join_copy(upload, download, &up, &down, &eof, None, || 0).await
-    };
-    let _ = client.shutdown().now_or_never();
-    let _ = proxy.into_inner().shutdown().now_or_never();
-    relay_outcome(
-        result.map(|(bytes, _)| bytes),
-        start,
+    relay_with(
+        client,
+        proxy,
         client_addr,
         target_addr,
+        progress,
+        transfer::buffered,
     )
+    .await
 }
 
-async fn buffered_download<W: AsyncWrite + Unpin>(
-    proxy: &Mutex<&mut dyn honk_outbound::proxy::BufferedDuplex>,
-    cw: &mut W,
-    down: &CopyProgress,
-    eof: &Eof<'_>,
-    live: &RelayProgress,
-) -> Result<(), RelayError> {
-    let client_err = |e| RelayError::new(e, true);
-    let mut first = live.first_response.as_deref();
-    let (mut written, mut seen_read) = (0u64, 0u64);
-    cw.flush().await.map_err(client_err)?;
-    loop {
-        let n = std::future::poll_fn(|cx| {
-            loop {
-                let mut p = proxy.lock();
-                let buf = match Pin::new(&mut **p).poll_fill_buf(cx) {
-                    Poll::Pending => {
-                        drop(p);
-                        ready!(Pin::new(&mut *cw).poll_flush(cx)).map_err(client_err)?;
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(r) => r.map_err(|e| RelayError::new(e, false))?,
-                };
-                if buf.is_empty() {
-                    return Poll::Ready(Ok(0));
-                }
-                let delta = (written + buf.len() as u64).saturating_sub(seen_read);
-                if delta != 0 {
-                    seen_read += delta;
-                    down.read.store(seen_read, Ordering::Relaxed);
-                    live.download.fetch_add(delta, Ordering::Relaxed);
-                    if let Some(outbound) = &live.outbound {
-                        outbound.rx_bytes.fetch_add(delta, Ordering::Relaxed);
-                    }
-                    if let Some(notify) = first.take() {
-                        // Observation may call user code. Reborrow the same unconsumed slice afterward.
-                        drop(p);
-                        notify();
-                        continue;
-                    }
-                }
-                let n = ready!(Pin::new(&mut *cw).poll_write(cx, buf)).map_err(client_err)?;
-                if n == 0 {
-                    return Poll::Ready(Err(client_err(io::ErrorKind::WriteZero.into())));
-                }
-                Pin::new(&mut **p).consume(n);
-                return Poll::Ready(Ok(n));
-            }
-        })
-        .await?;
-        if n == 0 {
-            eof.record(false);
-            break;
-        }
-        if let Some(notify) = &live.on_transfer {
-            notify(0, n as u64);
-        }
-        written += n as u64;
-        down.written.store(written, Ordering::Relaxed);
-        tokio::task::consume_budget().await;
-    }
-    cw.flush().await.map_err(client_err)?;
-    cw.shutdown().await.map_err(client_err)
+async fn relay_with<C, P>(
+    mut client: C,
+    proxy: &mut P,
+    client_addr: SocketAddr,
+    target_addr: SocketAddr,
+    progress: &RelayProgress,
+    download: impl FnMut(
+        &mut transfer::Way<'_>,
+        &mut Context<'_>,
+        &mut P,
+        &mut C,
+    ) -> Poll<Result<usize, RelayError>>,
+) -> anyhow::Result<RelayStats>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin,
+    P: AsyncWrite + Send + Unpin + ?Sized,
+{
+    let start = tokio::time::Instant::now();
+    let result = transfer::duplex(&mut client, proxy, None, Some(progress), download).await;
+    let _ = client.shutdown().now_or_never();
+    let _ = proxy.shutdown().now_or_never();
+    relay_outcome(result, start, client_addr, target_addr)
 }
 
 #[cfg(packet_datapath)]
@@ -660,8 +562,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyRead<'_, S> {
     }
 }
 
+#[cfg(packet_datapath)]
 struct ProxyWrite<'a, S>(&'a Mutex<S>);
 
+#[cfg(packet_datapath)]
 impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyWrite<'_, S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -802,33 +706,7 @@ where
     relay_outcome(result, start, client_addr, target_addr)
 }
 
-/// Copies both directions until they finish or, with an armed `park`, until
-/// one direction takes it. A parked phase shuts nothing down.
-async fn copy_phase<S1, S2>(
-    client: &mut S1,
-    proxy: &mut S2,
-    park: Option<&Park<'_>>,
-    live: Option<&RelayProgress>,
-) -> Result<(u64, u64), RelayError>
-where
-    S1: AsyncRead + AsyncWrite + Send + Unpin,
-    S2: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut pr, mut pw) = tokio::io::split(proxy);
-    let upload = CopyProgress::default();
-    let download = CopyProgress::default();
-    let eof = Eof {
-        live,
-        ..Default::default()
-    };
-    let c2p = copy_way(&mut cr, &mut pw, &upload, &eof, true, park);
-    let p2c = copy_way(&mut pr, &mut cw, &download, &eof, false, park);
-    join_copy(c2p, p2c, &upload, &download, &eof, park, || 0)
-        .await
-        .map(|(bytes, _)| bytes)
-}
-
+#[cfg(packet_datapath)]
 async fn join_copy(
     c2p: impl Future<Output = Result<(), RelayError>>,
     p2c: impl Future<Output = Result<(), RelayError>>,
@@ -853,6 +731,16 @@ async fn join_copy(
         }
         Ok::<(), RelayError>(())
     };
+    monitor(copy, upload, download, eof, accepted_download).await
+}
+
+async fn monitor(
+    copy: impl Future<Output = Result<(), RelayError>>,
+    upload: &CopyProgress,
+    download: &CopyProgress,
+    eof: &Eof<'_>,
+    accepted_download: impl Fn() -> u64,
+) -> Result<((u64, u64), bool), RelayError> {
     let cutoff = async {
         // SPSC writes finish when queued, so also count the owner's later TCP writes.
         eof.notify.notified().await;
@@ -896,6 +784,51 @@ fn relay_outcome(
         }
         Err(e) => Err(e.into_anyhow()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DOWNLINK_COPY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) async fn tls_listener(
+    outbound: honk_config::node::OutboundConfig,
+) -> (
+    tokio::net::TcpListener,
+    boring::ssl::SslAcceptor,
+    honk_config::node::Node,
+) {
+    use boring::{
+        pkey::PKey,
+        ssl::{SslAcceptor, SslMethod},
+        x509::X509,
+    };
+    use honk_config::node::Node;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder
+        .set_certificate(&X509::from_der(cert.cert.der()).unwrap())
+        .unwrap();
+    builder
+        .set_private_key(&PKey::private_key_from_der(&cert.signing_key.serialize_der()).unwrap())
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut node = Node {
+        name: "relay".into(),
+        host: "127.0.0.1".into(),
+        address: addr.to_string(),
+        port: addr.port(),
+        outbound,
+        ..Default::default()
+    };
+    let tls = node.tls_mut().unwrap();
+    tls.enabled = true;
+    tls.skip_cert_verify = true;
+    tls.sni = Some("localhost".into());
+    node.id = node.derive_id();
+    (listener, builder.build(), node)
 }
 
 #[cfg(test)]

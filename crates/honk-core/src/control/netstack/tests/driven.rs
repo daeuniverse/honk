@@ -2275,6 +2275,164 @@ fn chunk_exchange_preserves_unsent_suffix_under_pressure() {
     assert_eq!(budget.used(), 0);
 }
 
+#[cfg(all(packet_datapath, feature = "rprx"))]
+#[tokio::test]
+async fn trojan_and_vless_deliver_tls_records_before_fin() {
+    use honk_config::node::{OutboundConfig, TrojanConfig, VlessConfig};
+    use honk_outbound::proxy::{TcpOutbound, trojan::TrojanHandler, vless::VLessHandler};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = Duration::from_secs(5);
+    for vless in [false, true] {
+        tokio::time::timeout(deadline, async {
+            let outbound = if vless {
+                OutboundConfig::Vless(VlessConfig {
+                    uuid: Some("bbeb1610-e16b-4e40-b0f0-7b423c635070".into()),
+                    ..Default::default()
+                })
+            } else {
+                OutboundConfig::Trojan(TrojanConfig {
+                    password: Some("secret".into()),
+                    ..Default::default()
+                })
+            };
+            let (listener, acceptor, node) = crate::relay::tls_listener(outbound).await;
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let now = Instant::now();
+            let (scope, owner, budget) = runtime(now);
+            let client = "10.0.0.2:40000".parse().unwrap();
+            let (mut flow, mut ack) = handshake(&scope, now, client, 100);
+            let target = flow.local_addr();
+            let handler: Box<dyn TcpOutbound> = if vless {
+                Box::new(VLessHandler::new())
+            } else {
+                Box::new(TrojanHandler)
+            };
+            let (dial, server) = tokio::join!(
+                handler.dial_with_tcp(&node, target, None, tcp, deadline),
+                tokio_boring::accept(&acceptor, server)
+            );
+            let proxy = dial.unwrap();
+            assert!(
+                proxy.reads_tls_records(),
+                "not a concrete record reader: vless={vless}"
+            );
+            let mut server = server.unwrap();
+            let mut header = vec![0; if vless { 26 } else { 68 }];
+            server.read_exact(&mut header).await.unwrap();
+            assert_eq!(
+                scope.receive(&segment(client, 101, ack, tcp::ACK, b"upload"), now),
+                Rx::Consumed
+            );
+            let observed = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let progress = crate::relay::RelayProgress {
+                upload: Arc::default(),
+                download: Arc::default(),
+                outbound: None,
+                first_response: Some(Arc::new({
+                    let seen = observed.clone();
+                    move || {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+                on_transfer: Some(Arc::new({
+                    let accepted = accepted.clone();
+                    move |_, n| {
+                        accepted.fetch_add(n as usize, Ordering::Relaxed);
+                    }
+                })),
+            };
+            let payload: Vec<u8> = (0..19331).map(|i| (i % 239) as u8).collect();
+            let serve = async {
+                let mut up = [0; 6];
+                server.read_exact(&mut up).await.unwrap();
+                assert_eq!(&up, b"upload");
+                if vless {
+                    server.write_all(&[0, 3, 1, 2, 3]).await.unwrap();
+                }
+                server.write_all(&payload).await.unwrap();
+                server.shutdown().await.unwrap();
+            };
+            let mut driver = owner.hand_off();
+            let drive = async {
+                let mut data = Vec::new();
+                loop {
+                    let at = Instant::now();
+                    let previous = ack;
+                    driver.begin_turn(at);
+                    let mut fin = false;
+                    for class in [TxClass::Control, TxClass::Bulk] {
+                        for _ in 0..BATCH {
+                            let out = driver
+                                .write_tun(at, class, |header, parts, _| {
+                                    let packet = [header, &parts.concat()].concat();
+                                    let (tcp, body) = decode_packet(&packet);
+                                    assert_eq!(tcp.seq, ack);
+                                    ack = ack.wrapping_add(body.len() as u32);
+                                    data.extend(body);
+                                    if tcp.flags & tcp::FIN != 0 {
+                                        fin = true;
+                                        ack = ack.wrapping_add(1);
+                                    }
+                                    Ok(())
+                                })
+                                .unwrap();
+                            if out == TunOutput::Idle {
+                                break;
+                            }
+                        }
+                    }
+                    driver.finish_turn(&mut context(), at);
+                    if ack != previous {
+                        assert_eq!(
+                            scope.receive(
+                                &segment(
+                                    client,
+                                    107,
+                                    ack,
+                                    tcp::ACK | if fin { tcp::FIN } else { 0 },
+                                    &[]
+                                ),
+                                at
+                            ),
+                            Rx::Consumed
+                        );
+                    }
+                    if fin {
+                        return data;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            // Generic relay fallback would grow an 8 KiB copy buffer to 64 KiB.
+            use crate::relay::DOWNLINK_COPY_ALLOCS;
+            DOWNLINK_COPY_ALLOCS.set(0);
+            let relay =
+                crate::relay::relay_tun_proxy(&mut flow, proxy, client, target, progress.clone());
+            let (stats, (), received) = tokio::join!(relay, serve, drive);
+            assert_eq!(DOWNLINK_COPY_ALLOCS.get(), 1, "unexpected TLS copy growth");
+            let stats = stats.unwrap();
+            assert_eq!(received, payload);
+            assert_eq!(stats.total_bytes, payload.len() as u64 + 6);
+            assert_eq!(
+                progress.download.load(Ordering::Relaxed),
+                payload.len() as u64
+            );
+            assert_eq!(progress.upload.load(Ordering::Relaxed), 6);
+            assert_eq!(observed.load(Ordering::Relaxed), 1);
+            assert_eq!(accepted.load(Ordering::Relaxed), payload.len());
+            scope.shutdown(true);
+            drop((flow, driver, scope, owner));
+            assert_eq!(budget.used(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}
+
 #[cfg(packet_datapath)]
 #[test]
 fn pinned_writes_share_storage_and_amortize_the_scope_lock() {

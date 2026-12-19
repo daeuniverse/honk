@@ -202,9 +202,10 @@ async fn pump(
     let mut direction = super::RelayIo::direction(src, Some(progress), upload);
     loop {
         if staged == 0 {
-            staged = src
+            staged = direction
+                .inner
                 .async_io(Interest::READABLE, || {
-                    raw_splice(src, &pipe.write, pipe.capacity)
+                    raw_splice(direction.inner, &pipe.write, pipe.capacity)
                 })
                 .await
                 .map_err(|error| super::RelayError::new(error, upload))?;
