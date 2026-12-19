@@ -2040,7 +2040,7 @@ fn carrier_fixture(
     let groups = [g, selector_with_children("child", &nodes[1..], &[])];
     let gm = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
     let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
-    gm.bind_transport_quality(&runtime);
+    gm.bind_transport_quality(&runtime, None);
     let quality = runtime.get(&nodes[0].id).unwrap().transport_quality();
     for (net, domain) in [(Tcp, ProbeDomain::Tcp), (Udp, ProbeDomain::DataUdp)] {
         let ctx = ScoreSelectionContext::aggregate(net, domain, IpVersion::V4);
@@ -2235,7 +2235,7 @@ fn carrier_dial_only_is_independent_of_idle_registration() {
     g.idle_timeout = Some(0);
     let gm = GroupManager::new(&[g], &nodes);
     let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
-    gm.bind_transport_quality(&runtime);
+    gm.bind_transport_quality(&runtime, None);
     gm.selection_plan_for_target("g", &context("web", IpVersion::V4));
     let id = nodes[0].id;
     assert_eq!(gm.shard("g", Tcp).unwrap().lock().winner, Some(id));
@@ -3369,7 +3369,7 @@ fn vmess_udp_pressure_requires_independent_carried_udp() {
         g.tcp_udp_affinity = affinity;
         let gm = GroupManager::new(&[g], &nodes);
         let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
-        gm.bind_transport_quality(&runtime);
+        gm.bind_transport_quality(&runtime, None);
         for (net, domain) in [(Tcp, ProbeDomain::Tcp), (Udp, ProbeDomain::DataUdp)] {
             gm.selection_plan_for_target(
                 "g",

@@ -264,21 +264,40 @@ impl ControlPlane {
                 dns.current().reap_idle_resources();
             }
         }));
-        tasks.push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(5));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                #[cfg(test)]
-                crate::test_support::autonomous_turn();
-                groups.load().group_manager.observe_transport_quality();
-            }
-        }));
+        let stats = Arc::clone(&self.stats);
+        tasks.push(tokio::spawn(run_transport_quality_observer(groups, stats)));
         self.start_preconnect().await;
         let generation = self.published.load().runtime_registry.clone();
         self.start_udp_warm_coordinator(generation.clone()).await;
         self.start_selector_warm_coordinator(generation).await;
         maintenance
+    }
+}
+
+async fn run_transport_quality_observer(
+    groups: PublishedGenerationHandle,
+    stats: Arc<StatsManager>,
+) {
+    let wake = stats.transport_quality_work();
+    loop {
+        crate::pool::wait_for_pool_work(&wake, || {
+            stats.active_connections() != 0
+                || groups.load().group_manager.has_pending_quality_samples()
+        })
+        .await;
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            #[cfg(test)]
+            crate::test_support::autonomous_turn();
+            groups.load().group_manager.observe_transport_quality();
+            if stats.active_connections() == 0
+                && !groups.load().group_manager.has_pending_quality_samples()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -1158,5 +1177,101 @@ mod retirement_join_tests {
             assert!(task.is_none());
         }
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_idle_transport_quality_observer_zero_wakeups_over_120s() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake, Waker};
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let node = crate::control::tests::support::canonical_socks5("n1", "127.0.0.1", 1080, None);
+        let node_id = node.id;
+        let config = Config {
+            nodes: vec![node],
+            groups: vec![Group {
+                name: "proxy".into(),
+                policy: GroupPolicy::Score,
+                nodes: vec![node_id],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cp = crate::control::tests::support::control_plane(config);
+        let groups = cp.published();
+        let stats = Arc::clone(&cp.stats);
+        let quality = groups
+            .load()
+            .runtime_registry
+            .get(&node_id)
+            .unwrap()
+            .transport_quality();
+
+        let mut observer = std::pin::pin!(run_transport_quality_observer(
+            groups.clone(),
+            Arc::clone(&stats),
+        ));
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let turns_before = crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed);
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        counter.0.store(0, Ordering::SeqCst);
+
+        // Advance 120s (24x 5s intervals) with 0 active connections and 0 samples: 0 wakeups.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "idle observe_transport_quality must park at 0 Hz over 120s"
+        );
+        assert_eq!(
+            crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed),
+            turns_before
+        );
+
+        // Opening an active connection wakes the observer immediately.
+        let guard = stats
+            .track_outbound(stats.outbound_tracker("proxy", crate::stats::OutboundKind::Group));
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "active connection must wake transport_quality observer"
+        );
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+
+        // One final tick observes zero active connections and re-parks at 0 Hz.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        counter.0.store(0, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "observer must re-park at 0 Hz after connections close"
+        );
+
+        // A carrier pressure report while idle must also wake the observer immediately.
+        quality.report(
+            false,
+            honk_outbound::transport_quality::PressureReason::Loss,
+            std::time::Instant::now(),
+        );
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "carrier quality report must wake parked observer"
+        );
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        assert!(!groups.load().group_manager.has_pending_quality_samples());
     }
 }

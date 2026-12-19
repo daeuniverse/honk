@@ -48,6 +48,7 @@ pub(super) struct Live {
     udp: (usize, ReplyIdle),
     limit: usize,
     store: Arc<crate::native_api::store::DbStore>,
+    tracker: Arc<crate::connection_tracker::ConnectionTracker>,
 }
 
 #[derive(Clone)]
@@ -125,7 +126,9 @@ impl Live {
         .await?;
         let config = config.assemble(honk_config::parser::resolve_group_filters)?;
         let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)?.0;
-        let budget = ResourceBudget::for_nofile(usize::try_from(soft).unwrap_or(usize::MAX));
+        let mut budget = ResourceBudget::for_nofile(usize::try_from(soft).unwrap_or(usize::MAX));
+        budget.wireguard_memory =
+            (options.tun_memory_budget_bytes as u64 / 2).clamp(8 << 20, 64 << 20);
         bootstrap::set_global(bootstrap::BootstrapResolver::parse(
             &config.global.bootstrap_resolver,
         ));
@@ -141,7 +144,7 @@ impl Live {
             budget,
             Arc::default(),
             false,
-            crate::control::PlaneHost::Embedded(tracker),
+            crate::control::PlaneHost::Embedded(Arc::clone(&tracker)),
         )
         .await?;
         dns.set_published(plane.published().downgrade());
@@ -235,14 +238,14 @@ impl Live {
                 },
             ),
             limit: options.tun_memory_budget_bytes,
+            tracker,
         })
     }
-    pub(super) fn phase(&self) -> &'static str {
-        match &self.capture {
-            Some(Capture::Standby(_)) => "standby",
-            Some(Capture::Running(tunnel)) if !tunnel.is_finished() => "running",
-            Some(Capture::Running(_)) | None => "failed",
-        }
+    pub(super) fn is_standby(&self) -> bool {
+        matches!(self.capture, Some(Capture::Standby(_)))
+    }
+    pub(super) fn is_running(&self) -> bool {
+        matches!(self.capture, Some(Capture::Running(_)))
     }
     pub(super) fn update_fallback(&mut self, servers: Vec<std::net::SocketAddr>) {
         self.fallback = servers;
@@ -271,6 +274,12 @@ impl Live {
         let preceding = std::mem::replace(&mut self.fallback, cfg.fallback_dns);
         ProtectPolicy::Active(cfg.protector).install(cfg.network_resolver, cfg.disable_ipv6);
         bootstrap::set_fallback_resolvers(self.fallback.clone());
+        let virtual_dns_ips: Arc<[std::net::IpAddr]> = cfg
+            .virtual_dns_ips
+            .into_iter()
+            .map(|ip| ip.to_canonical())
+            .collect::<Vec<_>>()
+            .into();
         let start = async {
             self.commands
                 .flush()
@@ -292,8 +301,9 @@ impl Live {
                     .then(|| Arc::clone(&self.suppress_client_aaaa)),
                 self.udp,
                 self.limit,
+                virtual_dns_ips,
                 self.gate.clone(),
-                events,
+                Arc::clone(&events),
             )
             .await;
             match start {
@@ -309,6 +319,11 @@ impl Live {
         }
         .await;
         if start.is_err() {
+            events.set_state_tag(if self.is_standby() {
+                super::STATE_STANDBY
+            } else {
+                super::STATE_FAILED
+            });
             self.gate.store(false, std::sync::atomic::Ordering::Release);
             self.fallback = preceding;
             bootstrap::set_fallback_resolvers(self.fallback.clone());
@@ -330,7 +345,9 @@ impl Live {
         let (plane, worker, cleanup) = tunnel.stop().await.inspect_err(|_| {
             // A panicked supervisor may have missed its normal policy reset.
             set_protect_policy(ProtectPolicy::Inactive);
+            self.tracker.app_routes.clear();
         })?;
+        self.tracker.app_routes.clear();
         self.capture = Some(Capture::Standby(Standby::start(plane)));
         let usage = self.state.flush_usage().await;
         let net = self.commands.flush().await;
@@ -339,6 +356,7 @@ impl Live {
     pub(super) async fn shutdown(mut self) -> anyhow::Result<()> {
         self.state.observation.exit_ip.shutdown().await;
         let mut result = self.stop().await;
+        self.tracker.app_routes.clear();
         self.coordinator.shutdown().await;
         result = result.and(self.subscriptions.shutdown().await.map(|_| ()));
         let _ = self.stop_probes.send(true);

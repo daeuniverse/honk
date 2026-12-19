@@ -541,6 +541,48 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                if app.as_ref().is_some_and(|a| a.direct())
+                    && self.is_virtual_dns_ip(original_dst.ip())
+                {
+                    drop(bare_sniff.take());
+                    drop(bare_copy.take());
+                    #[cfg(packet_datapath)]
+                    if let Some(worker) = worker.as_deref_mut() {
+                        worker.release_sniff_credit();
+                        worker.release_copy_credit();
+                    }
+                    if original_dst.port() != 53 {
+                        if let Some(stream) = flow.bare_stream() {
+                            stream.refuse_syn(honk_netstack::Refuse::Rst);
+                        }
+                        terminal = Some(TcpTerminal::PolicyBlock);
+                        return Ok(());
+                    }
+                    if let Some(stream) = flow.bare_stream() {
+                        stream.decide_syn(None, || true)?;
+                    }
+                    flow.serve_app_direct_virtual_dns(auxiliary).await?;
+                    terminal = Some(TcpTerminal::DnsInterceptCompleted);
+                    let _retired = flow
+                        .retire(
+                            RetireAck {
+                                close: close.take(),
+                                outbound: None,
+                            },
+                            credit,
+                            true,
+                            None::<(_, Arc<Node>)>,
+                        )
+                        .await?;
+                    #[cfg(packet_datapath)]
+                    if let Some(worker) = worker
+                        && matches!(_retired, input::Retirement::Transferred)
+                    {
+                        worker.handed_off = true;
+                    }
+                    return Ok(());
+                }
                 if original_dst.port() == 53
                     && !pinned_route.as_ref().is_some_and(|route| {
                         route.decision.must

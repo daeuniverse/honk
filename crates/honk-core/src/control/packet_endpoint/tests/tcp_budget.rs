@@ -566,6 +566,7 @@ pub(in crate::control) mod bare {
             &mut Some(plane),
             (scope.clone(), owner),
             (opts.max_udp_endpoints, idle),
+            Arc::from([]),
         )
         .await
         .unwrap();
@@ -775,10 +776,14 @@ pub(in crate::control) mod bare {
                 unreplied: Duration::from_secs(10),
                 replied: Duration::from_secs(30),
             };
-            let (ep, mut owner, mut drivers) =
-                PacketEndpoints::start_bare(&mut Some(plane), (scope.clone(), owner), (1, idle))
-                    .await
-                    .unwrap();
+            let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
+                &mut Some(plane),
+                (scope.clone(), owner),
+                (1, idle),
+                Arc::from([]),
+            )
+            .await
+            .unwrap();
             if reactor {
                 PacketDriver::prepare_tun_direct(&mut drivers, &budget)
                     .unwrap()
@@ -985,7 +990,7 @@ pub(in crate::control) mod bare {
             if action == "app" {
                 p.tracker
                     .app_routes
-                    .replace(Some(bypass_unknown()))
+                    .replace(Some(bypass_unknown()), None)
                     .await
                     .unwrap();
             }
@@ -1329,13 +1334,16 @@ pub(in crate::control) mod bare {
                         None
                     };
                     let routes = p.tracker.app_routes.clone();
-                    let mut cancel = std::pin::pin!(routes.replace(Some(bypass_unknown())));
+                    let mut cancel = std::pin::pin!(routes.replace(Some(bypass_unknown()), None));
                     match change {
                         "network" => {
                             honk_outbound::util::advance_network_epoch();
                         }
                         "policy" => {
-                            routes.replace(Some(Default::default())).await.unwrap();
+                            routes
+                                .replace(Some(Default::default()), None)
+                                .await
+                                .unwrap();
                         }
                         "cancel" => assert!(futures::poll!(&mut cancel).is_pending()),
                         "shutdown" => p.ep.shared.shutdown.request(),
@@ -1442,7 +1450,7 @@ pub(in crate::control) mod bare {
                 "policy" => {
                     p.tracker
                         .app_routes
-                        .replace(Some(Default::default()))
+                        .replace(Some(Default::default()), None)
                         .await
                         .unwrap();
                 }
@@ -1522,7 +1530,7 @@ pub(in crate::control) mod bare {
         )
         .await;
         let routes = p.tracker.app_routes.clone();
-        routes.replace(Some(bypass_unknown())).await.unwrap();
+        routes.replace(Some(bypass_unknown()), None).await.unwrap();
         let d = Dial::install(p.dst, Some(libc::ECONNREFUSED));
         p.syn_at(Instant::now() - Duration::from_secs(4));
         let (_, src, dst, answer) = tokio::time::timeout(LIMIT, calls.recv())
@@ -1784,7 +1792,7 @@ pub(in crate::control) mod bare {
                 // An action change must neither wait for this alias nor reset it.
                 tokio::time::timeout(
                     Duration::from_millis(500),
-                    p.tracker.app_routes.replace(Some(bypass_unknown())),
+                    p.tracker.app_routes.replace(Some(bypass_unknown()), None),
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{path}: policy waited for TIME_WAIT"))
@@ -1841,7 +1849,7 @@ pub(in crate::control) mod bare {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let mut p = Peer::new(true, false).await;
                 let routes = p.tracker.app_routes.clone();
-                routes.replace(Some(bypass_unknown())).await.unwrap();
+                routes.replace(Some(bypass_unknown()), None).await.unwrap();
                 if path == "fallback" {
                     p.driver.refuse_tun_direct_for_test();
                 }
@@ -1872,7 +1880,7 @@ pub(in crate::control) mod bare {
                     }
                     assert_eq!(p.driver.tun_direct_attached(), path == "attached");
                 }
-                let mut replacing = std::pin::pin!(routes.replace(None));
+                let mut replacing = std::pin::pin!(routes.replace(None, None));
                 assert!(futures::poll!(&mut replacing).is_pending());
                 // Give WorkerDirect the cancellation before the driver takes the request.
                 tokio::task::yield_now().await;
@@ -1905,7 +1913,7 @@ pub(in crate::control) mod bare {
             tokio::time::timeout(Duration::from_secs(2), async {
                 let mut p = Peer::new(true, false).await;
                 let routes = p.tracker.app_routes.clone();
-                routes.replace(Some(bypass_unknown())).await.unwrap();
+                routes.replace(Some(bypass_unknown()), None).await.unwrap();
                 let ack = p.open().await;
                 p.send(101, ack, ACK, b"");
                 let (server, _) = p.listener.accept().await.unwrap();
@@ -1939,7 +1947,7 @@ pub(in crate::control) mod bare {
                 }
                 // Otherwise this current-thread task has not yielded since publishing
                 // Finished: both the policy signal and Finished are ready together.
-                let mut replacing = std::pin::pin!(routes.replace(None));
+                let mut replacing = std::pin::pin!(routes.replace(None, None));
                 assert!(futures::poll!(&mut replacing).is_pending());
                 tokio::task::yield_now().await;
                 loop {
@@ -2221,6 +2229,7 @@ pub(in crate::control) mod bare {
                     &mut Some(plane),
                     (scope.clone(), owner),
                     (256, idle),
+                    Arc::from([]),
                 )
                 .await
                 .unwrap();

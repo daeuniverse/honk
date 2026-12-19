@@ -165,7 +165,8 @@ impl Fixture {
                     replied: Duration::from_secs(30),
                 };
                 let (endpoints, mut owner, mut drivers) =
-                    PacketEndpoints::start_bare(&mut Some(plane), pair, (4, idle)).await?;
+                    PacketEndpoints::start_bare(&mut Some(plane), pair, (4, idle), Arc::from([]))
+                        .await?;
                 PacketDriver::prepare_tun_direct(&mut drivers, &budget)?.unwrap();
                 let mut cfg = honk_netstack::Config::new([61; 32]);
                 cfg.local_v4 = Some("10.0.0.2".parse()?);

@@ -281,6 +281,12 @@ pub(crate) struct RouteHealth {
 }
 
 impl RouteHealth {
+    pub(super) fn has_failed_routes(&self) -> bool {
+        !self.rows.is_empty()
+    }
+}
+
+impl RouteHealth {
     fn owner_is(&self, manager: &GroupManager) -> bool {
         std::ptr::eq(self.owner.as_ptr(), manager)
     }
@@ -490,6 +496,11 @@ impl AliveDialerSet {
                 tcp.route_down_at = episode;
                 slots.route_tcp[key.family() as usize] = evidence;
             }
+        }
+        let has_rows = !state.rows.is_empty();
+        drop(state);
+        if has_rows {
+            self.health_changed.notify_waiters();
         }
     }
 
@@ -744,7 +755,13 @@ impl AliveDialerSet {
             let (root, target, url) = f.witness;
             row.witness = Some(Witness::new(root, target, url));
         }
-        (counted.is_some() || prefix_failed).then_some((counted, node_changed, prefix_changed))
+        let outcome =
+            (counted.is_some() || prefix_failed).then_some((counted, node_changed, prefix_changed));
+        drop(state);
+        if outcome.is_some() {
+            self.health_changed.notify_waiters();
+        }
+        outcome
     }
 
     pub(crate) fn notify_route_failure(

@@ -2463,10 +2463,14 @@ pub(in crate::control) mod unreachable {
                 unreplied: Duration::from_secs(10),
                 replied: Duration::from_secs(30),
             };
-            let (ep, mut owner, mut drivers) =
-                PacketEndpoints::start_bare(&mut Some(plane), (scope.clone(), owner), (8, idle))
-                    .await
-                    .unwrap();
+            let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
+                &mut Some(plane),
+                (scope.clone(), owner),
+                (8, idle),
+                Arc::from([]),
+            )
+            .await
+            .unwrap();
             PacketDriver::prepare_bare_tun_direct(&mut drivers, &budget)
                 .unwrap()
                 .unwrap();
@@ -2882,10 +2886,13 @@ pub(in crate::control) mod unreachable {
                     if change == "app" {
                         f.tracker
                             .app_routes
-                            .replace(Some(crate::control::AppRoutingPolicy {
-                                unknown_uid: crate::control::AppAction::Direct,
-                                ..Default::default()
-                            }))
+                            .replace(
+                                Some(crate::control::AppRoutingPolicy {
+                                    unknown_uid: crate::control::AppAction::Direct,
+                                    ..Default::default()
+                                }),
+                                None,
+                            )
                             .await
                             .unwrap();
                     }
@@ -3013,7 +3020,7 @@ pub(in crate::control) mod unreachable {
                     if fence == "policy" {
                         f.tracker
                             .app_routes
-                            .replace(Some(Default::default()))
+                            .replace(Some(Default::default()), None)
                             .await
                             .unwrap();
                     }
@@ -3127,10 +3134,13 @@ pub(in crate::control) mod unreachable {
             let mut f = Fixture::new(false, "group").await;
             f.tracker
                 .app_routes
-                .replace(Some(crate::control::AppRoutingPolicy {
-                    unknown_uid: crate::control::AppAction::Direct,
-                    ..Default::default()
-                }))
+                .replace(
+                    Some(crate::control::AppRoutingPolicy {
+                        unknown_uid: crate::control::AppAction::Direct,
+                        ..Default::default()
+                    }),
+                    None,
+                )
                 .await
                 .unwrap();
             probe(|p| p.errno = Some(libc::EHOSTDOWN));

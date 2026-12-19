@@ -128,7 +128,11 @@ impl ControlPlane {
             )
             .map_err(|e| anyhow::Error::new(e).context("invalid node set"))?;
         let runtime_registry = Arc::new(runtime_registry);
-        group_manager.bind_transport_quality(&runtime_registry);
+        let stats = Arc::new(StatsManager::with_tcp_flow_limit(
+            resource_budget.active_tcp_flows,
+        ));
+        group_manager
+            .bind_transport_quality(&runtime_registry, Some(stats.transport_quality_work()));
         runtime_registry.activate_background_dial_admission();
         info!(
             nofile = resource_budget.effective_nofile,
@@ -264,9 +268,7 @@ impl ControlPlane {
             proxy_registry,
             dns_resolver,
             dns_controller,
-            stats: Arc::new(StatsManager::with_tcp_flow_limit(
-                resource_budget.active_tcp_flows,
-            )),
+            stats,
             drain_tracker: Arc::new(DrainTracker::new()),
             udp_pool: Arc::new(UdpEndpointPool::with_capacity_limit(
                 resource_budget.udp_endpoints,

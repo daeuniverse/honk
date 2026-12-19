@@ -4,7 +4,7 @@ use honk_config::{
 };
 use serde::Serialize;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
@@ -146,6 +146,10 @@ pub struct TunnelConfig {
     /// Return NODATA for client AAAA, resolve outbound names as IPv4 only,
     /// and refuse physical IPv6 sockets until the tunnel retires.
     pub disable_ipv6: bool,
+    /// Virtual TUN DNS server IPs (e.g., Android `172.19.0.2`). `AppDirect` queries
+    /// to port 53 on these IPs forward raw wire DNS directly to active `fallback_dns`
+    /// over `SocketPurpose::AppDirect`; non-53 ports to these IPs are refused locally.
+    pub virtual_dns_ips: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize)]

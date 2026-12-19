@@ -158,6 +158,7 @@ pub(super) fn pair(p: Arc<Protect>) -> (TunnelConfig, UnixStream) {
             network_resolver: None,
             fallback_dns: vec![],
             disable_ipv6: false,
+            virtual_dns_ips: Vec::new(),
         },
         b.into(),
     )

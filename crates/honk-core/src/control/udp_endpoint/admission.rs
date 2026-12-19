@@ -200,6 +200,16 @@ impl FundedDatagram {
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn bare_original(
+        &self,
+    ) -> Option<(ScopeId, u64, honk_outbound::util::NetworkEpoch, &[u8])> {
+        match &self.data {
+            DatagramData::Bare(p) => Some((p.scope, p.binding, p.network, &p.original)),
+            DatagramData::Payload(_) => None,
+        }
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
     pub(in crate::control) fn copy_bare(
         shutdown: &Arc<crate::control::ShutdownIntent>,
         scope: &crate::control::netstack::PacketScope,

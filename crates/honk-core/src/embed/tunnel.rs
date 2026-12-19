@@ -4,14 +4,16 @@ use crate::control::{
     netstack::PacketScope,
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, TunPump},
 };
-use crate::tun::pump::PumpError;
+use crate::tun::pump::{PumpError, poll_turns};
 use honk_netstack::MemoryBudget;
 use std::{
     future::poll_fn,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     thread,
 };
 use tokio::sync::oneshot;
@@ -39,7 +41,10 @@ impl TunnelExitCode {
 
     fn audit_code(self) -> &'static str {
         match self {
-            Self::ReadError | Self::WriteError | Self::Eof | Self::WorkerError => "io_error",
+            Self::ReadError => "read_error",
+            Self::WriteError => "write_error",
+            Self::Eof => "eof",
+            Self::WorkerError => "worker_error",
             Self::EndpointClosed => "endpoint_closed",
             Self::OwnerDropped => "owner_dropped",
             Self::WorkerPanic => "worker_panic",
@@ -92,6 +97,18 @@ impl Drop for UnexpectedExit<'_> {
     }
 }
 
+// Publishes STATE_FAILED on the lock-free state tag only after `pump.shutdown()`
+// finishes (or unwinds), preserving the invariant that `state() == "failed"`
+// implies socket protection has already been withdrawn.
+struct PublishFailedOnExit<'a>(&'a TunnelEvents);
+impl Drop for PublishFailedOnExit<'_> {
+    fn drop(&mut self) {
+        if matches!(*self.0.state.borrow(), TunnelState::Failed { .. }) {
+            self.0.set_state_tag(super::STATE_FAILED);
+        }
+    }
+}
+
 pub(super) struct Tunnel {
     stop: oneshot::Sender<()>,
     thread: thread::JoinHandle<anyhow::Result<()>>,
@@ -99,16 +116,14 @@ pub(super) struct Tunnel {
     budget: Arc<MemoryBudget>,
 }
 impl Tunnel {
-    pub(super) fn is_finished(&self) -> bool {
-        self.thread.is_finished()
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
         (fd, mtu): (std::os::fd::OwnedFd, u16),
         suppress_client_aaaa: Option<Arc<AtomicBool>>,
         udp: (usize, crate::control::udp_endpoint::ReplyIdle),
         limit: usize,
+        virtual_dns_ips: Arc<[IpAddr]>,
         gate: Arc<AtomicBool>,
         events: Arc<TunnelEvents>,
     ) -> Result<Self, EmbedStartError> {
@@ -117,7 +132,7 @@ impl Tunnel {
             PacketScope::bare_tun(mtu, &budget).map_err(|_| EmbedStartError::budget(limit))?;
         let id = scope.scope();
         let (endpoints, mut owner, drivers) =
-            match PacketEndpoints::start_bare(plane, (scope, owner), udp).await {
+            match PacketEndpoints::start_bare(plane, (scope, owner), udp, virtual_dns_ips).await {
                 Ok(parts) => parts,
                 Err(error) => {
                     return Err(if budget.used() == 0 {
@@ -140,6 +155,7 @@ impl Tunnel {
         let admission = gate.clone();
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
+                let _publish_failed = PublishFailedOnExit(&events);
                 let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
                 let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, code: TunnelExitCode::WorkerError, os_errno: None };
                 if let Some(policy) = unexpected.suppress_client_aaaa {
@@ -167,17 +183,28 @@ impl Tunnel {
                             #[cfg(test)]
                             assert!(!events.panic_worker.swap(false, Ordering::Relaxed), "injected tunnel worker panic");
                         },
-                        turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())), if running.is_none() => match turn {
+                        turn = poll_fn(|cx| poll_turns(cx, |cx| {
+                            if worker_ep.is_closing() {
+                                return Poll::Ready(Some(Ok(())));
+                            }
+                            pump.poll_turn(cx, timer.as_mut()).map(|res| match res {
+                                Ok(()) if worker_ep.is_closing() => Some(Ok(())),
+                                Ok(()) => None,
+                                Err(e) => Some(Err(e)),
+                            })
+                        })), if running.is_none() => match turn {
                             Err(e) => {
                                 unexpected.code = TunnelExitCode::from_pump(&e);
-                                unexpected.os_errno = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+                                unexpected.os_errno = e
+                                    .chain()
+                                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                                    .find_map(std::io::Error::raw_os_error);
                                 break Err(e);
                             }
-                            Ok(()) if worker_ep.is_closing() => {
+                            Ok(()) => {
                                 unexpected.code = TunnelExitCode::EndpointClosed;
                                 break Err(anyhow::anyhow!(unexpected.code.state_message()));
                             }
-                            Ok(()) => {},
                         },
                     }
                 };

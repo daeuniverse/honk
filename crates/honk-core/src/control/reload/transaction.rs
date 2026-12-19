@@ -828,7 +828,7 @@ impl<'a> Candidate<'a> {
                 return Err(reject_build());
             }
         };
-        groups.bind_transport_quality(&registry);
+        groups.bind_transport_quality(&registry, Some(plane.stats.transport_quality_work()));
         let next_dns = plane
             .prepare_dns(
                 &config,

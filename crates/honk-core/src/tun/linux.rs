@@ -646,6 +646,7 @@ async fn run_owned(
             admission,
             rx: ReceiveBuffer::new(RX_BYTES, uso),
             first_group: 0,
+            pressure_retry: None,
             _memory: memory,
         },
         topology,

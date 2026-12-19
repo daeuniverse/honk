@@ -542,6 +542,7 @@ async fn tun_scatter_progress_yields_without_an_fd_write() {
                 Ok(crate::tun::pump::write_output_turn::<true>(
                     drivers,
                     &mut first,
+                    None,
                     now,
                     || true,
                     |_, _, _| panic!("maintenance must never write to the FD"),
@@ -1910,7 +1911,7 @@ async fn tun_rescan_continues_inline_and_rearms_later_producers() {
         .await
         .unwrap();
     assert!(
-        driver.finish_tun_turn(&mut cx, now, false),
+        driver.finish_tun_turn(&mut cx, now, false, false),
         "late output must continue inline"
     );
     assert_eq!(
@@ -2116,7 +2117,7 @@ async fn blocked_output_unlocks_stream_io_and_retries_the_same_packet() {
         "EAGAIN published staged frame"
     );
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
-    assert!(driver.finish_tun_turn(&mut cx, now, false));
+    assert!(driver.finish_tun_turn(&mut cx, now, false, false));
     driver.begin_turn(now);
     let sent = driver
         .write_tun(now, TxClass::Bulk, |hdr, parts, tx| {
@@ -2192,7 +2193,7 @@ fn inline_turn_preserves_credit_fin_and_abort_wakes() {
         Poll::Ready(Ok(()))
     ));
     assert!(
-        driver.finish_tun_turn(&mut cx, now, false),
+        driver.finish_tun_turn(&mut cx, now, false, false),
         "late FIN needs a continuation"
     );
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
@@ -2488,7 +2489,7 @@ fn pinned_writes_share_storage_and_amortize_the_scope_lock() {
                     "TCP payload staged"
                 );
                 sent += parts[0].len();
-                Ok(())
+                Ok(true)
             })
             .unwrap();
         if matches!(out, TunOutput::Packet(_)) {

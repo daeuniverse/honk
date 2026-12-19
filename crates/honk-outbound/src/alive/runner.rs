@@ -852,124 +852,156 @@ impl AliveDialerSet {
         let concurrency = self.probe_limit;
         let mut control = self.health_control.lock();
         assert!(!control.loop_running, "health loop already running");
-        let mut trigger_rx = self
+        let trigger_rx = self
             .take_trigger_rx()
             .expect("health trigger receiver owned");
         control.loop_running = true;
-        let mut mode = self.health_mode.subscribe();
-        let mut automatic = self.auto_probe_enabled.subscribe();
-        let mut owner = HealthLoopGuard {
+        let mode = self.health_mode.subscribe();
+        let automatic = self.auto_probe_enabled.subscribe();
+        let owner = HealthLoopGuard {
             alive: Arc::clone(self),
             terminal: false,
         };
         drop(control);
         let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut emergency_workers = tokio::task::JoinSet::new();
-            let stagger_max = std::cmp::min(interval / 4, Duration::from_secs(5));
-            let jitter = Duration::from_millis(
-                rand::random::<u64>() % stagger_max.as_millis().max(1) as u64,
-            );
-            let mut ticker =
-                tokio::time::interval_at(tokio::time::Instant::now() + jitter, interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let recovery_interval = interval.min(this.base_cooldown).max(Duration::from_secs(1));
-            let mut recovery_ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + recovery_interval,
-                recovery_interval,
-            );
-            recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                if *mode.borrow_and_update() != HealthMode::Running {
-                    while let Some(result) = emergency_workers.join_next().await {
-                        if result.is_err() {
-                            this.health_worker_failed();
-                        }
+        tokio::spawn(this.run_health_check_loop(
+            interval,
+            timeout,
+            concurrency,
+            trigger_rx,
+            mode,
+            automatic,
+            owner,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_health_check_loop(
+        self: Arc<Self>,
+        interval: Duration,
+        timeout: Duration,
+        concurrency: usize,
+        mut trigger_rx: tokio::sync::mpsc::Receiver<Uuid>,
+        mut mode: tokio::sync::watch::Receiver<HealthMode>,
+        mut automatic: tokio::sync::watch::Receiver<bool>,
+        mut owner: HealthLoopGuard,
+    ) {
+        let this = self;
+        let mut emergency_workers = tokio::task::JoinSet::new();
+        let stagger_max = std::cmp::min(interval / 4, Duration::from_secs(5));
+        let jitter =
+            Duration::from_millis(rand::random::<u64>() % stagger_max.as_millis().max(1) as u64);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + jitter, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let recovery_interval = interval.min(this.base_cooldown).max(Duration::from_secs(1));
+        let mut recovery_ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + recovery_interval,
+            recovery_interval,
+        );
+        recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut was_recovering = false;
+        loop {
+            if *mode.borrow_and_update() != HealthMode::Running {
+                while let Some(result) = emergency_workers.join_next().await {
+                    if result.is_err() {
+                        this.health_worker_failed();
                     }
-                    owner.terminal = true;
-                    drop(owner);
-                    return;
                 }
-                if !*automatic.borrow_and_update() {
-                    while let Some(result) = emergency_workers.join_next().await {
-                        if result.is_err() {
-                            this.health_worker_failed();
-                        }
+                owner.terminal = true;
+                drop(owner);
+                return;
+            }
+            if !*automatic.borrow_and_update() {
+                while let Some(result) = emergency_workers.join_next().await {
+                    if result.is_err() {
+                        this.health_worker_failed();
                     }
-                    this.health_control.lock().auto_parked = true;
-                    this.health_changed.notify_waiters();
-                    tokio::select! {
-                        _ = mode.changed() => {},
-                        _ = automatic.changed() => {},
-                    }
-                    this.health_control.lock().auto_parked = false;
-                    ticker.reset_immediately();
-                    recovery_ticker.reset();
-                    continue;
                 }
-                while emergency_workers.len() < concurrency {
-                    let Some(group) = this.take_pending_url_group_wake() else {
-                        break;
-                    };
-                    let this = Arc::clone(&this);
-                    emergency_workers.spawn(async move {
-                        this.probe_woken_custom_url_group(&group, timeout, true)
-                            .await;
-                    });
-                }
+                this.health_control.lock().auto_parked = true;
+                this.health_changed.notify_waiters();
                 tokio::select! {
-                    biased;
-                    _ = mode.changed() => {}
+                    _ = mode.changed() => {},
                     _ = automatic.changed() => {},
-                    Some(result) = emergency_workers.join_next(), if !emergency_workers.is_empty() => {
-                        if result.is_err() {
-                            this.health_worker_failed();
-                        }
+                }
+                this.health_control.lock().auto_parked = false;
+                was_recovering = false;
+                ticker.reset_immediately();
+                recovery_ticker.reset();
+                continue;
+            }
+            while emergency_workers.len() < concurrency {
+                let Some(group) = this.take_pending_url_group_wake() else {
+                    break;
+                };
+                let this = Arc::clone(&this);
+                emergency_workers.spawn(async move {
+                    this.probe_woken_custom_url_group(&group, timeout, true)
+                        .await;
+                });
+            }
+            // Pin and enable before checking recovery state so a concurrent death transition
+            // cannot slip between the check and parking in `select!`.
+            let health_wake = this.health_changed.notified();
+            tokio::pin!(health_wake);
+            health_wake.as_mut().enable();
+            let need_recovery = this.has_recovery_work();
+            if need_recovery && !was_recovering {
+                recovery_ticker.reset();
+            }
+            was_recovering = need_recovery;
+            tokio::select! {
+                biased;
+                _ = mode.changed() => {}
+                _ = automatic.changed() => {},
+                Some(result) = emergency_workers.join_next(), if !emergency_workers.is_empty() => {
+                    if result.is_err() {
+                        this.health_worker_failed();
                     }
-                    _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
-                    node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
-                        if let Some(id) = node {
-                            {
-                                let mut states = this.store.states.write();
-                                // The emergency probe runs TCP only; UDP
-                                // backoff stays with the UDP domains.
-                                if let Some(entry) = states.get_mut(&id) {
-                                    for ipver in [IpVersion::V4, IpVersion::V6] {
-                                        entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                            .cooldown_until = Instant::now();
-                                    }
+                }
+                _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
+                node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
+                    if let Some(id) = node {
+                        {
+                            let mut states = this.store.states.write();
+                            // The emergency probe runs TCP only; UDP
+                            // backoff stays with the UDP domains.
+                            if let Some(entry) = states.get_mut(&id) {
+                                for ipver in [IpVersion::V4, IpVersion::V6] {
+                                    entry[alive_index(ProbeDomain::Tcp, ipver)]
+                                        .cooldown_until = Instant::now();
                                 }
                             }
-                            let this = Arc::clone(&this);
-                            emergency_workers.spawn(async move {
-                                if let Ok(permit) = this.acquire_health_probe_for(true) {
-                                    let cancel = permit.cancellation();
-                                    this.probe_node_in(id, timeout, &cancel).await;
-                                    if this.take_trigger_custom_urls(id) {
-                                        this.run_custom_url_sweep(
-                                            CustomUrlSweep::NodeTriggered { node_id: id },
-                                            timeout,
-                                            &cancel,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                this.finish_trigger_probe(id);
-                            });
                         }
-                    }
-                    _ = this.score_wake.notified() => {
-                        this.run_cycle_for(timeout, concurrency, true, true).await;
-                    }
-                    _ = ticker.tick() => {
-                        this.run_cycle_for(timeout, concurrency, false, true).await;
-                    }
-                    _ = recovery_ticker.tick() => {
-                        this.run_recovery_cycle(timeout, concurrency, true).await;
+                        let this = Arc::clone(&this);
+                        emergency_workers.spawn(async move {
+                            if let Ok(permit) = this.acquire_health_probe_for(true) {
+                                let cancel = permit.cancellation();
+                                this.probe_node_in(id, timeout, &cancel).await;
+                                if this.take_trigger_custom_urls(id) {
+                                    this.run_custom_url_sweep(
+                                        CustomUrlSweep::NodeTriggered { node_id: id },
+                                        timeout,
+                                        &cancel,
+                                    )
+                                    .await;
+                                }
+                            }
+                            this.finish_trigger_probe(id);
+                        });
                     }
                 }
+                _ = this.score_wake.notified() => {
+                    this.run_cycle_for(timeout, concurrency, true, true).await;
+                }
+                _ = ticker.tick() => {
+                    this.run_cycle_for(timeout, concurrency, false, true).await;
+                }
+                _ = recovery_ticker.tick(), if need_recovery => {
+                    this.run_recovery_cycle(timeout, concurrency, true).await;
+                }
+                _ = &mut health_wake, if !need_recovery => {}
             }
-        })
+        }
     }
 }
 

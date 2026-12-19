@@ -25,7 +25,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{Mutex, watch};
@@ -67,10 +67,19 @@ struct Life {
     options: EmbedOptions,
     lease: Option<ProcessLease>,
 }
+pub(super) const STATE_STANDBY: u8 = 0;
+pub(super) const STATE_RUNNING: u8 = 1;
+pub(super) const STATE_FAILED: u8 = 2;
+pub(super) const STATE_RECOVERY: u8 = 3;
+pub(super) const STATE_CLOSED: u8 = 4;
+
 struct Inner {
     life: Mutex<Life>,
     // Orders start, stop and terminal close while an exit-IP drain runs outside `life`.
     capture_transition: Mutex<()>,
+    // Serializes hot AppRouting policy swaps independently of `capture_transition`.
+    app_policy_swap: Mutex<()>,
+    tunnel_stop: watch::Sender<u64>,
     main: tokio::runtime::Handle,
     live: parking_lot::RwLock<Option<Router>>,
     tracker: Arc<crate::connection_tracker::ConnectionTracker>,
@@ -78,6 +87,7 @@ struct Inner {
 }
 struct TunnelEvents {
     state: watch::Sender<TunnelState>,
+    state_tag: AtomicU8,
     epoch: AtomicU64,
     #[cfg(test)]
     panic_worker: AtomicBool,
@@ -90,8 +100,23 @@ impl TunnelEvents {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("tunnel epoch exhausted")
             + 1;
+        self.state_tag.store(STATE_RUNNING, Ordering::Release);
         self.state.send_replace(TunnelState::Running { epoch });
         epoch
+    }
+
+    pub(super) fn set_state_tag(&self, tag: u8) {
+        self.state_tag.store(tag, Ordering::Release);
+    }
+
+    fn state_str(&self) -> &'static str {
+        match self.state_tag.load(Ordering::Acquire) {
+            STATE_STANDBY => "standby",
+            STATE_RUNNING => "running",
+            STATE_FAILED => "failed",
+            STATE_RECOVERY => "recovery",
+            _ => "closed",
+        }
     }
 }
 
@@ -118,8 +143,11 @@ fn invalid() -> ApiError {
 }
 impl Inner {
     async fn close(&self) -> anyhow::Result<()> {
+        self.tunnel_stop.send_modify(|n| *n = n.wrapping_add(1));
         let _transition = self.capture_transition.lock().await;
+        self.tunnel_stop.send_modify(|n| *n = n.wrapping_add(1));
         let mut life = self.life.lock().await;
+        self.tunnel.set_state_tag(STATE_CLOSED);
         self.tunnel.state.send_replace(TunnelState::Idle);
         self.live.write().take();
         let mode = std::mem::replace(&mut life.mode, Mode::Closed);
@@ -171,15 +199,19 @@ async fn recovery(
     const REVISIONS: &str = "/api/v1/x-honk/config/revisions";
     match (request.method().clone(), request.uri().path()) {
         (Method::GET, "/api/v1/runtime") => {
+            drop(life);
             Ok(Json(serde_json::json!({"lifecycle":"recovery"})).into_response())
         }
-        (Method::GET, REVISIONS) => Ok(Json(
-            tokio::task::spawn_blocking(move || native_api::config::recovery_rows(&store))
-                .await
-                .map_err(|_| unavailable())?
-                .map_err(|_| unavailable())?,
-        )
-        .into_response()),
+        (Method::GET, REVISIONS) => {
+            drop(life);
+            Ok(Json(
+                tokio::task::spawn_blocking(move || native_api::config::recovery_rows(&store))
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| unavailable())?,
+            )
+            .into_response())
+        }
         (Method::POST, native_api::nodes_preview::PATH) => {
             let secrets =
                 native_api::secrets::ListenerSecrets::empty().with_all(&store.listener_secrets());
@@ -187,8 +219,9 @@ async fn recovery(
             native_api::nodes_preview::serve(request, &secrets).await
         }
         (Method::POST, "/api/v1/config/validate") => {
-            native_api::config::recovery_validate(store, life.options.data_dir.clone(), request)
-                .await
+            let data_dir = life.options.data_dir.clone();
+            drop(life);
+            native_api::config::recovery_validate(store, data_dir, request).await
         }
         (Method::POST, path) => {
             let Some(number) = path
@@ -277,6 +310,7 @@ async fn recovery(
                 .attach(&live.state.observation.logs);
             *inner.live.write() = Some(live.router.clone());
             life.mode = Mode::Live(Box::new(live));
+            inner.tunnel.set_state_tag(STATE_STANDBY);
             Ok(reservation.admission().await?.into_response())
         }
         _ => Err(unavailable()),
@@ -346,9 +380,16 @@ impl EmbeddedEngine {
             }
             EmbeddedStartup::Recovery(store, error) => (Mode::Recovery(store, error), None),
         };
+        let initial_state = if matches!(mode, Mode::Live(_)) {
+            STATE_STANDBY
+        } else {
+            STATE_RECOVERY
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 capture_transition: Mutex::new(()),
+                app_policy_swap: Mutex::new(()),
+                tunnel_stop: watch::channel(0).0,
                 life: Mutex::new(Life {
                     mode,
                     logging: Some(logging),
@@ -360,6 +401,7 @@ impl EmbeddedEngine {
                 tracker,
                 tunnel: Arc::new(TunnelEvents {
                     state: watch::channel(TunnelState::Idle).0,
+                    state_tag: AtomicU8::new(initial_state),
                     epoch: AtomicU64::new(0),
                     #[cfg(test)]
                     panic_worker: AtomicBool::new(false),
@@ -397,11 +439,7 @@ impl EmbeddedEngine {
     }
 
     pub async fn state(&self) -> &'static str {
-        match &self.inner.life.lock().await.mode {
-            Mode::Live(l) => l.phase(),
-            Mode::Recovery(..) => "recovery",
-            Mode::Closed => "closed",
-        }
+        self.inner.tunnel.state_str()
     }
     pub async fn start_tunnel(&self, cfg: TunnelConfig) -> Result<(), EmbedStartError> {
         let inner = self.inner.clone();
@@ -424,10 +462,13 @@ impl EmbeddedEngine {
             .main
             .spawn(async move {
                 let _transition = inner.capture_transition.lock().await;
-                let state = match &inner.life.lock().await.mode {
-                    Mode::Live(l) => Arc::clone(&l.state),
+                let (state, running) = match &inner.life.lock().await.mode {
+                    Mode::Live(l) => (Arc::clone(&l.state), l.is_running()),
                     Mode::Recovery(..) | Mode::Closed => return Ok(()),
                 };
+                if running {
+                    inner.tunnel_stop.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 state.observation.exit_ip.cancel_and_drain().await;
                 let mut life = inner.life.lock().await;
                 inner.tunnel.state.send_replace(TunnelState::Idle);
@@ -435,6 +476,11 @@ impl EmbeddedEngine {
                     unreachable!("capture transition holds the live owner")
                 };
                 let result = live.stop().await;
+                inner.tunnel.set_state_tag(if live.is_standby() {
+                    STATE_STANDBY
+                } else {
+                    STATE_FAILED
+                });
                 state.observation.exit_ip.resume();
                 result
             })
@@ -493,12 +539,19 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
-                let _transition = inner.capture_transition.lock().await;
+                let _swap = inner.app_policy_swap.lock().await;
+                // Subscribe before checking `Mode::Live` / reading active flows so a
+                // concurrent `stop_tunnel()` or `shutdown()` cannot slip past the watch.
+                let stop_rx = inner.tunnel_stop.subscribe();
                 anyhow::ensure!(
                     matches!(inner.life.lock().await.mode, Mode::Live(_)),
                     "embedded control plane is unavailable"
                 );
-                inner.tracker.app_routes.replace(policy).await
+                inner
+                    .tracker
+                    .app_routes
+                    .replace(policy, Some(stop_rx))
+                    .await
             })
             .await?
     }
@@ -515,16 +568,18 @@ impl EmbeddedEngine {
     }
 
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
-        match &self.inner.life.lock().await.mode {
-            Mode::Live(l) => l.state.sample_usage_now().await,
+        let state = match &self.inner.life.lock().await.mode {
+            Mode::Live(l) => Arc::clone(&l.state),
             _ => anyhow::bail!("usage is unavailable"),
-        }
+        };
+        state.sample_usage_now().await
     }
     pub async fn flush_usage(&self) -> anyhow::Result<()> {
-        match &self.inner.life.lock().await.mode {
-            Mode::Live(l) => l.state.flush_usage().await,
+        let state = match &self.inner.life.lock().await.mode {
+            Mode::Live(l) => Arc::clone(&l.state),
             _ => anyhow::bail!("usage is unavailable"),
-        }
+        };
+        state.flush_usage().await
     }
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let inner = self.inner.clone();
@@ -544,12 +599,7 @@ impl Drop for CancelRequest {
 
 impl Drop for EmbeddedEngine {
     fn drop(&mut self) {
-        if self
-            .inner
-            .life
-            .try_lock()
-            .is_ok_and(|life| matches!(life.mode, Mode::Closed))
-        {
+        if self.inner.tunnel.state_tag.load(Ordering::Acquire) == STATE_CLOSED {
             return;
         }
         let owner = self.inner.clone();

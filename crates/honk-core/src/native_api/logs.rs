@@ -504,7 +504,10 @@ fn audit_labels(target: &str, field: &str) -> &'static [&'static str] {
         (TUNNEL_TARGET, "reason") => &[
             "activated",
             "requested",
-            "io_error",
+            "read_error",
+            "write_error",
+            "eof",
+            "worker_error",
             "endpoint_closed",
             "worker_panic",
             "owner_dropped",

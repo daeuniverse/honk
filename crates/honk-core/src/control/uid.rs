@@ -21,7 +21,16 @@ use uuid::Uuid;
 /// `None` and `u32::MAX` both mean unknown.
 pub type UidResolver = Arc<dyn Fn(u8, SocketAddr, SocketAddr) -> Option<u32> + Send + Sync>;
 
-const CAPACITY: usize = 256;
+const OBSERVE_CAPACITY: usize = 256;
+#[cfg(all(feature = "embedded", packet_datapath))]
+const APP_CAPACITY: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueResult {
+    Queued,
+    Full,
+    Closed,
+}
 
 struct Attribution {
     conn_id: Option<Uuid>,
@@ -59,13 +68,47 @@ struct Lookup {
 
 #[derive(Default)]
 struct QueueState {
-    items: VecDeque<Lookup>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    app: VecDeque<Lookup>,
+    observe: VecDeque<Lookup>,
     closed: bool,
+}
+
+impl QueueState {
+    fn is_empty(&self) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if !self.app.is_empty() {
+            return false;
+        }
+        self.observe.is_empty()
+    }
+
+    fn pop_front(&mut self) -> (Option<Lookup>, bool) {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(job) = self.app.pop_front() {
+            return (Some(job), true);
+        }
+        (self.observe.pop_front(), false)
+    }
+
+    fn clear_on_close(&mut self) {
+        self.observe.clear();
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        for job in self.app.drain(..) {
+            if let Target::App(owner) = job.target
+                && let Some(owner) = owner.upgrade()
+            {
+                owner.finish_unknown();
+            }
+        }
+    }
 }
 
 struct SharedQueue {
     state: Mutex<QueueState>,
     wake: Condvar,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    space_notify: Arc<tokio::sync::Notify>,
     dropped: AtomicU64,
 }
 
@@ -95,24 +138,42 @@ impl Admission {
         });
     }
 
-    fn enqueue(&self, job: Lookup) -> bool {
+    fn enqueue(&self, job: Lookup) -> EnqueueResult {
         let mut queue = self.0.state.lock();
         if queue.closed {
-            return false;
+            return EnqueueResult::Closed;
         }
-        if queue.items.len() >= CAPACITY {
-            drop(queue);
-            if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::debug!(
-                    capacity = CAPACITY,
-                    "connection UID lookup queue full; dropping attribution"
-                );
+        match &job.target {
+            Target::Observe(_) => {
+                if queue.observe.len() >= OBSERVE_CAPACITY {
+                    drop(queue);
+                    if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                        tracing::debug!(
+                            capacity = OBSERVE_CAPACITY,
+                            "connection UID lookup queue full; dropping attribution"
+                        );
+                    }
+                    return EnqueueResult::Full;
+                }
+                queue.observe.push_back(job);
             }
-            return false;
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Target::App(_) => {
+                if queue.app.len() >= APP_CAPACITY {
+                    drop(queue);
+                    if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                        tracing::debug!(
+                            capacity = APP_CAPACITY,
+                            "app UID lookup queue full; deferring lookup"
+                        );
+                    }
+                    return EnqueueResult::Full;
+                }
+                queue.app.push_back(job);
+            }
         }
-        queue.items.push_back(job);
         self.0.wake.notify_one();
-        true
+        EnqueueResult::Queued
     }
 }
 
@@ -132,6 +193,8 @@ impl Worker {
         let queue = Arc::new(SharedQueue {
             state: Mutex::new(QueueState::default()),
             wake: Condvar::new(),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            space_notify: Arc::new(tokio::sync::Notify::new()),
             dropped: AtomicU64::new(0),
         });
         let worker_queue = Arc::clone(&queue);
@@ -142,16 +205,22 @@ impl Worker {
                 #[cfg(all(feature = "embedded", packet_datapath))]
                 let _attach = hooks.as_ref().map(crate::embed::ThreadHooks::enter);
                 loop {
-                    let job = {
+                    let (job, popped_app) = {
                         let mut state = worker_queue.state.lock();
-                        while state.items.is_empty() && !state.closed {
+                        while state.is_empty() && !state.closed {
                             worker_queue.wake.wait(&mut state);
                         }
                         if state.closed {
                             break;
                         }
-                        state.items.pop_front()
+                        state.pop_front()
                     };
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    if popped_app {
+                        worker_queue.space_notify.notify_waiters();
+                    }
+                    #[cfg(not(all(feature = "embedded", packet_datapath)))]
+                    let _ = popped_app;
                     let Some(job) = job else {
                         continue;
                     };
@@ -183,8 +252,10 @@ impl Worker {
         self.admission = None;
         let mut state = self.queue.state.lock();
         state.closed = true;
-        state.items.clear();
+        state.clear_on_close();
         self.queue.wake.notify_all();
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        self.queue.space_notify.notify_waiters();
     }
 
     pub(super) async fn stop(&mut self) {
@@ -218,10 +289,18 @@ pub(crate) mod app {
     use crate::connection_tracker::{CloseAction, CloseSignal};
     use std::{
         collections::{HashMap, HashSet},
-        sync::{Once, OnceLock},
+        sync::{OnceLock, atomic::AtomicU8},
         time::Duration,
     };
     use tokio::{sync::watch, time::timeout};
+
+    const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+    const FULL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+    const REPLACE_CONCURRENCY: usize = 64;
+    const OWNER_IDLE: u8 = 0;
+    const OWNER_ENQUEUING: u8 = 1;
+    const OWNER_IN_FLIGHT: u8 = 2;
+    const OWNER_DONE: u8 = 3;
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum AppAction {
@@ -265,34 +344,69 @@ pub(crate) mod app {
     pub(super) struct Owner {
         port: Option<Admission>,
         tuple: (u8, SocketAddr, SocketAddr),
-        started: Once,
+        state: AtomicU8,
         result: watch::Sender<Option<u32>>,
         target: OnceLock<Attribution>,
     }
 
     impl Owner {
-        fn start(self: &Arc<Self>) {
-            self.started.call_once(|| {
-                let (proto, src, dst) = self.tuple;
-                if !self.port.as_ref().is_some_and(|port| {
-                    port.enqueue(Lookup {
-                        proto,
-                        src,
-                        dst,
-                        target: Target::App(Arc::downgrade(self)),
-                    })
-                }) {
-                    self.result.send_replace(Some(NO_UID));
+        pub(super) fn start(self: &Arc<Self>) -> EnqueueResult {
+            loop {
+                match self.state.compare_exchange(
+                    OWNER_IDLE,
+                    OWNER_ENQUEUING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let (proto, src, dst) = self.tuple;
+                        let outcome = self.port.as_ref().map_or(EnqueueResult::Closed, |port| {
+                            port.enqueue(Lookup {
+                                proto,
+                                src,
+                                dst,
+                                target: Target::App(Arc::downgrade(self)),
+                            })
+                        });
+                        match outcome {
+                            EnqueueResult::Queued => {
+                                self.state.store(OWNER_IN_FLIGHT, Ordering::Release);
+                            }
+                            EnqueueResult::Full => {
+                                self.state.store(OWNER_IDLE, Ordering::Release);
+                            }
+                            EnqueueResult::Closed => {
+                                self.finish_unknown();
+                            }
+                        }
+                        return outcome;
+                    }
+                    Err(OWNER_ENQUEUING) => std::hint::spin_loop(),
+                    Err(OWNER_IN_FLIGHT) => return EnqueueResult::Queued,
+                    Err(_) => return EnqueueResult::Closed,
                 }
-            });
+            }
         }
 
         pub(super) fn uid(&self) -> Option<u32> {
             *self.result.borrow()
         }
 
+        pub(super) fn finish_unknown(&self) {
+            self.state.store(OWNER_DONE, Ordering::Release);
+            self.result.send_if_modified(|v| {
+                if v.is_none() {
+                    *v = Some(NO_UID);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
         pub(super) fn complete(&self, uid: u32, tracker: &ConnectionTracker) {
             // Never change a decision or relabel a flow after its deadline.
+            self.state.store(OWNER_DONE, Ordering::Release);
             if self.result.send_if_modified(|v| {
                 if v.is_none() {
                     *v = Some(uid);
@@ -306,21 +420,64 @@ pub(crate) mod app {
             }
         }
 
-        async fn resolve(self: &Arc<Self>) -> u32 {
+        pub(super) async fn resolve(self: &Arc<Self>) -> u32 {
             if let Some(uid) = self.uid() {
                 return uid;
             }
-            self.start();
+            let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
             let mut rx = self.result.subscribe();
-            if timeout(Duration::from_secs(2), rx.wait_for(Option::is_some))
-                .await
-                .is_err()
-            {
-                self.result.send_modify(|v| {
-                    v.get_or_insert(NO_UID);
-                });
+            loop {
+                if let Some(uid) = *rx.borrow_and_update() {
+                    return uid;
+                }
+                // Register space notification before enqueueing so a worker pop racing
+                // between `Full` and awaiting cannot stall retries.
+                let space = self
+                    .port
+                    .as_ref()
+                    .map(|port| port.0.space_notify.notified());
+                tokio::pin!(space);
+                if let Some(notified) = space.as_mut().as_pin_mut() {
+                    notified.enable();
+                }
+                match self.start() {
+                    EnqueueResult::Queued => {
+                        if tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some))
+                            .await
+                            .is_err()
+                        {
+                            self.finish_unknown();
+                        }
+                        return self.uid().unwrap_or(NO_UID);
+                    }
+                    EnqueueResult::Closed => {
+                        return self.uid().unwrap_or(NO_UID);
+                    }
+                    EnqueueResult::Full => {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            self.finish_unknown();
+                            return self.uid().unwrap_or(NO_UID);
+                        }
+                        let retry_at = deadline.min(now + FULL_RETRY_INTERVAL);
+                        tokio::select! {
+                            biased;
+                            changed = rx.wait_for(Option::is_some) => {
+                                if changed.is_ok() {
+                                    return self.uid().unwrap_or(NO_UID);
+                                }
+                            }
+                            _ = async {
+                                if let Some(notified) = space.as_mut().as_pin_mut() {
+                                    let _ = tokio::time::timeout_at(retry_at, notified).await;
+                                } else {
+                                    tokio::time::sleep_until(retry_at).await;
+                                }
+                            } => {}
+                        }
+                    }
+                }
             }
-            self.uid().unwrap_or(NO_UID)
         }
     }
 
@@ -341,7 +498,7 @@ pub(crate) mod app {
 
     pub(in crate::control) struct Decision {
         generation: u64,
-        owner: Arc<Owner>,
+        pub(super) owner: Arc<Owner>,
         action: AppAction,
         pub(in crate::control) stop: Arc<CloseSignal>,
         udp: OnceLock<CloseAction>,
@@ -419,7 +576,7 @@ pub(crate) mod app {
                 conn_id,
                 flow: flow.map(|f| f.uid_target()),
             });
-            self.owner.start();
+            let _ = self.owner.start();
             target.apply(tracker, self.uid());
         }
 
@@ -448,7 +605,7 @@ pub(crate) mod app {
             let owner = Arc::new(Owner {
                 port: port.cloned(),
                 tuple,
-                started: Once::new(),
+                state: AtomicU8::new(OWNER_IDLE),
                 result: watch::channel(None).0,
                 target: OnceLock::new(),
             });
@@ -483,15 +640,31 @@ pub(crate) mod app {
             }
         }
 
-        // Serialized by capture_transition. Never call into the UDP table or wait
+        /// Clear the active policy on tunnel teardown so a subsequent session
+        /// never inherits a prior session's `BypassListed` / `ProxyOnlyListed`.
+        pub(crate) fn clear(&self) {
+            let mut state = self.0.lock();
+            self.1.fetch_add(1, Ordering::Release);
+            state.policy = None;
+        }
+
+        // Serialized by app_policy_swap. Never call into the UDP table or wait
         // for any owner while holding the publication lock (including on shutdown).
         pub(crate) async fn replace(
             &self,
             policy: Option<AppRoutingPolicy>,
+            mut stop_rx: Option<watch::Receiver<u64>>,
         ) -> anyhow::Result<u64> {
+            use futures::StreamExt;
             let policy = policy.map(Arc::new);
             let (generation, previous) = {
                 let mut state = self.0.lock();
+                if stop_rx
+                    .as_ref()
+                    .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+                {
+                    anyhow::bail!("tunnel stopped before app policy publication");
+                }
                 let generation = self.1.fetch_add(1, Ordering::Release) + 1;
                 state.policy = policy.clone();
                 (
@@ -499,27 +672,42 @@ pub(crate) mod app {
                     state.active.values().cloned().collect::<Vec<_>>(),
                 )
             };
-            let changes = previous.iter().map(|old| async {
-                let action = match &policy {
-                    None => AppAction::HonkPolicy,
-                    Some(policy) => policy.action(Some(old.owner.resolve().await)),
-                };
-                if action != old.action || old.stop.is_closing() {
-                    if old.stop.claim()
-                        && let Some(endpoint) = old.udp.get()
-                    {
-                        endpoint.close();
+            let drain =
+                futures::stream::iter(previous).for_each_concurrent(REPLACE_CONCURRENCY, |old| {
+                    let policy = policy.clone();
+                    async move {
+                        let action = match &policy {
+                            None => AppAction::HonkPolicy,
+                            Some(policy) => policy.action(Some(old.owner.resolve().await)),
+                        };
+                        if action != old.action || old.stop.is_closing() {
+                            if old.stop.claim()
+                                && let Some(endpoint) = old.udp.get()
+                            {
+                                endpoint.close();
+                            }
+                            old.stop.completed().await;
+                        }
                     }
-                    old.stop.completed().await;
+                });
+            let drain = timeout(Duration::from_secs(8), drain);
+            let result = match stop_rx.as_mut() {
+                Some(stop_rx) => {
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            anyhow::bail!(
+                                "tunnel stopped during app policy {generation} retirement"
+                            );
+                        }
+                        result = drain => result,
+                    }
                 }
-            });
-            timeout(Duration::from_secs(8), futures::future::join_all(changes))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "app policy {generation} published but retirement did not finish"
-                    )
-                })?;
+                None => drain.await,
+            };
+            result.map_err(|_| {
+                anyhow::anyhow!("app policy {generation} published but retirement did not finish")
+            })?;
             Ok(generation)
         }
     }
@@ -611,7 +799,7 @@ pub(in crate::control) mod tests {
             let (miss_id, miss) = register();
             let (sentinel_id, sentinel) = register();
             let (good_id, good) = register();
-            for i in 0..CAPACITY {
+            for i in 0..OBSERVE_CAPACITY {
                 let (id, flow) = match i {
                     0 => (Some(miss_id), Some(&miss)),
                     1 => (Some(sentinel_id), Some(&sentinel)),
@@ -622,7 +810,7 @@ pub(in crate::control) mod tests {
             }
             port.submit(Some(reused_id), Some(&reused), 6, src, dst);
             delayed.send(Some(123)).unwrap();
-            for i in 0..CAPACITY {
+            for i in 0..OBSERVE_CAPACITY {
                 let (proto, _, _, answer) = calls.recv().await.unwrap();
                 assert_eq!(proto, 6);
                 if i == 0 {
@@ -672,7 +860,7 @@ pub(in crate::control) mod tests {
                 Some(7)
             );
             assert_eq!(store.test_detail(good.id())["input"]["uid"], 0);
-            for _ in 0..CAPACITY {
+            for _ in 0..OBSERVE_CAPACITY {
                 port.submit(Some(good_id), None, 6, src, dst);
             }
             {
@@ -744,7 +932,7 @@ pub(in crate::control) mod tests {
         let handle = plane.spawn_handle();
         let routes = &handle.connection_tracker.app_routes;
         routes
-            .replace(Some(AppRoutingPolicy::default()))
+            .replace(Some(AppRoutingPolicy::default()), None)
             .await
             .unwrap();
         let tuple = (
@@ -756,14 +944,17 @@ pub(in crate::control) mod tests {
         assert!(futures::poll!(&mut pending).is_pending());
         let (proto, src, dst, reply) = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
         assert_eq!((proto, src, dst), tuple);
-        routes.replace(Some(policy.clone())).await.unwrap();
+        routes.replace(Some(policy.clone()), None).await.unwrap();
         reply.send(Some(42)).unwrap();
         let old = pending.await;
         assert!(old.decision.direct());
-        let mut switch = std::pin::pin!(routes.replace(Some(AppRoutingPolicy {
-            unknown_uid: Direct,
-            ..Default::default()
-        })));
+        let mut switch = std::pin::pin!(routes.replace(
+            Some(AppRoutingPolicy {
+                unknown_uid: Direct,
+                ..Default::default()
+            }),
+            None,
+        ));
         assert!(
             futures::poll!(&mut switch).is_pending(),
             "replacement returned before exact retirement"
@@ -775,5 +966,134 @@ pub(in crate::control) mod tests {
         assert_eq!(timeout(WAIT, switch).await.unwrap().unwrap(), 3);
         assert!(!new.decision.stop.is_closing());
         assert!(calls.try_recv().is_err());
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[tokio::test]
+    async fn app_policy_enable_with_700_active_flows_zero_spurious_no_uid() {
+        use app::{AppAction::*, AppRoutingMode, AppRoutingPolicy};
+        timeout(Duration::from_secs(15), async {
+            let mut plane = control_plane(honk_config::Config::default());
+            plane.set_uid_resolver(Some(Arc::new(|_, src, _| {
+                Some(10_000 + u32::from(src.port()))
+            })));
+            let handle = plane.spawn_handle();
+            let routes = &handle.connection_tracker.app_routes;
+            let dst: SocketAddr = "198.51.100.2:443".parse().unwrap();
+            let mut active = Vec::with_capacity(700);
+            for i in 0..700u16 {
+                let src: SocketAddr = ([192, 0, 2, 7], 20_000 + i).into();
+                active.push(routes.admit(handle.uid.as_ref(), (6, src, dst)).await);
+            }
+            // Policy is None, so none of the 700 flows resolved UID yet.
+            assert!(active.iter().all(|f| f.decision.uid() == NO_UID));
+            let policy = AppRoutingPolicy {
+                mode: AppRoutingMode::BypassListed,
+                uids: [99_999].into(),
+                unknown_uid: Direct,
+            };
+            let generation = routes.replace(Some(policy), None).await.unwrap();
+            assert_eq!(generation, 1);
+            // Every one of the 700 flows (> APP_CAPACITY = 512) must resolve its true UID
+            // with zero spurious NO_UID and zero erroneous closes.
+            for (i, flow) in active.iter().enumerate() {
+                let expected = 10_000 + 20_000 + i as u32;
+                assert_eq!(
+                    flow.decision.uid(),
+                    expected,
+                    "flow {i} latched spurious UID under >512 backlog"
+                );
+                assert!(
+                    !flow.decision.stop.is_closing(),
+                    "flow {i} was erroneously retired as unknown_uid"
+                );
+            }
+            drop(active);
+            plane.finalize_userspace_shutdown().await.unwrap();
+        })
+        .await
+        .expect("700-flow app policy enable stalled");
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[tokio::test]
+    async fn uid_queue_full_retries_without_latching_no_uid() {
+        timeout(Duration::from_secs(15), async {
+            let mut plane = control_plane(honk_config::Config::default());
+            let (resolver, mut calls) = gated_resolver();
+            plane.set_uid_resolver(Some(resolver));
+            let handle = plane.spawn_handle();
+            let routes = &handle.connection_tracker.app_routes;
+            let dst: SocketAddr = "198.51.100.9:443".parse().unwrap();
+
+            // 1. Occupy the single honk-uid worker thread on flow 0.
+            let first = routes
+                .admit(
+                    handle.uid.as_ref(),
+                    (6, ([192, 0, 2, 7], 30_000).into(), dst),
+                )
+                .await;
+            assert_eq!(first.decision.owner.start(), EnqueueResult::Queued);
+            let (_, _, _, first_reply) = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+
+            // 2. Fill the entire APP_CAPACITY (512) app queue while the worker is blocked.
+            let mut queued = Vec::with_capacity(APP_CAPACITY);
+            for i in 1..=APP_CAPACITY {
+                let src: SocketAddr = ([192, 0, 2, 7], 30_000 + i as u16).into();
+                let flow = routes.admit(handle.uid.as_ref(), (6, src, dst)).await;
+                assert_eq!(flow.decision.owner.start(), EnqueueResult::Queued);
+                queued.push(flow);
+            }
+
+            // 3. Flow 513 hits Full; resolve() must wait on space_notify and retry WITHOUT latching NO_UID.
+            let overflow = routes
+                .admit(
+                    handle.uid.as_ref(),
+                    (6, ([192, 0, 2, 7], 40_513).into(), dst),
+                )
+                .await;
+            let overflow_owner = Arc::clone(&overflow.decision.owner);
+            let resolve_task = tokio::spawn(async move { overflow_owner.resolve().await });
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                overflow.decision.owner.uid().is_none(),
+                "overflow owner must not permanently latch NO_UID when app queue is full"
+            );
+            assert!(!resolve_task.is_finished());
+
+            // 4. Unblock worker and drain all 512 queued items + the retried overflow item.
+            first_reply.send(Some(5000)).unwrap();
+            for _ in 0..APP_CAPACITY {
+                let (_, _, _, answer) = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+                answer.send(Some(6000)).unwrap();
+            }
+            let (_, src_513, _, answer_513) = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+            assert_eq!(src_513.port(), 40_513);
+            answer_513.send(Some(7777)).unwrap();
+            assert_eq!(timeout(WAIT, resolve_task).await.unwrap().unwrap(), 7777);
+            assert_eq!(overflow.decision.uid(), 7777);
+
+            // 5. Closing the worker must immediately unblock resolve() with NO_UID (no 2s stall).
+            let closed_flow = routes
+                .admit(
+                    handle.uid.as_ref(),
+                    (6, ([192, 0, 2, 7], 40_999).into(), dst),
+                )
+                .await;
+            plane.set_uid_resolver(None);
+            let started = Instant::now();
+            assert_eq!(closed_flow.decision.owner.resolve().await, NO_UID);
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "closed worker stalled Owner::resolve(): {:?}",
+                started.elapsed()
+            );
+            drop((first, queued, overflow, closed_flow));
+            plane.finalize_userspace_shutdown().await.unwrap();
+        })
+        .await
+        .expect("uid queue overflow/retry test stalled");
     }
 }

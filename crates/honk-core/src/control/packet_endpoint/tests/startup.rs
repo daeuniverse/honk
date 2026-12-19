@@ -1522,7 +1522,7 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
         plane.resource_budget = ResourceBudget::for_nofile(fds);
         let valid = fds == 8192 && matches!(n, 64 | 256);
         let mut plane = Some(plane);
-        let result = PacketEndpoints::start_bare(&mut plane, pair, (n, idle)).await;
+        let result = PacketEndpoints::start_bare(&mut plane, pair, (n, idle), Arc::from([])).await;
         if !valid {
             let error = result.err().expect("invalid exact request must fail");
             assert!(

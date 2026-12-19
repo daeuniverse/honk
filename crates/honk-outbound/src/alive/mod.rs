@@ -349,6 +349,33 @@ impl AliveDialerSet {
         self
     }
 
+    /// Number of currently registered nodes with at least one dead `(domain, family)` slot.
+    pub fn dead_node_count(&self) -> usize {
+        let registered = self.registered.read();
+        let states = self.store.states.read();
+        registered
+            .nodes
+            .keys()
+            .filter(|id| {
+                states
+                    .get(*id)
+                    .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
+            })
+            .count()
+    }
+
+    pub(super) fn has_recovery_work(&self) -> bool {
+        self.dead_node_count() != 0
+            || self.store.route_health.read().has_failed_routes()
+            || self
+                .store
+                .url_states
+                .read()
+                .values()
+                .any(|state| !state.alive)
+            || self.score_schedule.read().has_udp_recovery_pending()
+    }
+
     pub fn set_direct_check_addr(&self, addr: String) {
         *self.direct_check_addr.write() = addr;
     }

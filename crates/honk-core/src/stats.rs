@@ -423,11 +423,13 @@ impl UdpStats {
 /// responsible for recording errors themselves.
 pub struct ActiveConnectionGuard {
     tracker: Arc<OutboundTracker>,
+    active_connections: Arc<AtomicU64>,
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
         self.tracker.decrement_connections();
+        self.active_connections.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1362,6 +1364,8 @@ pub struct StatsManager {
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
+    active_connections: Arc<AtomicU64>,
+    transport_quality_work: Arc<tokio::sync::Notify>,
 }
 
 /// Why a node's warm resources were established. Several reasons can mark
@@ -1439,6 +1443,8 @@ impl StatsManager {
             xdp: parking_lot::RwLock::new(None),
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
+            active_connections: Arc::new(AtomicU64::new(0)),
+            transport_quality_work: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1602,10 +1608,27 @@ impl StatsManager {
         trackers.entry(outbound.to_owned()).or_default().clone()
     }
 
+    /// Current total active outbound connections across all outbounds.
+    pub fn active_connections(&self) -> u64 {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    /// Wake signal notified when outbound connections become active or a bound
+    /// carrier reports new transport-quality pressure.
+    pub fn transport_quality_work(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.transport_quality_work)
+    }
+
     /// Track one connection using an already-resolved tracker.
     pub fn track_outbound(&self, tracker: Arc<OutboundTracker>) -> ActiveConnectionGuard {
         tracker.increment_connections();
-        ActiveConnectionGuard { tracker }
+        if self.active_connections.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.transport_quality_work.notify_one();
+        }
+        ActiveConnectionGuard {
+            tracker,
+            active_connections: Arc::clone(&self.active_connections),
+        }
     }
 
     /// Record a real established-endpoint fast-path hit. This is deliberately

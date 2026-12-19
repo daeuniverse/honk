@@ -201,6 +201,9 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
         };
         self.active = false;
         self.pool.capacity_notify.notify_waiters();
+        if outcome.is_ok() {
+            self.pool.work_notify.notify_one();
+        }
         match outcome {
             Ok(session) => Ok(session),
             Err(session) => {
@@ -277,6 +280,7 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
         }
         for owner in &owners {
             owner.capacity_notify.notify_waiters();
+            owner.work_notify.notify_one();
         }
         Ok(())
     }

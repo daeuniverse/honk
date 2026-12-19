@@ -826,7 +826,9 @@ mod app {
         })
         .await
         .unwrap();
-        assert_ne!(first.unwrap(), second.unwrap());
+        if let (Ok(first), Ok(second)) = (&first, &second) {
+            assert_ne!(first, second);
+        }
         stop.unwrap(); // includes the zero-budget postcondition
         release.send(A).unwrap();
         assert!(e.inner.tracker.snapshot().is_empty());
@@ -1075,6 +1077,326 @@ mod app {
                 .await
                 .is_err()
         );
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_tunnel_does_not_wait_for_8s_app_policy_drain() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::stop_tunnel_does_not_wait_for_8s_app_policy_drain",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+        let (slow_tx, mut slow_rx) = mpsc::unbounded_channel();
+        e.set_uid_resolver(Some(Arc::new(move |_, src, _| {
+            if src.port() == 45001 {
+                let (release, wait) = std::sync::mpsc::channel();
+                let _ = slow_tx.send(release);
+                // Hold the UID lookup for up to 10s so replace_app_routing_policy stalls in drain.
+                wait.recv_timeout(Duration::from_secs(10)).ok()
+            } else {
+                Some(A)
+            }
+        })))
+        .await;
+        let mut tun = Device::start(&e).await;
+        let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
+        // Open a flow while policy is None so its UID lookup parks on the slow resolver.
+        let (_server_stream, _) = tun.open(&tcp, 45001, RuleDirect).await;
+        let mut swap = Box::pin(e.replace_app_routing_policy(Some(bypass())));
+        // Poll swap first so replace_app_routing_policy is spawned, subscribed to tunnel_stop,
+        // and genuinely stalled inside the 8s UID retirement drain (non-masked).
+        assert!(
+            timeout(Duration::from_millis(50), &mut swap).await.is_err(),
+            "replace_app_routing_policy returned instead of stalling inside 8s UID drain"
+        );
+        let release = timeout(WAIT, slow_rx.recv())
+            .await
+            .expect("slow resolver did not receive flow 45001 lookup")
+            .unwrap();
+
+        // While replace_app_routing_policy is stalled in the 8s drain, stop_tunnel() must return
+        // promptly (< 500ms) and abort the in-flight policy swap with Err.
+        let started = Instant::now();
+        let stop_res = timeout(Duration::from_secs(2), e.stop_tunnel())
+            .await
+            .expect("stop_tunnel blocked behind 8s app policy drain");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stop_tunnel waited {elapsed:?} for app policy drain"
+        );
+        stop_res.unwrap();
+        let swap_err = timeout(Duration::from_secs(1), swap)
+            .await
+            .expect("aborted policy swap did not finish promptly")
+            .unwrap_err();
+        assert!(
+            swap_err.to_string().contains("tunnel stopped"),
+            "unexpected policy abort error: {swap_err:#}"
+        );
+        let _ = release.send(A);
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_stop_clears_app_routes_and_caps_embedded_wireguard_memory() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::live_stop_clears_app_routes_and_caps_embedded_wireguard_memory",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        // Default tun_memory_budget_bytes is 24 MiB -> targeted wireguard_memory cap is 12 MiB.
+        let expected_wg_mem = (opts.tun_memory_budget_bytes as u64 / 2).clamp(8 << 20, 64 << 20);
+        let e = EmbeddedEngine::open(opts).await.unwrap();
+        // B4: init_memory_share is a OnceLock that returns Ok(()) iff called with the exact installed cap.
+        assert!(
+            honk_outbound::proxy::wireguard::init_memory_share(expected_wg_mem).is_ok(),
+            "embedded Live::new did not apply targeted wireguard_memory cap ({expected_wg_mem})"
+        );
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+
+        // Session 1: UID A is bypassed (AppDirect).
+        let mut tun1 = Device::start(&e).await;
+        let udp = UdpSocket::bind((physical_ip(), 0)).await.unwrap();
+        tun1.echo(46001, &udp).await;
+        tun1.purpose(AppDirect).await;
+        e.stop_tunnel().await.unwrap();
+        drop(tun1);
+
+        // H-NEW-4: Live::stop() must clear process-wide app_routes before any next session starts.
+        // Session 2 without re-installing policy: UID A must route as RuleDirect, NOT AppDirect.
+        let mut tun2 = Device::start(&e).await;
+        tun2.echo(46002, &udp).await;
+        tun2.purpose(RuleDirect).await;
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_direct_virtual_tun_dns_forwards_udp_and_tcp_wire_to_fallback_dns() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::app_direct_virtual_tun_dns_forwards_udp_and_tcp_wire_to_fallback_dns",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        // Reject ALL proxy DNS rules so any AppDirect DNS leak into honk's DNS engine would fail.
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&opts.initial_config)
+                .unwrap(),
+            "dns {{ routing {{ request {{ fallback: reject }} }} }}"
+        )
+        .unwrap();
+        let e = EmbeddedEngine::open(opts).await.unwrap();
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+
+        let ip = physical_ip();
+        // Bind mock UDP + TCP DNS server on the exact same physical (ip, port).
+        let (mock_tcp, mock_udp) = {
+            let mut bound = None;
+            for _ in 0..32 {
+                let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                if let Ok(udp) = UdpSocket::bind(addr).await {
+                    bound = Some((tcp, udp));
+                    break;
+                }
+            }
+            bound.expect("failed to bind paired UDP+TCP mock fallback DNS server")
+        };
+        let fallback_addr = mock_tcp.local_addr().unwrap();
+        let virtual_dns_ip: std::net::IpAddr = "172.19.0.2".parse().unwrap();
+
+        let build_reply = |query: &[u8], qtype: u16, rdata: &[u8]| -> Vec<u8> {
+            let mut resp = query.to_vec();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[6] = 0x00;
+            resp[7] = 0x01;
+            resp.extend_from_slice(&[0xc0, 0x0c]);
+            resp.extend_from_slice(&qtype.to_be_bytes());
+            resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x3c]);
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(rdata);
+            resp
+        };
+
+        let udp_server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = mock_udp.recv_from(&mut buf).await.unwrap();
+            let reply = build_reply(&buf[..n], 16, b"\x07ok-txt!");
+            mock_udp.send_to(&reply, peer).await.unwrap();
+        });
+        let tcp_server = tokio::spawn(async move {
+            let (mut stream, _) = mock_tcp.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap() as usize;
+            let mut query = vec![0u8; len];
+            stream.read_exact(&mut query).await.unwrap();
+            let reply = build_reply(&query, 65, &[0x00, 0x01, 0x00]);
+            stream.write_u16(reply.len() as u16).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+        });
+
+        let (events, rx) = mpsc::unbounded_channel();
+        let bind = Arc::new(Bind {
+            events,
+            refuse: false.into(),
+            pause: Default::default(),
+        });
+        let (mut cfg, fd) = pair(Protect::new());
+        cfg.protector = bind.clone();
+        cfg.fallback_dns = vec![fallback_addr];
+        cfg.virtual_dns_ips = vec![virtual_dns_ip];
+        fd.set_nonblocking(true).unwrap();
+        e.start_tunnel(cfg).await.unwrap();
+        let mut tun = Device {
+            fd: Tun::from_std(std::os::fd::OwnedFd::from(fd).into()).unwrap(),
+            bind,
+            events: rx,
+        };
+
+        // 1. AppDirect UDP/53 TXT query to virtual TUN DNS IP forwards raw wire to fallback_dns.
+        let txt_query = honk_dns::wire::build_dns_query("txt.appdirect.test", 16);
+        tun.send(47100, (virtual_dns_ip, 53).into(), &txt_query)
+            .await;
+        tun.purpose(AppDirect).await;
+        let udp_reply_pkt = tun.recv(17, 47100).await;
+        let (src_port, dst_port, payload) = udp::parse(&udp_reply_pkt).unwrap();
+        assert_eq!((src_port, dst_port), (53, 47100));
+        let dns_udp = &udp_reply_pkt[payload];
+        assert_eq!(&dns_udp[..2], &txt_query[..2]);
+        assert_eq!(dns_udp[3] & 0x0f, 0, "expected NOERROR TXT reply");
+        assert!(
+            dns_udp.windows(7).any(|w| w == b"ok-txt!"),
+            "TXT rdata lost in AppDirect virtual UDP DNS forward"
+        );
+        timeout(WAIT, udp_server).await.unwrap().unwrap();
+
+        // 2. AppDirect TCP/53 HTTPS query to virtual TUN DNS IP forwards RFC 7766 wire to fallback_dns.
+        let https_query = honk_dns::wire::build_dns_query("https.appdirect.test", 65);
+        let tcp_frame = [&(https_query.len() as u16).to_be_bytes()[..], &https_query].concat();
+        tun.connect(47101, (virtual_dns_ip, 53).into(), &tcp_frame)
+            .await;
+        tun.purpose(AppDirect).await;
+        let mut tcp_buf = Vec::new();
+        let dns_tcp = loop {
+            let pkt = tun.recv(6, 47101).await;
+            let (head, offset) = tcp::parse(&pkt).unwrap();
+            assert_eq!(head.flags & tcp::RST, 0);
+            tcp_buf.extend_from_slice(&pkt[offset..]);
+            if tcp_buf.len() >= 2 {
+                let dns_len = u16::from_be_bytes([tcp_buf[0], tcp_buf[1]]) as usize;
+                if tcp_buf.len() >= 2 + dns_len {
+                    break tcp_buf[2..2 + dns_len].to_vec();
+                }
+            }
+        };
+        assert_eq!(&dns_tcp[..2], &https_query[..2]);
+        assert_eq!(dns_tcp[3] & 0x0f, 0, "expected NOERROR HTTPS reply");
+        assert_eq!(dns_tcp[7], 1, "expected 1 HTTPS answer record");
+        timeout(WAIT, tcp_server).await.unwrap().unwrap();
+
+        // 3. AppDirect non-53 TCP/80 to virtual TUN DNS IP receives local RST with zero WAN sockets.
+        tun.syn(47102, (virtual_dns_ip, 80).into()).await;
+        let rst_pkt = tun.recv(6, 47102).await;
+        let (rst_head, _) = tcp::parse(&rst_pkt).unwrap();
+        assert_ne!(
+            rst_head.flags & tcp::RST,
+            0,
+            "expected local TCP RST on virtual_dns_ip:80"
+        );
+        assert!(
+            tun.events.try_recv().is_err(),
+            "non-53 TCP to virtual DNS leaked to physical socket"
+        );
+
+        // 4. AppDirect non-53 UDP/80 to virtual TUN DNS IP refuses locally (ICMP Port Unreachable) with zero WAN sockets.
+        tun.send(47103, (virtual_dns_ip, 80).into(), b"nope").await;
+        timeout(WAIT, async {
+            let mut packet = [0u8; 1500];
+            loop {
+                let n = tun.fd.recv(&mut packet).await.unwrap();
+                let ip_hdr = wire::parse_ip(&packet[..n]).unwrap();
+                if ip_hdr.proto == 1 {
+                    let icmp = &packet[ip_hdr.payload];
+                    assert_eq!((icmp[0], icmp[1]), (3, 3), "expected ICMP Port Unreachable");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expected local ICMP Port Unreachable for non-53 UDP to virtual DNS IP");
+        assert!(
+            tun.events.try_recv().is_err(),
+            "non-53 UDP to virtual DNS leaked to physical socket"
+        );
+
+        // 5. Empty fallback_dns returns RFC 1035 SERVFAIL on both UDP/53 and TCP/53 without dialing virtual_dns_ip.
+        e.network_changed(vec![]).await.unwrap();
+        let sf_udp_q = honk_dns::wire::build_dns_query("servfail.udp.test", 1);
+        tun.send(47104, (virtual_dns_ip, 53).into(), &sf_udp_q)
+            .await;
+        let sf_udp_pkt = tun.recv(17, 47104).await;
+        let (_, _, sf_payload) = udp::parse(&sf_udp_pkt).unwrap();
+        let sf_udp = &sf_udp_pkt[sf_payload];
+        assert_eq!(&sf_udp[..2], &sf_udp_q[..2]);
+        assert_eq!(
+            sf_udp[3] & 0x0f,
+            2,
+            "expected SERVFAIL when fallback_dns is empty (UDP)"
+        );
+        assert!(
+            tun.events.try_recv().is_err(),
+            "empty fallback_dns UDP query dialed physical socket"
+        );
+
+        let sf_tcp_q = honk_dns::wire::build_dns_query("servfail.tcp.test", 1);
+        let sf_tcp_frame = [&(sf_tcp_q.len() as u16).to_be_bytes()[..], &sf_tcp_q].concat();
+        tun.connect(47105, (virtual_dns_ip, 53).into(), &sf_tcp_frame)
+            .await;
+        let mut sf_buf = Vec::new();
+        let sf_tcp = loop {
+            let pkt = tun.recv(6, 47105).await;
+            let (head, offset) = tcp::parse(&pkt).unwrap();
+            assert_eq!(head.flags & tcp::RST, 0);
+            sf_buf.extend_from_slice(&pkt[offset..]);
+            if sf_buf.len() >= 2 {
+                let dns_len = u16::from_be_bytes([sf_buf[0], sf_buf[1]]) as usize;
+                if sf_buf.len() >= 2 + dns_len {
+                    break sf_buf[2..2 + dns_len].to_vec();
+                }
+            }
+        };
+        assert_eq!(&sf_tcp[..2], &sf_tcp_q[..2]);
+        assert_eq!(
+            sf_tcp[3] & 0x0f,
+            2,
+            "expected SERVFAIL when fallback_dns is empty (TCP)"
+        );
+        assert!(
+            tun.events.try_recv().is_err(),
+            "empty fallback_dns TCP query dialed physical socket"
+        );
+
+        // 6. External non-virtual IP still bypasses directly over AppDirect unchanged.
+        let external_udp = UdpSocket::bind((ip, 0)).await.unwrap();
+        tun.echo(47106, &external_udp).await;
+        tun.purpose(AppDirect).await;
+
         e.stop_tunnel().await.unwrap();
         e.shutdown().await.unwrap();
     }

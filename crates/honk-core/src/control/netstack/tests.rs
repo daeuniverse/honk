@@ -2508,8 +2508,12 @@ impl PacketDriver {
         &mut self,
         now: Instant,
         class: TxClass,
-        emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
     ) -> io::Result<TunOutput> {
-        self.tun_writer().write_tun(now, class, emit)
+        self.tun_writer()
+            .write_tun(now, class, |header, parts, tx| {
+                emit(header, parts, tx)?;
+                Ok(true)
+            })
     }
 }

@@ -437,6 +437,7 @@ impl AliveDialerSet {
         if e.alive && e.consecutive_failures >= probe_failure_threshold(ProbeDomain::Tcp) {
             e.alive = false;
             drop(states);
+            self.health_changed.notify_waiters();
             self.notify_policy_change();
         }
     }

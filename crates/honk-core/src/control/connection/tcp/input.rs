@@ -258,6 +258,20 @@ impl TcpFlow {
         }
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) async fn serve_app_direct_virtual_dns(
+        &mut self,
+        auxiliary: Option<&AuxiliaryWork>,
+    ) -> anyhow::Result<bool> {
+        let Self::Packet(flow) = self else {
+            return Ok(false);
+        };
+        crate::control::dns_control::serve_app_direct_tcp_dns(&mut flow.stream, &|| {
+            auxiliary.is_some_and(|w| !w.is_active())
+        })
+        .await
+    }
+
     pub(super) async fn serve_dns(
         &mut self,
         controller: &crate::control::dns_control::DnsController,

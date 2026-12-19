@@ -374,6 +374,18 @@ impl FlowIo {
         .ok_or_else(closed)
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn refuse_syn(&self, how: Refuse) {
+        let _ = self.with_syn(
+            || true,
+            |stack, gate, _| {
+                gate.take()?;
+                stack.tcp_refuse(self.id, how);
+                Some(())
+            },
+        );
+    }
+
     pub(in crate::control) fn finish_syn(
         &self,
         result: Result<(), Refuse>,

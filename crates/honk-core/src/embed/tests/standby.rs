@@ -382,10 +382,14 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
         assert_epoch_log!("started", "activated");
         assert_epoch_log!(
             "failed",
-            if epoch == 4 {
-                "worker_panic"
-            } else {
-                "io_error"
+            match expected {
+                TunnelExitCode::Eof => "eof",
+                TunnelExitCode::ReadError => "read_error",
+                TunnelExitCode::WriteError => "write_error",
+                TunnelExitCode::WorkerPanic => "worker_panic",
+                TunnelExitCode::WorkerError => "worker_error",
+                TunnelExitCode::EndpointClosed => "endpoint_closed",
+                TunnelExitCode::OwnerDropped => "owner_dropped",
             }
         );
         assert!(logs.next().now_or_never().is_none());
@@ -635,5 +639,82 @@ async fn embedded_network_changed_resets_score_v2_backoff_and_standby_start_clea
         "Standby -> Running must notify alive_set so one fresh probe revives a dead node"
     );
     engine.stop_tunnel().await.unwrap();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn flush_usage_sqlite_stall_does_not_block_life_callers_and_state_is_lock_free() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::flush_usage_sqlite_stall_does_not_block_life_callers_and_state_is_lock_free",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let (cfg, peer) = pair(Protect::new());
+    engine.start_tunnel(cfg).await.unwrap();
+    assert_eq!(engine.state().await, "running");
+
+    // Seed baseline usage, then drive one real UDP exchange so flush_usage() has pending rows to commit.
+    engine.sample_usage_now().await.unwrap();
+    let peer = traffic(peer).await;
+
+    // Hold a SQLite write transaction on state/honk.db to genuinely stall flush_usage().
+    {
+        let db_path = dir.path().join("state/honk.db");
+        let locker = rusqlite::Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let flush_fut = engine.flush_usage();
+        tokio::pin!(flush_fut);
+        // Poll flush_usage() for 80ms so the SQLite writer thread is actively blocked on BEGIN IMMEDIATE.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut flush_fut)
+                .await
+                .is_err(),
+            "flush_usage finished despite SQLite BEGIN IMMEDIATE lock"
+        );
+
+        // While flush_usage() is stalled inside SQLite, life-dependent callers must NOT block.
+        let started = Instant::now();
+        assert_eq!(engine.state().await, "running");
+        assert!(engine.tcp_admission().await.is_some());
+        engine.network_changed(vec![]).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "SQLite stall in flush_usage() blocked life callers for {:?}",
+            started.elapsed()
+        );
+
+        // Release SQLite lock and verify the stalled flush completes cleanly.
+        locker.execute_batch("COMMIT;").unwrap();
+        drop(locker);
+        tokio::time::timeout(Duration::from_secs(3), flush_fut)
+            .await
+            .expect("flush_usage did not finish after releasing SQLite lock")
+            .unwrap();
+    }
+
+    // Trigger unexpected TUN EOF and verify lock-free state() immediately reports "failed"
+    // before stop_tunnel() is called, then returns to "standby" after stop_tunnel().
+    let mut events = engine.subscribe_tunnel_state();
+    drop(peer);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        events.wait_for(|s| matches!(s, TunnelState::Failed { .. })),
+    )
+    .await
+    .expect("TUN EOF did not publish Failed state")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.state().await != "failed" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lock-free state() did not transition to failed");
+    assert!(engine.stop_tunnel().await.is_err());
+    assert_eq!(engine.state().await, "standby");
     engine.shutdown().await.unwrap();
 }

@@ -879,6 +879,7 @@ mod network_tests {
                     protector: Arc::new(Protect),
                     fallback_dns: vec![],
                     disable_ipv6: last == 6,
+                    virtual_dns_ips: Vec::new(),
                     network_resolver: Some(Arc::new(move |host| {
                         // Do not count the engine's own background target lookups.
                         if host != "probe.example" {

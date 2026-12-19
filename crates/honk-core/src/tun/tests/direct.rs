@@ -364,6 +364,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                     &writer,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -403,6 +404,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                     Ok(write_output_turn::<true>(
                         drivers,
                         &mut first,
+                        None,
                         now,
                         || true,
                         |header, parts, tx| {
@@ -488,6 +490,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                         &writer,
                         drivers,
                         &mut first,
+                        None,
                         cx,
                         now,
                         || true,
@@ -527,6 +530,7 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
         write_output_turn::<true>(
             std::slice::from_mut(&mut driver),
             &mut first,
+            None,
             now,
             || true,
             |header, parts, tx| {
@@ -558,6 +562,7 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
                             &writer,
                             drivers,
                             &mut first,
+                            None,
                             cx,
                             now,
                             || true,
@@ -637,6 +642,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
                     &setup,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -666,6 +672,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
                     &writer,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -749,6 +756,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
                 write_output_turn::<true>(
                     &mut drivers,
                     &mut first_group,
+                    None,
                     now,
                     || true,
                     |header, _, _| {
@@ -767,6 +775,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
         let error = write_output_turn::<true>(
             &mut drivers,
             &mut first_group,
+            None,
             now,
             || true,
             |_, _, tx| {
@@ -814,6 +823,7 @@ async fn pressure_on_driver<const VNET: bool>() {
         let error = write_output_turn::<VNET>(
             &mut drivers,
             &mut first,
+            None,
             now,
             || true,
             |packet, parts, _| {
@@ -839,6 +849,7 @@ async fn pressure_on_driver<const VNET: bool>() {
     write_output_turn::<VNET>(
         &mut drivers,
         &mut first,
+        None,
         now,
         || true,
         |packet, _, _| {
@@ -864,6 +875,7 @@ async fn pressure_on_driver<const VNET: bool>() {
     write_output_turn::<VNET>(
         &mut drivers,
         &mut first,
+        None,
         now,
         || true,
         |header, _, _| {
@@ -885,6 +897,7 @@ async fn pressure_on_driver<const VNET: bool>() {
     write_output_turn::<VNET>(
         &mut drivers,
         &mut first,
+        None,
         now,
         || true,
         |header, parts, tx| {
@@ -964,6 +977,7 @@ async fn non_pressure_write_errors_are_terminal() {
         let error = write_output_turn::<false>(
             &mut drivers,
             &mut 0,
+            None,
             Instant::now(),
             || true,
             |_, _, _| Err(io::Error::from_raw_os_error(errno)),

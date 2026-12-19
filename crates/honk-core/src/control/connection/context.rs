@@ -18,6 +18,11 @@ impl Drop for ConnectionGuard {
 }
 
 impl ControlPlaneHandle {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn is_virtual_dns_ip(&self, ip: std::net::IpAddr) -> bool {
+        !self.virtual_dns_ips.is_empty() && self.virtual_dns_ips.contains(&ip.to_canonical())
+    }
+
     pub(in crate::control) async fn udp_admission(
         &self,
     ) -> anyhow::Result<tc_kernel::UdpAdmission<'_>> {
@@ -36,6 +41,8 @@ pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) routing_pause: Option<Arc<tokio::sync::RwLock<()>>>,
     #[cfg(packet_datapath)]
     pub(in crate::control) buffered_tun_scope: Option<honk_datapath::ScopeId>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) virtual_dns_ips: Arc<[std::net::IpAddr]>,
     pub(in crate::control) native: Option<Arc<crate::observe::Observation>>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
     pub(in crate::control) dns_resolver: Arc<DnsResolver>,

@@ -287,3 +287,82 @@ async fn same_wave_separates_budgets_and_retries_dropped_leaders() {
     assert!(run(LIMIT).await);
     assert!(requests.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn running_idle_recovery_ticker_zero_wakeups_over_120s() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct CountingWaker(AtomicUsize);
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let alive = Arc::new(AliveDialerSet::with_probe_concurrency(2));
+    let id = Uuid::from_u128(777);
+    alive.register_node(id, "healthy".into(), None);
+    let trigger_rx = alive.take_trigger_rx().expect("trigger rx");
+    alive.health_control.lock().loop_running = true;
+    let mode = alive.health_mode.subscribe();
+    let automatic = alive.auto_probe_enabled.subscribe();
+    let owner = HealthLoopGuard {
+        alive: Arc::clone(&alive),
+        terminal: false,
+    };
+
+    // check_interval = 300s > 120s, base_cooldown = 5s: recovery_ticker would fire 24x if unparked.
+    let mut loop_fut = std::pin::pin!(Arc::clone(&alive).run_health_check_loop(
+        Duration::from_secs(300),
+        Duration::from_secs(1),
+        2,
+        trigger_rx,
+        mode,
+        automatic,
+        owner,
+    ));
+
+    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut cx = Context::from_waker(&waker);
+
+    // Poll past the initial random stagger tick (<= 5s) and any spawned probe worker
+    // so the loop is parked back at the top-level select! with regular ticker armed at +300s.
+    assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    loop {
+        tokio::task::yield_now().await;
+        if counter.0.swap(0, Ordering::SeqCst) == 0 {
+            break;
+        }
+        assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(alive.dead_node_count(), 0);
+    assert!(!alive.has_recovery_work());
+
+    // Advance 120s with all nodes healthy: recovery_ticker must remain parked at 0 Hz.
+    counter.0.store(0, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        0,
+        "idle recovery_ticker must produce 0 wakeups over 120s when no recovery work exists"
+    );
+
+    // Marking a node dead must wake the parked recovery arm immediately.
+    alive.apply_signal(HealthSignal::ForceDown(id, ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(alive.dead_node_count(), 1);
+    assert!(
+        counter.0.load(Ordering::SeqCst) >= 1,
+        "dead transition must wake the parked health loop immediately"
+    );
+    assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+
+    // Cleanly terminate loop guard.
+    alive.close_health_admission();
+    assert!(loop_fut.as_mut().poll(&mut cx).is_ready());
+}

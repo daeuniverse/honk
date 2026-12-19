@@ -256,6 +256,8 @@ struct Shared {
     shutdown: Arc<super::ShutdownIntent>,
     #[cfg(all(feature = "embedded", packet_datapath))]
     reversible: bool,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    virtual_dns_ips: Arc<[std::net::IpAddr]>,
     capture_ready: AtomicBool,
     changed: Notify,
     closed: Arc<crate::connection_tracker::CloseSignal>,
@@ -266,6 +268,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn is_virtual_dns_ip(&self, ip: std::net::IpAddr) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        {
+            !self.virtual_dns_ips.is_empty() && self.virtual_dns_ips.contains(&ip.to_canonical())
+        }
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        {
+            let _ = ip;
+            false
+        }
+    }
+
     fn reversible(&self) -> bool {
         #[cfg(all(feature = "embedded", packet_datapath))]
         {
@@ -417,6 +431,8 @@ async fn run_driven_scope(
     drop((failed, shared));
     owner.run().await;
 }
+
+type BareUdpConfig = (ReplyIdle, Arc<[std::net::IpAddr]>);
 
 impl PacketEndpoints {
     /// Claim-retirement ownership, including source-wide controller DNS work.
@@ -606,15 +622,24 @@ impl PacketEndpoints {
         plane: &mut Option<ControlPlane>,
         scope: (PacketScope, PacketOwner),
         (capacity, idle): (usize, ReplyIdle),
+        virtual_dns_ips: Arc<[std::net::IpAddr]>,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
         let id = scope.0.scope();
-        Self::start(plane, vec![scope], (capacity, Some(idle)), true, None, id).await
+        Self::start(
+            plane,
+            vec![scope],
+            (capacity, Some((idle, virtual_dns_ips))),
+            true,
+            None,
+            id,
+        )
+        .await
     }
 
     async fn start<P: Into<PacketRealmPlan>>(
         plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
-        udp: (usize, Option<ReplyIdle>),
+        udp: (usize, Option<BareUdpConfig>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -684,11 +709,15 @@ impl PacketEndpoints {
         owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
-        (udp_capacity, bare_idle): (usize, Option<ReplyIdle>),
+        (udp_capacity, bare): (usize, Option<BareUdpConfig>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
+        let (bare_idle, _virtual_dns_ips) = match bare {
+            Some((idle, ips)) => (Some(idle), ips),
+            None => (None, Arc::from([])),
+        };
         let plane = owner_plane.as_ref().expect("packet control plane");
         let scopes = &*pending_scopes;
         anyhow::ensure!(
@@ -829,6 +858,8 @@ impl PacketEndpoints {
             },
             #[cfg(all(feature = "embedded", packet_datapath))]
             reversible,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            virtual_dns_ips: _virtual_dns_ips,
             capture_ready: AtomicBool::new(false),
             changed: Notify::new(),
             closed: crate::connection_tracker::CloseSignal::new(),
@@ -1348,7 +1379,7 @@ impl PacketEndpoints {
             Some(work) => work.hold(scope),
             None => scope.hold_udp_source(source),
         };
-        if destination.port() != 53 {
+        if destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip()) {
             let pool = &self.shared.udp_pool;
             let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
             #[cfg(all(feature = "embedded", packet_datapath))]
@@ -1984,6 +2015,10 @@ impl EndpointRuntime {
         {
             handle.buffered_tun_scope = buffered_tun_scope;
         }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        {
+            handle.virtual_dns_ips = Arc::clone(&self.shared.virtual_dns_ips);
+        }
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
             Arc::clone(&self.plane.connection_tracker),
@@ -2437,6 +2472,60 @@ impl EndpointRuntime {
             (Some(app.decision.clone()), Some((app, credit)))
         };
         #[cfg(all(feature = "embedded", packet_datapath))]
+        if decision.as_ref().is_some_and(|a| a.direct())
+            && shared.is_virtual_dns_ip(destination.ip())
+        {
+            if destination.port() != 53 {
+                if let Some((orig_scope, binding, network, original)) = bytes.bare_original() {
+                    source_work.owner().udp_refuse(
+                        orig_scope,
+                        binding,
+                        network,
+                        original,
+                        honk_netstack::UdpRefuse::PortUnreachable,
+                        || !shared.is_closing() && !shared.shutdown.requested(),
+                    );
+                }
+                return;
+            }
+            if input.validate_dns().is_none() {
+                return;
+            }
+            let Some(udp_permit) = handle.dns_controller.try_acquire_udp_permit() else {
+                handle.stats.record_udp_slow_permit_rejected();
+                return;
+            };
+            let Some(response_memory) = shared.budget.reserve(65_536) else {
+                return;
+            };
+            let sender = match source_work
+                .owner()
+                .datagram_sender_for(destination, source_work.clone())
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    tracing::debug!(%error, "AppDirect virtual DNS reply source refused");
+                    return;
+                }
+            };
+            handle.stats.record_udp_slow_permit_accepted();
+            let guard = ConnectionGuard::new(Arc::clone(drain));
+            pool.spawn_slow_path(async move {
+                let (_app_owner, _guard, _udp_permit, _response_memory, _source) =
+                    (app_owner, guard, udp_permit, response_memory, source_work);
+                let forward = async {
+                    let reply = super::dns_control::forward_app_direct_udp_dns(&bytes).await;
+                    let _ = sender.send_to(&reply, source).await;
+                };
+                if let Some(decision) = decision {
+                    let _ = decision.run(forward).await;
+                } else {
+                    forward.await;
+                }
+            });
+            return;
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
         let intercept = intercept && !decision.as_ref().is_some_and(|a| a.direct());
         let (raw_route, mut evidence) = if intercept {
             let mut observation = input.observe(handle, Some(&shared.budget));
@@ -2790,13 +2879,22 @@ impl EndpointRuntime {
             let _binding = auxiliary;
             let _guard = guard;
             #[cfg(all(feature = "embedded", packet_datapath))]
-            if bare && lease.app().is_none() {
-                let tuple = (17, lease.client_addr(), lease.original_dst());
-                let app = tokio::select! {biased;
-                    () = lease.wait_cancellation() => return,
-                    app = handle.connection_tracker.app_routes.admit(handle.uid.as_ref(), tuple) => app,
-                };
-                if !lease.bind_app(app) { return; }
+            if bare {
+                if lease.app().is_none() {
+                    let tuple = (17, lease.client_addr(), lease.original_dst());
+                    let app = tokio::select! {biased;
+                        () = lease.wait_cancellation() => return,
+                        app = handle.connection_tracker.app_routes.admit(handle.uid.as_ref(), tuple) => app,
+                    };
+                    if !lease.bind_app(app) {
+                        return;
+                    }
+                }
+                if lease.app().is_some_and(|a| a.direct())
+                    && handle.is_virtual_dns_ip(lease.original_dst().ip())
+                {
+                    return;
+                }
             }
             if let Err(error) = handle.serve_udp_connection(lease).await {
                 tracing::debug!(%error, "packet UDP endpoint ended");

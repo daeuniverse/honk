@@ -516,6 +516,9 @@ struct ProtocolCore {
     // Stack TX counts handoff to the lease. Scope stats count publication.
     #[cfg(packet_datapath)]
     unpublished_tun: u64,
+    // Packets consumed locally as TUN write-pressure drops rather than delivered to the kernel.
+    #[cfg(packet_datapath)]
+    dropped_tun: u64,
     reap_pending: bool,
     pending_routing: usize,
     waiters: Box<[Option<Registration>]>,
@@ -908,6 +911,8 @@ impl PacketScope {
                     shared_apps: 0,
                     #[cfg(packet_datapath)]
                     unpublished_tun: 0,
+                    #[cfg(packet_datapath)]
+                    dropped_tun: 0,
                     reap_pending: false,
                     pending_routing: 0,
                     waiters: (0..limits.max_waiters).map(|_| None).collect(),
@@ -1435,7 +1440,9 @@ impl PacketScope {
         let stats = core.stack.as_ref()?.stats();
         #[cfg(packet_datapath)]
         let stats = StackStats {
-            tx_packets: stats.tx_packets - core.unpublished_tun
+            tx_packets: stats
+                .tx_packets
+                .saturating_sub(core.unpublished_tun + core.dropped_tun)
                 + u64::from(self.0.device.published.load(Ordering::Acquire)),
             ..stats
         };
@@ -2574,7 +2581,7 @@ impl PacketDriver {
 
     /// Rearm after the last emission or disposal, preserving any unserviced mutation.
     pub(crate) fn finish_turn(&mut self, cx: &mut Context<'_>, now: Instant) {
-        self.finish_scan(cx, now, false, false);
+        self.finish_scan(cx, now, false, false, false);
     }
 
     // Only callers that synchronously consume the continuation may skip the wake.
@@ -2585,8 +2592,9 @@ impl PacketDriver {
         cx: &mut Context<'_>,
         now: Instant,
         continuing: bool,
+        outputs_deferred: bool,
     ) -> bool {
-        self.finish_scan(cx, now, true, continuing)
+        self.finish_scan(cx, now, true, continuing, outputs_deferred)
     }
 
     fn finish_scan(
@@ -2595,6 +2603,7 @@ impl PacketDriver {
         now: Instant,
         inline: bool,
         continuing: bool,
+        outputs_deferred: bool,
     ) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.local {
@@ -2650,10 +2659,12 @@ impl PacketDriver {
         .flatten()
         .min();
         // A mutation after either class's last empty pull (or its budget cutoff) needs
-        // one more poll. Later producers see the registration under the same mutex.
+        // one more poll unless output emission is currently backed off on write pressure.
+        // Later producers see the registration under the same mutex.
         let rescan = inner
             .turn_needs_scan
             .take()
+            .filter(|_| !outputs_deferred)
             .is_some_and(|classes| classes.contains(&true));
         #[cfg(packet_datapath)]
         let rescan = rescan

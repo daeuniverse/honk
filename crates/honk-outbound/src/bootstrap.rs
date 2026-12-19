@@ -55,6 +55,20 @@ pub fn set_fallback_resolvers(resolvers: Vec<SocketAddr>) {
     *FALLBACK.write() = (!resolvers.is_empty()).then(|| resolvers.into());
 }
 
+/// Active physical fallback DNS servers, IPv4-filtered when `disable_ipv6` is set.
+#[cfg(feature = "socket-protect")]
+pub fn fallback_resolvers() -> Vec<SocketAddr> {
+    let ipv4_only = crate::util::ProtectPolicy::ipv4_only();
+    FALLBACK
+        .read()
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .filter(|addr| !ipv4_only || addr.is_ipv4())
+        .collect()
+}
+
 static GLOBAL: RwLock<Option<BootstrapResolver>> = RwLock::new(None);
 
 /// Install (or clear) the process-wide bootstrap resolver. Called by

@@ -524,6 +524,8 @@ impl ControlPlane {
             routing_pause: self.routing_pause.clone(),
             #[cfg(packet_datapath)]
             buffered_tun_scope: None,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            virtual_dns_ips: Arc::from([]),
             native: self.native.clone(),
             proxy_registry: self.proxy_registry.clone(),
             dns_resolver: self.dns_resolver.clone(),
