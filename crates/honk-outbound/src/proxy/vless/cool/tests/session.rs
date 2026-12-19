@@ -1060,3 +1060,79 @@ async fn xudp_reader_yields_at_pressure_and_keeps_tcp_sibling_live() {
     assert!(udp.receive_backlog());
     session.close();
 }
+
+fn assert_refunded(session: &VlessCoolSession) {
+    assert_eq!(session.receive_budget.available_permits(), 8 << 20);
+    assert_eq!(session.udp_receive_budget.available_permits(), 2 << 20);
+}
+
+#[tokio::test]
+async fn xudp_drains_complete_packet_before_carrier_failure() {
+    let (client, mut wire) = tokio::io::duplex(4096);
+    let udp = connect_single_xudp(Box::new(client), udp_target(), None, [1; 8])
+        .await
+        .unwrap();
+    udp.send_packet_confirmed(b"open").await.unwrap();
+    let id = read_wire_frame(&mut wire).await.id;
+    let frame = response_frame(id, STATUS_KEEP, OPTION_DATA, None, Some(b"xyz"));
+    wire.write_all(&frame).await.unwrap();
+    wire.write_all(&frame[..frame.len() - 1]).await.unwrap();
+    wire.shutdown().await.unwrap();
+    // Wait for failure fanout to stop the writer before reading the queue.
+    assert_eq!(wire.read(&mut [0]).await.unwrap(), 0);
+    let mut out = [0; 3];
+    assert_eq!(udp.recv_packet(&mut out).await.unwrap(), (3, udp_target()));
+    assert_eq!(&out, b"xyz");
+    assert_eq!(
+        udp.recv_packet(&mut out).await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_refunded(&udp.session);
+}
+
+#[tokio::test(start_paused = true)]
+async fn xudp_stalled_children_leave_tcp_receive_credit() {
+    let (client, mut wire) = tokio::io::duplex(1 << 16);
+    let session = connect(Box::new(client), MAX_STREAMS_PER_SESSION);
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        let udp = open_udp(
+            session.clone(),
+            session.try_reserve().unwrap(),
+            udp_target(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("UDP open"));
+        udp.send_packet_confirmed(b"open").await.unwrap();
+        let id = read_wire_frame(&mut wire).await.id;
+        let frame = response_frame(id, STATUS_KEEP, OPTION_DATA, None, Some(&[1; 4096]));
+        for _ in 0..256 {
+            wire.write_all(&frame).await.unwrap();
+        }
+        stalled.push(udp);
+    }
+    let mut tcp = open_tcp(
+        session.clone(),
+        session.try_reserve().unwrap(),
+        udp_target(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("TCP open"));
+    let id = read_wire_frame(&mut wire).await.id;
+    wire.write_all(&response_frame(
+        id,
+        STATUS_KEEP,
+        OPTION_DATA,
+        None,
+        Some(b"a"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(tcp.read_u8().await.unwrap(), b'a');
+    assert_eq!(session.receive_budget.available_permits(), 6 * 1024 * 1024);
+    assert_eq!(session.udp_receive_budget.available_permits(), 0);
+    drop(stalled);
+    assert_refunded(&session);
+}

@@ -48,6 +48,7 @@ const TCP_QUEUE_CAPACITY: usize = 1024;
 const UDP_QUEUE_CAPACITY: usize = 256;
 const WRITER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const RECEIVE_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+const UDP_RECEIVE_BYTE_BUDGET: usize = RECEIVE_BYTE_BUDGET / 4;
 // A line-rate burst can fill the budget before its reader task is first scheduled.
 const RECEIVE_BACKPRESSURE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const READER_YIELD_INTERVAL: usize = 16;
@@ -254,7 +255,7 @@ impl ChildSink {
         };
         *state.lock() = Some(failure);
         if let Self::Udp { queue, .. } = self {
-            queue.close(false);
+            queue.close(true);
         }
     }
 
@@ -272,6 +273,7 @@ impl ChildSink {
 pub struct VlessCoolSession {
     lease: super::SessionLease,
     receive_budget: Arc<tokio::sync::Semaphore>,
+    udp_receive_budget: Arc<tokio::sync::Semaphore>,
     next_id: AtomicU16,
     zero_id_issued: AtomicBool,
     writer: CarrierWriter,
@@ -865,6 +867,7 @@ pub(crate) fn connect(
         child_epoch: Default::default(),
         ending_ids: Mutex::new(HashSet::new()),
         receive_budget: Arc::new(tokio::sync::Semaphore::new(RECEIVE_BYTE_BUDGET)),
+        udp_receive_budget: Arc::new(tokio::sync::Semaphore::new(UDP_RECEIVE_BYTE_BUDGET)),
         tasks: Mutex::new(Vec::with_capacity(2)),
         task_scope: crate::runtime::TaskScope::capture(),
     });

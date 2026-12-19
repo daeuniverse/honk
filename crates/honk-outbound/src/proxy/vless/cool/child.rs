@@ -497,7 +497,7 @@ impl VlessXudpTransport {
 impl Drop for VlessXudpTransport {
     fn drop(&mut self) {
         self.session.remove_child(self.id);
-        // Also release an unread final packet if END already detached this child.
+        // Also release unread packets if END or failure already detached this child.
         self.queue.close(false);
         let Ok(state) = self.write.try_lock() else {
             return;
@@ -611,7 +611,10 @@ async fn open_udp_with_id(
         ))));
     }
     let target_domain = target_domain.map(Arc::<str>::from);
-    let queue = UdpQueue::new(session.receive_budget.clone());
+    let queue = UdpQueue::new(
+        session.receive_budget.clone(),
+        session.udp_receive_budget.clone(),
+    );
     let failure = Arc::new(Mutex::new(None));
     let ended = Arc::new(AtomicBool::new(false));
     session

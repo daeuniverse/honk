@@ -47,14 +47,16 @@ pub(super) struct UdpQueue {
     // acquire/release state is its epoch; later KEEP sends never change it.
     pub(super) destination: OnceLock<UdpDestination>,
     budget: Arc<Semaphore>,
+    udp_budget: Arc<Semaphore>,
     state: Mutex<State>,
 }
 
 impl UdpQueue {
-    pub(super) fn new(budget: Arc<Semaphore>) -> Arc<Self> {
+    pub(super) fn new(budget: Arc<Semaphore>, udp_budget: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             destination: OnceLock::new(),
             budget,
+            udp_budget,
             state: Mutex::default(),
         })
     }
@@ -78,12 +80,16 @@ impl UdpQueue {
         if state.closed || state.packets.len() == UDP_QUEUE_CAPACITY {
             return Dispatch::Ordinary;
         }
+        let Ok(udp) = self.udp_budget.try_acquire_many(len as u32) else {
+            return Dispatch::Ordinary;
+        };
         let Ok(permit) = self.budget.try_acquire_many(len as u32) else {
             return Dispatch::Ordinary;
         };
         state.packets.push_back((data, peer));
         state.bytes += len;
         permit.forget();
+        udp.forget();
         let full = state.packets.len() == UDP_QUEUE_CAPACITY;
         let wake = state.reader.take();
         drop(state);
@@ -125,14 +131,18 @@ impl UdpQueue {
         let batch = slots.tail(first, |out| state.take(out));
         let refund = before - state.bytes;
         drop(state);
-        if refund != 0 {
-            self.budget.add_permits(refund);
-        }
+        self.refund(refund);
         Poll::Ready(Ok(Some(batch)))
     }
 
-    // A peer END may itself carry a final data packet. Keep that FIFO readable
-    // until consumed or the transport goes away; never recycle after close.
+    fn refund(&self, bytes: usize) {
+        if bytes != 0 {
+            self.budget.add_permits(bytes);
+            self.udp_budget.add_permits(bytes);
+        }
+    }
+
+    // Drain complete packets before END or failure, but discard them on teardown.
     pub(super) fn close(&self, drain: bool) {
         let mut state = self.state.lock();
         state.closed = true;
@@ -145,9 +155,7 @@ impl UdpQueue {
         };
         let wake = state.reader.take();
         drop(state);
-        if refund != 0 {
-            self.budget.add_permits(refund);
-        }
+        self.refund(refund);
         if let Some(w) = wake {
             w.wake();
         }
@@ -157,9 +165,7 @@ impl UdpQueue {
 impl Drop for UdpQueue {
     fn drop(&mut self) {
         let bytes = self.state.get_mut().bytes;
-        if bytes != 0 {
-            self.budget.add_permits(bytes);
-        }
+        self.refund(bytes);
     }
 }
 
@@ -167,12 +173,13 @@ impl Drop for UdpQueue {
 mod tests {
     use super::*;
     use crate::proxy::DatagramSlot;
-    use crate::proxy::vless::cool::RECEIVE_BYTE_BUDGET;
+    use crate::proxy::vless::cool::{RECEIVE_BYTE_BUDGET, UDP_RECEIVE_BYTE_BUDGET};
 
     #[test]
     fn xudp_short_tail_stays_charged_until_drain_after_end() {
         let budget = Arc::new(Semaphore::new(RECEIVE_BYTE_BUDGET));
-        let queue = UdpQueue::new(budget.clone());
+        let udp = Arc::new(Semaphore::new(UDP_RECEIVE_BYTE_BUDGET));
+        let queue = UdpQueue::new(budget.clone(), udp.clone());
         let peer = "192.0.2.1:53".parse().unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         let mut slots = [DatagramSlot::new(1200), DatagramSlot::new(100)];
@@ -209,7 +216,8 @@ mod tests {
     #[test]
     fn xudp_recycles_small_batches_and_refunds_every_exit() {
         let budget = Arc::new(Semaphore::new(RECEIVE_BYTE_BUDGET));
-        let queue = UdpQueue::new(budget.clone());
+        let udp = Arc::new(Semaphore::new(UDP_RECEIVE_BYTE_BUDGET));
+        let queue = UdpQueue::new(budget.clone(), udp.clone());
         let peer = "192.0.2.1:53".parse().unwrap();
         let mut cx = Context::from_waker(Waker::noop());
         let mut slots = [DatagramSlot::new(4096), DatagramSlot::new(4096)];
@@ -239,6 +247,7 @@ mod tests {
         let held = budget.try_acquire_many(RECEIVE_BYTE_BUDGET as u32).unwrap();
         queue.push(1, vec![1], peer);
         assert!(!queue.pending());
+        assert_eq!(udp.available_permits(), UDP_RECEIVE_BYTE_BUDGET);
         drop(held);
         for _ in 0..=UDP_QUEUE_CAPACITY {
             queue.push(1, vec![0; 1200], peer);
@@ -261,11 +270,12 @@ mod tests {
         assert!(queue.state.lock().spare.is_empty());
         assert!(matches!(drain(&mut cx, &mut slots), Poll::Ready(Ok(None))));
         assert_eq!(budget.available_permits(), RECEIVE_BYTE_BUDGET);
-        let last = UdpQueue::new(budget.clone());
+        let last = UdpQueue::new(budget.clone(), udp.clone());
         last.push(2, vec![1; 1000], peer);
         last.close(true);
         assert!(last.pending());
         drop(last);
+        assert_eq!(udp.available_permits(), UDP_RECEIVE_BYTE_BUDGET);
         assert_eq!(budget.available_permits(), RECEIVE_BYTE_BUDGET);
     }
 }
