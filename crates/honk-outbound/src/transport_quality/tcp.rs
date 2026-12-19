@@ -192,6 +192,8 @@ fn unknown_sample(at: Instant) -> CarrierSample {
     CarrierSample {
         at,
         rtt: None,
+        snd_mss: None,
+        advmss: None,
         acknowledged: None,
         transmitted: None,
         lost: None,
@@ -246,7 +248,7 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
             (length
                 >= std::mem::offset_of!(libc::tcp_info, $field)
                     + std::mem::size_of_val(&info.$field))
-            .then_some(u64::from(info.$field))
+            .then_some(info.$field)
         };
     }
     // Linux TCP_ESTABLISHED is 1; libc does not export the state enum.
@@ -256,12 +258,15 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
     }
     CarrierSample {
         at,
+        snd_mss: field!(tcpi_snd_mss),
+        advmss: field!(tcpi_advmss),
         rtt: field!(tcpi_rtt)
+            .map(u64::from)
             .filter(|rtt| *rtt > 0)
             .map(Duration::from_micros),
         acknowledged: field!(tcpi_bytes_acked),
-        transmitted: field!(tcpi_data_segs_out),
-        lost: field!(tcpi_total_retrans),
+        transmitted: field!(tcpi_data_segs_out).map(u64::from),
+        lost: field!(tcpi_total_retrans).map(u64::from),
         lost_bytes: field!(tcpi_bytes_retrans),
         tx_bytes: field!(tcpi_bytes_sent),
         rx_bytes: field!(tcpi_bytes_received),
