@@ -225,6 +225,15 @@ pub use stack::{
     FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,
     ReceiveReport, Rx, Stack, StackStats, StreamError, TcpConsumeError, UdpError, ValidatedSource,
 };
+pub use tcp::ring::{MAX_PARTS as TCP_PAYLOAD_PARTS, TcpPayload};
+
+/// A synchronous send-ring offer. Only a fully accepted exchange may
+/// replace storage, and only with another box of the same size.
+pub enum TcpChunk<'a> {
+    Borrowed(&'a [u8]),
+    Exchange(&'a mut Box<[u8]>, usize),
+}
+
 pub use tcp::{TcpState, TcpStats};
 pub use udp_t::UdpRefuse;
 

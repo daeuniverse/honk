@@ -284,7 +284,10 @@ pub(super) async fn run(
             return (plane, Err(finish_failed_setup(setup, error)));
         }
     };
-    let direct = PacketDriver::prepare_tun_direct(&mut drivers, &budget);
+    let direct = drivers
+        .iter_mut()
+        .try_for_each(PacketDriver::prepare_tun_output)
+        .and_then(|()| PacketDriver::prepare_tun_direct(&mut drivers, &budget));
     let gate = Arc::new(Capture {
         phase: watch::channel(Phase::Starting).0,
         open: admission,

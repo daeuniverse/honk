@@ -253,3 +253,21 @@ async fn private_optimistic_hint_flushes_on_pending() {
         .await;
     f.accounted(32, 32);
 }
+
+#[tokio::test]
+async fn private_burst_needs_uso_for_the_client_family() {
+    for uso4 in [false, true] {
+        let f = Flow::new(1500, 1, uso4, []);
+        let socket = f
+            .pool
+            .create_reply_socket(f.scope.scope(), DST, None)
+            .unwrap();
+        for client in [local(5000), "[::1]:5000".parse().unwrap()] {
+            let mut burst = source::ReplyBurst::default();
+            assert_eq!(
+                burst.start(&f.pool, &socket, client, DST, &[b"x"], || ()),
+                uso4 && client.is_ipv4()
+            );
+        }
+    }
+}

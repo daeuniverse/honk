@@ -932,3 +932,413 @@ async fn record_promotion_waits_for_a_drained_pair_of_full_reads() {
     assert_eq!(exact.get_ref(), &b"-tail".as_slice());
     assert!(exact.buffer().is_empty());
 }
+
+mod relay_writes {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+
+    struct Carrier {
+        io: DuplexStream,
+        calls: usize,
+        polls: usize,
+        vectors: usize,
+        limit: usize,
+        stop: Option<usize>,
+        pause_once: Option<usize>,
+        waiter: Option<std::task::Waker>,
+        vectored: bool,
+        would_block: usize,
+        fail: bool,
+    }
+
+    impl AsyncRead for Carrier {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, dst)
+        }
+    }
+    impl AsyncWrite for Carrier {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.polls += 1;
+            self.waiter = None;
+            if self.pause_once == Some(self.polls) {
+                self.pause_once = None;
+                self.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if self.would_block > 0 {
+                self.would_block -= 1;
+                return Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
+            }
+            if self.stop == Some(self.calls) {
+                return Poll::Pending;
+            }
+            if self.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = self.limit.min(buf.len());
+            let sent = std::task::ready!(Pin::new(&mut self.io).poll_write(cx, &buf[..n]))?;
+            self.calls += 1;
+            Poll::Ready(Ok(sent))
+        }
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectors += 1;
+            assert_eq!(bufs.len(), 2);
+            self.poll_write(cx, &[&bufs[0][..], &bufs[1][..]].concat())
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    type Client = BatchRead<TlsStream<Carrier>>;
+    type Peer = tokio_boring::SslStream<DuplexStream>;
+
+    async fn expect_bytes(peer: &mut Peer, expected: &[u8]) {
+        let mut got = vec![0; expected.len()];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    async fn pair(reads: RecordReads) -> (Client, Peer) {
+        let (cert, key) = server_cert();
+        let acceptor = server_acceptor(&cert, &key);
+        let mut connector = build_connector(&test_node()).unwrap();
+        connector.reads = reads;
+        let (io, peer) = tokio::io::duplex(2 << 20);
+        let io = Carrier {
+            io,
+            calls: 0,
+            polls: 0,
+            vectors: 0,
+            limit: usize::MAX,
+            stop: None,
+            pause_once: None,
+            waiter: None,
+            vectored: false,
+            would_block: 0,
+            fail: false,
+        };
+        let (client, server) = tokio::join!(
+            connector.connect("localhost", io),
+            tokio_boring::accept(&acceptor, peer)
+        );
+        let mut client = client.unwrap();
+        let carrier = client.get_mut().get_mut();
+        carrier.calls = 0;
+        carrier.polls = 0;
+        carrier.vectors = 0;
+        (BatchRead::relay(client), server.unwrap())
+    }
+
+    #[tokio::test]
+    async fn bulk_writes_make_progress_without_an_explicit_flush() {
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        let payload: Vec<_> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for chunk in payload.chunks(65536) {
+                client.write_all(chunk).await.unwrap();
+            }
+            expect_bytes(&mut peer, &payload).await;
+            peer.write_all(b"!").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'!');
+        })
+        .await
+        .unwrap();
+        let stats = client.inner.get_ref().get_ref();
+        assert!(stats.calls <= 20);
+    }
+
+    #[tokio::test]
+    async fn bulk_pending_retries_only_ciphertext_and_releases_storage() {
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        let data = vec![37; 65536];
+        client.write_all(b"small").await.unwrap();
+        assert_eq!(client.inner.get_ref().flight_capacity(), 0);
+        let raw = client.inner.get_mut().get_mut();
+        raw.limit = 777;
+        raw.stop = Some(raw.calls + 1);
+        assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+        assert!((65536..=74000).contains(&client.inner.get_ref().flight_capacity()));
+        client.inner.get_mut().get_mut().stop = None;
+        assert_eq!(client.write(&data).await.unwrap(), data.len());
+        assert_eq!(client.inner.get_ref().flight_capacity(), 0);
+        let mut got = vec![0; data.len() + 5];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..5], b"small");
+        assert_eq!(&got[5..], &data);
+        client.write_all(b"!").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'!');
+    }
+
+    #[tokio::test]
+    async fn blocked_flight_orders_flush_shutdown_and_errors() {
+        use io::ErrorKind::{BrokenPipe, WriteZero};
+        for (shutdown, failure) in [
+            (false, None),
+            (true, None),
+            (false, Some(BrokenPipe)),
+            (false, Some(WriteZero)),
+        ] {
+            let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+            let data = vec![7; 65536];
+            let raw = client.inner.get_mut().get_mut();
+            raw.limit = 311;
+            raw.stop = Some(1);
+            assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+            if shutdown {
+                assert!(futures_util::poll!(std::pin::pin!(client.shutdown())).is_pending());
+            } else {
+                assert!(futures_util::poll!(std::pin::pin!(client.flush())).is_pending());
+            }
+            let raw = client.inner.get_mut().get_mut();
+            raw.stop = None;
+            if let Some(kind) = failure {
+                raw.fail = kind == BrokenPipe;
+                if kind == WriteZero {
+                    raw.limit = 0;
+                }
+                assert_eq!(client.write(&data).await.unwrap_err().kind(), kind);
+                assert!(client.flush().await.is_err());
+                continue;
+            }
+            if shutdown {
+                client.shutdown().await.unwrap();
+            } else {
+                client.flush().await.unwrap();
+                client.write_all(b"next").await.unwrap();
+            }
+            expect_bytes(&mut peer, &data).await;
+            if shutdown {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            } else {
+                expect_bytes(&mut peer, b"next").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_exact_bypasses_flights_and_leaves_raw_suffix() {
+        let (mut client, mut peer) = pair(RecordReads::Exact).await;
+        client.write_all(&vec![55; 65536]).await.unwrap();
+        assert_eq!(client.inner.get_ref().get_ref().calls, 4);
+        assert_eq!(client.inner.get_ref().flight_capacity(), 0);
+        let mut wire = vec![0; 65536];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert!(wire.iter().all(|b| *b == 55));
+        peer.write_all(b"!").await.unwrap();
+        peer.get_mut().write_all(b"raw").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'!');
+        assert!(client.inner.get_ref().buffer().is_empty());
+        client
+            .inner
+            .get_mut()
+            .get_mut()
+            .read_exact(&mut wire[..3])
+            .await
+            .unwrap();
+        assert_eq!(&wire[..3], b"raw");
+    }
+
+    #[tokio::test]
+    async fn vectored_flight_handles_both_sides_of_the_record_boundary() {
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        let data: Vec<_> = (0..65535).map(|i| (i % 251) as u8).collect();
+        let mut got = vec![0; data.len()];
+        for limit in [usize::MAX, 49000, 50000] {
+            let raw = client.inner.get_mut().get_mut();
+            raw.vectored = true;
+            raw.calls = 0;
+            raw.limit = limit;
+            if limit != usize::MAX {
+                raw.stop = Some(1);
+                assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+                client.inner.get_mut().get_mut().stop = None;
+            }
+            client.write_all(&data).await.unwrap();
+            peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, data);
+            assert_eq!(
+                client.inner.get_ref().get_ref().calls,
+                if limit == usize::MAX { 1 } else { 2 }
+            );
+        }
+        client.inner.get_mut().get_mut().fail = true;
+        assert_eq!(
+            client.write(&data).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(client.flush().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_would_block_preserves_the_entire_flight() {
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        for vectored in [false, true] {
+            let raw = client.inner.get_mut().get_mut();
+            raw.vectored = vectored;
+            raw.would_block = 2;
+            let payload = vec![u8::from(vectored); 65536];
+            let mut copy = vec![0; payload.len()];
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                client.write_all(&payload).await.unwrap();
+                peer.read_exact(&mut copy).await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert_eq!(copy, payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn maximum_psh_batches_avoid_tiny_tls_records() {
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        for count in 1..=4 {
+            let raw = client.inner.get_mut().get_mut();
+            raw.vectored = true;
+            raw.polls = 0;
+            raw.vectors = 0;
+            let expected = crate::proxy::anytls::write_max_batch(&mut client, count).await;
+            let mut plain = vec![0; expected.len()];
+            let mut offset = 0;
+            while offset < plain.len() {
+                let n = peer.read(&mut plain[offset..]).await.unwrap();
+                assert!(n >= 8192, "short TLS record: {n} bytes");
+                offset += n;
+            }
+            assert_eq!(plain, expected);
+            let raw = client.inner.get_ref().get_ref();
+            assert_eq!((raw.vectors, raw.polls), (count as usize, count as usize));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_vector_defers_drain_until_retry_flush_or_shutdown() {
+        for action in ["retry", "flush", "shutdown"] {
+            let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+            let raw = client.inner.get_mut().get_mut();
+            raw.vectored = true;
+            raw.stop = Some(0);
+            let data = vec![33; 65542];
+            assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+            let raw = client.inner.get_mut().get_mut();
+            assert_eq!((raw.vectors, raw.polls), (1, 1));
+            raw.stop = None;
+            match action {
+                "retry" => client.write_all(&data).await.unwrap(),
+                "flush" => client.flush().await.unwrap(),
+                _ => client.shutdown().await.unwrap(),
+            }
+            expect_bytes(&mut peer, &data).await;
+            if action == "shutdown" {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            } else {
+                client.write_all(b"!").await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), b'!');
+            }
+        }
+    }
+
+    async fn overflowing(pause: usize, vectored: bool) -> (Client, Peer) {
+        let (mut client, peer) = pair(RecordReads::Buffered).await;
+        let bio = client.inner.get_mut();
+        // Fit only the first record so the next BIO write must drain it.
+        bio.test_flight_limit = Some(20 << 10);
+        bio.get_mut().vectored = vectored;
+        bio.get_mut().pause_once = Some(pause);
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn synchronous_overflow_drain_clears_the_vectored_waiter() {
+        let (mut client, mut peer) = overflowing(1, true).await;
+        let data = vec![0x55; 32 << 10];
+        let result = futures_util::poll!(std::pin::pin!(client.write(&data)));
+        let raw = client.inner.get_ref().get_ref();
+        assert_eq!((raw.vectors, raw.calls), (1, 2));
+        assert!(raw.waiter.is_none());
+        assert!(matches!(result, Poll::Ready(Ok(n)) if n == data.len()));
+        expect_bytes(&mut peer, &data).await;
+    }
+
+    async fn check_overflow_retry(flush: bool, suffix: &[u8], pause: usize) {
+        let (mut client, mut peer) = overflowing(pause, false).await;
+        let data: Vec<_> = (0..32768).map(|i| (i % 251) as u8).collect();
+        assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+        let raw = client.inner.get_mut().get_mut();
+        raw.waiter
+            .take()
+            .expect("blocked write needs a waiter")
+            .wake();
+        let n = client.write(&data).await.unwrap();
+        assert_eq!(n, data.len());
+        if flush {
+            client.flush().await.unwrap();
+        }
+        if !suffix.is_empty() {
+            client.write_all(suffix).await.unwrap();
+        }
+        let expected = [&data[..], suffix].concat();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn overflow_retry_commits_once_before_write_flush_or_shutdown() {
+        for pause in [1, 2] {
+            check_overflow_retry(false, b"!", pause).await;
+            check_overflow_retry(true, b"after", pause).await;
+            check_overflow_retry(false, b"", pause).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_would_block_wakes_the_write_task() {
+        use std::task::{Wake, Waker};
+        #[derive(Default)]
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (mut client, mut peer) = overflowing(2, false).await;
+        let data = vec![0x76; 32768];
+        assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
+        let raw = client.inner.get_mut().get_mut();
+        raw.waiter.take().unwrap().wake();
+        raw.would_block = 1;
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(flag.clone());
+        assert!(
+            Pin::new(&mut client)
+                .poll_write(&mut Context::from_waker(&waker), &data)
+                .is_pending()
+        );
+        assert!(flag.0.load(Ordering::Relaxed));
+        client.write_all(&data).await.unwrap();
+        expect_bytes(&mut peer, &data).await;
+    }
+}

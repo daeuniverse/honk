@@ -693,6 +693,17 @@ async fn tcp_roundtrip(method_name: &'static str, password: &'static str) {
         .await
         .unwrap();
     assert_2022_echo(&mut stream.stream).await;
+    use tokio::io::AsyncBufReadExt;
+    let codec = stream.buffered_duplex_mut().expect("lend SS2022 response");
+    codec.write_all(b"short writer").await.unwrap();
+    let first = codec.fill_buf().await.unwrap();
+    assert_eq!(first, b"short writer");
+    let suffix = first[6..].as_ptr();
+    codec.consume(6);
+    let second = codec.fill_buf().await.unwrap();
+    assert_eq!(second, b"writer");
+    assert_eq!(second.as_ptr(), suffix);
+    codec.consume(6);
 }
 
 async fn assert_2022_echo<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(stream: &mut S) {

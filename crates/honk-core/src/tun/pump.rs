@@ -186,9 +186,11 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             )?;
             Ok(read_more || direct_more || write_more)
         })?;
+        if serviced || external_ready {
+            return Poll::Ready(Ok(()));
+        }
         let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
-        let ready = poll_deadline(timer, deadline, cx).is_ready();
-        if serviced || external_ready || ready {
+        if poll_deadline(timer, deadline, cx).is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -277,6 +279,7 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
             first_group: 0,
             _memory: memory,
         };
+        pump.drivers.as_mut()[0].prepare_tun_output()?;
         pump.direct_fence = Some(
             PacketDriver::prepare_tun_direct(pump.drivers.as_mut(), budget)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
@@ -360,9 +363,25 @@ pub(crate) fn admit_packet(
     }
 }
 pub(crate) fn turn_limit(attempts: usize, bytes: usize, started: Instant, maximum: usize) -> bool {
-    attempts >= maximum
-        || bytes >= TURN_BYTES
-        || (attempts != 0 && attempts.is_multiple_of(8) && started.elapsed() >= TURN_TIME)
+    let mut sample = started;
+    turn_limit_at(attempts, bytes, started, maximum, &mut sample)
+}
+
+fn turn_limit_at(
+    attempts: usize,
+    bytes: usize,
+    started: Instant,
+    maximum: usize,
+    service_at: &mut Instant,
+) -> bool {
+    if attempts >= maximum || bytes >= TURN_BYTES {
+        return true;
+    }
+    if attempts != 0 && attempts.is_multiple_of(8) {
+        *service_at = Instant::now().max(*service_at);
+        return service_at.duration_since(started) >= TURN_TIME;
+    }
+    false
 }
 
 pub(crate) fn service_turn(
@@ -379,7 +398,7 @@ pub(crate) fn service_turn(
     let mut rescan = false;
     for driver in drivers {
         if result.is_ok() {
-            rescan |= driver.finish_tun_turn(cx, Instant::now());
+            rescan |= driver.finish_tun_turn(cx, now, matches!(result, Ok(true)) || rescan);
         } else {
             driver.finish_turn(cx, Instant::now());
         }
@@ -466,10 +485,10 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     *first_group = (first + 1) % groups;
     'groups: for offset in 0..groups {
         let group = (first + offset) % groups;
-        let driver = &mut drivers[group / 2];
+        let mut driver = drivers[group / 2].tun_writer();
         let class = [TxClass::Control, TxClass::Bulk][group % 2];
         for _ in 0..BATCH {
-            if !open() || turn_limit(attempts, bytes, now, BATCH * 2) {
+            if !open() || turn_limit_at(attempts, bytes, now, BATCH * 2, &mut service_at) {
                 return Ok(true);
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
@@ -482,7 +501,8 @@ pub(crate) fn write_output_turn<const VNET: bool>(
             }) {
                 Ok(TunOutput::Packet(len)) => {
                     bytes += record_bytes::<VNET>(len);
-                    if attempts.is_multiple_of(4) {
+                    // Every eighth attempt already refreshes at the budget check.
+                    if attempts % 8 == 4 {
                         service_at = Instant::now().max(service_at);
                     }
                 }
@@ -914,6 +934,12 @@ pub(super) fn require_complete_write(count: usize, length: usize) -> io::Result<
         format!("TUN packet boundary violation: accepted {count} of {length} bytes; no replay"),
     ))
 }
+
+#[cfg(test)]
+thread_local! {
+    static RESETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn poll_deadline(
     mut timer: Pin<&mut Option<tokio::time::Sleep>>,
     deadline: Option<Instant>,
@@ -929,7 +955,13 @@ pub(crate) fn poll_deadline(
     }
     let deadline = tokio::time::Instant::from_std(deadline);
     if let Some(mut sleep) = timer.as_mut().as_pin_mut() {
-        sleep.as_mut().reset(deadline);
+        // A superseded short timer must not wake the owner. Even when the
+        // target is unchanged, poll below to register the current task.
+        if sleep.deadline() != deadline {
+            #[cfg(test)]
+            RESETS.update(|n| n + 1);
+            sleep.as_mut().reset(deadline);
+        }
     } else {
         timer.set(Some(tokio::time::sleep_until(deadline)));
     }

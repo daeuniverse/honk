@@ -22,6 +22,7 @@ use super::{
 use crate::session::SpeculativeCheckout;
 
 mod inbound;
+pub use inbound::Frame;
 mod overflow;
 mod padding;
 mod uot;
@@ -54,6 +55,70 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const FRAME_HEADER_LEN: usize = 7;
+
+// Recycle only whole, similarly sized allocations. Independent of the number
+// of sessions/streams; a short queued body cannot retain a bulk window.
+thread_local! {
+    static FRAMES: std::cell::RefCell<Vec<CachedFrame>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+enum CachedFrame {
+    Buffer(bytes::BytesMut),
+    Chunk(Box<[u8]>),
+}
+
+fn cached_frame(matches: impl Fn(&CachedFrame) -> bool) -> Option<CachedFrame> {
+    FRAMES.with_borrow_mut(|pool| {
+        let index = pool.iter().rposition(matches)?;
+        Some(pool.swap_remove(index))
+    })
+}
+
+fn frame_buffer(len: usize) -> bytes::BytesMut {
+    if len >= 4096
+        && let Some(CachedFrame::Buffer(buf)) = cached_frame(
+            |b| matches!(b, CachedFrame::Buffer(buf) if (len..=len + 256).contains(&buf.capacity())),
+        )
+    {
+        return buf;
+    }
+    bytes::BytesMut::with_capacity(len)
+}
+
+fn frame_chunk(size: usize) -> Box<[u8]> {
+    match cached_frame(|b| matches!(b, CachedFrame::Chunk(buf) if buf.len() == size)) {
+        Some(CachedFrame::Chunk(buf)) => buf,
+        _ => vec![0; size].into_boxed_slice(),
+    }
+}
+
+fn recycle_frame(mut buf: bytes::BytesMut) {
+    if !(4096..=66_048).contains(&buf.capacity()) {
+        return;
+    }
+    buf.clear();
+    cache_frame(CachedFrame::Buffer(buf));
+}
+
+fn cache_frame(buf: CachedFrame) {
+    let _ = FRAMES.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        // One striped PSH must fit without raising the four-frame byte ceiling.
+        let capacity = |b: &CachedFrame| match b {
+            CachedFrame::Chunk(data) => data.len(),
+            CachedFrame::Buffer(data) => data.capacity(),
+        };
+        let limit = if matches!(buf, CachedFrame::Chunk(_)) {
+            inbound::BODY_PARTS
+        } else {
+            4
+        };
+        let mut total = capacity(&buf) + pool.iter().map(capacity).sum::<usize>();
+        while pool.len() >= limit || total > 4 * 66_048 {
+            total -= capacity(&pool.remove(0));
+        }
+        pool.push(buf);
+    });
+}
 
 /// sing-anytls defaults (session/client.go). honk applies a configured timeout as given, with no clamp.
 const DEFAULT_IDLE_CHECK_INTERVAL_SECS: u64 = 30;
@@ -653,7 +718,7 @@ impl AnyTlsSession {
     fn enqueue_confirmed_data_with_permit(
         &self,
         sid: u32,
-        frame: bytes::Bytes,
+        frame: impl Into<writer::DataFrame>,
         permit: DataPermit,
     ) -> std::io::Result<tokio::sync::oneshot::Receiver<bool>> {
         let (completion, completed) = tokio::sync::oneshot::channel();
@@ -670,7 +735,7 @@ impl AnyTlsSession {
             }
             self.writer_q.push_batch([FrameCommand::Data {
                 sid,
-                frame,
+                frame: frame.into(),
                 _permit: permit,
                 completion: Some(completion),
             }])
@@ -749,7 +814,7 @@ impl AnyTlsSession {
     fn enqueue_data_with_permit(
         &self,
         sid: u32,
-        frame: bytes::Bytes,
+        frame: impl Into<writer::DataFrame>,
         permit: DataPermit,
     ) -> std::io::Result<()> {
         let queued = {
@@ -765,7 +830,7 @@ impl AnyTlsSession {
             }
             self.writer_q.push_batch([FrameCommand::Data {
                 sid,
-                frame,
+                frame: frame.into(),
                 _permit: permit,
                 completion: None,
             }])
@@ -1134,25 +1199,23 @@ impl AnyTlsSession {
     async fn dispatch_payload(
         self: &Arc<Self>,
         route: &inbound::TcpRoute,
-        bytes: bytes::Bytes,
+        bytes: impl Into<inbound::Body>,
         credit: tokio::sync::OwnedSemaphorePermit,
-    ) {
+    ) -> Option<usize> {
         let sid = route.sid;
-        let Some(inbound) = route.inbound.upgrade() else {
-            return;
-        };
+        let inbound = route.inbound.upgrade()?;
         let delivery = inbound.delivery_guard();
-        let Some(tx) = route.sender(self) else { return };
+        let tx = route.sender(self)?;
         let data = InboundPayload::for_tcp(bytes, credit, Arc::clone(&inbound));
         if self.overflow_has(sid) {
             drop(delivery);
             self.park_overflow(sid, StreamEvent::Data(data)).await;
-            return;
+            return None;
         }
         let result = tx.try_send(StreamEvent::Data(data));
         drop(delivery);
         match result {
-            Ok(()) => {}
+            Ok(()) => return Some(tx.capacity()),
             Err(mpsc::error::TrySendError::Full(ev)) => {
                 self.park_overflow(sid, ev).await;
             }
@@ -1160,6 +1223,7 @@ impl AnyTlsSession {
                 self.end_stream(sid, false);
             }
         }
+        None
     }
 
     async fn dispatch_fin(self: &Arc<Self>, sid: u32) {
@@ -1473,7 +1537,7 @@ async fn connect_transport(
         crate::runtime::flow_observation::Milestone::TransportReady,
     );
     debug!("AnyTLS: TLS handshake completed with {}", addr);
-    let (read, write) = tokio::io::split(crate::tls::BatchRead::new(tls));
+    let (read, write) = tokio::io::split(crate::tls::BatchRead::relay(tls));
 
     Ok((Box::new(read), Box::new(write), auth))
 }
@@ -1555,7 +1619,7 @@ impl AnyTlsHandler {
 
 /// Direct `AsyncRead`/`AsyncWrite` over a session stream. Avoiding an
 /// intermediate duplex bridge removes two task hops and two copies per byte.
-pub(crate) struct AnyTlsStream {
+pub struct AnyTlsStream {
     session: Arc<AnyTlsSession>,
     sid: u32,
     receive: Arc<parking_lot::Mutex<TcpReceiveState>>,
@@ -1810,7 +1874,14 @@ async fn read_frame_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     len: usize,
 ) -> std::io::Result<bytes::Bytes> {
-    super::packet::frames::read_body(reader, len, "AnyTLS frame body ended early").await
+    super::packet::frames::read_body_into(
+        reader,
+        len,
+        "AnyTLS frame body ended early",
+        frame_buffer(len),
+    )
+    .await
+    .map(bytes::BytesMut::freeze)
 }
 
 async fn drain_frame_body<R>(reader: &mut R, mut len: usize) -> std::io::Result<()>
@@ -1839,3 +1910,6 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::write_max_batch;

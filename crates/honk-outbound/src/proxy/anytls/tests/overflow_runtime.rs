@@ -456,8 +456,7 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
         })
         .collect();
 
-    let mut observed = Vec::with_capacity(EVENTS);
-    while observed.len() != EVENTS {
+    for sequence in 0..EVENTS {
         session.flush_overflow(sid);
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -465,7 +464,7 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
             .expect("ordered overflow channel closed");
         match event {
             StreamEvent::Data(data) => {
-                observed.push(u16::from_be_bytes(data[..].try_into().unwrap()) as usize);
+                assert_eq!(data, (sequence as u16).to_be_bytes().to_vec());
             }
             StreamEvent::Fin | StreamEvent::Error(_) => {
                 panic!("unexpected terminal event")
@@ -477,7 +476,6 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
         kicker.await.unwrap();
     }
 
-    assert_eq!(observed, (0..EVENTS).collect::<Vec<_>>());
     let overflow = session.overflow.lock();
     assert_eq!(overflow.usage(), OverflowUsage::default());
     assert!(!overflow.flushing.contains(&sid));

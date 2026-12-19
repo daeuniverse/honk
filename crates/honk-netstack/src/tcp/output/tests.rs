@@ -656,3 +656,56 @@ fn tso_bursts_span_packets_but_stop_at_two_milliseconds() {
         }
     }
 }
+
+fn paced_loss(dupacks: bool) {
+    let mut rig = Rig::established();
+    rig.t.timestamps = false;
+    rig.t.pmtu = 1500;
+    let mss = rig.t.send_mss();
+    rig.t.cc = crate::tcp::cc::Cc::Cubic(crate::tcp::cubic::Cubic::new(10 * mss));
+    rig.t.rtt.sample(Duration::from_millis(5));
+    // Eight segments drain the two-millisecond bucket; two more await TSO.
+    rig.write(&vec![1; 10 * mss as usize]);
+    for _ in 0..8 {
+        rig.send_contiguous();
+    }
+    let t = &mut rig.t;
+    assert_eq!(t.pacer.tokens(), 0);
+    if dupacks {
+        let ack = Header {
+            src_port: t.tuple.remote.port(),
+            dst_port: t.tuple.local.port(),
+            seq: t.rcv_nxt,
+            ack: t.snd_una,
+            flags: ACK,
+            window: u16::MAX,
+            urgent: 0,
+            options: Options::default(),
+        };
+        for _ in 0..3 {
+            assert!(t.input(rig.now, &ack, &[], 0, &mut rig.pool).accepted);
+        }
+    } else {
+        t.sent.mark_first_lost();
+    }
+    let rate = Pacer::rate(t.cc.cwnd(), t.rtt.srtt(), t.cc.pacing_gain()).unwrap();
+    let wake = rig.now + Duration::from_nanos((u64::from(mss) * 1_000_000_000).div_ceil(rate));
+    let first = t.snd_una;
+    t.pacing_deadline = Some(rig.now);
+    assert!(matches!(
+        rig.no_emit(MAX_LEN, TxCaps::ALL),
+        IovTransmit::Progress
+    ));
+    assert_eq!(rig.t.pacing_deadline, Some(wake));
+    rig.now = wake;
+    let packet = rig.retry(TxCaps::ALL, true, (0, mss as usize));
+    assert_eq!(packet.tcp().0.seq, first);
+    assert_eq!(rig.t.pacing_deadline, None);
+}
+
+#[test]
+fn paced_retransmission_precedes_new_tso_data() {
+    for duplicate_acks in [false, true] {
+        paced_loss(duplicate_acks);
+    }
+}

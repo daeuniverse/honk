@@ -206,12 +206,17 @@ impl Table {
         Some(flow)
     }
 
-    pub fn get_mut(&mut self, id: FlowId) -> Option<&mut Flow> {
+    // The protocol retains ownership after closing the application handle.
+    pub fn transmitter(&mut self, id: FlowId) -> Option<&mut Flow> {
         let slot = self.slots.get_mut(id.idx as usize)?;
         if slot.generation != id.generation {
             return None;
         }
-        let flow = slot.flow.as_mut()?;
+        slot.flow.as_mut()
+    }
+
+    pub fn get_mut(&mut self, id: FlowId) -> Option<&mut Flow> {
+        let flow = self.transmitter(id)?;
         if matches!(flow, Flow::Tcp(t) if !t.app_open) || matches!(flow, Flow::TimeWait(_)) {
             return None;
         }

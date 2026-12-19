@@ -121,8 +121,9 @@ At shutdown, `TUN handoff stopped` reports each destination queue and a device t
 
 TX funds 65,535-byte CPU frames separately from logical MTU; MSS/PMTU and ordinary
 UDP MTU behavior do not increase. Every output includes a 10-byte vnet header,
-including plain ACK/UDP/control records. One writev submits that header and the
-immutable lease bytes; the kernel segments TSO and completes partial checksums.
+including plain ACK/UDP/control records. One `writev` submits the header and packet. When
+application streams can run concurrently, the driver releases the scope lock
+before the syscall. The kernel segments TSO and completes partial checksums.
 
 The owner services every driver before and after bounded RX. RX is limited to 32
 syscall attempts/packets, 1 MiB or 1 ms per turn. TX rotates scope/class groups,
@@ -132,7 +133,7 @@ In multi-queue mode each worker services its own driver within bounded turns.
 
 | TUN write result | Ownership |
 | --- | --- |
-| Full vnet+IP record length | Kernel accepted this one record; release the lease outside the scope lock. This is neither remote delivery nor TCP ACK. |
+| Full vnet+IP record length | The kernel accepted the record. Release a staged lease on the next pull or at turn exit. This is neither remote delivery nor TCP ACK. |
 | EAGAIN/EWOULDBLOCK | Retain the same lease, metadata, bytes, scope and original FlowId at its class head; register writable and retry that record. |
 | EINTR | Retain the same lease, metadata and bytes; retry/yield within the finite syscall budget. |
 | Zero or short write | Fatal packet-boundary violation; never write a suffix or replay the whole packet. Preserve the reported partial outcome and dispose local ownership explicitly. |

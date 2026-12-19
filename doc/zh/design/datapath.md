@@ -93,8 +93,8 @@ Endpoint/WireGuard 信任规则不变。借用 UDP 在下一次 read 前经 fund
 关机时 `TUN handoff stopped` 按目标队列和整机汇总本地处理及成功跨队列投递的 TCP、UDP、分片、重组完成和其他输入。`inbox_full` 和 `pool_empty` 分别统计收件队列满和共享池空，`max_inbox_depth` 和 `max_pool_in_use` 记录峰值占用。
 
 TX 为 CPU frame 单独计费 65,535 字节容量，不放大逻辑 MTU、MSS/PMTU 或普通
-UDP MTU。所有输出均带 10 字节 vnet 头，包括普通 ACK/UDP/control；一次 writev
-提交该头与不可变 lease 字节，由内核分段 TSO 并完成 partial checksum。
+UDP MTU。所有输出均带 10 字节 vnet 头，包括普通 ACK/UDP/control；一次 `writev`
+提交头和报文。应用流可并发读写时，驱动在系统调用前释放作用域锁。内核负责 TSO 分段和补全校验和。
 
 Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall 尝试/包、1 MiB
 或 1 ms。TX 轮转 scope/class 组并保留 pending lease，共用有界 syscall/byte/time
@@ -103,7 +103,7 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 
 | TUN write 结果 | 所有权 |
 | --- | --- |
-| 完整 vnet+IP record 长度 | 内核接受这一个 record，锁外释放 lease；不等于远端交付或 TCP ACK。 |
+| 完整 vnet+IP record 长度 | 内核已接受该记录。驱动在下次取包或本轮结束时释放暂存报文的租约。这不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |

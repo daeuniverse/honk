@@ -656,6 +656,9 @@ async fn run_owned(
     let timer = None;
     tokio::pin!(timer);
     let started = async {
+        for driver in &mut runtime.pump.drivers {
+            driver.prepare_tun_output()?;
+        }
         if !tun.host_facts {
             runtime.pump.direct_fence =
                 PacketDriver::prepare_tun_direct(&mut runtime.pump.drivers, &budget)?;

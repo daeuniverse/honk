@@ -662,3 +662,61 @@ async fn target_evidence_is_scoped_to_sid_and_uot_ack_is_not_target_confirmation
     drop((transport, first_stream, second_stream));
     session.close();
 }
+
+async fn synack_behind_slow_uot_streams(count: usize) {
+    let (session, mut server) = establish_test_session("127.0.0.1:443").await;
+    expect_handshake(&mut server).await;
+    let target = vec![1, 1, 1, 1, 1, 0, 80];
+    let mut streams = Vec::new();
+    for _ in 0..count {
+        let stream = session
+            .open_uot_stream(target.clone(), session.try_reserve().unwrap())
+            .await
+            .unwrap();
+        for _ in 0..UOT_DRAIN_QUEUE_CAP {
+            write_frame(&mut server, CMD_PSH, stream.0, b"x")
+                .await
+                .unwrap();
+        }
+        streams.push(stream);
+    }
+    session.peer_supports_synack.store(true, Ordering::Release);
+    let mut tcp = session
+        .open_stream_direct(target, session.try_reserve().unwrap())
+        .await
+        .unwrap();
+    assert!(session.synack_pending.lock().sids.contains_key(&tcp.sid));
+    for i in 0..40 {
+        write_frame(&mut server, CMD_PSH, streams[i % count].0, b"y")
+            .await
+            .unwrap();
+    }
+    write_frame(&mut server, CMD_SYNACK, tcp.sid, &[])
+        .await
+        .unwrap();
+    write_frame(&mut server, CMD_PSH, tcp.sid, b"t")
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let slow_reader = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            streams[0].1.recv().await.unwrap();
+        }
+    };
+    tokio::select! {
+        result = tcp.read_u8() => assert_eq!(result.unwrap(),b't'),
+        _ = slow_reader => unreachable!(),
+    }
+    assert!((Duration::from_millis(100)..=Duration::from_millis(105)).contains(&start.elapsed()));
+    assert!(session.synack_pending.lock().sids.is_empty());
+    let live = session.streams.lock().unwrap();
+    assert!(streams.iter().all(|(sid, _, _)| !live.contains_key(sid)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_uot_streams_share_one_grace_before_synack() {
+    for count in [1, 20] {
+        synack_behind_slow_uot_streams(count).await;
+    }
+}

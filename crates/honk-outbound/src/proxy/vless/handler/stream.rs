@@ -341,6 +341,24 @@ pub(super) const VISION_COMMAND_DIRECT: u8 = Terminal::Direct as u8;
 const FRAME_OVERHEAD: usize = 21;
 const FRAME_LIMIT: usize = 8192;
 
+impl ProxyStream {
+    pub(in crate::proxy) fn is_plain_vless_tls(io: &dyn std::any::Any) -> bool {
+        type Tls = crate::tls::BatchRead<crate::tls::TlsStream<ObservedTcp>>;
+        io.is::<ResponseHeaderStrip<
+            crate::proxy::RuntimeOwnedIo<Tls, Option<tokio::sync::OwnedSemaphorePermit>>,
+        >>()
+    }
+}
+
+pub(super) async fn start_plain<S: AsyncReadWrite + 'static>(
+    mut stream: S,
+    header: &[u8],
+) -> io::Result<Box<dyn AsyncReadWrite>> {
+    stream.write_all(header).await?;
+    stream.flush().await?;
+    Ok(Box::new(ResponseHeaderStrip::new(stream)))
+}
+
 /// Sends the VLESS request before the carrier is handed out, so its failures
 /// and deadline stay inside the dial, then wraps `inner` for the response.
 /// A Vision flow adds its first frame to the same write.
@@ -353,9 +371,7 @@ where
     S: AsyncReadWrite + DirectIo + 'static,
 {
     let Some(uuid) = vision else {
-        inner.write_all(header).await?;
-        inner.flush().await?;
-        return Ok(Box::new(ResponseHeaderStrip::new(inner)));
+        return start_plain(inner, header).await;
     };
     inner.write_all(&vision_request(header, uuid)).await?;
     inner.flush().await?;

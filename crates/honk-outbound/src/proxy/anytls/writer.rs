@@ -18,7 +18,7 @@ pub(super) enum FrameCommand {
     /// A PSH frame, header included, serialized by [`data_frame`].
     Data {
         sid: u32,
-        frame: bytes::Bytes,
+        frame: DataFrame,
         _permit: DataPermit,
         completion: Option<tokio::sync::oneshot::Sender<bool>>,
     },
@@ -29,13 +29,47 @@ pub(super) enum FrameCommand {
     },
 }
 
-/// Serialize a PSH frame in the payload's one copy, so the writer can send
-/// it without copying it again.
-pub(super) fn data_frame(sid: u32, payload: &[u8]) -> bytes::Bytes {
-    let mut frame = bytes::BytesMut::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&[0; FRAME_HEADER_LEN]);
-    frame.extend_from_slice(payload);
-    seal_data_frame(sid, frame)
+// A maximum PSH is four records plus six bytes. Carry the short tail
+// into the next frame's prefix instead of copying almost a whole record.
+const PREFIX: usize = 64;
+pub(super) struct DataFrame {
+    pub(super) storage: bytes::BytesMut,
+    start: usize,
+}
+
+impl From<bytes::Bytes> for DataFrame {
+    fn from(frame: bytes::Bytes) -> Self {
+        Self {
+            storage: frame.into(),
+            start: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for DataFrame {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.storage[self.start..]
+    }
+}
+
+impl Drop for DataFrame {
+    fn drop(&mut self) {
+        super::recycle_frame(std::mem::take(&mut self.storage));
+    }
+}
+
+pub(super) fn data_frame(sid: u32, payload: &[u8]) -> DataFrame {
+    let start = if payload.len() >= TLS_RECORD {
+        PREFIX
+    } else {
+        0
+    };
+    let mut storage = super::frame_buffer(start + FRAME_HEADER_LEN + payload.len());
+    storage.resize(start, 0);
+    storage.extend_from_slice(&header(CMD_PSH, sid, payload.len()));
+    storage.extend_from_slice(payload);
+    DataFrame { storage, start }
 }
 
 /// Write the PSH header into the `FRAME_HEADER_LEN` bytes reserved at the
@@ -56,7 +90,16 @@ fn header(cmd: u8, sid: u32, len: usize) -> [u8; FRAME_HEADER_LEN] {
 }
 
 impl FrameCommand {
-    /// Serialized size (header + payload).
+    fn is_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::Control {
+                cmd: CMD_SETTINGS,
+                ..
+            }
+        )
+    }
+
     fn wire_len(&self) -> usize {
         match self {
             FrameCommand::Data { frame, .. } => frame.len(),
@@ -64,7 +107,6 @@ impl FrameCommand {
         }
     }
 
-    /// Append the serialized frame to `buf`.
     pub(super) fn encode_into(&self, buf: &mut bytes::BytesMut) {
         match self {
             FrameCommand::Data { frame, .. } => buf.extend_from_slice(frame),
@@ -85,15 +127,30 @@ const TLS_RECORD: usize = 16 * 1024;
 /// frames that do not fill a record of their own.
 pub(super) async fn write_batch<W: AsyncWrite + Unpin + ?Sized>(
     write: &mut W,
-    batch: &[FrameCommand],
+    batch: &mut [FrameCommand],
     buf: &mut bytes::BytesMut,
 ) -> std::io::Result<()> {
     buf.clear();
-    for cmd in batch {
+    let count = batch.len();
+    for (idx, cmd) in batch.iter_mut().enumerate() {
         let FrameCommand::Data { frame, .. } = cmd else {
             cmd.encode_into(buf);
             continue;
         };
+        if buf.len() <= frame.start {
+            let start = frame.start - buf.len();
+            frame.storage[start..frame.start].copy_from_slice(buf);
+            buf.clear();
+            let wire = &frame.storage[start..];
+            let direct = if idx + 1 == count {
+                wire.len()
+            } else {
+                wire.len() / TLS_RECORD * TLS_RECORD
+            };
+            write.write_all(&wire[..direct]).await?;
+            buf.extend_from_slice(&wire[direct..]);
+            continue;
+        }
         let head = (TLS_RECORD - buf.len() % TLS_RECORD) % TLS_RECORD;
         let direct = frame.len().saturating_sub(head) / TLS_RECORD * TLS_RECORD;
         if direct == 0 {
@@ -101,10 +158,8 @@ pub(super) async fn write_batch<W: AsyncWrite + Unpin + ?Sized>(
             continue;
         }
         buf.extend_from_slice(&frame[..head]);
-        if !buf.is_empty() {
-            write.write_all(buf).await?;
-            buf.clear();
-        }
+        write.write_all(buf).await?;
+        buf.clear();
         write.write_all(&frame[head..head + direct]).await?;
         buf.extend_from_slice(&frame[head + direct..]);
     }
@@ -154,16 +209,39 @@ impl WriterQueue {
         if self.closed.load(Ordering::Acquire) || queue.len().saturating_add(N) > WRITER_QUEUE_CAP {
             return Err(cmds);
         }
+        // Only the single writer waits, and only on an empty queue.
+        let wake = queue.is_empty();
         queue.extend(cmds);
         drop(queue);
-        self.notify.notify_one();
+        if wake {
+            self.notify.notify_one();
+        }
         Ok(())
     }
 
-    pub(super) async fn pop(&self) -> Option<FrameCommand> {
+    // Once padding stops, pop and gather under one lock. While padding is
+    // active the writer must snapshot its scheme *after* waiting for data.
+    pub(super) async fn pop_batch(
+        &self,
+        out: &mut Vec<FrameCommand>,
+        unpadded: bool,
+    ) -> Option<()> {
         loop {
-            if let Some(cmd) = self.queue.lock().pop_front() {
-                return Some(cmd);
+            {
+                let mut queue = self.queue.lock();
+                if let Some(first) = queue.pop_front() {
+                    let initial = first.is_settings();
+                    out.push(first);
+                    if initial || unpadded {
+                        let extra = if initial {
+                            2
+                        } else {
+                            WRITER_BATCH_MAX_FRAMES - 1
+                        };
+                        Self::drain_available(&mut queue, out, extra, WRITER_BATCH_MAX_BYTES);
+                    }
+                    return Some(());
+                }
             }
             if self.closed.load(Ordering::Acquire) {
                 return None;
@@ -172,17 +250,13 @@ impl WriterQueue {
         }
     }
 
-    /// Move up to `max_frames` already-queued commands (staying under
-    /// `max_bytes` of serialized payload) to the end of `out` without
-    /// blocking. Only drains what is queued *now* — never waits, so it adds
-    /// no latency to a live writer loop.
+    // Never wait for a batch to fill.
     pub(super) fn drain_available(
-        &self,
+        queue: &mut std::collections::VecDeque<FrameCommand>,
         out: &mut Vec<FrameCommand>,
         max_frames: usize,
         max_bytes: usize,
     ) {
-        let mut queue = self.queue.lock();
         let mut bytes = 0usize;
         let mut taken = 0usize;
         while taken < max_frames {
@@ -237,31 +311,23 @@ pub(super) async fn session_writer(
     let mut buf = bytes::BytesMut::new();
     let mut packet = 0u32;
     let mut send_padding = true;
-    loop {
-        let Some(first) = queue.pop().await else {
-            break;
-        };
-        let initial = matches!(
-            &first,
-            FrameCommand::Control {
-                cmd: CMD_SETTINGS,
-                ..
-            }
-        );
-        batch.push(first);
+    while queue.pop_batch(&mut batch, !send_padding).await.is_some() {
         let next_packet = packet.wrapping_add(1);
         let padding = send_padding
             .then(|| session.padding_state.snapshot())
             .filter(|padding| next_packet < padding.stop);
-        send_padding = padding.is_some();
-        let extra_frames = if initial {
-            2
-        } else if padding.is_some() {
-            0
-        } else {
-            WRITER_BATCH_MAX_FRAMES - 1
-        };
-        queue.drain_available(&mut batch, extra_frames, WRITER_BATCH_MAX_BYTES);
+        if send_padding && padding.is_none() {
+            send_padding = false;
+            // SETTINGS already gathered its opening pair, even at stop=1.
+            if !batch[0].is_settings() {
+                WriterQueue::drain_available(
+                    &mut queue.queue.lock(),
+                    &mut batch,
+                    WRITER_BATCH_MAX_FRAMES - 1,
+                    WRITER_BATCH_MAX_BYTES,
+                );
+            }
+        }
         packet = next_packet;
         // The activity marker for any SYN in this batch must be sampled
         // before the write: frames arriving while a blocked flush is still
@@ -279,7 +345,7 @@ pub(super) async fn session_writer(
                 }
                 write_padded(&mut write, &buf, padding, packet).await?;
             } else {
-                write_batch(&mut write, &batch, &mut buf).await?;
+                write_batch(&mut write, &mut batch, &mut buf).await?;
             }
             write.flush().await
         };
@@ -333,6 +399,9 @@ pub(super) async fn session_writer(
         }
 
         batch.clear();
+        if buf.capacity() > TLS_RECORD {
+            buf = bytes::BytesMut::new();
+        }
         if !succeeded {
             session.close();
             break;

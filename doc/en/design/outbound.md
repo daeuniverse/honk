@@ -719,10 +719,11 @@ capped at 128. Session IDs increase monotonically and are not reused; issuing ID
 128 drains the carrier, and a replacement takes new work. There is no per-node
 two-carrier cap: the process VLESS-carrier FD gate is authoritative.
 
-Receive payloads share an 8 MiB carrier budget. TCP delivery allows 100 ms for
-transient budget or queue pressure before resetting only the stalled child; UDP
-remains drop-on-full. Pooled Mux.Cool packets keep their 8 KiB cap; Single XUDP
-keeps its 7,526-byte cap.
+Each carrier has 8 MiB of receive credit. UDP can use up to 2 MiB and drops
+packets on overflow. TCP waits up to 100 ms for credit or queue space before
+resetting only the stalled child. XUDP delivers queued packets before reporting
+carrier failure. Packet limits remain 8 KiB for pooled Mux.Cool and 7,526 bytes
+for Single XUDP.
 
 ### Source/session ownership and capacity
 
@@ -1130,15 +1131,11 @@ frame. A stream's SYN and first PSH are inserted as one atomic batch, so another
 stream cannot interleave between them. Abandoned mid-open registrations send FIN
 rather than killing the session.
 
-After one blocking pop, the writer gathers only frames already queued, up to 63
-frames or 256 KiB on top of the first frame, and sends them with one `flush`. It never waits to fill
-a batch. A data frame is serialized, header included, in the one copy that
-admits its payload. Without padding, the writer sends the frame's whole TLS
-records straight from that buffer. It copies only control frames and the data
-bytes that do not fill a record of their own, so the batch keeps the record
-boundaries of one contiguous write.
-Data permits and confirmed-write completions are released only after
-the physical batch succeeds or the session becomes terminal.
+Once padding stops, the writer takes up to 63 more queued frames or 256 KiB
+after the first frame, without waiting. It sends whole TLS records from frame
+storage and combines short tails with the next frame. The writer flushes once
+per batch. It releases data permits and notifies waiting senders only after
+the batch succeeds or the session fails.
 
 Control-only batches have a 5-second deadline (`writeControlFrame` sing-anytls
 parity); expiry fails the session. Data-containing batches have no deadline:
@@ -1170,11 +1167,10 @@ progress. This covers the measured 12–16 ms reader startup at 9.4 Gbps; a
 healthy reader's first flush wakes the wait through `overflow_notify`. Every
 removal returns its overflow counters to zero.
 
-All current and draining sessions in one node pool use separate 12 MiB pool-wide
-byte budgets for TCP and UoT retained payloads, for a 24 MiB aggregate ceiling.
-Keeping the drop-on-full UoT class separate prevents a stalled datagram consumer
-from starving TCP recovery. The TCP budget covers primary delivery queues and
-overflow. Saturation waits in the same 100 ms rounds. Once the oldest retained
+A node pool reserves separate 12 MiB budgets for retained TCP and UoT payloads
+across active and draining sessions (24 MiB total). A slow UoT reader cannot
+exhaust TCP credit. The TCP budget covers delivery queues and overflow.
+Saturation waits in the same 100 ms rounds. Once the oldest retained
 TCP payload has seen no application-read progress for the full 3-second grace,
 only that stream is reset and its retained payloads are discarded. A progressing
 reader renews the grace. This prevents one abandoned primary queue from pinning
@@ -1194,9 +1190,10 @@ decoding and mark truncation, which bounds each deferred error. TCP streams
 release their capacity permit on delivery of a terminal read result, including a
 deferred error after buffered data, or on stream drop.
 
-UoT delivery uses nonblocking `try_send`. A full UoT sink is removed and that
-SID is retired, rather than blocking the session demux or dropping an arbitrary
-chunk and continuing a corrupted length-delimited byte stream.
+All UoT streams in a session share 100 ms to wait for queue space or byte
+credit. Every 20 ms outside these waits restores 1 ms, up to the cap. On
+timeout the demultiplexer retires the stalled SID rather than skipping bytes
+in a length-delimited stream.
 
 ### Lazy UoT creation
 

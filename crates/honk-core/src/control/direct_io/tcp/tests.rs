@@ -246,6 +246,12 @@ pub(crate) fn transfer(from: &mut Stack, to: &mut Stack, now: Instant) {
 }
 
 pub(crate) fn connected() -> (Stack, FlowId, Stack, FlowId, Instant) {
+    connected_with_config(|_| {})
+}
+
+fn connected_with_config(
+    configure: impl FnOnce(&mut Config),
+) -> (Stack, FlowId, Stack, FlowId, Instant) {
     let mut now = Instant::now();
     let mut client = client();
     let mut cfg = Config::new([19; 32]);
@@ -254,6 +260,7 @@ pub(crate) fn connected() -> (Stack, FlowId, Stack, FlowId, Instant) {
     };
     cfg.tcp_chunk = Some(4096);
     cfg.tcp_snd_buf_max = 4096;
+    configure(&mut cfg);
     let mut server = Stack::new(cfg, now);
     let client_id = connect(&mut client);
     now += Duration::from_millis(1);
