@@ -1,6 +1,21 @@
 use super::*;
 
 impl PendingUdpVerdicts {
+    pub(super) fn retire_staged_flow(
+        &self,
+        identity: PendingUdpIdentity,
+        verdicts: VecDeque<HeldVerdict>,
+    ) {
+        self.drop_many(verdicts, DropOutcome::Cancel);
+        self.endpoints.retire_staged_identity(
+            identity.scope,
+            identity.client(),
+            identity.destination(),
+            identity.owner.token,
+            identity.endpoint_generation,
+        );
+    }
+
     /// `None` means the pending owner is settled; `Some` is the backend's refusal.
     pub(super) fn retire_pending(
         &self,
@@ -122,64 +137,8 @@ impl PendingUdpVerdicts {
         }
     }
 
-    pub(super) async fn armed_backend_before_deadline<'a>(
-        &'a self,
-        cell: &Arc<FlowCell>,
-        identity: PendingUdpIdentity,
-    ) -> Result<
-        tokio::sync::RwLockWriteGuard<'a, Box<dyn crate::ebpf::PolicyBackend>>,
-        PendingUdpDecisionError,
-    > {
-        let deadline = {
-            let state = cell.state.lock();
-            let CellState::Pending {
-                started_at,
-                armed: true,
-                ..
-            } = &*state
-            else {
-                return Err(PendingUdpDecisionError::StaleIdentity);
-            };
-            *started_at + HARD_HOLD_TIMEOUT
-        };
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.ebpf.write())
-            .await
-        {
-            Ok(backend) => Ok(backend),
-            Err(_) => {
-                self.fail_armed(cell, identity);
-                Err(PendingUdpDecisionError::ArmedInProgress)
-            }
-        }
-    }
-
-    pub(super) async fn backend_before_deadline<'a>(
-        &'a self,
-        cell: &Arc<FlowCell>,
-    ) -> Result<
-        tokio::sync::RwLockWriteGuard<'a, Box<dyn crate::ebpf::PolicyBackend>>,
-        PendingUdpDecisionError,
-    > {
-        let deadline = {
-            let state = cell.state.lock();
-            let CellState::Pending { started_at, .. } = &*state else {
-                return Err(PendingUdpDecisionError::StaleIdentity);
-            };
-            *started_at + HARD_HOLD_TIMEOUT
-        };
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.ebpf.write())
-            .await
-        {
-            Ok(backend) => Ok(backend),
-            Err(_) => Err(self.expire_commit(cell)),
-        }
-    }
-
-    pub(super) fn expire_unarmed_pending(
-        &self,
-        cell: &Arc<FlowCell>,
-        identity: PendingUdpIdentity,
-    ) -> PendingUdpDecisionError {
+    pub(super) fn expire_unarmed_pending(&self, cell: &FlowCell) -> PendingUdpDecisionError {
+        let identity = cell.identity;
         let verdicts = {
             let mut state = cell.state.lock();
             let CellState::Pending {
@@ -192,20 +151,11 @@ impl PendingUdpVerdicts {
                 return PendingUdpDecisionError::ArmedInProgress;
             }
             let verdicts = std::mem::take(verdicts);
-            *state = CellState::Dead {
-                expires_at: Instant::now() + TERMINAL_GRACE,
-            };
+            *state = CellState::dead();
             verdicts
         };
         cell.changed.notify_waiters();
-        self.drop_many(verdicts, DropOutcome::Cancel);
-        self.endpoints.retire_staged_identity(
-            identity.scope,
-            identity.client(),
-            identity.destination(),
-            identity.owner.token,
-            identity.endpoint_generation,
-        );
+        self.retire_staged_flow(identity, verdicts);
         self.schedule_cleanup(CleanupRequest::Token {
             key: identity.key,
             decision_token: identity.owner.token,
@@ -445,16 +395,7 @@ impl PendingUdpVerdicts {
     }
 
     pub(in crate::control) async fn wait_empty(&self) {
-        loop {
-            if self.is_empty() {
-                return;
-            }
-            let notified = self.empty.notified();
-            if self.is_empty() {
-                return;
-            }
-            notified.await;
-        }
+        cell::wait_notify(&self.empty, || self.is_empty()).await;
     }
 
     pub(in crate::control) async fn cancel_all(&self) {
@@ -482,7 +423,7 @@ impl PendingUdpVerdicts {
                 break;
             }
             for cell in armed {
-                let _ = self.wait_armed(&cell, cell.identity).await;
+                self.wait_armed(&cell).await;
             }
         }
         self.drain_scheduled_cleanups().await;

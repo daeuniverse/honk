@@ -66,12 +66,39 @@ impl Drop for CommitRequest {
     }
 }
 
-enum Completion {
+pub(super) enum Completion {
     NotRun,
     Expired,
     Refused(PendingUdpDecisionError),
     Armed,
+    DirectActivated,
+    FailedArmed(PendingUdpDecisionError, VecDeque<HeldVerdict>),
     Terminal(VecDeque<HeldVerdict>, DropOutcome),
+}
+
+struct BatchUnwindGuard<'a> {
+    owner: &'a PendingUdpVerdicts,
+    batch: &'a mut Vec<CommitRequest>,
+    completed: &'a mut Vec<Completion>,
+    active: bool,
+}
+
+impl Drop for BatchUnwindGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        for completion in self.completed.drain(..) {
+            if let Completion::Terminal(verdicts, _) | Completion::FailedArmed(_, verdicts) =
+                completion
+            {
+                self.owner.drop_many(verdicts, DropOutcome::Cancel);
+            }
+        }
+        for request in self.batch.iter() {
+            self.owner.abort_armed_cell(&request.cell);
+        }
+    }
 }
 
 impl PendingUdpVerdicts {
@@ -119,7 +146,7 @@ impl PendingUdpVerdicts {
                 return Err(PendingUdpDecisionError::StaleIdentity);
             }
             Ok(Err(_)) => return Err(self.fatal_error("commit pump", "queue closed".into())),
-            Err(_) => return Err(self.expire_commit(&cell)),
+            Err(_) => return Err(self.expire_unarmed_pending(&cell)),
         };
         let (reply, result) = oneshot::channel();
         self.commits.work.fetch_add(1, Ordering::Relaxed);
@@ -171,23 +198,14 @@ impl PendingUdpVerdicts {
         }
     }
 
-    pub(super) fn expire_commit(&self, cell: &Arc<FlowCell>) -> PendingUdpDecisionError {
-        let armed = matches!(&*cell.state.lock(), CellState::Pending { armed: true, .. });
-        if armed {
-            self.fail_armed(cell, cell.identity);
-            PendingUdpDecisionError::ArmedInProgress
-        } else {
-            self.expire_unarmed_pending(cell, cell.identity)
-        }
-    }
-
     fn discard_expired_commits(&self, batch: &mut Vec<CommitRequest>) {
         self.reject_expired_commits(take_expired_commits(batch));
     }
 
     fn reject_expired_commits(&self, expired: Vec<CommitRequest>) {
         for mut request in expired {
-            request.respond(Err(self.expire_commit(&request.cell)));
+            let error = self.expire_unarmed_pending(&request.cell);
+            request.respond(Err(error));
         }
     }
 
@@ -200,7 +218,7 @@ impl PendingUdpVerdicts {
         requests.clear();
         completed.clear();
         self.discard_expired_commits(batch);
-        let mut backend = loop {
+        let backend = loop {
             let Some(deadline) = batch.iter().map(|request| request.deadline).min() else {
                 return;
             };
@@ -231,68 +249,64 @@ impl PendingUdpVerdicts {
             transition: request.transition,
         }));
         completed.resize_with(batch.len(), || Completion::NotRun);
-        let result = blocking_section(|| {
-            backend
-                .tc_mut()?
-                .commit_udp_batch(requests, &mut |index, apply| {
-                    completed[index] = self.apply_pending_commit(&batch[index], apply)?;
+        let mut unwind = BatchUnwindGuard {
+            owner: self,
+            batch,
+            completed,
+            active: true,
+        };
+        // Move `backend` inside this block so a panic releases ebpf W before `unwind` drops.
+        let result = {
+            let mut backend = backend;
+            blocking_section(|| -> anyhow::Result<()> {
+                let tc = backend.tc_mut()?;
+                tc.commit_udp_batch(requests, &mut |index, apply| {
+                    unwind.completed[index] =
+                        self.apply_pending_commit(&unwind.batch[index], apply)?;
                     Ok(())
-                })
-        });
-        drop(backend);
-        self.reject_expired_commits(expired);
+                })?;
+                for (request, completion) in unwind.batch.iter().zip(unwind.completed.iter_mut()) {
+                    if matches!(completion, Completion::Armed) {
+                        let UdpDecisionTransition::ArmDirect(mark) = request.transition else {
+                            unreachable!()
+                        };
+                        *completion = self.activate_armed_direct(tc, &request.cell, mark);
+                    }
+                }
+                Ok(())
+            })
+        };
         if let Err(error) = result {
             let fatal = PendingUdpFatal::new("commit batch", format!("{error:#}"));
             self.signal_fatal(fatal.clone());
-            for (request, completion) in batch.iter_mut().zip(completed.drain(..)) {
-                match completion {
-                    Completion::Armed => self.fail_armed(&request.cell, request.cell.identity),
-                    Completion::Terminal(verdicts, _) => {
-                        self.drop_many(verdicts, DropOutcome::Cancel)
-                    }
-                    _ => {}
-                }
+            drop(unwind);
+            self.reject_expired_commits(expired);
+            for request in batch.iter_mut() {
                 request.respond(Err(fatal.clone().into()));
             }
             return;
         }
-        // Terminal verdicts must not wait behind another flow's second backend
-        // acquisition. Each direct flow still completes Arm -> FIFO -> Activate.
-        for (request, completion) in batch.iter_mut().zip(completed.iter_mut()) {
-            if !matches!(completion, Completion::Armed) {
-                let completion = std::mem::replace(completion, Completion::NotRun);
-                self.complete_request(request, completion).await;
-            }
-        }
+        unwind.active = false;
+        drop(unwind);
+        self.reject_expired_commits(expired);
         for (request, completion) in batch.iter_mut().zip(completed.drain(..)) {
-            if matches!(completion, Completion::Armed) {
-                self.complete_request(request, completion).await;
-            }
+            self.complete_request(request, completion);
         }
     }
 
-    async fn complete_request(&self, request: &mut CommitRequest, completion: Completion) {
+    fn complete_request(&self, request: &mut CommitRequest, completion: Completion) {
         let result = match completion {
-            Completion::Expired => Err(self.expire_commit(&request.cell)),
+            Completion::Expired => Err(self.expire_unarmed_pending(&request.cell)),
             Completion::Refused(error) => Err(error),
-            Completion::Armed => {
-                let UdpDecisionTransition::ArmDirect(mark) = request.transition else {
-                    unreachable!()
-                };
-                self.finish_armed_direct(&request.cell, request.cell.identity, mark)
-                    .await
+            Completion::DirectActivated => Ok(()),
+            Completion::FailedArmed(error, verdicts) => {
+                self.retire_staged_flow(request.cell.identity, verdicts);
+                Err(error)
             }
-            Completion::Terminal(verdicts, outcome) => {
-                let mut result = Ok(());
-                for verdict in verdicts {
-                    if let Err(error) = self.drop_one_fatal(verdict, outcome) {
-                        result = Err(error);
-                        break;
-                    }
-                }
-                result
-            }
-            Completion::NotRun => {
+            Completion::Terminal(verdicts, outcome) => verdicts
+                .into_iter()
+                .try_for_each(|verdict| self.drop_one_fatal(verdict, outcome)),
+            Completion::Armed | Completion::NotRun => {
                 Err(self.fatal_error("commit batch", "backend omitted item".into()))
             }
         };

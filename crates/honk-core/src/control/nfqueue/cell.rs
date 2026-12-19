@@ -164,6 +164,12 @@ pub(super) enum CellState {
 }
 
 impl CellState {
+    pub(super) fn dead() -> Self {
+        Self::Dead {
+            expires_at: Instant::now() + TERMINAL_GRACE,
+        }
+    }
+
     pub(super) fn terminal_expiry(&self) -> Option<Instant> {
         match self {
             Self::Pending { .. } => None,
@@ -262,6 +268,18 @@ pub(super) struct AdmissionGate {
     quiesced: Notify,
 }
 
+pub(super) async fn wait_notify(notify: &Notify, mut done: impl FnMut() -> bool) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if done() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 impl AdmissionGate {
     pub(super) fn new() -> Self {
         Self {
@@ -319,13 +337,7 @@ impl AdmissionGate {
                     .expect("NFQUEUE admission epoch overflow");
             }
         }
-        loop {
-            let notified = self.quiesced.notified();
-            if self.state.lock().in_flight == 0 {
-                return;
-            }
-            notified.await;
-        }
+        wait_notify(&self.quiesced, || self.state.lock().in_flight == 0).await;
     }
 }
 
