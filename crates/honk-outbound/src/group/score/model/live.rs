@@ -647,12 +647,13 @@ impl Score {
         })
     }
     pub(super) fn escape_alt(&self, id: Uuid, now: Instant) -> Option<Uuid> {
-        self.alternatives(Some(id), now)
-            .filter(|(r, _)| {
-                *r < Duration::MAX || self.dial_only && self.network == SelectionNetwork::Tcp
-            })
-            .min()
-            .map(|(_, id)| id)
+        let candidates = self.alternatives(Some(id), now).filter(|(r, _)| {
+            *r < Duration::MAX || self.dial_only && self.network == SelectionNetwork::Tcp
+        });
+        let Some(cluster) = self.cluster(id) else {
+            return candidates.min().map(|(_, id)| id);
+        };
+        self.pick_alternative(candidates, Some(cluster))
     }
 }
 

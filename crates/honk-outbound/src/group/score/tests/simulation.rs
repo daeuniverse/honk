@@ -1850,6 +1850,81 @@ fn wave_margin_applies_to_repeated_and_pressure_promotions() {
 }
 
 #[test]
+fn cluster_escape_bounds_slow_failover_and_measured_loss_but_not_dial() {
+    let ms = Duration::from_millis;
+    for (same, other, cross) in [
+        (50, 90, true),
+        (50, 91, false),
+        (100, 150, true),
+        (100, 151, false),
+    ] {
+        let nodes: Vec<_> = ["Edge.test.", "edge.test", "other.test"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, host)| Node {
+                host: host.into(),
+                ..node(&i.to_string())
+            })
+            .collect();
+        let [a, b, c] = [nodes[0].id, nodes[1].id, nodes[2].id];
+        let expected = if cross { c } else { b };
+        let setup = || {
+            let s = Sim::with_graph(nodes.clone(), &[group("g", &nodes)], Tcp, Arc::default());
+            s.wave(a, same, same);
+            s.shard().members.get_mut(&c).unwrap().rtt = Some(ms(other));
+            s
+        };
+        let s = setup();
+        for _ in 0..2 {
+            s.flow(a).rate([None, Some(100 << 10)], true, s.now);
+        }
+        assert_eq!(
+            s.shard().winner,
+            Some(expected),
+            "SlowEscape must respect cluster bound"
+        );
+        let s = setup();
+        s.trip(a);
+        assert_eq!(s.shard().winner, Some(expected), "hard failover");
+        let mut s = setup();
+        for i in 0..4 {
+            s.ctx.target = Some(ScoreTarget::domain(&format!("site{i}"), 443));
+            s.flow(a).unanswered(s.now);
+        }
+        assert_eq!(s.shard().winner, Some(expected), "live displacement");
+        let s = setup();
+        let now = s.now + Duration::from_secs(1);
+        let mut shard = s.shard();
+        assert!(shard.pressure(a, Some(now), now));
+        assert!(shard.wave(
+            &[(a, ms(same)), (b, ms(same)), (c, ms(other))],
+            now,
+            now,
+            Default::default()
+        ));
+        assert_eq!(shard.winner, Some(expected), "measured loss escape");
+        drop(shard);
+        // Only measured alternatives inside the incumbent's bound may escape.
+        let s = setup();
+        let now = s.now + Duration::from_secs(1);
+        let mut shard = s.shard();
+        assert!(shard.pressure(a, Some(now), now));
+        let samples = [(a, ms(100)), (b, ms(120)), (c, ms(165))];
+        let len = if cross { 2 } else { 3 };
+        assert!(shard.wave(&samples[..len], now, now, Default::default()));
+        assert_eq!(shard.winner, Some(b));
+        drop(shard);
+        let s = setup();
+        s.shard().dial_only = true;
+        s.flow(a).fresh_dial(ms(10), s.now);
+        s.flow(b).fresh_dial(ms(same), s.now);
+        s.flow(c).fresh_dial(ms(other), s.now);
+        s.flow(a).fresh_dial(ms(300), s.now);
+        assert_eq!(s.shard().winner, Some(b), "dial must keep the fastest leaf");
+    }
+}
+
+#[test]
 fn cold_margin_protects_epoch_but_not_vacancies() {
     let s = Sim::new(5, Tcp);
     let (victim, cold) = (s.nodes[3].id, s.nodes[4].id);
