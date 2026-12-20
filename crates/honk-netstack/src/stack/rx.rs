@@ -408,7 +408,7 @@ impl Stack {
                 let fin =
                     crate::tcp::valid_timewait_fin(&h, args.0, args.1, args.2, args.3, args.4);
                 if fin {
-                    t.expiry = now + crate::tcp::TIME_WAIT;
+                    t.expiry = t.expiry.max(now + crate::tcp::TIME_WAIT);
                     refreshed = true;
                     if t.has_ts_recent {
                         t.set_ts_recent(h.options.timestamps.map(|v| v.0));

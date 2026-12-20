@@ -93,20 +93,20 @@ impl ReceiveBuffer {
         &mut self,
         io: &AsyncFd<T>,
         cx: &mut Context<'_>,
+        started: Instant,
         open: impl Fn() -> bool,
         mut read: impl FnMut(RawFd, &mut [u8]) -> io::Result<Option<(usize, M)>>,
         mut deliver: impl FnMut(M, &[u8], RxMeta) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<(bool, bool)> {
         let mut ready = match io.poll_read_ready(cx) {
             Poll::Ready(result) => result.context(PumpError::Read)?,
-            Poll::Pending => return Ok(false),
+            Poll::Pending => return Ok((false, false)),
         };
-        let started = pump_now::<VNET>();
         let mut service_at = started;
         let mut bytes = 0;
         for attempt in 0..BATCH {
             if !open() {
-                return Ok(false);
+                return Ok((false, bytes > 0));
             }
             if turn_limit_at(
                 attempt,
@@ -116,7 +116,7 @@ impl ReceiveBuffer {
                 &mut service_at,
                 pump_now::<VNET>,
             ) {
-                return Ok(true);
+                return Ok((true, bytes > 0));
             }
             let (len, meta) =
                 match ready.try_io(|inner| read(inner.get_ref().as_raw_fd(), &mut self.bytes)) {
@@ -126,9 +126,9 @@ impl ReceiveBuffer {
                     Ok(Err(error)) => return Err(error).context(PumpError::Read),
                     Err(_) => {
                         return match io.poll_read_ready(cx) {
-                            Poll::Ready(Ok(_)) => Ok(true),
+                            Poll::Ready(Ok(_)) => Ok((true, bytes > 0)),
                             Poll::Ready(Err(e)) => Err(e).context(PumpError::Read),
-                            Poll::Pending => Ok(false),
+                            Poll::Pending => Ok((false, bytes > 0)),
                         };
                     }
                 };
@@ -138,7 +138,7 @@ impl ReceiveBuffer {
                 None => self.malformed = self.malformed.saturating_add(1),
             }
         }
-        Ok(true)
+        Ok((true, bytes > 0))
     }
 }
 
@@ -180,6 +180,7 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
         ) -> anyhow::Result<()>,
     ) -> Poll<anyhow::Result<()>> {
         let now = pump_now::<VNET>();
+        let mut latest = now;
         let drivers = self.drivers.as_mut();
         drivers.iter_mut().for_each(|d| d.begin_turn(now));
         let result = (|| -> anyhow::Result<bool> {
@@ -189,26 +190,35 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             }
             let io = self.io.as_ref().expect("live TUN FD");
             let open = || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing();
-            let read_more =
-                self.rx
-                    .read_batch::<VNET, _, _>(io, cx, open, read, |tag, packet, rx| {
-                        admit(
-                            &self.endpoints,
-                            &self.admission,
-                            self.plain_scope,
-                            tag,
-                            packet,
-                            rx,
-                            now,
-                        )
-                    })?;
-            let direct_now = pump_now::<VNET>();
+            let (read_more, read_any) = self.rx.read_batch::<VNET, _, _>(
+                io,
+                cx,
+                now,
+                open,
+                read,
+                |tag, packet, rx| {
+                    admit(
+                        &self.endpoints,
+                        &self.admission,
+                        self.plain_scope,
+                        tag,
+                        packet,
+                        rx,
+                        now,
+                    )
+                },
+            )?;
+            if read_any {
+                latest = pump_now::<VNET>().max(latest);
+            }
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
-                direct_more |= driver.service_tun_direct(cx, direct_now)?;
+                direct_more |= driver.service_tun_direct(cx, latest)?;
             }
-            let write_now = pump_now::<VNET>();
-            let write_more = if self.pressure_retry.is_some_and(|until| write_now < until) {
+            if direct_more {
+                latest = pump_now::<VNET>().max(latest);
+            }
+            let write_more = if self.pressure_retry.is_some_and(|until| latest < until) {
                 false
             } else {
                 self.pressure_retry = None;
@@ -218,15 +228,18 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                     &mut self.first_group,
                     Some(&mut self.pressure_retry),
                     cx,
-                    write_now,
+                    latest,
                     open,
                 )
                 .context(PumpError::Write)?
             };
+            if write_more {
+                latest = pump_now::<VNET>().max(latest);
+            }
             Ok(read_more || direct_more || write_more)
         })();
         let serviced =
-            finish_turn_drivers(drivers, cx, now, result, self.pressure_retry.is_some())?;
+            finish_turn_drivers(drivers, cx, latest, result, self.pressure_retry.is_some())?;
         let deadline = drivers
             .iter()
             .filter_map(PacketDriver::deadline)
@@ -236,11 +249,11 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
         // for the bare owner to learn that its endpoint has closed.
         if serviced || external_ready || (!VNET && self.endpoints.is_closing()) {
             if self.pressure_retry.is_some() {
-                let _ = poll_deadline(timer, deadline, pump_now::<VNET>(), cx);
+                let _ = poll_deadline(timer, deadline, latest, cx);
             }
             return Poll::Ready(Ok(()));
         }
-        if poll_deadline(timer, deadline, pump_now::<VNET>(), cx).is_ready() {
+        if poll_deadline(timer, deadline, latest, cx).is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending

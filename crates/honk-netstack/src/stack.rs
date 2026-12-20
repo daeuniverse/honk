@@ -663,7 +663,7 @@ impl Stack {
                     continue;
                 }
                 Some(Flow::TimeWait(t)) if t.expiry <= now => {
-                    t.expiry = now + crate::tcp::TIME_WAIT;
+                    t.expiry = t.expiry.max(now + crate::tcp::TIME_WAIT);
                     refreshed_tw = true;
                 }
                 _ => {}

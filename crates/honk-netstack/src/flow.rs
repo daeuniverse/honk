@@ -294,7 +294,17 @@ impl Table {
 
     fn tw_push_back(&mut self, idx: u32) {
         let tail = self.tw_tail;
+        let floor = if tail != NO_SLOT
+            && let Some(Flow::TimeWait(prev)) = self.slots[tail as usize].flow.as_ref()
+        {
+            Some(prev.expiry)
+        } else {
+            None
+        };
         if let Some(Flow::TimeWait(tw)) = self.slots[idx as usize].flow.as_mut() {
+            if let Some(floor) = floor {
+                tw.expiry = tw.expiry.max(floor);
+            }
             tw.prev = tail;
             tw.next = NO_SLOT;
         }
