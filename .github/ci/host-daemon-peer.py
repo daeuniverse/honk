@@ -2145,6 +2145,9 @@ def rawip_host_egress(fixture):
                 wg.ip('dut', 'link', 'set', name, 'up')
                 link = wg.links()[name]
                 assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 519 and link['linkinfo']['info_kind'] == 'tun'
+                if rows:
+                    # The replacement TCX link can be attached before its gate opens.
+                    fixture.binding(0, after=offset)
                 frames = {}
                 for lane, (src, dst) in enumerate(zip(sources, TARGET, strict=True)):
                     wg.add_address('dut', name, f'{src}/{128 if lane else 32}')
