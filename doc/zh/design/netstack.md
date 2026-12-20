@@ -1,6 +1,6 @@
 # 用户态网络栈与 WireGuard 隧道
 
-`embedded` 构建支持调用方移交的单队列裸 IP TUN。调用方提供捕获预算（通过 `PacketScope::bare_tun` 适配 24–32 MiB 预算档位），单个栈获得其中一半，并启用 15 秒 `FIN_WAIT_2` 孤儿超时与槽位压力下的 O(1) 最旧 `TIME_WAIT` 淘汰。Linux 守护进程则为所有 XDP/TUN scope 推导一份根捕获预算；有效内存未知时回退 `CAPTURE_MEMORY`（384 MiB），大内存主机会放大至最高 4 GiB。裸帧不含 virtio 头，始终校验和，不启用分段卸载。发往已配置虚拟 TUN DNS IP 的 `AppDirect` UDP/53 与 TCP/53 查询直接转发到物理后备 DNS（非 53 端口流量在本地拒绝）。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
+`embedded` 构建支持调用方移交的单队列裸 IP TUN。调用方提供捕获预算（通过 `PacketScope::bare_tun` 适配 24–32 MiB 预算档位），单个栈获得其中一半并启用 15 秒 `FIN_WAIT_2` 孤儿超时；所有计账栈（`Stack::new_accounted`，涵盖 XDP、独立 TUN 与裸 TUN）在槽位压力下均会按 O(1) 淘汰最旧的未耗尽 `TIME_WAIT` 墓碑。Linux 守护进程则为所有 XDP/TUN scope 推导一份根捕获预算；有效内存未知时回退 `CAPTURE_MEMORY`（384 MiB），大内存主机会放大至最高 4 GiB。裸帧不含 virtio 头，始终校验和，不启用分段卸载。发往已配置虚拟 TUN DNS IP 的 `AppDirect` UDP/53 与 TCP/53 查询直接转发到物理后备 DNS（非 53 端口流量在本地拒绝）。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
 
 嵌入式启动忽略守护进程监听器的密码和 UI 设置。裸 TUN 读取线程意外退出时，引擎报告 `failed` 并撤销套接字保护。停止隧道仍会等待该线程退出并返回其错误。
 
