@@ -14,7 +14,7 @@ async fn the_default_fetch_goes_through_routing() {
     assert_eq!(dials.load(Ordering::SeqCst), 1, "the rules chose the group");
     let requests = requests.lock();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].contains("user-agent: clash.meta\r\n"));
+    assert!(requests[0].contains("user-agent: honk/"));
     assert!(requests[0].contains("x-token: abc"));
 }
 

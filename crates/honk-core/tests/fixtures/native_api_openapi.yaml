@@ -260,7 +260,7 @@ paths:
                         create_unfetched: true
                         create_options:
                           update_interval: 86400
-                          user_agent: clash.meta
+                          user_agent: honk/0.0.1-alpha
                           route: routing
                           cache: true
                         max_page_size: 1000
@@ -2501,7 +2501,7 @@ paths:
                         name: provider-a
                         kind: subscription
                         format: uri
-                        user_agent: clash.meta
+                        user_agent: honk/0.1.0
                         url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                         node_count: 1
                         updated_at: '2026-08-15T10:00:00Z'
@@ -2610,7 +2610,7 @@ paths:
                     name: provider-b
                     kind: subscription
                     format: null
-                    user_agent: clash.meta
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/sub?token=secret
                     node_count: 0
                     updated_at: null
@@ -2795,7 +2795,7 @@ paths:
                     name: provider-a
                     kind: subscription
                     format: uri
-                    user_agent: clash.meta
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                     node_count: 1
                     updated_at: '2026-08-15T10:00:00Z'
@@ -10999,7 +10999,7 @@ components:
           description: Format of the last accepted subscription body, including a restored cached body.
         user_agent:
           type: [string, 'null']
-          description: Effective subscription User-Agent with listener secrets masked. Defaults to clash.meta unless overridden. Null for inline nodes.
+          description: Effective subscription User-Agent with listener secrets masked. Null for inline nodes.
         update_interval:
           type: [integer, 'null']
           minimum: 0

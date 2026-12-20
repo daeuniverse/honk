@@ -427,7 +427,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `d0621164d428738f793d7bccad66ef33012a647c83b7e104667522f0ecda56e4`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -1252,7 +1252,7 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 | 欄位 | 限制 | 內建預設值 |
 | --- | --- | --- |
 | `update_interval` | 秒，最多一年；`0` 表示僅依請求重新整理 | `86400` |
-| `user_agent` | 1–256 個可列印 ASCII 字元 | `clash.meta` |
+| `user_agent` | 1–256 個可列印 ASCII 字元 | `honk/<version>` |
 | `route` | `direct`、`routing` 或已設定的策略群組名稱（1–64 個字元，不含控制字元）；預設繼承 `assets.route` | `routing` |
 | `cache` | 僅在 `global.store_subscribe` 開啟訂閱儲存時可用 | `true` |
 

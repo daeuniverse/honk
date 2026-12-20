@@ -442,7 +442,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `d0621164d428738f793d7bccad66ef33012a647c83b7e104667522f0ecda56e4`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -1280,7 +1280,7 @@ Submitted names, links and option values are never echoed, and nothing is writte
 | Field | Constraint | Built-in default |
 | --- | --- | --- |
 | `update_interval` | Seconds, at most one year; `0` means refresh only on request | `86400` |
-| `user_agent` | 1–256 printable ASCII characters | `clash.meta` |
+| `user_agent` | 1–256 printable ASCII characters | `honk/<version>` |
 | `route` | `direct`, `routing`, or a configured group name (1–64 characters, no controls); inherits `assets.route` | `routing` |
 | `cache` | Available only when `global.store_subscribe` opened a subscription store | `true` |
 

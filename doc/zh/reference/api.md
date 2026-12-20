@@ -427,7 +427,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `d0621164d428738f793d7bccad66ef33012a647c83b7e104667522f0ecda56e4`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -1252,7 +1252,7 @@ GET 和成功的 PATCH 响应里有只读的 `recording`：`flows`、`logs`、`d
 | 字段 | 限制 | 内置默认值 |
 | --- | --- | --- |
 | `update_interval` | 秒，最多一年；`0` 表示仅按请求刷新 | `86400` |
-| `user_agent` | 1–256 个可打印 ASCII 字符 | `clash.meta` |
+| `user_agent` | 1–256 个可打印 ASCII 字符 | `honk/<version>` |
 | `route` | `direct`、`routing` 或已配置的策略组名（1–64 个字符，不含控制字符）；默认继承 `assets.route` | `routing` |
 | `cache` | 仅在 `global.store_subscribe` 打开订阅存储时可用 | `true` |
 

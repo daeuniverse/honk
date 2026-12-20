@@ -648,10 +648,11 @@ async fn fetch_error_chain_redacts_subscription_url() {
             assert!(request.len() <= 16 * 1024, "HTTP request headers too large");
         }
         let request = String::from_utf8_lossy(&request);
+        let expected = format!("user-agent: {DEFAULT_SUBSCRIPTION_USER_AGENT}");
         assert!(
             request
                 .lines()
-                .any(|line| line.eq_ignore_ascii_case("user-agent: clash.meta"))
+                .any(|line| line.trim_end_matches('\r').eq_ignore_ascii_case(&expected))
         );
         stream
             .write_all(
