@@ -2740,17 +2740,7 @@ pub(in crate::control) mod unreachable {
                     f.finish().await;
                 }
             }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn bare_udp_icmp_group_direct() {
-        if child("bare_udp_icmp_group_direct") {
-            return;
-        }
-        tokio::time::timeout(LIMIT, async {
+            // Group selecting Direct must not emit ICMP.
             for reject in [false, true] {
                 let mut f = Fixture::new(false, "group").await;
                 probe(|p| {
@@ -2775,17 +2765,7 @@ pub(in crate::control) mod unreachable {
                 );
                 f.finish().await;
             }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn bare_udp_icmp_without_original() {
-        if child("bare_udp_icmp_without_original") {
-            return;
-        }
-        tokio::time::timeout(LIMIT, async {
+            // Fragmented or GSO-split packets without an original frame must not emit ICMP.
             for route in ["queue", "reject"] {
                 for split in [false, true] {
                     let mut f = Fixture::new(false, route).await;
@@ -3195,8 +3175,6 @@ pub(in crate::control) mod unreachable {
         .unwrap();
     }
 
-    // Also run with sendmsg fault-injected to EINVAL: the real sendmmsg fallback
-    // must commit the same two datagrams without an intermediate ICMP.
     #[tokio::test]
     async fn bare_udp_icmp_gso() {
         if child("bare_udp_icmp_gso") {

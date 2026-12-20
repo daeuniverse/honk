@@ -563,16 +563,50 @@ mod tests {
         assert_eq!(ebpf.health, "unknown");
     }
 
-    #[test]
-    fn tun_write_pressure_drops_serializes_as_uint64_decimal_string() {
-        let mut d = detail(
-            DatapathObservation::unknown(crate::ebpf::DatapathKind::PacketUserspace),
-            "instance",
-            true,
-            false,
-        );
-        d.extension.tun_write_pressure_drops = Some(42u64.to_string());
-        let encoded = serde_json::to_value(&d).unwrap();
-        assert_eq!(encoded["x-honk"]["tun_write_pressure_drops"], "42");
+    #[cfg(packet_datapath)]
+    #[tokio::test]
+    async fn tun_write_pressure_drops_reported_only_when_userspace_tun_is_active() {
+        use axum::body::to_bytes;
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::Instant;
+
+        let _lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
+        crate::stats::record_tun_write_pressure_drop();
+        let expected = crate::stats::tun_write_pressure_drops().to_string();
+        let uri: Uri = "/api/v1/datapath".parse().unwrap();
+        let id = RequestId("req-dp".into());
+
+        let mut mock_cfg = honk_config::Config::default();
+        mock_cfg.global.nfqueue_enable = false;
+        let mut plane = crate::control::tests::support::control_plane(mock_cfg);
+        let mut state = NativeState::new(
+            &mut plane,
+            "127.0.0.1:0".parse().unwrap(),
+            SystemTime::now(),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let resp = get(&state, &uri, &id).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert!(body["x-honk"].get("tun_write_pressure_drops").is_none());
+
+        let tun_cfg = honk_config::parser::parse_dae_config(
+            "global { nfqueue_enable: false }\ndatapath { tun { name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 } } }\nrouting { fallback: direct }\n",
+        )
+        .unwrap();
+        *state.backend.write().await = Box::new(crate::ebpf::userspace::UserspaceBackend::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(parking_lot::RwLock::new(
+                crate::ebpf::PnameSupport::Unavailable,
+            )),
+        ));
+        state.published = crate::control::PublishedGenerationHandle::for_config(tun_cfg);
+        let resp = get(&state, &uri, &id).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["kind"], "userspace");
+        assert_eq!(body["x-honk"]["tun_write_pressure_drops"], expected);
     }
 }
