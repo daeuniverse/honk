@@ -265,7 +265,10 @@ that direction then uses a 65,535-byte buffer. Saturated reads therefore fit one
 maximum AnyTLS frame instead of fragmenting into 8 KiB writes or leaving a
 one-byte tail; only the first frame is small. Expanded directions shrink in place to 8 KiB
 after 60–120 s with no reads and writes flushed (re-expanding on a full read) and drop the
-buffer on EOF before drain; idle and chatty flows settle at 16 KiB, not 128 KiB. Buffering never
+buffer on EOF before drain; idle and chatty flows settle at 16 KiB, not 128 KiB. Embedded bare TUN
+pre-reserves `COPY_BUFFER_BASE = 24 KiB` upfront and funds `Buffer` (8 KiB → 65,535 B) and `TlsBatch`
+(per-chunk beyond 2 base slots) upgrades incrementally from `MemoryBudget`, staying at 8 KiB or
+already-funded slots on OOM and refunding on idle shrink. Buffering never
 requires the application to send another request or close before its current request leaves.
 
 The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice uses the same clock after half-close. Only new bytes accepted by the surviving direction's destination socket renew its window.
@@ -290,7 +293,7 @@ After a real relay completes, the TCP owner settles its actual Score outcome and
 
 ## Reload and runtime generations
 
-`NetworkChanged` cuts the captured pool's bootstrap epoch before ECS discovery and the current pool's epoch under the reload lock, including retries and rejected changes. It does not flush client answers. Embedded network flush cuts the epoch before awaiting outbound retirement. Transport drain cuts it again before joining builders or waiting for idle. The O(1) increment detaches both cached addresses and in-flight loads; the data path reclaims the old table. A new pool never inherits results from an old lease.
+`NetworkChanged` cuts the captured pool's bootstrap epoch before ECS discovery and the current pool's epoch under the reload lock, including retries and rejected changes, resets Score v2 backoff, and invalidates host `NetworkResolver` 30 s TTL entries. It does not flush client answers. Embedded network flush cuts the epoch before awaiting outbound retirement. Transport drain cuts it again before joining builders or waiting for idle. The O(1) increment detaches both cached addresses and in-flight loads; the data path reclaims the old table. A new pool never inherits results from an old lease.
 
 SIGHUP uses an attempt-local diagnostic list. Load and operator-validation warnings are reported once on either outcome; a rejected attempt reports one redacted cause and never reaches runtime publication. Attempt reporting does not replace active runtime state or introduce a last-failed-attempt cache.
 

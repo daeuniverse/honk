@@ -2209,7 +2209,7 @@ pub(in crate::control) mod bare {
     }
 
     #[tokio::test]
-    async fn bare_tun_copy_base_fits_mtu65535_releases_on_finwait2_and_upgrades_bulk() {
+    async fn bare_tun_copy_base_fits_mtu65535_and_releases_before_retire() {
         // (a) 24 MiB & 32 MiB bare-TUN startup at Android MTU 65535 must stay <= 9.0 MiB
         // (control_frame_size=1500, bulk_frames=16, map_shards(256)=2, live_cap=budget/4).
         let idle = ReplyIdle {

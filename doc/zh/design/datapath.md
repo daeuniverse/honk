@@ -106,6 +106,7 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 | 完整 vnet+IP record 长度 | 内核已接受该记录。驱动在下次取包或本轮结束时释放暂存报文的租约。这不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
+| ENOBUFS/ENOMEM | 在本地记为写压丢包（`TunOutput::Dropped`，计入 `x-honk.tun_write_pressure_drops`，不计入 `tx_packets`）；连续丢包达到 `ENOBUFS_STREAK_LIMIT = 4` 后，裸 TUN 启动 1 ms 仅限输出的 `pressure_retry` 退避（RX 保持活跃），多队列 TUN 则协作让出调度。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
 | 其他错误 | 致命 owner I/O failure，不回退后端或由其他 executor 重放；模糊提交结果保持模糊。 |
 

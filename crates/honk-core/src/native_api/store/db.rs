@@ -392,10 +392,9 @@ impl DbStore {
                 })
             })
             .map_err(sql)?;
-        let mut revisions = Vec::new();
-        for row in rows {
-            revisions.push(row.map_err(sql)??);
-        }
+        let revisions = rows
+            .map(|row| row.map_err(sql)?)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((active, revisions))
     }
 

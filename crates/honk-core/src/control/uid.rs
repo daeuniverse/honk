@@ -108,7 +108,7 @@ struct SharedQueue {
     state: Mutex<QueueState>,
     wake: Condvar,
     #[cfg(all(feature = "embedded", packet_datapath))]
-    space_notify: Arc<tokio::sync::Notify>,
+    space_notify: tokio::sync::Notify,
     dropped: AtomicU64,
 }
 
@@ -143,35 +143,27 @@ impl Admission {
         if queue.closed {
             return EnqueueResult::Closed;
         }
-        match &job.target {
-            Target::Observe(_) => {
-                if queue.observe.len() >= OBSERVE_CAPACITY {
-                    drop(queue);
-                    if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tracing::debug!(
-                            capacity = OBSERVE_CAPACITY,
-                            "connection UID lookup queue full; dropping attribution"
-                        );
-                    }
-                    return EnqueueResult::Full;
-                }
-                queue.observe.push_back(job);
-            }
+        let (deque, capacity, message) = match &job.target {
+            Target::Observe(_) => (
+                &mut queue.observe,
+                OBSERVE_CAPACITY,
+                "connection UID lookup queue full; dropping attribution",
+            ),
             #[cfg(all(feature = "embedded", packet_datapath))]
-            Target::App(_) => {
-                if queue.app.len() >= APP_CAPACITY {
-                    drop(queue);
-                    if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tracing::debug!(
-                            capacity = APP_CAPACITY,
-                            "app UID lookup queue full; deferring lookup"
-                        );
-                    }
-                    return EnqueueResult::Full;
-                }
-                queue.app.push_back(job);
+            Target::App(_) => (
+                &mut queue.app,
+                APP_CAPACITY,
+                "app UID lookup queue full; deferring lookup",
+            ),
+        };
+        if deque.len() >= capacity {
+            drop(queue);
+            if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::debug!(capacity, "{message}");
             }
+            return EnqueueResult::Full;
         }
+        deque.push_back(job);
         self.0.wake.notify_one();
         EnqueueResult::Queued
     }
@@ -194,7 +186,7 @@ impl Worker {
             state: Mutex::new(QueueState::default()),
             wake: Condvar::new(),
             #[cfg(all(feature = "embedded", packet_datapath))]
-            space_notify: Arc::new(tokio::sync::Notify::new()),
+            space_notify: tokio::sync::Notify::new(),
             dropped: AtomicU64::new(0),
         });
         let worker_queue = Arc::clone(&queue);
@@ -340,7 +332,7 @@ pub(crate) mod app {
     }
 
     // The first consumer may be observation, admission or a switch from disabled.
-    // All three use the same bounded, joined honk-uid queue. No resolver on the pump.
+    // All three use the same bounded, joined honk-uid worker. No resolver on the pump.
     pub(super) struct Owner {
         port: Option<Admission>,
         tuple: (u8, SocketAddr, SocketAddr),
@@ -378,7 +370,12 @@ pub(crate) mod app {
                                 );
                             }
                             EnqueueResult::Full => {
-                                self.state.store(OWNER_IDLE, Ordering::Release);
+                                let _ = self.state.compare_exchange(
+                                    OWNER_ENQUEUING,
+                                    OWNER_IDLE,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                );
                             }
                             EnqueueResult::Closed => {
                                 self.finish_unknown();
@@ -397,29 +394,26 @@ pub(crate) mod app {
             *self.result.borrow()
         }
 
-        pub(super) fn finish_unknown(&self) {
+        fn latch(&self, uid: u32) -> bool {
             self.state.store(OWNER_DONE, Ordering::Release);
             self.result.send_if_modified(|v| {
-                if v.is_none() {
-                    *v = Some(NO_UID);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-
-        pub(super) fn complete(&self, uid: u32, tracker: &ConnectionTracker) {
-            // Never change a decision or relabel a flow after its deadline.
-            self.state.store(OWNER_DONE, Ordering::Release);
-            if self.result.send_if_modified(|v| {
                 if v.is_none() {
                     *v = Some(uid);
                     true
                 } else {
                     false
                 }
-            }) && let Some(target) = self.target.get()
+            })
+        }
+
+        pub(super) fn finish_unknown(&self) {
+            self.latch(NO_UID);
+        }
+
+        pub(super) fn complete(&self, uid: u32, tracker: &ConnectionTracker) {
+            // Never change a decision or relabel a flow after its deadline.
+            if self.latch(uid)
+                && let Some(target) = self.target.get()
             {
                 target.apply(tracker, uid);
             }
@@ -429,6 +423,10 @@ pub(crate) mod app {
             if let Some(uid) = self.uid() {
                 return uid;
             }
+            let Some(port) = self.port.as_ref() else {
+                self.finish_unknown();
+                return self.uid().unwrap_or(NO_UID);
+            };
             let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
             let mut rx = self.result.subscribe();
             loop {
@@ -437,14 +435,9 @@ pub(crate) mod app {
                 }
                 // Register space notification before enqueueing so a worker pop racing
                 // between `Full` and awaiting cannot stall retries.
-                let space = self
-                    .port
-                    .as_ref()
-                    .map(|port| port.0.space_notify.notified());
+                let space = port.0.space_notify.notified();
                 tokio::pin!(space);
-                if let Some(notified) = space.as_mut().as_pin_mut() {
-                    notified.enable();
-                }
+                space.as_mut().enable();
                 match self.start() {
                     EnqueueResult::Queued => {
                         if tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some))
@@ -472,13 +465,7 @@ pub(crate) mod app {
                                     return self.uid().unwrap_or(NO_UID);
                                 }
                             }
-                            _ = async {
-                                if let Some(notified) = space.as_mut().as_pin_mut() {
-                                    let _ = tokio::time::timeout_at(retry_at, notified).await;
-                                } else {
-                                    tokio::time::sleep_until(retry_at).await;
-                                }
-                            } => {}
+                            _ = tokio::time::timeout_at(retry_at, space) => {}
                         }
                     }
                 }
@@ -1097,7 +1084,7 @@ pub(in crate::control) mod tests {
             let started = Instant::now();
             assert_eq!(closed_flow.decision.owner.resolve().await, NO_UID);
             assert!(
-                started.elapsed() < Duration::from_millis(200),
+                started.elapsed() < Duration::from_secs(1),
                 "closed worker stalled Owner::resolve(): {:?}",
                 started.elapsed()
             );

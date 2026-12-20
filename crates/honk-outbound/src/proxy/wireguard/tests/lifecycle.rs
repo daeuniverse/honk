@@ -1075,23 +1075,13 @@ async fn wg_acquire_rejects_stale_epoch_during_resolve() {
     ) {
         return;
     }
-    struct EpochAdvanceResolver(std::net::IpAddr);
-    impl crate::bootstrap::NodeHostResolver for EpochAdvanceResolver {
-        fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
-            let ip = self.0;
-            Some(Box::pin(async move {
-                crate::util::advance_network_epoch();
-                Ok(vec![ip])
-            }))
-        }
-    }
     let fixture = Fixture::new().await;
     let mut cfg = TunnelConfig::from_node(&fixture.node).unwrap();
     cfg.host = "wg-acquire-epoch.example".into();
     let registry = Registry::new();
-    crate::bootstrap::set_node_host_resolver(Some(Arc::new(EpochAdvanceResolver(
-        fixture.peer.addr.ip(),
-    ))));
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(
+        crate::test_support::EpochAdvanceResolver(fixture.peer.addr.ip()),
+    )));
     let Err(err) = registry.acquire(cfg.clone()).await else {
         panic!("stale epoch during acquire resolve must fail");
     };
@@ -1114,16 +1104,6 @@ async fn wg_take_resolve_due_ignores_stale_epoch_candidates() {
     ) {
         return;
     }
-    struct EpochAdvanceResolver(std::net::IpAddr);
-    impl crate::bootstrap::NodeHostResolver for EpochAdvanceResolver {
-        fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
-            let ip = self.0;
-            Some(Box::pin(async move {
-                crate::util::advance_network_epoch();
-                Ok(vec![ip])
-            }))
-        }
-    }
     let fixture = Fixture::new().await;
     let mut cfg = TunnelConfig::from_node(&fixture.node).unwrap();
     cfg.host = "wg-reresolve-epoch.example".into();
@@ -1139,9 +1119,9 @@ async fn wg_take_resolve_due_ignores_stale_epoch_candidates() {
         .await
         .unwrap();
     let _ = installed.0.handshake_timeout();
-    crate::bootstrap::set_node_host_resolver(Some(Arc::new(EpochAdvanceResolver(
-        fixture.peer.addr.ip(),
-    ))));
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(
+        crate::test_support::EpochAdvanceResolver(fixture.peer.addr.ip()),
+    )));
     let acquired = registry.acquire(cfg).await.unwrap();
     crate::bootstrap::set_node_host_resolver(None);
     assert_eq!(

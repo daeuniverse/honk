@@ -49,7 +49,6 @@ mod wire;
 pub(super) use planning::physical_server_pins;
 use planning::{Attempt, Context, Plan, PreparedPlan, capture, prepare};
 use wire::execute;
-pub(super) use wire::pinned_operation;
 
 const MAX_MEMBERS: usize = 64;
 const MAX_RESULTS: usize = 256;
@@ -519,7 +518,7 @@ impl ProbeService {
         };
         let id = &job.reservation.id;
         self.operations.running(id);
-        let preparation = wire::bounded(job.deadline, stop.clone(), async {
+        let preparation = super::diagnostic_dial::bounded(job.deadline, stop.clone(), async {
             state
                 .require_running()
                 .map_err(|_| (ENGINE_UNAVAILABLE, None))?;
@@ -611,7 +610,7 @@ pub(super) async fn create(
             Ok(plan)
         };
         let result = if let Some(cancel) = &guard.cancel {
-            wire::bounded(started + DEADLINE, cancel.clone(), preparation)
+            super::diagnostic_dial::bounded(started + DEADLINE, cancel.clone(), preparation)
                 .await
                 .unwrap_or_else(|_| Err(unavailable()))
         } else {

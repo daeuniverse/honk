@@ -953,18 +953,7 @@ async fn max_age_drain_wakes_waiters_with_live_children() {
 
 #[tokio::test(start_paused = true)]
 async fn running_idle_empty_session_pool_janitor_zero_wakeups_over_120s() {
-    use std::sync::atomic::AtomicUsize;
-    use std::task::{Context, Wake, Waker};
-
-    struct CountingWaker(AtomicUsize);
-    impl Wake for CountingWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    use std::task::Context;
 
     let pool = Arc::new(pool(SessionPoolConfig {
         janitor_interval: Duration::from_secs(30),
@@ -977,17 +966,16 @@ async fn running_idle_empty_session_pool_janitor_zero_wakeups_over_120s() {
         shutdown_rx,
     ));
 
-    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&counter));
+    let (counter, waker) = crate::test_support::counting_waker();
     let mut cx = Context::from_waker(&waker);
 
     assert!(janitor.as_mut().poll(&mut cx).is_pending());
-    counter.0.store(0, Ordering::SeqCst);
+    counter.store(0, Ordering::SeqCst);
 
     // Advance 120s (4 janitor intervals) while empty and min_idle == 0: 0 wakeups.
     tokio::time::advance(Duration::from_secs(120)).await;
     assert_eq!(
-        counter.0.load(Ordering::SeqCst),
+        counter.load(Ordering::SeqCst),
         0,
         "empty SessionPool janitor must park at 0 Hz over 120s"
     );
@@ -995,22 +983,22 @@ async fn running_idle_empty_session_pool_janitor_zero_wakeups_over_120s() {
     // Raising warm_retained wakes the parked janitor immediately.
     pool.set_warm_retained(true);
     assert!(
-        counter.0.load(Ordering::SeqCst) >= 1,
+        counter.load(Ordering::SeqCst) >= 1,
         "set_warm_retained(true) must wake parked janitor"
     );
     pool.set_warm_retained(false);
     assert!(janitor.as_mut().poll(&mut cx).is_pending());
-    counter.0.store(0, Ordering::SeqCst);
+    counter.store(0, Ordering::SeqCst);
 
     // Still empty and unretained -> stays parked over another 60s.
     tokio::time::advance(Duration::from_secs(60)).await;
-    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
 
     // Inserting a session wakes the parked janitor immediately.
     let session = TestSession::new();
     pool.insert(&session);
     assert!(
-        counter.0.load(Ordering::SeqCst) >= 1,
+        counter.load(Ordering::SeqCst) >= 1,
         "inserting a session must wake parked janitor"
     );
 

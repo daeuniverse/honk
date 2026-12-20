@@ -266,7 +266,7 @@ pub(crate) const COPY_BUFFER_MEMORY: usize = 2 * (RELAY_BUF_SIZE + RELAY_BUF_MIN
 /// Base bare-TUN copy credit: both 8 KiB elastic directions plus 8 KiB headroom
 /// for both Sleep timers, TlsBatch base slots (2 × 4 KiB), and anytls_tun's <= 4 KiB loan Vec.
 pub(crate) const COPY_BUFFER_BASE: usize = 3 * RELAY_BUF_MIN;
-/// Incremental credit to upgrade one bare-TUN elastic copy direction from 8 KiB to 64 KiB.
+/// Incremental credit to upgrade one bare-TUN elastic copy direction from 8 KiB to RELAY_BUF_SIZE (65,535 B).
 const COPY_BUFFER_UPGRADE: usize = RELAY_BUF_SIZE - RELAY_BUF_MIN;
 // Both directions are polled by one task. Only one can hold an old and new buffer
 // during replacement, leaving the other small-buffer allowance for both boxed timers.

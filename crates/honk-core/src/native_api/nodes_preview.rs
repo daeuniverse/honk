@@ -65,10 +65,6 @@ pub(super) fn static_setting_field(setting: &SettingPath, roots: &[&str]) -> Opt
     (!fields.is_empty()).then(|| setting.to_string())
 }
 
-fn preview_field(setting: &SettingPath) -> Option<String> {
-    static_setting_field(setting, &["nodes", "config"])
-}
-
 #[derive(Default, Serialize)]
 struct Preview {
     importable: Vec<Importable>,
@@ -142,7 +138,7 @@ fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
             Err(error) => result.skipped.push(Skipped {
                 line,
                 code: error.diagnostic.code,
-                field: preview_field(&error.diagnostic.setting),
+                field: static_setting_field(&error.diagnostic.setting, &["nodes", "config"]),
             }),
         }
     }
@@ -208,7 +204,7 @@ mod tests {
             SettingPath::new("nodes").field("hidden.example"),
             SettingPath::new("other").field("tls"),
         ] {
-            assert_eq!(preview_field(&setting), None);
+            assert_eq!(static_setting_field(&setting, &["nodes", "config"]), None);
         }
     }
 

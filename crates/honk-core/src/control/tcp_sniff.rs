@@ -26,9 +26,9 @@ const SNIFF_FAILURE_THRESHOLD: u8 = 3;
 /// Suppression duration for sniffing after repeated failures.
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(600);
 
-/// Janitor cleanup interval.
 const MAX_KEYS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
+/// Janitor cleanup interval.
 const JANITOR_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Key for the negative sniff cache: (dst_ip, dst_port, outbound).
@@ -48,8 +48,8 @@ struct SniffNegEntry {
 
 /// Cache of flow signatures for which TCP sniffing should be skipped.
 ///
-/// Thread-safe via internal `Mutex`. The janitor prunes expired entries
-/// periodically to prevent unbounded growth.
+/// Thread-safe via internal `Mutex`. The janitor parks while empty and prunes
+/// expired entries every 60 s once populated.
 pub struct TcpSniffNegCache {
     inner: Mutex<NegEntries>,
     inserted: tokio::sync::Notify,
@@ -350,32 +350,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn running_idle_sniff_neg_cache_janitor_zero_wakeups_over_125s() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Context, Wake, Waker};
-
-        struct CountingWaker(AtomicUsize);
-        impl Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
+        use std::sync::atomic::Ordering;
+        use std::task::Context;
 
         let cache = Arc::new(TcpSniffNegCache::new());
         let mut janitor = std::pin::pin!(run_sniff_neg_cache_janitor(Arc::clone(&cache)));
-        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
+        let (counter, waker) = crate::test_support::counting_waker();
         let mut cx = Context::from_waker(&waker);
 
         assert!(janitor.as_mut().poll(&mut cx).is_pending());
-        counter.0.store(0, Ordering::SeqCst);
+        counter.store(0, Ordering::SeqCst);
 
         // Advance >2 janitor intervals (125s) while empty: must stay parked at 0 Hz.
         tokio::time::advance(Duration::from_secs(125)).await;
         assert_eq!(
-            counter.0.load(Ordering::SeqCst),
+            counter.load(Ordering::SeqCst),
             0,
             "empty tcp_sniff janitor must stay parked at 0 Hz"
         );
@@ -383,7 +372,7 @@ mod tests {
         // First negative-cache insertion must wake the janitor immediately.
         cache.note_sniff_failure(test_key(), Instant::now());
         assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
+            counter.load(Ordering::SeqCst) >= 1,
             "first note_sniff_failure must wake parked janitor"
         );
     }

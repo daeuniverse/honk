@@ -612,8 +612,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bare_buffer_and_tls_batch_upgrade_cap_on_oom_and_shrink_before_refund() {
-        // Part 1: Buffer::fill upgrades 8 KiB -> 64 KiB (+COPY_BUFFER_UPGRADE), stays at 8 KiB on OOM,
-        // and refunds +COPY_BUFFER_UPGRADE on idle shrink.
+        // Buffer: cap at 8 KiB on OOM, upgrade to RELAY_BUF_SIZE with budget, refund on idle shrink.
         let budget = Arc::new(honk_netstack::MemoryBudget::new(256 << 10));
         let mut buf = Buffer::default();
         let progress = CopyProgress::default();
@@ -623,7 +622,6 @@ mod tests {
         let (mut tx, mut rx) = tokio::io::duplex(128 << 10);
         let (mut wr, _rd_sink) = tokio::io::duplex(128 << 10);
 
-        // Saturate budget so Buffer cannot upgrade past 8 KiB.
         let oom = budget.reserve(budget.limit()).unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut tx, &vec![1u8; RELAY_BUF_MIN * 2])
             .await
@@ -633,7 +631,6 @@ mod tests {
             Poll::Ready(Ok(n)) if n == RELAY_BUF_MIN
         ));
         assert_eq!(buf.bytes.len(), RELAY_BUF_MIN);
-        // Second full read with 0 free budget stays gracefully at 8 KiB with no error.
         assert!(matches!(
             buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget)),
             Poll::Ready(Ok(n)) if n == RELAY_BUF_MIN
@@ -642,7 +639,6 @@ mod tests {
         drop(oom);
         assert_eq!(budget.used(), 0);
 
-        // Now with free budget, saturated read upgrades to RELAY_BUF_SIZE (+COPY_BUFFER_UPGRADE).
         tokio::io::AsyncWriteExt::write_all(&mut tx, &vec![2u8; RELAY_BUF_SIZE])
             .await
             .unwrap();
@@ -653,7 +649,6 @@ mod tests {
         assert_eq!(buf.bytes.len(), RELAY_BUF_SIZE);
         assert_eq!(budget.used(), COPY_BUFFER_UPGRADE);
 
-        // Idle shrink drops 64 KiB slice back to 8 KiB and refunds COPY_BUFFER_UPGRADE.
         assert!(
             buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget))
                 .is_pending()
@@ -666,8 +661,7 @@ mod tests {
         assert_eq!(buf.bytes.len(), RELAY_BUF_MIN);
         assert_eq!(budget.used(), 0);
 
-        // Part 2: TlsBatch (chunk = 4 KiB) fits slots 0..2 with 0 extra charge, charges +4 KiB
-        // per slot >= 2, caps cleanly on OOM, and refunds all slot credits on idle shrink.
+        // TlsBatch: 2 base slots free, per-chunk credit beyond base, cap on OOM, refund on idle shrink.
         let mut cfg = config();
         cfg.tcp_chunk = Some(4096);
         cfg.tcp_snd_buf_max = 65536;
@@ -675,7 +669,7 @@ mod tests {
         let stack_budget = honk_netstack::MemoryBudget::new(32 << 20);
         let (scope, owner) = PacketScope::new(cfg, stack_budget.clone(), limits(), now).unwrap();
         let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40001".parse().unwrap(), 200);
-        let tls_budget = Arc::new(honk_netstack::MemoryBudget::new(4096)); // Room for only 1 extra slot (slot 2)!
+        let tls_budget = Arc::new(honk_netstack::MemoryBudget::new(4096));
         let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap(), Some(&tls_budget));
         let mut rd = ReadyRecords {
             left: 4,
@@ -683,14 +677,12 @@ mod tests {
             ptrs: Vec::new(),
         };
         let mut way2 = Way::new(&progress, &eof, false, None);
-        // Slots 0, 1 are free (base_slots = 2), slot 2 reserves 4096 B, slot 3 hits OOM -> caps cleanly at 3 × 4096 = 12288 B!
         let res = batch.exchange(&mut way2, &mut cx, &mut rd, &mut flow);
         assert!(
             matches!(res, Poll::Ready(Ok(n)) if n == 3 * 4096),
             "TlsBatch must cap cleanly at funded slots on OOM: {res:?}"
         );
         assert_eq!(tls_budget.used(), 4096);
-        // Drain remaining 1 record within the initial 16 KiB send window (reusing funded slots, 0 extra charge).
         let res2 = batch.exchange(&mut way2, &mut cx, &mut rd, &mut flow);
         assert!(
             matches!(res2, Poll::Ready(Ok(n)) if n == 4096),

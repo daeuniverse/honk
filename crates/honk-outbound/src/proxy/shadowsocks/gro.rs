@@ -185,7 +185,7 @@ impl Receiver {
 mod tests {
     use super::*;
     use crate::proxy::{DatagramSlot, PacketTransport};
-    use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
+    use honk_config::node::{OutboundConfig, ShadowsocksConfig};
     use honk_netstack::MemoryBudget;
     use std::time::Duration;
 
@@ -193,18 +193,16 @@ mod tests {
     async fn post_shrink_receive_releases_unfunded_gro_slabs() {
         let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = remote.local_addr().unwrap();
-        let mut node = Node {
-            host: server_addr.ip().to_string(),
-            address: server_addr.to_string(),
-            port: server_addr.port(),
-            outbound: OutboundConfig::Shadowsocks(ShadowsocksConfig {
+        let node = crate::test_support::node(
+            "ss",
+            &server_addr.ip().to_string(),
+            server_addr.port(),
+            OutboundConfig::Shadowsocks(ShadowsocksConfig {
                 encryption: Some("aes-128-gcm".into()),
                 password: Some("test-password".into()),
                 ..Default::default()
             }),
-            ..Default::default()
-        };
-        node.id = node.derive_id();
+        );
         let target: SocketAddr = "198.51.100.9:443".parse().unwrap();
         let transport =
             ShadowsocksHandler::udp_transport(&node, target, None, Duration::from_secs(2))

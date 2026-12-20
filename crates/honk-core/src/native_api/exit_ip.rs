@@ -489,7 +489,7 @@ async fn exchange(
             .await
             .map_err(|_| honk_outbound::proxy::PacketRejection::Policy)?
             .ok_or_else(|| anyhow::anyhow!("physical entry unavailable"))?;
-        let stream = probes::pinned_operation(scope, generation, pins, async {
+        let stream = diagnostic_dial::pinned_operation(scope, generation, pins, async {
             match &guard {
                 Private::Node(g) => {
                     honk_outbound::proxy::TcpOutbound::dial_runtime(

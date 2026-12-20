@@ -522,7 +522,7 @@ pub async fn udp_bind_for_peer(
     Ok(socket)
 }
 
-pub(crate) async fn udp_bind_tokio_for_peer(
+pub async fn udp_bind_tokio_for_peer(
     peer: SocketAddr,
     epoch: NetworkEpoch,
 ) -> io::Result<tokio::net::UdpSocket> {

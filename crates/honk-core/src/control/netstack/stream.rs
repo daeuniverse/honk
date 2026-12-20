@@ -174,6 +174,14 @@ impl FlowIo {
         &self.scope.0.budget
     }
 
+    pub(in crate::control) fn bare_budget(
+        &self,
+    ) -> Option<std::sync::Arc<honk_netstack::MemoryBudget>> {
+        self.bare
+            .is_some()
+            .then(|| std::sync::Arc::clone(self.memory_budget()))
+    }
+
     pub fn reserve_memory(&self, bytes: usize) -> io::Result<MemoryReservation> {
         self.try_reserve_memory(bytes).ok_or_else(capacity)
     }

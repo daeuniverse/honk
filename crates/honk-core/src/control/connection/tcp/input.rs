@@ -399,11 +399,7 @@ impl TcpFlow {
                         return early;
                     }
                     drop(prefix);
-                    let budget = flow
-                        .stream
-                        .bare
-                        .is_some()
-                        .then(|| Arc::clone(flow.stream.memory_budget()));
+                    let budget = flow.stream.bare_budget();
                     // Each copy turn consumes Tokio's socket budget on upstream reads or writes.
                     relay_until_close(
                         close.as_ref(),
@@ -443,11 +439,7 @@ impl TcpFlow {
             drop(prefix);
             #[cfg(packet_datapath)]
             if buffered_tun && let Self::Packet(flow) = &mut self {
-                let budget = flow
-                    .stream
-                    .bare
-                    .is_some()
-                    .then(|| Arc::clone(flow.stream.memory_budget()));
+                let budget = flow.stream.bare_budget();
                 let relay = relay::relay_tun_proxy(
                     &mut flow.stream,
                     proxy,
@@ -476,11 +468,7 @@ impl TcpFlow {
                 relay::relay_proxy(flow.stream_mut(), proxy, client, destination, progress).await
             }
             Self::Packet(flow) => {
-                let budget = flow
-                    .stream
-                    .bare
-                    .is_some()
-                    .then(|| Arc::clone(flow.stream.memory_budget()));
+                let budget = flow.stream.bare_budget();
                 relay::splice::relay_auto(
                     &mut flow.stream,
                     proxy.into_boxed_io(),

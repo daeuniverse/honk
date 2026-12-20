@@ -1,6 +1,6 @@
 # 使用者空間網路堆疊
 
-`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算，單個堆疊取得其中一半。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 與嵌入式裸 TUN 使用 `capture_scope_with_output`，XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。獨立 TUN 的輸出容量為 `65,535` 位元組，嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
+`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算（透過 `PacketScope::bare_tun` 適配 24–32 MiB 預算檔位），單個堆疊取得其中一半，並啟用 15 秒 `FIN_WAIT_2` 孤兒逾時與槽位壓力下的 O(1) 最舊 `TIME_WAIT` 淘汰。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 使用 `capture_scope_with_output`，嵌入式裸 TUN 使用 `PacketScope::bare_tun`（`max_slots = live * 7 / 2`，`mtu > 4096` 時 `bulk_frames = 16` 否則 `64`，`fin_wait2_timeout = 15 s`），XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。`ScopeFrameLayout` 將控制訊框上限固定為 `MAX_CONTROL_FRAME = 1500` 位元組，獨立單佇列 TUN 預留 32 個控制訊框與 128 個 `65,535` 位元組 bulk 訊框（共 `8,436,480` 位元組）；嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。發往已設定虛擬 TUN DNS IP 的 `AppDirect` UDP/53 與 TCP/53 查詢會直接轉發至實體備援 DNS（非 53 埠流量於本機拒絕）。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
 
 嵌入式啟動會忽略常駐程式監聽器的密碼和 UI 設定。裸 TUN 讀取執行緒意外結束時，引擎會回報 `failed` 並撤銷通訊端保護。停止通道仍會等待該執行緒結束並回傳錯誤。
 
@@ -52,7 +52,7 @@ honk 先繫結連接埠再嘗試擴充視窗，不會因此降低 RX 級距。�
 
 即使 TCP/DNS 入口槽已滿，已就緒且非 53 埠的 UDP 流量仍可使用自己的佇列；新流量與 53 埠資料包仍須取得入口槽。關閉時先停止後續入列，再排空端點池。
 
-Packet UDP 池最多接納 1,024 個端點，同時受設定的資源上限與記憶體限制。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB），未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
+Packet UDP 池最多接納 1,024 個端點，同時受設定的資源上限與記憶體限制。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值（`map_shards(<=256) = 2`，其餘為 `8`）與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB）；裸模式下 `ReceiveSlots` 在連續 2 次滿載積壓讀取後最多擴至 4 槽，閒置 10 秒後縮回 1 槽。未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
 
 函式庫的 `AcceptOpts::default()` 不啟用保活。守護程式接受透明 XDP/TUN 連線時與 Linux TPROXY 相同：用戶端靜默 3600 秒後，每隔 15 秒探測一次，共 4 次。若均無回應且計時器準時執行，連線在第 3660 秒逾時；這不是出站錯誤。
 

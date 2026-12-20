@@ -19,8 +19,6 @@ type Admission = crate::control::TcpAdmissionGuard;
 
 pub(super) struct WorkerTcp<'a> {
     pub(super) completion_credit: Option<MemoryReservation>,
-    copy_credit: Option<MemoryReservation>,
-    sniff_credit: Option<MemoryReservation>,
     completions: &'a mpsc::UnboundedSender<DirectCompletion>,
     admission: Option<Admission>,
     #[cfg(target_os = "linux")]
@@ -35,8 +33,6 @@ impl<'a> WorkerTcp<'a> {
         credit: MemoryReservation,
     ) -> anyhow::Result<()> {
         let admission = self.admission.take().expect("one worker admission");
-        drop(self.sniff_credit.take());
-        drop(self.copy_credit.take());
         self.completions
             .send(Box::pin(job.finish(admission, credit)))
             .map_err(|_| anyhow::anyhow!("packet Direct completion owner closed"))?;
@@ -47,26 +43,16 @@ impl<'a> WorkerTcp<'a> {
     #[cfg(target_os = "linux")]
     pub(super) fn remote<'b>(
         &'b mut self,
+        copy_credit: MemoryReservation,
         meter: Option<&'b crate::observe::meter::CoreFlowMeter>,
         direct_fallback: Option<DirectFallback<'b>>,
     ) -> WorkerRemote<'b> {
         WorkerRemote {
             accounting: &mut self.remote,
-            copy_credit: self
-                .copy_credit
-                .take()
-                .expect("one worker copy reservation"),
+            copy_credit,
             meter,
             direct_fallback,
         }
-    }
-
-    pub(super) fn release_sniff_credit(&mut self) {
-        drop(self.sniff_credit.take());
-    }
-
-    pub(super) fn release_copy_credit(&mut self) {
-        drop(self.copy_credit.take());
     }
 }
 
@@ -88,8 +74,6 @@ impl ControlPlaneHandle {
         let mut retirement = stream.retirement();
         let mut worker = WorkerTcp {
             completion_credit,
-            copy_credit: Some(copy_credit),
-            sniff_credit,
             completions: &completions,
             admission: Some(admission),
             #[cfg(target_os = "linux")]
@@ -102,14 +86,14 @@ impl ControlPlaneHandle {
                 biased;
                 _ = stop => None,
                 result = self.serve_tcp_input(
-                    IngressStream::Packet(stream), (client, destination), TcpOwner::Worker(&mut worker),
+                    IngressStream::Packet(stream),
+                    (client, destination),
+                    TcpOwner::Worker(&mut worker, copy_credit, sniff_credit),
                 ) => Some(result),
             }
         })
         .catch_unwind()
         .await;
-        worker.release_sniff_credit();
-        worker.release_copy_credit();
         let retired = if worker.handed_off {
             retirement.transfer();
             Ok(())

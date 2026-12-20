@@ -70,6 +70,28 @@ pub(crate) mod test_support {
         AUTONOMOUS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn counting_waker() -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::task::Waker,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&count))));
+        (count, waker)
+    }
+
     pub(crate) const VALID_ECH_CONFIG_B64: &str =
         "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
     #[global_allocator]

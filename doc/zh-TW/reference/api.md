@@ -1546,7 +1546,7 @@ DELETE 請求內容必須為空。重複 `Idempotency-Key` 仍檢查目前連線
 
 `kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
-只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。當 TUN 或嵌入式裸 TUN 處於作用中且 `kind:"userspace"` 時，`x-honk.tun_write_pressure_drops` 亦以 `UInt64` 十進位字串回報累計的 `ENOBUFS`/`ENOMEM` TUN 寫入丟包。
+只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。當 TUN 或嵌入式裸 TUN 處於作用中且 `kind:"userspace"` 時，`x-honk.tun_write_pressure_drops` 亦以 `UInt64` 十進位字串回報累計的 `ENOBUFS`/`ENOMEM` TUN 寫入捨棄。
 
 | 欄位 | 取值 |
 | --- | --- |

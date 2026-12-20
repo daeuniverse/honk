@@ -209,21 +209,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test(start_paused = true)]
     async fn ss_gro_poll_shrink_releases_buffer_charge_credit() {
-        use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
+        use honk_config::node::Node;
         let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = remote.local_addr().unwrap();
-        let mut node = Node {
-            host: server_addr.ip().to_string(),
-            address: server_addr.to_string(),
-            port: server_addr.port(),
-            outbound: OutboundConfig::Shadowsocks(ShadowsocksConfig {
-                encryption: Some("aes-128-gcm".into()),
-                password: Some("test-password".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        node.id = node.derive_id();
+        let node = Node::from_share_link(&format!(
+            "ss://YWVzLTEyOC1nY206dGVzdC1wYXNzd29yZA@{server_addr}"
+        ))
+        .unwrap();
         let target: SocketAddr = "198.51.100.9:443".parse().unwrap();
         let transport = ProxyRegistry::default_resolver()
             .unwrap()

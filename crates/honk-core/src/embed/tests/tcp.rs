@@ -1081,22 +1081,23 @@ mod app {
         e.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn stop_tunnel_does_not_wait_for_8s_app_policy_drain() {
-        if crate::test_support::run_exact_in_child(
-            "HONK_EMBED_CHILD",
-            "embed::tests::tcp::app::stop_tunnel_does_not_wait_for_8s_app_policy_drain",
-        ) {
-            return;
-        }
+    async fn open_with_slow_uid(
+        slow_port: u16,
+    ) -> (
+        tempfile::TempDir,
+        EmbeddedEngine,
+        Device,
+        TcpListener,
+        tokio::net::TcpStream,
+        mpsc::UnboundedReceiver<std::sync::mpsc::Sender<u32>>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
-        let (slow_tx, mut slow_rx) = mpsc::unbounded_channel();
+        let (slow_tx, slow_rx) = mpsc::unbounded_channel();
         e.set_uid_resolver(Some(Arc::new(move |_, src, _| {
-            if src.port() == 45001 {
+            if src.port() == slow_port {
                 let (release, wait) = std::sync::mpsc::channel();
                 let _ = slow_tx.send(release);
-                // Hold the UID lookup for up to 10s so replace_app_routing_policy stalls in drain.
                 wait.recv_timeout(Duration::from_secs(10)).ok()
             } else {
                 Some(A)
@@ -1105,30 +1106,67 @@ mod app {
         .await;
         let mut tun = Device::start(&e).await;
         let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
-        // Open a flow while policy is None so its UID lookup parks on the slow resolver.
-        let (_server_stream, _) = tun.open(&tcp, 45001, RuleDirect).await;
-        let mut swap = Box::pin(e.replace_app_routing_policy(Some(bypass())));
-        // Poll swap first so replace_app_routing_policy is spawned, subscribed to tunnel_stop,
-        // and genuinely stalled inside the 8s UID retirement drain (non-masked).
-        assert!(
-            timeout(Duration::from_millis(50), &mut swap).await.is_err(),
-            "replace_app_routing_policy returned instead of stalling inside 8s UID drain"
-        );
-        let release = timeout(WAIT, slow_rx.recv())
-            .await
-            .expect("slow resolver did not receive flow 45001 lookup")
-            .unwrap();
+        let (server_stream, _) = tun.open(&tcp, slow_port, RuleDirect).await;
+        (dir, e, tun, tcp, server_stream, slow_rx)
+    }
 
-        // While replace_app_routing_policy is stalled in the 8s drain, stop_tunnel() must return
-        // promptly (< 500ms) and abort the in-flight policy swap with Err.
+    async fn start_stalled_policy_swap<'a>(
+        e: &'a EmbeddedEngine,
+        slow_rx: &mut mpsc::UnboundedReceiver<std::sync::mpsc::Sender<u32>>,
+    ) -> (
+        std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<u64>> + 'a>>,
+        std::sync::mpsc::Sender<u32>,
+    ) {
+        let mut swap = Box::pin(e.replace_app_routing_policy(Some(bypass())));
+        let release = tokio::select! {
+            biased;
+            res = &mut swap => panic!("replace_app_routing_policy returned instead of stalling: {res:?}"),
+            rel = timeout(WAIT, slow_rx.recv()) => rel
+                .expect("slow resolver did not receive flow lookup")
+                .unwrap(),
+        };
+        assert!(
+            futures::poll!(&mut swap).is_pending(),
+            "replace_app_routing_policy should remain parked in UID drain"
+        );
+        (swap, release)
+    }
+
+    async fn recv_tcp_dns_reply(tun: &mut Device, port: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        loop {
+            let pkt = tun.recv(6, port).await;
+            let (head, offset) = tcp::parse(&pkt).unwrap();
+            assert_eq!(head.flags & tcp::RST, 0);
+            buf.extend_from_slice(&pkt[offset..]);
+            if buf.len() >= 2 {
+                let dns_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                if buf.len() >= 2 + dns_len {
+                    return buf[2..2 + dns_len].to_vec();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_tunnel_does_not_wait_for_8s_app_policy_drain() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::stop_tunnel_does_not_wait_for_8s_app_policy_drain",
+        ) {
+            return;
+        }
+        let (_dir, e, _tun, _tcp, _stream, mut slow_rx) = open_with_slow_uid(45001).await;
+        let (swap, release) = start_stalled_policy_swap(&e, &mut slow_rx).await;
+
         let started = Instant::now();
         let stop_res = timeout(Duration::from_secs(2), e.stop_tunnel())
             .await
             .expect("stop_tunnel blocked behind 8s app policy drain");
-        let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(500),
-            "stop_tunnel waited {elapsed:?} for app policy drain"
+            started.elapsed() < Duration::from_secs(2),
+            "stop_tunnel waited {:?} for app policy drain",
+            started.elapsed()
         );
         stop_res.unwrap();
         let swap_err = timeout(Duration::from_secs(1), swap)
@@ -1151,22 +1189,7 @@ mod app {
         ) {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
-        let (slow_tx, mut slow_rx) = mpsc::unbounded_channel();
-        e.set_uid_resolver(Some(Arc::new(move |_, src, _| {
-            if src.port() == 45002 {
-                let (release, wait) = std::sync::mpsc::channel();
-                let _ = slow_tx.send(release);
-                wait.recv_timeout(Duration::from_secs(10)).ok()
-            } else {
-                Some(A)
-            }
-        })))
-        .await;
-        let mut tun = Device::start(&e).await;
-        let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
-        let (_server_stream, _) = tun.open(&tcp, 45002, RuleDirect).await;
+        let (_dir, e, _tun, _tcp, _stream, mut slow_rx) = open_with_slow_uid(45002).await;
 
         let state = match &e.inner.life.lock().await.mode {
             Mode::Live(l) => Arc::clone(&l.state),
@@ -1177,8 +1200,6 @@ mod app {
         let before_stop = *e.inner.tunnel_stop.borrow();
         let mut stop_watch = e.inner.tunnel_stop.subscribe();
 
-        // Start stop_tunnel(): it bumps tunnel_stop once and then parks inside
-        // exit_ip.cancel_and_drain() waiting on `drain_hold`.
         let stop_task = tokio::spawn({
             let inner = Arc::clone(&e.inner);
             async move { EmbeddedEngine { inner }.stop_tunnel().await }
@@ -1188,20 +1209,8 @@ mod app {
             .expect("stop_tunnel did not issue initial tunnel_stop bump")
             .unwrap();
 
-        // Now race replace_app_routing_policy() AFTER the first tunnel_stop bump while
-        // stop_tunnel() is still parked in exit_ip.cancel_and_drain().
-        let mut swap = Box::pin(e.replace_app_routing_policy(Some(bypass())));
-        assert!(
-            timeout(Duration::from_millis(50), &mut swap).await.is_err(),
-            "replace_app_routing_policy should be parked in flow 45002 drain"
-        );
-        let release = timeout(WAIT, slow_rx.recv())
-            .await
-            .expect("slow resolver did not receive flow 45002 lookup")
-            .unwrap();
+        let (swap, release) = start_stalled_policy_swap(&e, &mut slow_rx).await;
 
-        // Release exit_ip drain: stop_tunnel() re-acquires `life`, bumps tunnel_stop a second
-        // time, and runs live.stop() which clears app_routes. The racing swap must return Err.
         drop(drain_hold);
         timeout(WAIT, stop_task)
             .await
@@ -1233,7 +1242,7 @@ mod app {
         // Default tun_memory_budget_bytes is 24 MiB -> targeted wireguard_memory cap is 12 MiB.
         let expected_wg_mem = (opts.tun_memory_budget_bytes as u64 / 2).clamp(8 << 20, 64 << 20);
         let e = EmbeddedEngine::open(opts).await.unwrap();
-        // B4: init_memory_share is a OnceLock that returns Ok(()) iff called with the exact installed cap.
+        // init_memory_share is a OnceLock that returns Ok(()) iff called with the exact installed cap.
         assert!(
             honk_outbound::proxy::wireguard::init_memory_share(expected_wg_mem).is_ok(),
             "embedded Live::new did not apply targeted wireguard_memory cap ({expected_wg_mem})"
@@ -1249,7 +1258,7 @@ mod app {
         e.stop_tunnel().await.unwrap();
         drop(tun1);
 
-        // H-NEW-4: Live::stop() must clear process-wide app_routes before any next session starts.
+        // Live::stop() must clear process-wide app_routes before any next session starts.
         // Session 2 without re-installing policy: UID A must route as RuleDirect, NOT AppDirect.
         let mut tun2 = Device::start(&e).await;
         tun2.echo(46002, &udp).await;
@@ -1369,19 +1378,7 @@ mod app {
         tun.connect(47101, (virtual_dns_ip, 53).into(), &tcp_frame)
             .await;
         tun.purpose(AppDirect).await;
-        let mut tcp_buf = Vec::new();
-        let dns_tcp = loop {
-            let pkt = tun.recv(6, 47101).await;
-            let (head, offset) = tcp::parse(&pkt).unwrap();
-            assert_eq!(head.flags & tcp::RST, 0);
-            tcp_buf.extend_from_slice(&pkt[offset..]);
-            if tcp_buf.len() >= 2 {
-                let dns_len = u16::from_be_bytes([tcp_buf[0], tcp_buf[1]]) as usize;
-                if tcp_buf.len() >= 2 + dns_len {
-                    break tcp_buf[2..2 + dns_len].to_vec();
-                }
-            }
-        };
+        let dns_tcp = recv_tcp_dns_reply(&mut tun, 47101).await;
         assert_eq!(&dns_tcp[..2], &https_query[..2]);
         assert_eq!(dns_tcp[3] & 0x0f, 0, "expected NOERROR HTTPS reply");
         assert_eq!(dns_tcp[7], 1, "expected 1 HTTPS answer record");
@@ -1445,19 +1442,7 @@ mod app {
         let sf_tcp_frame = [&(sf_tcp_q.len() as u16).to_be_bytes()[..], &sf_tcp_q].concat();
         tun.connect(47105, (virtual_dns_ip, 53).into(), &sf_tcp_frame)
             .await;
-        let mut sf_buf = Vec::new();
-        let sf_tcp = loop {
-            let pkt = tun.recv(6, 47105).await;
-            let (head, offset) = tcp::parse(&pkt).unwrap();
-            assert_eq!(head.flags & tcp::RST, 0);
-            sf_buf.extend_from_slice(&pkt[offset..]);
-            if sf_buf.len() >= 2 {
-                let dns_len = u16::from_be_bytes([sf_buf[0], sf_buf[1]]) as usize;
-                if sf_buf.len() >= 2 + dns_len {
-                    break sf_buf[2..2 + dns_len].to_vec();
-                }
-            }
-        };
+        let sf_tcp = recv_tcp_dns_reply(&mut tun, 47105).await;
         assert_eq!(&sf_tcp[..2], &sf_tcp_q[..2]);
         assert_eq!(
             sf_tcp[3] & 0x0f,

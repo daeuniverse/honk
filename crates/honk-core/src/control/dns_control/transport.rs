@@ -320,7 +320,7 @@ async fn write_tcp_dns_response(
 }
 
 async fn read_tcp_dns_query(
-    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     query: &mut Vec<u8>,
     read_timeout: Option<Duration>,
 ) -> bool {
@@ -345,8 +345,10 @@ fn is_matching_dns_reply(query: &[u8], response: &[u8]) -> bool {
         && (response[2] & 0x80) != 0
 }
 
+/// Forward a raw DNS wire query directly to active physical `fallback_dns`
+/// over `SocketPurpose::AppDirect`, returning RFC 1035 SERVFAIL if no server succeeds.
 #[cfg(all(feature = "embedded", packet_datapath))]
-async fn forward_app_direct_dns(query: &[u8], tcp: bool) -> Vec<u8> {
+pub(in crate::control) async fn forward_app_direct_dns(query: &[u8], tcp: bool) -> Vec<u8> {
     let servers = honk_outbound::bootstrap::fallback_resolvers();
     let deadline = tokio::time::Instant::now() + APP_DIRECT_DNS_TIMEOUT;
     let mut buf = vec![0u8; if tcp { 0 } else { APP_DIRECT_UDP_MAX_RESPONSE }];
@@ -382,22 +384,18 @@ async fn forward_app_direct_dns(query: &[u8], tcp: bool) -> Vec<u8> {
                     .then(|| std::mem::take(&mut buf))
                     .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
             } else {
-                let bind = SocketAddr::new(
-                    if server.is_ipv4() {
-                        [0; 4].into()
-                    } else {
-                        [0u16; 8].into()
-                    },
-                    0,
-                );
-                let std_sock = honk_outbound::util::udp_bind_for_peer(bind, server).await?;
-                let sock = tokio::net::UdpSocket::from_std(std_sock)?;
+                let sock = honk_outbound::util::udp_bind_tokio_for_peer(
+                    server,
+                    honk_outbound::util::current_network_epoch(),
+                )
+                .await?;
                 sock.connect(server).await?;
                 sock.send(query).await?;
                 loop {
                     let n = sock.recv(&mut buf).await?;
                     if is_matching_dns_reply(query, &buf[..n]) {
-                        return Ok(buf[..n].to_vec());
+                        buf.truncate(n);
+                        return Ok(std::mem::take(&mut buf));
                     }
                 }
             }
@@ -409,13 +407,6 @@ async fn forward_app_direct_dns(query: &[u8], tcp: bool) -> Vec<u8> {
         }
     }
     honk_dns::response::build_dns_servfail(query)
-}
-
-/// Forward a raw DNS UDP wire query directly to active physical `fallback_dns`
-/// over `SocketPurpose::AppDirect`, returning RFC 1035 SERVFAIL if no server succeeds.
-#[cfg(all(feature = "embedded", packet_datapath))]
-pub(in crate::control) async fn forward_app_direct_udp_dns(query: &[u8]) -> Vec<u8> {
-    forward_app_direct_dns(query, false).await
 }
 
 /// Serve a bare-TUN `AppDirect` TCP/53 stream targeting a virtual TUN DNS IP by

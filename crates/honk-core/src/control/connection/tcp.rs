@@ -84,7 +84,11 @@ enum TcpOwner<'a, 'b> {
     Auxiliary(&'a AuxiliaryWork, AbortRegistration),
     Direct(&'a mut DirectRelay<'b>, honk_netstack::MemoryReservation),
     #[cfg(packet_datapath)]
-    Worker(&'a mut worker::WorkerTcp<'b>),
+    Worker(
+        &'a mut worker::WorkerTcp<'b>,
+        honk_netstack::MemoryReservation,
+        Option<honk_netstack::MemoryReservation>,
+    ),
 }
 
 struct SniffPrefix {
@@ -392,20 +396,22 @@ impl ControlPlaneHandle {
     ) -> anyhow::Result<()> {
         #[cfg(packet_datapath)]
         let mut worker = None;
-        let mut bare_copy = None;
-        let mut bare_sniff = None;
+        let mut copy_credit = None;
+        let mut sniff_credit = None;
         let (direct, credit, auxiliary) = match owner {
             TcpOwner::Task(buffers) => {
                 if let Some((copy, sniff)) = buffers {
-                    bare_copy = Some(copy);
-                    bare_sniff = Some(sniff);
+                    copy_credit = Some(copy);
+                    sniff_credit = Some(sniff);
                 }
                 (None, None, None)
             }
             TcpOwner::Direct(relay, credit) => (Some(relay), Some(credit), None),
             TcpOwner::Auxiliary(binding, cancel) => (None, None, Some((binding, cancel))),
             #[cfg(packet_datapath)]
-            TcpOwner::Worker(w) => {
+            TcpOwner::Worker(w, copy, sniff) => {
+                copy_credit = Some(copy);
+                sniff_credit = sniff;
                 let credit = w.completion_credit.take();
                 worker = Some(w);
                 (None, credit, None)
@@ -556,13 +562,8 @@ impl ControlPlaneHandle {
                             .as_ref()
                             .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8));
                 if intercept_dns {
-                    bare_sniff = None;
-                    bare_copy = None;
-                    #[cfg(packet_datapath)]
-                    if let Some(w) = worker.as_deref_mut() {
-                        w.release_sniff_credit();
-                        w.release_copy_credit();
-                    }
+                    sniff_credit = None;
+                    copy_credit = None;
                     #[cfg(all(feature = "embedded", packet_datapath))]
                     if app_direct_dns && original_dst.port() != 53 {
                         if let Some(stream) = flow.bare_stream() {
@@ -679,12 +680,7 @@ impl ControlPlaneHandle {
                     }
                     flow.sniff().await?
                 };
-                // Sniffing has finished (or was skipped): release its 8 KiB budget immediately.
-                bare_sniff = None;
-                #[cfg(packet_datapath)]
-                if let Some(w) = worker.as_deref_mut() {
-                    w.release_sniff_credit();
-                }
+                sniff_credit = None;
                 if auxiliary.is_some_and(|binding| !binding.is_active()) {
                     terminal = Some(TcpTerminal::IntentionalRetirement);
                     return Ok(());
@@ -1317,12 +1313,12 @@ impl ControlPlaneHandle {
                                 outbound: (outbound_name, outbound_kind),
                                 endpoints: (client_addr, original_dst),
                             };
+                            copy_credit = None;
                             return worker.complete_on_worker(job, credit);
                         }
                         Ok(worker::ReactorHandoff::Relay(flow, socket)) => (flow, socket),
                         Ok(worker::ReactorHandoff::Closed(flow)) => {
-                            bare_copy = None;
-                            worker.release_copy_credit();
+                            copy_credit = None;
                             if let Some(score) = &score_reporter {
                                 score.finish(crate::group::ScoreOutcome::Cancelled);
                             }
@@ -1378,7 +1374,13 @@ impl ControlPlaneHandle {
                 let worker_remote = worker
                     .as_deref_mut()
                     .filter(|_| flow.local().is_some())
-                    .map(|worker| worker.remote(flow_meter.as_ref(), direct_fallback));
+                    .map(|worker| {
+                        worker.remote(
+                            copy_credit.take().expect("one worker copy reservation"),
+                            flow_meter.as_ref(),
+                            direct_fallback,
+                        )
+                    });
                 #[cfg(packet_datapath)]
                 let buffered_tun = auxiliary.is_none()
                     && !flow.is_local()
@@ -1401,11 +1403,7 @@ impl ControlPlaneHandle {
                     )
                     .await;
                 // Relay buffers are already dropped: release copy credit strictly before retire().
-                bare_copy = None;
-                #[cfg(packet_datapath)]
-                if let Some(w) = worker.as_deref_mut() {
-                    w.release_copy_credit();
-                }
+                copy_credit = None;
                 // A local reset can race auxiliary withdrawal. Only a live Direct join
                 // cancellation counts as a cancelled score attempt, not shutdown.
                 let active = auxiliary.is_none_or(|binding| binding.is_active());

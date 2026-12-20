@@ -2472,7 +2472,7 @@ impl EndpointRuntime {
             (Some(app.decision.clone()), Some((app, credit)))
         };
         #[cfg(all(feature = "embedded", packet_datapath))]
-        if decision.as_ref().is_some_and(|a| a.direct())
+        if let Some(app_decision) = decision.as_ref().filter(|a| a.direct())
             && shared.is_virtual_dns_ip(destination.ip())
         {
             if destination.port() != 53 {
@@ -2510,18 +2510,16 @@ impl EndpointRuntime {
             };
             handle.stats.record_udp_slow_permit_accepted();
             let guard = ConnectionGuard::new(Arc::clone(drain));
+            let app_decision = app_decision.clone();
             pool.spawn_slow_path(async move {
                 let (_app_owner, _guard, _udp_permit, _response_memory, _source) =
                     (app_owner, guard, udp_permit, response_memory, source_work);
-                let forward = async {
-                    let reply = super::dns_control::forward_app_direct_udp_dns(&bytes).await;
-                    let _ = sender.send_to(&reply, source).await;
-                };
-                if let Some(decision) = decision {
-                    let _ = decision.run(forward).await;
-                } else {
-                    forward.await;
-                }
+                let _ = app_decision
+                    .run(async {
+                        let reply = super::dns_control::forward_app_direct_dns(&bytes, false).await;
+                        let _ = sender.send_to(&reply, source).await;
+                    })
+                    .await;
             });
             return;
         }

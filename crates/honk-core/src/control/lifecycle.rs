@@ -1181,18 +1181,7 @@ mod retirement_join_tests {
 
     #[tokio::test(start_paused = true)]
     async fn running_idle_transport_quality_observer_zero_wakeups_over_120s() {
-        use std::sync::atomic::AtomicUsize;
-        use std::task::{Context, Wake, Waker};
-
-        struct CountingWaker(AtomicUsize);
-        impl Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
+        use std::task::Context;
 
         let node = crate::control::tests::support::canonical_socks5("n1", "127.0.0.1", 1080, None);
         let node_id = node.id;
@@ -1220,18 +1209,17 @@ mod retirement_join_tests {
             groups.clone(),
             Arc::clone(&stats),
         ));
-        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
+        let (counter, waker) = crate::test_support::counting_waker();
         let mut cx = Context::from_waker(&waker);
 
         let turns_before = crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed);
         assert!(observer.as_mut().poll(&mut cx).is_pending());
-        counter.0.store(0, Ordering::SeqCst);
+        counter.store(0, Ordering::SeqCst);
 
         // Advance 120s (24x 5s intervals) with 0 active connections and 0 samples: 0 wakeups.
         tokio::time::advance(Duration::from_secs(120)).await;
         assert_eq!(
-            counter.0.load(Ordering::SeqCst),
+            counter.load(Ordering::SeqCst),
             0,
             "idle observe_transport_quality must park at 0 Hz over 120s"
         );
@@ -1244,7 +1232,7 @@ mod retirement_join_tests {
         let guard = stats
             .track_outbound(stats.outbound_tracker("proxy", crate::stats::OutboundKind::Group));
         assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
+            counter.load(Ordering::SeqCst) >= 1,
             "active connection must wake transport_quality observer"
         );
         assert!(observer.as_mut().poll(&mut cx).is_pending());
@@ -1253,10 +1241,10 @@ mod retirement_join_tests {
         // One final tick observes zero active connections and re-parks at 0 Hz.
         tokio::time::advance(Duration::from_secs(5)).await;
         assert!(observer.as_mut().poll(&mut cx).is_pending());
-        counter.0.store(0, Ordering::SeqCst);
+        counter.store(0, Ordering::SeqCst);
         tokio::time::advance(Duration::from_secs(120)).await;
         assert_eq!(
-            counter.0.load(Ordering::SeqCst),
+            counter.load(Ordering::SeqCst),
             0,
             "observer must re-park at 0 Hz after connections close"
         );
@@ -1268,7 +1256,7 @@ mod retirement_join_tests {
             std::time::Instant::now(),
         );
         assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
+            counter.load(Ordering::SeqCst) >= 1,
             "carrier quality report must wake parked observer"
         );
         assert!(observer.as_mut().poll(&mut cx).is_pending());

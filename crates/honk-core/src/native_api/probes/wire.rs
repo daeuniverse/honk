@@ -1,7 +1,7 @@
 use super::*;
-pub(super) use crate::native_api::diagnostic_dial::bounded;
-pub(in crate::native_api) use crate::native_api::diagnostic_dial::pinned_operation;
-use crate::native_api::diagnostic_dial::{DialClassification, classify_dial_error};
+use crate::native_api::diagnostic_dial::{
+    DialClassification, bounded, classify_dial_error, pinned_operation,
+};
 use futures::StreamExt;
 use honk_outbound::proxy::{PacketOutbound as _, TcpOutbound as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

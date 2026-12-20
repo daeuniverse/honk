@@ -136,6 +136,7 @@ In multi-queue mode each worker services its own driver within bounded turns.
 | Full vnet+IP record length | The kernel accepted the record. Release a staged lease on the next pull or at turn exit. This is neither remote delivery nor TCP ACK. |
 | EAGAIN/EWOULDBLOCK | Retain the same lease, metadata, bytes, scope and original FlowId at its class head; register writable and retry that record. |
 | EINTR | Retain the same lease, metadata and bytes; retry/yield within the finite syscall budget. |
+| ENOBUFS/ENOMEM | Consume locally as a write-pressure drop (`TunOutput::Dropped`, counted in `x-honk.tun_write_pressure_drops`, excluded from `tx_packets`); after `ENOBUFS_STREAK_LIMIT = 4` consecutive drops, bare TUN arms 1 ms output-only `pressure_retry` backoff (leaving RX live) while multi-queue TUN yields cooperatively. |
 | Zero or short write | Fatal packet-boundary violation; never write a suffix or replay the whole packet. Preserve the reported partial outcome and dispose local ownership explicitly. |
 | Other error | Fatal owner I/O failure; no backend fallback or replay through another executor. An ambiguous submission stays ambiguous. |
 

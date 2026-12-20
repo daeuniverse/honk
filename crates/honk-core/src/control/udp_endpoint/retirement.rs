@@ -449,23 +449,13 @@ impl UdpEndpointPool {
             })
             .min_by_key(
                 |&(has_reply, receive_slots, private_flow, stamp, generation, ..)| {
-                    if mem_short {
-                        (
-                            has_reply,
-                            std::cmp::Reverse(receive_slots),
-                            std::cmp::Reverse(private_flow),
-                            stamp,
-                            generation,
-                        )
-                    } else {
-                        (
-                            has_reply,
-                            std::cmp::Reverse(0),
-                            std::cmp::Reverse(false),
-                            stamp,
-                            generation,
-                        )
-                    }
+                    (
+                        has_reply,
+                        std::cmp::Reverse(if mem_short { receive_slots } else { 0 }),
+                        std::cmp::Reverse(mem_short && private_flow),
+                        stamp,
+                        generation,
+                    )
                 },
             );
         if let Some((_, _, _, stamp, generation, key, token)) = candidate {

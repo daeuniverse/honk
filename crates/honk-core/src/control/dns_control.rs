@@ -21,7 +21,7 @@ use tracing::warn;
 mod transport;
 pub(in crate::control) use transport::{DnsDatagramSession, PacketDnsScopeRetired};
 #[cfg(all(feature = "embedded", packet_datapath))]
-pub(in crate::control) use transport::{forward_app_direct_udp_dns, serve_app_direct_tcp_dns};
+pub(in crate::control) use transport::{forward_app_direct_dns, serve_app_direct_tcp_dns};
 
 #[cfg(test)]
 mod tests;

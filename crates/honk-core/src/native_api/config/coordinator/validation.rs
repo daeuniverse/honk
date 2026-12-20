@@ -21,7 +21,7 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
     let entry = store.entry();
     let mut documents = Vec::with_capacity(request.sources.len());
     let mut ids = HashMap::new();
-    for (index, source) in request.sources.iter().enumerate() {
+    for (index, source) in request.sources.into_iter().enumerate() {
         let path = source.path.as_deref();
         let fallback_name = || format!("source-{}.dae", index + 1);
         let resolved = match &live {
@@ -56,14 +56,11 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
                 None => entry.with_file_name(fallback_name()),
             },
         };
-        let id = source
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("source-{}", index + 1));
+        let id = source.id.unwrap_or_else(|| format!("source-{}", index + 1));
         if ids.insert(resolved.clone(), id).is_some() {
             return Err(invalid());
         }
-        documents.push((resolved, Arc::<str>::from(source.content.as_str())));
+        documents.push((resolved, Arc::<str>::from(source.content)));
     }
 
     let mut diagnostics = Vec::new();

@@ -162,10 +162,6 @@ pub struct TunPump<
 impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>>
     TunPump<VNET, T, D>
 {
-    fn packet_time() -> Instant {
-        pump_now::<VNET>()
-    }
-
     pub(super) fn poll_with<M>(
         &mut self,
         cx: &mut Context<'_>,
@@ -183,11 +179,12 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             Instant,
         ) -> anyhow::Result<()>,
     ) -> Poll<anyhow::Result<()>> {
-        let now = Self::packet_time();
+        let now = pump_now::<VNET>();
         let drivers = self.drivers.as_mut();
         drivers.iter_mut().for_each(|d| d.begin_turn(now));
         let result = (|| -> anyhow::Result<bool> {
             if !active {
+                self.pressure_retry = None;
                 return Ok(false);
             }
             let io = self.io.as_ref().expect("live TUN FD");
@@ -205,12 +202,12 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                             now,
                         )
                     })?;
-            let direct_now = Self::packet_time();
+            let direct_now = pump_now::<VNET>();
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
                 direct_more |= driver.service_tun_direct(cx, direct_now)?;
             }
-            let write_now = Self::packet_time();
+            let write_now = pump_now::<VNET>();
             let write_more = if self.pressure_retry.is_some_and(|until| write_now < until) {
                 false
             } else {
@@ -239,11 +236,11 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
         // for the bare owner to learn that its endpoint has closed.
         if serviced || external_ready || (!VNET && self.endpoints.is_closing()) {
             if self.pressure_retry.is_some() {
-                let _ = poll_deadline(timer, deadline, Self::packet_time(), cx);
+                let _ = poll_deadline(timer, deadline, pump_now::<VNET>(), cx);
             }
             return Poll::Ready(Ok(()));
         }
-        if poll_deadline(timer, deadline, Self::packet_time(), cx).is_ready() {
+        if poll_deadline(timer, deadline, pump_now::<VNET>(), cx).is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending

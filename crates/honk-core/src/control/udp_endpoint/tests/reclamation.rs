@@ -511,13 +511,9 @@ async fn bare_udp_partial_batch_refreshes_replied_deadline_before_credit_wait() 
     // Two consecutive backlogged 1-pkt reads satisfy BARE_GROW_STREAK=2 and grow slots 1 -> 4.
     for msg in [&b"grow1"[..], &b"grow2"[..]] {
         peer.push(vec![msg.to_vec()], true);
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        yield_n(8).await;
         drain_one(&scope, msg);
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        yield_n(8).await;
     }
     assert_eq!(
         endpoint.receive_slots(),
@@ -529,24 +525,17 @@ async fn bare_udp_partial_batch_refreshes_replied_deadline_before_credit_wait() 
     // Advance to t = last_reply + 2.95s, then deliver a 2-pkt batch into 1-slot TUN credit.
     tokio::time::advance(Duration::from_millis(2_950)).await;
     peer.push(vec![b"pkt1".to_vec(), b"pkt2".to_vec()], false);
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    yield_n(16).await;
     assert!(*endpoint.send_gate.lock() == DeliveryState::Delivering);
     // Hold pkt1 output credit for 200ms across the stale 3.0s deadline (t + 3.15s).
     tokio::time::advance(Duration::from_millis(200)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    yield_n(16).await;
     assert!(
         !endpoint.retired() && !pool.is_empty(),
         "committed pkt1 must refresh replied deadline before waiting on pkt2 credit"
     );
-    // Release pkt1 -> pkt2 commits cleanly.
     drain_one(&scope, b"pkt1");
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    yield_n(16).await;
     drain_one(&scope, b"pkt2");
     assert!(!endpoint.retired());
 
@@ -557,69 +546,100 @@ async fn bare_udp_partial_batch_refreshes_replied_deadline_before_credit_wait() 
     assert_eq!(budget.used(), 0);
 }
 
-#[tokio::test]
-async fn bare_udp_live_cap_oom_evicts_idle_flow() {
-    // 256-slot pool with plenty of free slots (>250 free), so only live_cap OOM triggers eviction.
-    let pool = accounted_pool(256, Some(windows(10, 30)));
-    let cap = pool.live_cap.clone().unwrap();
-    let stats = Arc::new(StatsManager::new());
-    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    let client = make_addr("192.0.2.20", 4040);
-    let dst_1slot = make_addr("198.51.100.20", 8001);
-    let dst_4slot = make_addr("198.51.100.20", 8002);
-    let dst_new = make_addr("198.51.100.20", 8003);
+async fn yield_n(n: usize) {
+    for _ in 0..n {
+        tokio::task::yield_now().await;
+    }
+}
 
-    let reserve = |dst| {
-        pool.reserve_or_enqueue_at(
-            ScopeId::HOST,
+struct BarePool {
+    pool: Arc<UdpEndpointPool>,
+    stats: Arc<StatsManager>,
+    alive: Arc<honk_outbound::alive::AliveDialerSet>,
+    client: SocketAddr,
+}
+
+impl BarePool {
+    fn new(slots: usize, client: SocketAddr) -> Self {
+        Self {
+            pool: accounted_pool(slots, Some(windows(10, 30))),
+            stats: Arc::new(StatsManager::new()),
+            alive: Arc::new(honk_outbound::alive::AliveDialerSet::new()),
             client,
+        }
+    }
+
+    fn reserve(&self, dst: SocketAddr) -> EndpointReservation {
+        self.pool.reserve_or_enqueue_at(
+            ScopeId::HOST,
+            self.client,
             dst,
             b"x",
             None,
             UdpFlowOwner::packet(),
-            pool.initialization_epoch(),
+            self.pool.initialization_epoch(),
             Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             queue_now(),
-            &stats,
+            &self.stats,
         )
-    };
-    let mut eps = Vec::new();
-    for (dst, slots_n) in [(dst_1slot, 1u8), (dst_4slot, 4u8)] {
-        let EndpointReservation::Initializing(mut lease) = reserve(dst) else {
+    }
+
+    async fn spawn_ready(
+        &self,
+        dst: SocketAddr,
+        ok_sends: usize,
+    ) -> (Arc<UdpEndpoint>, Arc<ScriptedPacketTransport>) {
+        let EndpointReservation::Initializing(mut lease) = self.reserve(dst) else {
             panic!("new key")
         };
-        let transport = Arc::new(ScriptedPacketTransport::new(dst, [DriverSendAction::Ok]));
-        let ep = driver_test_endpoint(transport, dst);
+        let transport = Arc::new(ScriptedPacketTransport::new(
+            dst,
+            std::iter::repeat_with(|| DriverSendAction::Ok).take(ok_sends),
+        ));
+        let ep = driver_test_endpoint(transport.clone(), dst);
         let reply = ReplySocket::loopback(ScopeId::HOST).await;
         let mut driver = start_driver(
-            &pool,
+            &self.pool,
             &mut lease,
             ep.clone(),
             reply,
-            alive.clone(),
-            &stats,
+            self.alive.clone(),
+            &self.stats,
             "bare",
         )
         .await;
         driver.wait_first_ack().await.unwrap();
+        (ep, transport)
+    }
+}
+
+fn set_age(ep: &UdpEndpoint, dur: Duration) {
+    ep.expires_at.store(
+        monotonic_nanos() + nanos_from_dur(DEFAULT_NAT_TIMEOUT) - nanos_from_dur(dur),
+        Ordering::Relaxed,
+    );
+}
+
+#[tokio::test]
+async fn bare_udp_live_cap_oom_evicts_idle_flow() {
+    // 256-slot pool with >250 free slots so only live_cap OOM triggers eviction.
+    let f = BarePool::new(256, make_addr("192.0.2.20", 4040));
+    let cap = f.pool.live_cap.clone().unwrap();
+    let [dst_1, dst_4, dst_new] = [1, 2, 3].map(|i| make_addr("198.51.100.20", 8000 + i));
+
+    let (ep1, _) = f.spawn_ready(dst_1, 1).await;
+    let (ep4, _) = f.spawn_ready(dst_4, 1).await;
+    for (ep, slots_n, age) in [(&ep1, 1u8, 15), (&ep4, 4u8, 8)] {
         ep.mark_reply();
         ep.set_receive_slots(slots_n);
-        // Age both > 5s replied protection; make 1-slot older to prove Reverse(receive_slots) wins!
-        let age = if slots_n == 1 { 15 } else { 8 };
-        ep.expires_at.store(
-            monotonic_nanos() + nanos_from_dur(DEFAULT_NAT_TIMEOUT)
-                - nanos_from_dur(Duration::from_secs(age)),
-            Ordering::Relaxed,
-        );
-        eps.push(ep);
+        // Age both > 5s replied protection; make 1-slot older to prove Reverse(receive_slots) wins.
+        set_age(ep, Duration::from_secs(age));
     }
-    let [ep1, ep4] = <[_; 2]>::try_from(eps).ok().unwrap();
-    assert!(pool.endpoint_slots.available_permits() > 220);
+    assert!(f.pool.endpoint_slots.available_permits() > 220);
 
-    // Saturate live_cap so reserve_entry_memory returns OutOfMemory (not WouldBlock).
     let fill = cap.reserve(cap.limit() - cap.used()).unwrap();
     assert!(matches!(
-        reserve(dst_new),
+        f.reserve(dst_new),
         EndpointReservation::CapacityRejected
     ));
     assert!(
@@ -627,75 +647,26 @@ async fn bare_udp_live_cap_oom_evicts_idle_flow() {
         "OOM eviction must run with free slots and prioritize 4-slot holder over older 1-slot flow"
     );
     drop((fill, ep1, ep4));
-    assert!(pool.shutdown().await.joined);
+    assert!(f.pool.shutdown().await.joined);
 }
 
 #[tokio::test]
 async fn bare_udp_unreplied_upload_spam_evicted_before_replied_flows() {
-    let pool = accounted_pool(3, Some(windows(10, 30)));
-    let stats = Arc::new(StatsManager::new());
-    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    let client = make_addr("192.0.2.30", 4040);
-    let [spammer, young, replied] = [1, 2, 3].map(|i| make_addr("198.51.100.30", 9000 + i));
-    let newcomer = make_addr("198.51.100.30", 9004);
+    let f = BarePool::new(3, make_addr("192.0.2.30", 4040));
+    let [spammer, young, replied, newcomer] =
+        [1, 2, 3, 4].map(|i| make_addr("198.51.100.30", 9000 + i));
 
-    let reserve = |dst| {
-        pool.reserve_or_enqueue_at(
-            ScopeId::HOST,
-            client,
-            dst,
-            b"x",
-            None,
-            UdpFlowOwner::packet(),
-            pool.initialization_epoch(),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            queue_now(),
-            &stats,
-        )
-    };
-    let mut views = Vec::new();
-    for dst in [spammer, young, replied] {
-        let EndpointReservation::Initializing(mut lease) = reserve(dst) else {
-            panic!("new key")
-        };
-        let transport = Arc::new(ScriptedPacketTransport::new(
-            dst,
-            [
-                DriverSendAction::Ok,
-                DriverSendAction::Ok,
-                DriverSendAction::Ok,
-            ],
-        ));
-        let ep = driver_test_endpoint(transport.clone(), dst);
-        let reply = ReplySocket::loopback(ScopeId::HOST).await;
-        let mut driver = start_driver(
-            &pool,
-            &mut lease,
-            ep.clone(),
-            reply,
-            alive.clone(),
-            &stats,
-            "bare",
-        )
-        .await;
-        driver.wait_first_ack().await.unwrap();
-        views.push((ep, transport));
-    }
-    let [(e_spam, t_spam), (e_young, _), (e_replied, _)] = <[_; 3]>::try_from(views).ok().unwrap();
-    let set_age = |ep: &UdpEndpoint, dur: Duration| {
-        ep.expires_at.store(
-            monotonic_nanos() + nanos_from_dur(DEFAULT_NAT_TIMEOUT) - nanos_from_dur(dur),
-            Ordering::Relaxed,
-        );
-    };
+    let (e_spam, t_spam) = f.spawn_ready(spammer, 3).await;
+    let (e_young, _) = f.spawn_ready(young, 3).await;
+    let (e_replied, _) = f.spawn_ready(replied, 3).await;
 
-    // Part (b): young unreplied (< 1.5s) and replied idle 3s (< 5.0s) suffer 0 evictions.
+    // Young unreplied (< 1.5s) and replied idle 3s (< 5.0s) suffer 0 evictions.
     e_replied.mark_reply();
     set_age(&e_spam, Duration::from_millis(900));
     set_age(&e_young, Duration::from_millis(900));
     set_age(&e_replied, Duration::from_secs(3));
     assert!(matches!(
-        reserve(newcomer),
+        f.reserve(newcomer),
         EndpointReservation::CapacityRejected
     ));
     assert!(
@@ -703,17 +674,17 @@ async fn bare_udp_unreplied_upload_spam_evicted_before_replied_flows() {
         "flows inside 1.5s unreplied / 5.0s replied protection must suffer 0 evictions"
     );
 
-    // Part (a): age spammer to 4s, then send active uploads (H7: uploads must NOT renew expires_at!).
+    // Age spammer to 4s, then send active uploads (uploads must not renew expires_at).
     set_age(&e_spam, Duration::from_secs(4));
     for expected in 2..=3 {
-        assert!(matches!(reserve(spammer), EndpointReservation::Enqueued));
+        assert!(matches!(f.reserve(spammer), EndpointReservation::Enqueued));
         t_spam.wait_for_send_count(expected).await;
         while e_spam.upload.load(Ordering::Relaxed) < expected as u64 {
             tokio::task::yield_now().await;
         }
     }
     assert!(matches!(
-        reserve(newcomer),
+        f.reserve(newcomer),
         EndpointReservation::CapacityRejected
     ));
     assert!(
@@ -722,5 +693,5 @@ async fn bare_udp_unreplied_upload_spam_evicted_before_replied_flows() {
     );
 
     drop((e_spam, e_young, e_replied));
-    assert!(pool.shutdown().await.joined);
+    assert!(f.pool.shutdown().await.joined);
 }

@@ -350,7 +350,8 @@ impl AliveDialerSet {
     }
 
     /// Number of currently registered nodes with at least one dead `(domain, family)` slot.
-    pub fn dead_node_count(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn dead_node_count(&self) -> usize {
         let registered = self.registered.read();
         let states = self.store.states.read();
         registered
@@ -369,7 +370,16 @@ impl AliveDialerSet {
     }
 
     pub(super) fn has_recovery_work(&self) -> bool {
-        self.dead_node_count() != 0
+        let has_dead_node = {
+            let registered = self.registered.read();
+            let states = self.store.states.read();
+            registered.nodes.keys().any(|id| {
+                states
+                    .get(id)
+                    .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
+            })
+        };
+        has_dead_node
             || self.store.route_health.read().has_failed_routes()
             || self
                 .store

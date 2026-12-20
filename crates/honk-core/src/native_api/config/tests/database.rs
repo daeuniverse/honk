@@ -964,8 +964,8 @@ async fn historical_content_errors_preserve_the_live_revision() {
         ),
         (
             " ".repeat(crate::configuration::MAX_SOURCE_BYTES + 1),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request_too_large",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
         ),
     ] {
         files[0].sha256 = crate::configuration::digest(content.as_bytes());
@@ -993,6 +993,8 @@ async fn historical_content_errors_preserve_the_live_revision() {
                     .iter()
                     .any(|r| r["code"] == "invalid-config-value" && r["line"] == 1)
             );
+        } else {
+            assert_eq!(body["error"]["details"]["stage"], "store");
         }
     }
     db.state()

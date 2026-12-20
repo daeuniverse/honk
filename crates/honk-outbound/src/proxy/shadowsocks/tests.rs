@@ -925,16 +925,9 @@ async fn ss_udp_rejects_stale_epoch_during_resolve() {
     ) {
         return;
     }
-    struct EpochAdvanceResolver;
-    impl crate::bootstrap::NodeHostResolver for EpochAdvanceResolver {
-        fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
-            Some(Box::pin(async {
-                crate::util::advance_network_epoch();
-                Ok(vec![std::net::IpAddr::from([127, 0, 0, 1])])
-            }))
-        }
-    }
-    crate::bootstrap::set_node_host_resolver(Some(Arc::new(EpochAdvanceResolver)));
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(
+        crate::test_support::EpochAdvanceResolver(std::net::IpAddr::from([127, 0, 0, 1])),
+    )));
     let node =
         Node::from_share_link("ss://YWVzLTEyOC1nY206dGVzdA@ss-epoch.example:4141#peer").unwrap();
     let Err(err) = ShadowsocksHandler::new()

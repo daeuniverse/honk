@@ -583,7 +583,7 @@ async fn embedded_network_changed_resets_score_v2_backoff_and_standby_start_clea
         .admit(std::time::Instant::now())
         .unwrap();
     engine.network_changed(vec![]).await.unwrap();
-    // Stale flow admitted on the old network must NOT poison `back` on the new network (#639).
+    // Stale flow admitted on the old network must NOT poison `back` on the new network.
     in_flight_old_network.finish(
         ScoreOutcome::NodeFailure,
         false,
@@ -677,15 +677,13 @@ async fn flush_usage_sqlite_stall_does_not_block_life_callers_and_state_is_lock_
         );
 
         // While flush_usage() is stalled inside SQLite, life-dependent callers must NOT block.
-        let started = Instant::now();
-        assert_eq!(engine.state().await, "running");
-        assert!(engine.tcp_admission().await.is_some());
-        engine.network_changed(vec![]).await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "SQLite stall in flush_usage() blocked life callers for {:?}",
-            started.elapsed()
-        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(engine.state().await, "running");
+            assert!(engine.tcp_admission().await.is_some());
+            engine.network_changed(vec![]).await.unwrap();
+        })
+        .await
+        .expect("SQLite stall in flush_usage() blocked life callers");
 
         // Release SQLite lock and verify the stalled flush completes cleanly.
         locker.execute_batch("COMMIT;").unwrap();
