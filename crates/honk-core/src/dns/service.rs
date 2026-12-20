@@ -129,6 +129,7 @@ impl DnsService {
             None,
             CacheAccess::Normal,
             false,
+            false,
             None,
             None
         ));
@@ -151,7 +152,7 @@ impl DnsService {
             .load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(all(feature = "embedded", packet_datapath)))]
         let suppress_client_aaaa = false;
-        let resolve = std::pin::pin!(runtime.runtime().resources().resolve_with_aaaa_suppression(
+        let resolve = std::pin::pin!(runtime.runtime().resources().resolve(
             query,
             metadata,
             None,

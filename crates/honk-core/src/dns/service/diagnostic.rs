@@ -147,6 +147,7 @@ impl PinnedNameResolver {
                 None,
                 CacheAccess::Normal,
                 false,
+                false,
                 None,
                 None,
             )
@@ -300,6 +301,7 @@ async fn run(
                             DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
                             forced,
                             options.cache,
+                            false,
                             false,
                             None,
                             Some(&mut route),

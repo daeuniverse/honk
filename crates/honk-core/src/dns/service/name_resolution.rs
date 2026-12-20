@@ -432,6 +432,7 @@ async fn exchange_families(
                     None,
                     CacheAccess::Normal,
                     source.is_none(),
+                    false,
                     verification,
                     history.then_some(&mut route),
                 )

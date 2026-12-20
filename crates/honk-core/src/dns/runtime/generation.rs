@@ -139,30 +139,6 @@ impl DnsResources {
         forced: Option<&str>,
         cache: CacheAccess,
         compatibility: bool,
-        verification: Option<&std::sync::atomic::AtomicBool>,
-        evidence: Option<&mut RouteSource>,
-    ) -> Result<DnsOutcome, ExchangeError> {
-        self.resolve_with_aaaa_suppression(
-            query,
-            meta,
-            forced,
-            cache,
-            compatibility,
-            false,
-            verification,
-            evidence,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve_with_aaaa_suppression(
-        &self,
-        query: &crate::observe::DnsTelemetry<'_>,
-        meta: DnsRequestMeta,
-        forced: Option<&str>,
-        cache: CacheAccess,
-        compatibility: bool,
         suppress_client_aaaa: bool,
         verification: Option<&std::sync::atomic::AtomicBool>,
         evidence: Option<&mut RouteSource>,
