@@ -301,7 +301,7 @@ async fn create_cannot_overwrite_a_stored_child_absent_from_the_accepted_snapsho
         .await;
         assert_eq!(body["error"]["details"]["reason"], "already_exists");
     }
-    assert_eq!(db.head(), Ok(Some(head)));
+    assert_eq!(db.head().unwrap(), Some(head));
     assert_eq!(
         db.load_revision(head, &mut vec![])
             .unwrap()
@@ -382,7 +382,7 @@ async fn db_include_in_fences_parent_and_promotes_both_sources_once() {
         .await;
     }
     let db = fixture.database.as_ref().unwrap();
-    assert_eq!(db.head(), Ok(Some(1)));
+    assert_eq!(db.head().unwrap(), Some(1));
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     let op = accepted(
         create()
@@ -405,7 +405,7 @@ async fn db_include_in_fences_parent_and_promotes_both_sources_once() {
     assert!(stored.sources.iter().any(|s| s.path.ends_with("extra.dae")
         && s.parent == Some(0)
         && s.content.as_ref() == CONTENT));
-    assert_eq!(db.head(), Ok(Some(2)));
+    assert_eq!(db.head().unwrap(), Some(2));
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
     assert!(!fixture.path("etc/extra.dae").exists());
 
@@ -548,7 +548,7 @@ async fn include_in_rejects_invalid_parent_path_and_conditions_without_activatio
         assert_eq!(body["error"]["details"]["reason"], reason);
     }
     assert_eq!(fixture.get(CONFIG).await, before);
-    assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(1)));
+    assert_eq!(fixture.database.as_ref().unwrap().head().unwrap(), Some(1));
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }

@@ -1001,7 +1001,9 @@ impl ControlPlaneHandle {
                 #[cfg(all(test, feature = "embedded", target_os = "linux"))]
                 crate::control::packet_endpoint::tests::tcp_budget::bare::after_race(original_dst)
                     .await;
-                if held.is_some() {
+                if held.is_some()
+                    && let Some(stream) = flow.bare_stream()
+                {
                     use dial::DialFailure;
                     use honk_netstack::{Refuse, StreamError};
                     use honk_outbound::util::DirectConnectFailure;
@@ -1018,7 +1020,7 @@ impl ControlPlaneHandle {
                     };
                     // The worker cannot attach in SynReceived. Publish neither
                     // admission nor a connected observation if the commit lost.
-                    if let Err(reason) = flow.bare_stream().unwrap().finish_syn(outcome, current) {
+                    if let Err(reason) = stream.finish_syn(outcome, current) {
                         terminal = Some(
                             if matches!(reason, StreamError::TimedOut)
                                 && matches!(raced, Ok((None, Some(DialFailure::Deadline))))

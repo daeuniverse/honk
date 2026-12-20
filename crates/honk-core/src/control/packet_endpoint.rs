@@ -15,7 +15,7 @@ use super::udp_endpoint::{
     UdpEndpointPool, UdpInitLease, UdpReplySocketFactory,
 };
 use super::{ControlPlane, TcpAdmissionGuard};
-#[cfg(all(packet_datapath, feature = "embedded"))]
+#[cfg(all(feature = "embedded", packet_datapath))]
 pub use crate::tun::admission::validate_embedded_tun_config;
 #[cfg(packet_datapath)]
 pub use crate::tun::pump::TunPump;
@@ -254,7 +254,6 @@ struct Shared {
     bare: bool,
     admission: AtomicU8,
     shutdown: Arc<super::ShutdownIntent>,
-    #[cfg(all(feature = "embedded", packet_datapath))]
     reversible: bool,
     #[cfg(all(feature = "embedded", packet_datapath))]
     virtual_dns_ips: Arc<[std::net::IpAddr]>,
@@ -281,14 +280,7 @@ impl Shared {
     }
 
     fn reversible(&self) -> bool {
-        #[cfg(all(feature = "embedded", packet_datapath))]
-        {
-            self.reversible
-        }
-        #[cfg(not(all(feature = "embedded", packet_datapath)))]
-        {
-            false
-        }
+        self.reversible
     }
     fn is_closing(&self) -> bool {
         self.admission.load(Ordering::Acquire) == CLOSING
@@ -856,7 +848,6 @@ impl PacketEndpoints {
             } else {
                 plane.shutdown_intent()
             },
-            #[cfg(all(feature = "embedded", packet_datapath))]
             reversible,
             #[cfg(all(feature = "embedded", packet_datapath))]
             virtual_dns_ips: _virtual_dns_ips,
@@ -2085,10 +2076,10 @@ impl EndpointRuntime {
                             }
                             break;
                         }
-                        #[cfg(all(feature="embedded",packet_datapath))]
+                        #[cfg(all(feature = "embedded", packet_datapath))]
                         let refresh_uid = matches!(command, super::ControlCommand::Embedded(super::embedded::Command::SetUid(..)));
                         if self.handle_command(command, authorizations.as_mut(), &mut commands).await == maintenance::CommandAction::Shutdown { break; }
-                        #[cfg(all(feature="embedded",packet_datapath))]
+                        #[cfg(all(feature = "embedded", packet_datapath))]
                         if refresh_uid { handle.uid = self.plane.uid_worker.as_ref().and_then(|w|w.admission.clone()); }
                     }
                     None => break,

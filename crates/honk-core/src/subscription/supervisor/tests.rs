@@ -825,7 +825,7 @@ async fn startup_rejects_a_cached_provider_whose_node_duplicates_an_inline_node(
         SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
     state.reconcile(vec![provider.clone()]);
 
-    state.prepare_startup(&mut config, Vec::new()).await;
+    state.prepare_startup_for(&mut config, Vec::new(), true).await;
 
     config.validate_assembled().unwrap();
     assert_eq!(node_names(&config), ["inline", "kept"]);
@@ -866,7 +866,7 @@ async fn startup_drops_provider_nodes_another_provider_published() {
             SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
         state.reconcile(vec![first.clone(), second.clone()]);
 
-        state.prepare_startup(&mut config, Vec::new()).await;
+        state.prepare_startup_for(&mut config, Vec::new(), true).await;
 
         config.validate_assembled().unwrap();
         assert_eq!(node_names(&config), expected);
@@ -898,7 +898,7 @@ async fn startup_rejects_a_first_fetch_whose_node_duplicates_an_inline_node() {
     let mut state = state();
     state.reconcile(vec![provider.clone()]);
 
-    state.prepare_startup(&mut config, Vec::new()).await;
+    state.prepare_startup_for(&mut config, Vec::new(), true).await;
 
     server.await.unwrap();
     config.validate_assembled().unwrap();
@@ -946,7 +946,7 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
         refresh: None,
     };
 
-    state.prepare_startup(&mut config, Vec::new()).await;
+    state.prepare_startup_for(&mut config, Vec::new(), true).await;
 
     server.await.unwrap();
     config.validate_assembled().unwrap();

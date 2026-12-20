@@ -94,14 +94,14 @@ async fn pressure_checks_only_subscribed_nodes_and_emergency_uses_one_permit() {
         .await;
     let cached: SocketAddr = "127.0.0.2:80".parse().unwrap();
     *alive.check_url_ips.write() = vec![cached];
-    alive.run_cycle(Duration::from_secs(1), 1, true).await;
+    alive.run_cycle_for(Duration::from_secs(1), 1, true, false).await;
     assert_eq!(alive.check_url_ips.read().as_slice(), &[cached]);
     for expected in [global, "udp", url] {
         assert_eq!(rx.try_recv().unwrap(), (score, expected.into(), true, 1));
     }
     assert!(rx.try_recv().is_err());
     alive.check_url_ips.write().clear();
-    alive.run_cycle(Duration::from_secs(1), 1, true).await;
+    alive.run_cycle_for(Duration::from_secs(1), 1, true, false).await;
     assert_eq!(
         alive.check_url_ips.read().as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
@@ -329,7 +329,7 @@ async fn parked_health_loop(
         }
         assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
     }
-    assert_eq!(alive.dead_node_count(), 0);
+    assert_eq!(dead_node_count(alive), 0);
     assert!(!alive.has_recovery_work());
 
     counter.store(0, Ordering::SeqCst);
@@ -355,7 +355,7 @@ async fn running_idle_recovery_ticker_zero_wakeups_over_120s() {
 
     // Marking a node dead must wake the parked recovery arm immediately.
     alive.apply_signal(HealthSignal::ForceDown(id, ProbeDomain::Tcp, IpVersion::V4));
-    assert_eq!(alive.dead_node_count(), 1);
+    assert_eq!(dead_node_count(&alive), 1);
     assert!(
         counter.load(Ordering::SeqCst) >= 1,
         "dead transition must wake the parked health loop immediately"
@@ -413,7 +413,7 @@ async fn score_udp_breaker_trip_wakes_parked_recovery_ticker() {
         }
     }
 
-    assert_eq!(alive.dead_node_count(), 0);
+    assert_eq!(dead_node_count(&alive), 0);
     assert!(alive.has_recovery_work());
     assert!(
         counter.load(Ordering::SeqCst) >= 1,
@@ -431,4 +431,18 @@ async fn score_udp_breaker_trip_wakes_parked_recovery_ticker() {
 
     alive.close_health_admission();
     assert!(loop_fut.as_mut().poll(&mut cx).is_ready());
+}
+
+fn dead_node_count(alive: &AliveDialerSet) -> usize {
+    let registered = alive.registered.read();
+    let states = alive.store.states.read();
+    registered
+        .nodes
+        .keys()
+        .filter(|id| {
+            states
+                .get(*id)
+                .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
+        })
+        .count()
 }

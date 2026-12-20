@@ -349,22 +349,6 @@ impl AliveDialerSet {
         self
     }
 
-    /// Number of currently registered nodes with at least one dead `(domain, family)` slot.
-    #[cfg(test)]
-    pub(super) fn dead_node_count(&self) -> usize {
-        let registered = self.registered.read();
-        let states = self.store.states.read();
-        registered
-            .nodes
-            .keys()
-            .filter(|id| {
-                states
-                    .get(*id)
-                    .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
-            })
-            .count()
-    }
-
     pub(crate) fn health_changed_notify(&self) -> std::sync::Weak<tokio::sync::Notify> {
         Arc::downgrade(&self.health_changed)
     }

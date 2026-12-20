@@ -869,20 +869,20 @@ fn corrupt_head_recovers_without_reimport() {
             (status, &body["error"]["code"]),
             (StatusCode::PRECONDITION_FAILED, &json!("stale_revision"))
         );
-        assert_eq!(store.head(), Ok(None));
+        assert!(matches!(store.head(), Ok(None)));
         store
             .state()
             .strict()
             .execute("INSERT INTO head VALUES(1,2)", [])
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.restore_head(Some(1), 1),
             Err(native_api::store::db::StoreError::HeadChanged)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             store.restore_head(Some(2), 99),
             Err(native_api::store::db::StoreError::NotFound)
-        );
+        ));
         for request in [
             activate(99).header("idempotency-key", ""),
             activate(99)
@@ -969,7 +969,7 @@ fn corrupt_head_recovers_without_reimport() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["error"]["code"], "temporarily_unavailable");
         assert_eq!(e.state().await, "recovery");
-        assert_eq!(store.head(), Ok(Some(2)));
+        assert_eq!(store.head().unwrap(), Some(2));
         store
             .state()
             .strict()

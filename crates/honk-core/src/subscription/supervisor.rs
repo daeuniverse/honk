@@ -982,7 +982,7 @@ impl SupervisorState {
                     None => {}
                 },
                 _ = observations.schedule_changed.notified() => {},
-                _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {
+                _ = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {
                     #[cfg(test)]
                     crate::test_support::autonomous_turn();
                     if !self.observations.auto_update.load(Ordering::Acquire) { continue; }

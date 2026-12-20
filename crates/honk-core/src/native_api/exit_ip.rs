@@ -22,8 +22,8 @@ use honk_outbound::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, LazyLock},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -37,13 +37,17 @@ pub(crate) const PATH: &str = "/api/v1/x-honk/exit-ip";
 const MAX_ACTIVE: usize = 4;
 const LIMIT: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(8);
-static ENDPOINTS: LazyLock<[url::Url; 2]> = LazyLock::new(|| {
-    [
-        "https://1.1.1.1/cdn-cgi/trace",
-        "https://[2606:4700:4700::1111]/cdn-cgi/trace",
-    ]
-    .map(|s| url::Url::parse(s).expect("fixed HTTPS endpoint"))
-});
+const ENDPOINT_URLS: [&str; 2] = [
+    "https://1.1.1.1/cdn-cgi/trace",
+    "https://[2606:4700:4700::1111]/cdn-cgi/trace",
+];
+const ENDPOINT_ADDRS: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+    SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+        443,
+    ),
+];
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -142,11 +146,7 @@ impl ExitIpService {
         if let Some((peers, _)) = self.fixture.get() {
             return peers[index];
         }
-        let host = ENDPOINTS[index]
-            .host_str()
-            .unwrap()
-            .trim_matches(['[', ']']);
-        SocketAddr::new(host.parse().expect("fixed IP"), 443)
+        ENDPOINT_ADDRS[index]
     }
     fn submit(
         &self,
@@ -284,24 +284,18 @@ async fn capture(state: &NativeState, query: &Query) -> Result<Plan, ApiError> {
         ))
         .map_err(|_| unavailable())?;
     let mut targets = [None, None];
-    let (node, group) = match &query.target {
+    let selection = match &query.target {
         probes::Target::Node { node_id } => {
             let id = Uuid::parse_str(node_id).map_err(|_| not_found())?;
-            (
-                Some(
-                    config
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == id)
-                        .ok_or_else(not_found)?,
-                ),
-                None,
-            )
+            Ok(config
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .ok_or_else(not_found)?)
         }
-        probes::Target::Group { group_id } => (
-            None,
-            Some(identity.group_name(group_id).ok_or_else(not_found)?),
-        ),
+        probes::Target::Group { group_id } => {
+            Err(identity.group_name(group_id).ok_or_else(not_found)?)
+        }
     };
     for (i, family) in [IpVersion::V4, IpVersion::V6].into_iter().enumerate() {
         if (i == 0 && query.ip_version == IpMode::Ipv6)
@@ -309,9 +303,9 @@ async fn capture(state: &NativeState, query: &Query) -> Result<Plan, ApiError> {
         {
             continue;
         }
-        targets[i] = match node {
-            Some(node) => Some(OwnedTarget::node(node.clone())),
-            None => manager.peek_tcp_target(group.unwrap(), family),
+        targets[i] = match selection {
+            Ok(node) => Some(OwnedTarget::node(node.clone())),
+            Err(group) => manager.peek_tcp_target(group, family),
         };
     }
     Ok(Plan {
@@ -391,7 +385,7 @@ async fn family(
     let mut row = Row {
         ip: None,
         resolved_node_id: None,
-        target: ENDPOINTS[index].as_str(),
+        target: ENDPOINT_URLS[index],
         error: None,
         socket_error: None,
     };
@@ -533,19 +527,22 @@ async fn exchange(
                 .await;
             match client {
                 Err(_) => Err(Failure::TlsFailed),
-                Ok(client) => match client
-                    .get_over_joined(stream, &ENDPOINTS[index], by, cancel, LIMIT)
-                    .await
-                {
-                    Ok(reply) => trace(reply, index),
-                    Err(e) => Err(match e.stage {
-                        "cancelled" => Failure::Cancelled,
-                        "download_timeout" => Failure::Timeout,
-                        "tls_failed" => Failure::TlsFailed,
-                        "asset_too_large" => Failure::ResponseTooLarge,
-                        _ => Failure::HttpFailed,
-                    }),
-                },
+                Ok(client) => {
+                    let url = url::Url::parse(ENDPOINT_URLS[index]).expect("fixed HTTPS endpoint");
+                    match client
+                        .get_over_joined(stream, &url, by, cancel, LIMIT)
+                        .await
+                    {
+                        Ok(reply) => trace(reply, index),
+                        Err(e) => Err(match e.stage {
+                            "cancelled" => Failure::Cancelled,
+                            "download_timeout" => Failure::Timeout,
+                            "tls_failed" => Failure::TlsFailed,
+                            "asset_too_large" => Failure::ResponseTooLarge,
+                            _ => Failure::HttpFailed,
+                        }),
+                    }
+                }
             }
         }
     };

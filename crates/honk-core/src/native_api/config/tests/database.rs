@@ -1011,7 +1011,7 @@ async fn historical_content_errors_preserve_the_live_revision() {
     )
     .await;
     assert_eq!(failure["error"]["details"]["stage"], "store");
-    assert_eq!(db.head(), Ok(Some(current)));
+    assert_eq!(db.head().unwrap(), Some(current));
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
@@ -1102,7 +1102,7 @@ async fn activation_conditions_use_the_durable_head_before_any_noop() {
         "stale_revision",
     )
     .await;
-    assert_eq!(db.head(), Ok(None));
+    assert_eq!(db.head().unwrap(), None);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
@@ -1137,7 +1137,7 @@ async fn queued_revisions_compare_after_the_preceding_activation() {
         "stale_revision",
     )
     .await;
-    assert_eq!(db.head(), Ok(Some(parent + 1)));
+    assert_eq!(db.head().unwrap(), Some(parent + 1));
     let admitted = accepted(
         fixture
             .request(Method::POST, &format!("{REVISIONS}/1/activate"))
@@ -1158,7 +1158,7 @@ async fn queued_revisions_compare_after_the_preceding_activation() {
     assert_eq!(terminal["error"]["details"]["committed"], true);
     assert_eq!(terminal["error"]["details"]["written"], false);
     assert!(db.blocked());
-    assert_eq!(db.head(), Ok(Some(1)));
+    assert_eq!(db.head().unwrap(), Some(1));
     fixture.shutdown().await;
 }
 

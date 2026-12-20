@@ -492,12 +492,12 @@ impl UdpEndpointPool {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
                 if occupied.get().matches_identity(generation, token) =>
             {
-                if let Some((stamp, epoch, bytes)) = eviction
+                if let (Some((stamp, epoch, bytes)), Some(idle)) = (eviction, self.bare_idle)
                     && (!self.needs_eviction(bytes).0
                         || !self.initialization_epoch_is(epoch)
                         || occupied
                             .get()
-                            .idle_stamp(self.bare_idle.unwrap(), monotonic_nanos(), Some(stamp))
+                            .idle_stamp(idle, monotonic_nanos(), Some(stamp))
                             .is_none())
                 {
                     return false;

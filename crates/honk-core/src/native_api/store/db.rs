@@ -67,20 +67,6 @@ pub(crate) enum StoreError {
     Locked,
 }
 
-impl PartialEq for StoreError {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::InvalidConfig(a), Self::InvalidConfig(b)) => {
-                a.category == b.category && a.diagnostic == b.diagnostic
-            }
-            (Self::InvalidConfig(_), _) | (_, Self::InvalidConfig(_)) => false,
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
-        }
-    }
-}
-
-impl Eq for StoreError {}
-
 impl From<StateError> for StoreError {
     fn from(error: StateError) -> Self {
         match error {

@@ -434,7 +434,7 @@ impl EmbeddedEngine {
     pub async fn tcp_admission(&self) -> Option<crate::stats::TcpAdmissionSnapshot> {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.state.tcp_admission(),
-            _ => None,
+            Mode::Recovery(..) | Mode::Closed => None,
         }
     }
 
@@ -534,7 +534,7 @@ impl EmbeddedEngine {
             .spawn(async move {
                 let commands = match &inner.life.lock().await.mode {
                     Mode::Live(l) => l.commands.clone(),
-                    _ => return,
+                    Mode::Recovery(..) | Mode::Closed => return,
                 };
                 if let Err(error) = commands.uid(resolver).await {
                     tracing::warn!(parent: &tracing::warn_span!("embedded", %error), stage = "uid_worker", message = "Embedded engine operation failed");
@@ -576,7 +576,7 @@ impl EmbeddedEngine {
     pub async fn sample_traffic_now(&self) -> anyhow::Result<()> {
         let state = match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.state.clone(),
-            _ => anyhow::bail!("traffic is unavailable"),
+            Mode::Recovery(..) | Mode::Closed => anyhow::bail!("traffic is unavailable"),
         };
         state.sample_embedded_traffic_now().await;
         Ok(())
@@ -585,14 +585,14 @@ impl EmbeddedEngine {
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
         let state = match &self.inner.life.lock().await.mode {
             Mode::Live(l) => Arc::clone(&l.state),
-            _ => anyhow::bail!("usage is unavailable"),
+            Mode::Recovery(..) | Mode::Closed => anyhow::bail!("usage is unavailable"),
         };
         state.sample_usage_now().await
     }
     pub async fn flush_usage(&self) -> anyhow::Result<()> {
         let state = match &self.inner.life.lock().await.mode {
             Mode::Live(l) => Arc::clone(&l.state),
-            _ => anyhow::bail!("usage is unavailable"),
+            Mode::Recovery(..) | Mode::Closed => anyhow::bail!("usage is unavailable"),
         };
         state.flush_usage().await
     }

@@ -461,7 +461,7 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         state.cooldown_until = Instant::now();
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_cycle(Duration::from_secs(1), 1, false)
         .await;
 
     assert!(
@@ -483,7 +483,7 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     };
     assert!(!available());
     for recovered in [false, true] {
-        set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        set.run_recovery_cycle(Duration::from_secs(1), 1, false)
             .await;
         assert_eq!(available(), recovered);
         assert!(
@@ -1738,7 +1738,7 @@ async fn udp_confirmation_clears_backoff_before_reviving_and_fencing_traffic() {
     let stale = crate::shared_error::next_episode();
     let rtt = Duration::from_millis(23);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(rtt)));
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_cycle(Duration::from_secs(1), 1, false)
         .await;
     assert!(store.is_alive_for(node, DnsUdp, V4));
     assert!(!store.is_probe_stopped(node, DnsUdp, V4));
@@ -3629,7 +3629,7 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
         }
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
 
     let probed_tcp: Vec<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3754,7 +3754,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
 
     // Recovery revives the all-dead (idle_timeout=0) group and the dead pinned
     // member, while skipping the partial-dead idle group and unrelated group.
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
     let mut probed: Vec<_> = calls.lock().clone();
     probed.sort();
@@ -4139,7 +4139,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     kill_ready(dead_direct, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(dead_direct, ProbeDomain::DataUdp, IpVersion::V4);
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
 
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -4171,7 +4171,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     udp_calls.lock().clear();
     kill_ready(sub_leaf, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(sub_leaf, ProbeDomain::DataUdp, IpVersion::V4);
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
     let probed_udp: HashSet<Uuid> = udp_calls.lock().iter().copied().collect();

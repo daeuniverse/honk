@@ -2978,7 +2978,7 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     assert!(!alive.is_alive_for_url("a", url));
     assert!(!alive.is_alive_for_url("b", url));
     alive
-        .run_recovery_check_cycle_concurrent(Duration::from_secs(1), 2)
+        .run_recovery_cycle(Duration::from_secs(1), 2, false)
         .await;
     assert_eq!(calls.lock().as_slice(), &[(a, url.to_owned())]);
     assert!(alive.is_alive_for_url("a", url));

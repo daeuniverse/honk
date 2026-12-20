@@ -434,16 +434,7 @@ impl AliveDialerSet {
 
     /// Revisit failed routes and dead protocol families between full cycles.
     /// The delay between configured health sweeps need not delay recovery.
-    #[cfg(test)]
-    pub(crate) async fn run_recovery_check_cycle_concurrent(
-        self: &Arc<Self>,
-        timeout: Duration,
-        concurrency: usize,
-    ) {
-        self.run_recovery_cycle(timeout, concurrency, false).await;
-    }
-
-    async fn run_recovery_cycle(
+    pub(crate) async fn run_recovery_cycle(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
@@ -740,18 +731,7 @@ impl AliveDialerSet {
         self.run_cycle_for(timeout, concurrency, false, false).await;
     }
 
-    #[cfg(test)]
-    pub(super) async fn run_cycle(
-        self: &Arc<Self>,
-        timeout: Duration,
-        concurrency: usize,
-        score_only: bool,
-    ) {
-        self.run_cycle_for(timeout, concurrency, score_only, false)
-            .await;
-    }
-
-    async fn run_cycle_for(
+    pub(super) async fn run_cycle_for(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
