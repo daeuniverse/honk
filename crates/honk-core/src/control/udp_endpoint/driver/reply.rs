@@ -23,15 +23,18 @@ struct PrivatePrefix<'a> {
     alive: &'a honk_outbound::alive::AliveDialerSet,
     stats: &'a StatsManager,
     outbound: &'a OutboundTracker,
-    sent: &'a Mutex<BatchSend>,
+    sent: Option<&'a Mutex<BatchSend>>,
     count: usize,
     bytes: usize,
 }
 
 impl PrivatePrefix<'_> {
     fn flush(&mut self) -> bool {
+        let Some(sent) = self.sent else {
+            return false;
+        };
         let (count, bytes) = {
-            let sent = self.sent.lock();
+            let sent = sent.lock();
             (sent.accepted, sent.bytes)
         };
         if count > self.count {
@@ -49,6 +52,12 @@ impl PrivatePrefix<'_> {
         } else {
             false
         }
+    }
+
+    fn finish(mut self) -> bool {
+        let flushed = self.flush();
+        self.sent = None;
+        flushed
     }
 }
 
@@ -93,24 +102,24 @@ pub(super) async fn receive_loop(
                 alive: &alive_set,
                 stats: &stats,
                 outbound: &outbound_tracker,
-                sent: &sent,
+                sent: Some(&sent),
                 count: 0,
                 bytes: 0,
             };
             let mut send =
                 std::pin::pin!(reply_socket.send_batch(run, client_addr, &sent, &current));
-            std::future::poll_fn(|cx| {
+            let result = std::future::poll_fn(|cx| {
                 if !current() {
                     return Poll::Ready(Ok(()));
                 }
                 let result = send.as_mut().poll(cx);
+                if result.is_ready() {
+                    return result;
+                }
                 if prefix.flush()
                     && let Some(idle) = bare_idle
                 {
                     *due = tokio::time::Instant::now() + idle.replied;
-                }
-                if result.is_ready() {
-                    return result;
                 }
                 if bare_idle.is_some() {
                     if timer.as_mut().deadline() != *due {
@@ -125,7 +134,13 @@ pub(super) async fn receive_loop(
                 }
                 Poll::Pending
             })
-            .await
+            .await;
+            if prefix.finish()
+                && let Some(idle) = bare_idle
+            {
+                *due = tokio::time::Instant::now() + idle.replied;
+            }
+            result
         };
         result.map_err(|error| endpoint.delivery_error(error))?;
         Ok(())
@@ -270,10 +285,11 @@ pub(super) async fn receive_loop(
             )
             .await?;
         }
-        let funded = slots.after_receive(&pool, transport, n, bare_idle.is_some(), || {
+        if let Some(funded) = slots.after_receive(&pool, transport, n, bare_idle.is_some(), || {
             !endpoint.retired() && transport.receive_backlog()
-        });
-        endpoint.set_receive_slots(funded);
+        }) {
+            endpoint.set_receive_slots(funded);
+        }
     }
     Ok(())
 }

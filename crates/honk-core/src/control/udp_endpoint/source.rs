@@ -1065,14 +1065,15 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         };
         match result {
             Ok(n) => {
-                let funded = slots.after_receive(
+                if let Some(funded) = slots.after_receive(
                     pool,
                     owner.transport.as_ref(),
                     n,
                     pool.bare_idle.is_some(),
                     || owner.transport.receive_backlog(),
-                );
-                owner.set_receive_slots(funded);
+                ) {
+                    owner.set_receive_slots(funded);
+                }
             }
             Err(error) => {
                 receive::flush(pool, &mut pipe, &mut burst).await;

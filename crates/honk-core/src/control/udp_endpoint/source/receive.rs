@@ -194,11 +194,27 @@ mod tests {
                 .unwrap();
             let before = (root.used(), cap.used());
             let now = tokio::time::Instant::now();
-            slots.grow(None, old, || true, Some(&root), Some(&cap), false, now);
+            slots.grow(
+                None,
+                old,
+                || true,
+                Some(&root),
+                Some(&cap),
+                false,
+                Some(now),
+            );
             assert_eq!(slots.buffers().len(), old);
             assert_eq!((root.used(), cap.used()), before);
             drop(hold);
-            slots.grow(None, old, || true, Some(&root), Some(&cap), false, now);
+            slots.grow(
+                None,
+                old,
+                || true,
+                Some(&root),
+                Some(&cap),
+                false,
+                Some(now),
+            );
             assert_eq!(slots.buffers().len(), next);
             assert_eq!(root.used(), cap.used());
         }
@@ -235,7 +251,7 @@ mod tests {
                 Some(&root),
                 Some(&cap),
                 true,
-                t0
+                Some(t0)
             ),
             1
         );
@@ -248,7 +264,7 @@ mod tests {
                 Some(&root),
                 Some(&cap),
                 true,
-                t0
+                Some(t0)
             ),
             4
         );
@@ -267,7 +283,7 @@ mod tests {
                 Some(&root),
                 Some(&cap),
                 true,
-                t0
+                Some(t0)
             ),
             4
         );
@@ -327,7 +343,7 @@ mod tests {
             Some(memory),
             None,
             false,
-            tokio::time::Instant::now(),
+            Some(tokio::time::Instant::now()),
         );
         assert_eq!(
             slots.buffers().len(),

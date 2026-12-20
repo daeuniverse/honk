@@ -51,7 +51,7 @@ impl ReceiveSlots {
         budget: Option<&Arc<MemoryBudget>>,
         live_cap: Option<&Arc<MemoryBudget>>,
         bare: bool,
-        now: tokio::time::Instant,
+        now: Option<tokio::time::Instant>,
     ) -> usize {
         let (old, next, tier) = match &self.grants {
             [None, _] => (1, 4, 0),
@@ -87,7 +87,7 @@ impl ReceiveSlots {
         self.grants[tier] = Some(credit);
         self.grow_streak = 0;
         if bare {
-            self.last_full_backlog = Some(now);
+            self.last_full_backlog = Some(now.unwrap_or_else(tokio::time::Instant::now));
         }
         self.funded_slots()
     }
@@ -128,10 +128,15 @@ impl ReceiveSlots {
         received: usize,
         bare: bool,
         backlog: impl FnOnce() -> bool,
-    ) -> u8 {
-        let now = tokio::time::Instant::now();
-        (if bare && self.funded_slots() > 1 {
-            self.poll_shrink(Some(transport), received, backlog, now)
+    ) -> Option<u8> {
+        let before = self.funded_slots();
+        let after = if bare && before > 1 {
+            self.poll_shrink(
+                Some(transport),
+                received,
+                backlog,
+                tokio::time::Instant::now(),
+            )
         } else {
             self.grow(
                 Some(transport),
@@ -140,9 +145,10 @@ impl ReceiveSlots {
                 pool.memory_budget.as_ref(),
                 pool.live_cap.as_ref(),
                 bare,
-                now,
+                None,
             )
-        }) as u8
+        };
+        (after != before).then_some(after as u8)
     }
 }
 

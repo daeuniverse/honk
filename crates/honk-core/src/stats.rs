@@ -3,7 +3,7 @@
 use dashmap::DashMap;
 use honk_ebpf_common::OutboundStats;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub(crate) mod dns;
 pub(crate) use dns::{DnsStatEvent, record_dns_event};
@@ -53,7 +53,7 @@ impl OutboundTracker {
 
     pub fn increment_connections(&self) {
         self.total_connections.fetch_add(1, Ordering::Relaxed);
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.active_connections.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn decrement_connections(&self) {
@@ -433,13 +433,11 @@ impl UdpStats {
 /// responsible for recording errors themselves.
 pub struct ActiveConnectionGuard {
     tracker: Arc<OutboundTracker>,
-    active_connections: Arc<AtomicU64>,
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
         self.tracker.decrement_connections();
-        self.active_connections.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1374,7 +1372,7 @@ pub struct StatsManager {
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
-    active_connections: Arc<AtomicU64>,
+    transport_quality_parked: AtomicBool,
     transport_quality_work: Arc<tokio::sync::Notify>,
 }
 
@@ -1453,7 +1451,7 @@ impl StatsManager {
             xdp: parking_lot::RwLock::new(None),
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
-            active_connections: Arc::new(AtomicU64::new(0)),
+            transport_quality_parked: AtomicBool::new(false),
             transport_quality_work: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1618,9 +1616,18 @@ impl StatsManager {
         trackers.entry(outbound.to_owned()).or_default().clone()
     }
 
-    /// Current total active outbound connections across all outbounds.
-    pub fn active_connections(&self) -> u64 {
-        self.active_connections.load(Ordering::Acquire)
+    /// Whether any outbound currently holds an active connection.
+    pub fn has_active_connections(&self) -> bool {
+        self.counters.by_kind.iter().any(|trackers| {
+            trackers
+                .iter()
+                .any(|entry| entry.active_connections.load(Ordering::SeqCst) != 0)
+        })
+    }
+
+    pub(crate) fn set_transport_quality_parked(&self, parked: bool) {
+        self.transport_quality_parked
+            .store(parked, Ordering::SeqCst);
     }
 
     /// Wake signal notified when outbound connections become active or a bound
@@ -1632,13 +1639,12 @@ impl StatsManager {
     /// Track one connection using an already-resolved tracker.
     pub fn track_outbound(&self, tracker: Arc<OutboundTracker>) -> ActiveConnectionGuard {
         tracker.increment_connections();
-        if self.active_connections.fetch_add(1, Ordering::AcqRel) == 0 {
+        if self.transport_quality_parked.load(Ordering::SeqCst)
+            && self.transport_quality_parked.swap(false, Ordering::AcqRel)
+        {
             self.transport_quality_work.notify_one();
         }
-        ActiveConnectionGuard {
-            tracker,
-            active_connections: Arc::clone(&self.active_connections),
-        }
+        ActiveConnectionGuard { tracker }
     }
 
     /// Record a real established-endpoint fast-path hit. This is deliberately

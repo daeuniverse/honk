@@ -281,10 +281,16 @@ async fn run_transport_quality_observer(
     let wake = stats.transport_quality_work();
     loop {
         crate::pool::wait_for_pool_work(&wake, || {
-            stats.active_connections() != 0
-                || groups.load().group_manager.has_pending_quality_samples()
+            stats.set_transport_quality_parked(true);
+            let has_work = stats.has_active_connections()
+                || groups.load().group_manager.has_pending_quality_samples();
+            if has_work {
+                stats.set_transport_quality_parked(false);
+            }
+            has_work
         })
         .await;
+        stats.set_transport_quality_parked(false);
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -292,7 +298,7 @@ async fn run_transport_quality_observer(
             #[cfg(test)]
             crate::test_support::autonomous_turn();
             groups.load().group_manager.observe_transport_quality();
-            if stats.active_connections() == 0
+            if !stats.has_active_connections()
                 && !groups.load().group_manager.has_pending_quality_samples()
             {
                 break;

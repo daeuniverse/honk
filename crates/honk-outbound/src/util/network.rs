@@ -9,7 +9,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -44,7 +44,6 @@ struct Policy {
     sockets: ProtectPolicy,
     engine: Option<NetworkResolver>,
     tunnel: Option<NetworkResolver>,
-    disable_ipv6: bool,
 }
 
 #[cfg(feature = "socket-protect")]
@@ -52,8 +51,9 @@ static POLICY: parking_lot::RwLock<Policy> = parking_lot::RwLock::new(Policy {
     sockets: ProtectPolicy::Inactive,
     engine: None,
     tunnel: None,
-    disable_ipv6: false,
 });
+#[cfg(feature = "socket-protect")]
+static DISABLE_IPV6: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "socket-protect")]
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 // Always outside POLICY: a pinned connect poll takes the ordinary policy
@@ -137,7 +137,7 @@ impl ProtectPolicy {
         let transition = TRANSITION.write();
         let mut state = POLICY.write();
         let active = matches!(self, Self::Active(_));
-        state.disable_ipv6 = active && disable_ipv6;
+        DISABLE_IPV6.store(active && disable_ipv6, Ordering::Release);
         let old = std::mem::replace(&mut state.sockets, self);
         let previous = std::mem::replace(&mut state.tunnel, if active { resolver } else { None });
         let epoch = advance_locked(transition);
@@ -152,8 +152,9 @@ impl ProtectPolicy {
         Some((Arc::clone(resolver), current_network_epoch()))
     }
 
+    #[inline]
     pub(crate) fn ipv4_only() -> bool {
-        POLICY.read().disable_ipv6
+        DISABLE_IPV6.load(Ordering::Acquire)
     }
 }
 
@@ -232,7 +233,7 @@ pub async fn open_outbound_socket(
     {
         let (policy, epoch) = {
             let state = POLICY.read();
-            if state.disable_ipv6 && domain == Domain::IPV6 {
+            if domain == Domain::IPV6 && DISABLE_IPV6.load(Ordering::Relaxed) {
                 return Err(ipv6_disabled_error(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     "IPv6 outbound sockets disabled for this tunnel",
