@@ -472,6 +472,7 @@ async fn bare_tun_ready_io_yields_to_concurrent_timer() {
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
+    let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
     let client: std::net::SocketAddr = "192.0.2.7:41000".parse().unwrap();
     let server: std::net::SocketAddr = "198.51.100.9:53".parse().unwrap();
 
@@ -698,5 +699,88 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
     pump.shutdown().await.unwrap();
     joined.run().await.unwrap();
     drop((sender, scope));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling() {
+    let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
+    let client: std::net::SocketAddr = "192.0.2.7:41001".parse().unwrap();
+    let server: std::net::SocketAddr = "198.51.100.9:53".parse().unwrap();
+    let budget = MemoryBudget::new(24 << 20);
+    let (scope, owner) = crate::control::netstack::capture_scope_with_output(
+        1500,
+        1,
+        64,
+        1500,
+        TxCaps::NONE,
+        &budget,
+    )
+    .unwrap();
+    let (endpoints, joined, mut drivers) =
+        crate::tun::tests::start_driven_scopes(vec![(scope.clone(), owner)]).await;
+    let sender = scope.datagram_sender(server);
+    let queued = usize::from(ENOBUFS_STREAK_LIMIT) + 3;
+    for _ in 0..queued {
+        sender.send_to(b"mq-packet", client).await.unwrap();
+    }
+    let before_drops = crate::stats::tun_write_pressure_drops();
+    let now = Instant::now();
+    let mut first_group = 0;
+    drivers[0].begin_turn(now);
+    let more = write_output_turn::<true>(
+        &mut drivers,
+        &mut first_group,
+        None,
+        now,
+        || true,
+        |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+    )
+    .unwrap();
+    assert!(
+        more,
+        "ENOBUFS_STREAK_LIMIT with pressure_retry == None must return Ok(true) to yield cooperatively instead of stalling queued MQ TUN output"
+    );
+    assert_eq!(
+        crate::stats::tun_write_pressure_drops() - before_drops,
+        u64::from(ENOBUFS_STREAK_LIMIT)
+    );
+    let mut noop = Context::from_waker(Waker::noop());
+    let _ = drivers[0].finish_tun_turn(&mut noop, now, more, false);
+
+    // Remaining queued packets must drain cleanly on the next turn.
+    let mut delivered = 0usize;
+    drivers[0].begin_turn(now);
+    let _ = write_output_turn::<true>(
+        &mut drivers,
+        &mut first_group,
+        None,
+        now,
+        || true,
+        |_, _, _| {
+            delivered += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let _ = drivers[0].finish_tun_turn(&mut noop, now, false, false);
+    assert_eq!(delivered, queued - usize::from(ENOBUFS_STREAK_LIMIT));
+    drop(sender);
+    endpoints.close();
+    {
+        let shutdown = endpoints.shutdown();
+        tokio::pin!(shutdown);
+        poll_fn(|cx| {
+            if service_turn(&mut drivers, cx, Instant::now(), |_, _| Ok(false)).unwrap() {
+                cx.waker().wake_by_ref();
+            }
+            shutdown.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+    }
+    joined.run().await.unwrap();
+    drop((endpoints, drivers, scope));
     assert_eq!(budget.used(), 0);
 }

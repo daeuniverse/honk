@@ -446,6 +446,10 @@ impl GroupManager {
             .iter()
             .any(|node| node.resolved_chain_hops().is_some());
         let selector_choice = RwLock::new(SelectorStorage::new(exits.is_some() || has_chains));
+        let score_authority = Arc::new(score::ScoreAuthority {
+            active: std::sync::atomic::AtomicBool::new(false),
+            health_changed: alive_set.as_ref().map(|a| a.health_changed_notify()),
+        });
         let mut manager = Self {
             exits,
             udp_evidence_nodes: Box::default(),
@@ -470,7 +474,7 @@ impl GroupManager {
             selector_change_callback: RwLock::new(None),
             interrupt_callback: RwLock::new(None),
             score_state,
-            score_authority: Arc::new(score::ScoreAuthority::default()),
+            score_authority,
             transport_quality: RwLock::new(Vec::new()),
         };
         if has_chains {

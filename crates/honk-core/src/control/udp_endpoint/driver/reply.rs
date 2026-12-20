@@ -270,27 +270,10 @@ pub(super) async fn receive_loop(
             )
             .await?;
         }
-        let bare = bare_idle.is_some();
-        let now = tokio::time::Instant::now();
-        let funded = if bare && slots.funded_slots() > 1 {
-            slots.poll_shrink(
-                Some(transport),
-                n,
-                || !endpoint.retired() && transport.receive_backlog(),
-                now,
-            )
-        } else {
-            slots.grow(
-                Some(transport),
-                n,
-                || !endpoint.retired() && transport.receive_backlog(),
-                pool.memory_budget.as_ref(),
-                pool.live_cap.as_ref(),
-                bare,
-                now,
-            )
-        };
-        endpoint.set_receive_slots(funded as u8);
+        let funded = slots.after_receive(&pool, transport, n, bare_idle.is_some(), || {
+            !endpoint.retired() && transport.receive_backlog()
+        });
+        endpoint.set_receive_slots(funded);
     }
     Ok(())
 }

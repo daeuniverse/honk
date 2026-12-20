@@ -185,9 +185,10 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
     ) -> Poll<anyhow::Result<()>> {
         let now = Self::packet_time();
         let drivers = self.drivers.as_mut();
-        let serviced = service_turn_inner(drivers, cx, now, |drivers, cx| {
+        drivers.iter_mut().for_each(|d| d.begin_turn(now));
+        let result = (|| -> anyhow::Result<bool> {
             if !active {
-                return Ok((false, false));
+                return Ok(false);
             }
             let io = self.io.as_ref().expect("live TUN FD");
             let open = || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing();
@@ -225,11 +226,10 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                 )
                 .context(PumpError::Write)?
             };
-            Ok((
-                read_more || direct_more || write_more,
-                self.pressure_retry.is_some(),
-            ))
-        })?;
+            Ok(read_more || direct_more || write_more)
+        })();
+        let serviced =
+            finish_turn_drivers(drivers, cx, now, result, self.pressure_retry.is_some())?;
         let deadline = drivers
             .iter()
             .filter_map(PacketDriver::deadline)
@@ -439,26 +439,23 @@ fn turn_limit_at(
     false
 }
 
-fn service_turn_inner(
+fn finish_turn_drivers(
     drivers: &mut [PacketDriver],
     cx: &mut Context<'_>,
     now: Instant,
-    io: impl FnOnce(&mut [PacketDriver], &mut Context<'_>) -> anyhow::Result<(bool, bool)>,
+    result: anyhow::Result<bool>,
+    outputs_deferred: bool,
 ) -> anyhow::Result<bool> {
-    for driver in drivers.iter_mut() {
-        driver.begin_turn(now);
-    }
-    let result = io(drivers, cx);
     // No materialization after the output pass: overdue work retains its next-turn deadline.
     let mut rescan = false;
     for driver in drivers {
-        if let Ok((more, outputs_deferred)) = result {
+        if let Ok(more) = result {
             rescan |= driver.finish_tun_turn(cx, now, more || rescan, outputs_deferred);
         } else {
             driver.finish_turn(cx, Instant::now());
         }
     }
-    result.map(|(more, _)| more || rescan)
+    result.map(|more| more || rescan)
 }
 
 pub(crate) fn service_turn(
@@ -467,9 +464,9 @@ pub(crate) fn service_turn(
     now: Instant,
     io: impl FnOnce(&mut [PacketDriver], &mut Context<'_>) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    service_turn_inner(drivers, cx, now, |drivers, cx| {
-        Ok((io(drivers, cx)?, false))
-    })
+    drivers.iter_mut().for_each(|d| d.begin_turn(now));
+    let result = io(drivers, cx);
+    finish_turn_drivers(drivers, cx, now, result, false)
 }
 
 /// A ready None means another bounded turn. Pending already has a wake
@@ -611,8 +608,9 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                         if let Some(retry) = pressure_retry.as_deref_mut() {
                             *retry =
                                 Some(pump_now::<VNET>().max(service_at) + PRESSURE_RETRY_DELAY);
+                            return Ok(false);
                         }
-                        return Ok(false);
+                        return Ok(true);
                     }
                 }
                 Ok(TunOutput::Progress) => service_at = pump_now::<VNET>().max(service_at),

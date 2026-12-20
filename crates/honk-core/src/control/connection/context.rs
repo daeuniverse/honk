@@ -1,4 +1,6 @@
 use crate::control::*;
+#[cfg(all(feature = "embedded", packet_datapath))]
+use std::net::IpAddr;
 
 pub(in crate::control) struct ConnectionGuard {
     drain: Arc<DrainTracker>,
@@ -17,12 +19,12 @@ impl Drop for ConnectionGuard {
     }
 }
 
-impl ControlPlaneHandle {
-    #[cfg(all(feature = "embedded", packet_datapath))]
-    pub(in crate::control) fn is_virtual_dns_ip(&self, ip: std::net::IpAddr) -> bool {
-        !self.virtual_dns_ips.is_empty() && self.virtual_dns_ips.contains(&ip.to_canonical())
-    }
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(in crate::control) fn is_virtual_dns_ip(ips: &[IpAddr], ip: IpAddr) -> bool {
+    !ips.is_empty() && ips.contains(&ip.to_canonical())
+}
 
+impl ControlPlaneHandle {
     pub(in crate::control) async fn udp_admission(
         &self,
     ) -> anyhow::Result<tc_kernel::UdpAdmission<'_>> {

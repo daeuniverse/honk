@@ -288,20 +288,20 @@ async fn same_wave_separates_budgets_and_retries_dropped_leaders() {
     assert!(requests.is_empty());
 }
 
+struct CountingWaker(std::sync::atomic::AtomicUsize);
+impl std::task::Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn running_idle_recovery_ticker_zero_wakeups_over_120s() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Wake, Waker};
-
-    struct CountingWaker(AtomicUsize);
-    impl Wake for CountingWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    use std::task::{Context, Waker};
 
     let alive = Arc::new(AliveDialerSet::with_probe_concurrency(2));
     let id = Uuid::from_u128(777);
@@ -363,6 +363,109 @@ async fn running_idle_recovery_ticker_zero_wakeups_over_120s() {
     assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
 
     // Cleanly terminate loop guard.
+    alive.close_health_admission();
+    assert!(loop_fut.as_mut().poll(&mut cx).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn score_udp_breaker_trip_wakes_parked_recovery_ticker() {
+    use crate::group::{
+        GroupManager, ScoreOutcome, ScoreSelectionContext, ScoreTarget, SelectionNetwork,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    let alive = Arc::new(AliveDialerSet::with_probe_concurrency(2));
+    let node = Node::from_share_link("socks5://127.0.0.1:1080#udp-score").unwrap();
+    alive.register_node(node.id, node.name.clone(), None);
+    let group = Group {
+        name: "g".into(),
+        policy: GroupPolicy::Score,
+        nodes: vec![node.id],
+        ..Default::default()
+    };
+    let manager = GroupManager::with_alive_set(&[group], &[node], Some(Arc::clone(&alive)));
+    manager.publish_score_membership();
+
+    let trigger_rx = alive.take_trigger_rx().expect("trigger rx");
+    alive.health_control.lock().loop_running = true;
+    let mode = alive.health_mode.subscribe();
+    let automatic = alive.auto_probe_enabled.subscribe();
+    let owner = HealthLoopGuard {
+        alive: Arc::clone(&alive),
+        terminal: false,
+    };
+    let mut loop_fut = std::pin::pin!(Arc::clone(&alive).run_health_check_loop(
+        Duration::from_secs(300),
+        Duration::from_secs(1),
+        2,
+        trigger_rx,
+        mode,
+        automatic,
+        owner,
+    ));
+
+    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    loop {
+        tokio::task::yield_now().await;
+        if counter.0.swap(0, Ordering::SeqCst) == 0 {
+            break;
+        }
+        assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(alive.dead_node_count(), 0);
+    assert!(!alive.has_recovery_work());
+
+    // 0 Hz when clean over 120s.
+    counter.0.store(0, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+    // Trip the Score UDP circuit breaker (TRIP = 3 consecutive node failures) while all nodes stay TCP-alive.
+    let ctx = ScoreSelectionContext {
+        network: SelectionNetwork::Udp,
+        probe_domain: ProbeDomain::DataUdp,
+        target_family: Some(IpVersion::V4),
+        health_family: IpVersion::V4,
+        target: Some(ScoreTarget::domain("example.com", 443)),
+    };
+    let now = Instant::now();
+    for attempt in 0..3 {
+        let plan = manager.selection_plan_for_target("g", &ctx);
+        let flow = plan.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(now)
+            .unwrap();
+        flow.finish(ScoreOutcome::NodeFailure, true, false, now);
+        if attempt < 2 {
+            assert!(!alive.has_recovery_work());
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    assert_eq!(alive.dead_node_count(), 0);
+    assert!(alive.has_recovery_work());
+    assert!(
+        counter.0.load(Ordering::SeqCst) >= 1,
+        "tripping a Score UDP breaker must wake the parked recovery loop immediately"
+    );
+
+    // Polling re-arms recovery_ticker (5s) so recovery runs long before the 300s regular tick.
+    counter.0.store(0, Ordering::SeqCst);
+    assert!(loop_fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(
+        counter.0.load(Ordering::SeqCst) >= 1,
+        "re-armed recovery_ticker must fire at 5s after UDP breaker wake"
+    );
+
     alive.close_health_admission();
     assert!(loop_fut.as_mut().poll(&mut cx).is_ready());
 }

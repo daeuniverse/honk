@@ -1037,16 +1037,16 @@ For native HTTP, `cold` times the dial, target TLS when used, and one validated 
 | Active jobs | 4 |
 | Queued jobs | 16 |
 | Jobs per target | 1 |
-| Preparation, queueing and measurement | One 30-second deadline |
+| Preparation, queueing and measurement | Wave-scaled 30–90 second job deadline (`clamp(ceil(attempts / 32) × attempt_timeout_ms, 30s, 90s)`; `job_timeout_ms: 90000` ceiling) |
 | Probe requests per minute, per principal and globally | 30 for the daemon, 180 for the in-process host |
 
 A batch keeps request order and claims each node until completion. Another batch or single-node job for any claimed node gets 429. The 256-row limit counts nodes × transports × address families (`any` counts twice). For example, DNS over both transports and both families admits 64 nodes. Empty, repeated or malformed IDs return 400; unknown IDs return 404. Excess direct fan-out returns 413 with `error.details: {"max_members": 64, "max_results": 256}`. For oversized subgroup expansion, `error.details` identifies the group by `group_id`, masked `group_name` and `max_results` (256).
 
-Each leaf, transport and family gets its own `attempt_timeout_ms` when its turn starts, including dial admission and the HTTP or DNS exchange. All attempts share the original 30-second job deadline. A timeout leaves `state: "unknown"` and `error: "deadline"`; it does not lower node health. A large batch can reach the job deadline before every row starts.
+Each leaf, transport and family gets its own `attempt_timeout_ms` when its turn starts, including dial admission and the HTTP or DNS exchange. All attempts share the job's wave-scaled deadline (`30–90` seconds, scaling from `ceil(attempts / 32) × attempt_timeout_ms` up to the 90-second `job_timeout_ms` ceiling). A timeout leaves `state: "unknown"` and `error: "deadline"`; it does not lower node health. A large batch can reach the job deadline before every row starts.
 
 Completed measurements update each node's health and stability. Group probes retain each group association and also record the measured leaf once when using the global target. An explicit group `check_url` keeps HTTP samples separate even when it matches the global URL. Obsolete tickets cannot publish samples.
 
-Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 30 seconds. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
+Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed the job deadline (up to 90 seconds). Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
 
 Admission returns 202 with a `queued` operation at once, even while four jobs are active. A job that ends before measurement fails with `probe_cancelled`, `probe_deadline`, `unsupported_value` or `engine_unavailable`. `unsupported_value` means local resolution is refused, or the node cannot carry UDP to the probe port. Repeating an optional `Idempotency-Key` replays the retained probe admission.
 

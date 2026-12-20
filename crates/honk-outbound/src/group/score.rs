@@ -148,7 +148,21 @@ impl ScoreOutcome {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ScoreAuthority(pub(in crate::group) AtomicBool);
+pub(super) struct ScoreAuthority {
+    pub(in crate::group) active: AtomicBool,
+    pub(in crate::group) health_changed: Option<std::sync::Weak<tokio::sync::Notify>>,
+}
+impl ScoreAuthority {
+    pub(super) fn notify_health_changed(&self) {
+        if let Some(n) = self
+            .health_changed
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            n.notify_waiters();
+        }
+    }
+}
 pub(super) type Shards = [Arc<Mutex<Score>>; 2];
 
 #[derive(Default)]
@@ -200,7 +214,7 @@ impl GroupManager {
     pub fn publish_score_membership(&self) {
         let mut current = self.score_state.current.lock();
         *current = Some(self.stage_score_membership(current.as_ref()));
-        self.score_authority.0.store(true, Ordering::Release);
+        self.score_authority.active.store(true, Ordering::Release);
         drop(current);
         self.publish_probe_pools();
     }
@@ -244,7 +258,7 @@ impl GroupManager {
     }
 
     fn stage_score_membership(&self, current: Option<&Published>) -> Published {
-        self.score_authority.0.store(false, Ordering::Release);
+        self.score_authority.active.store(false, Ordering::Release);
         if let Some(old) = current {
             for (name, (shards, _)) in &old.groups {
                 if self.groups.get(name).is_none_or(|g| g.score.is_none()) {
@@ -329,7 +343,7 @@ impl GroupManager {
         }
         // All old scopes now have their final incarnation or retirement verdict before cutover.
         if let Some(old) = current {
-            old.owner.0.store(false, Ordering::Release);
+            old.owner.active.store(false, Ordering::Release);
         }
         Published {
             owner: self.score_authority.clone(),

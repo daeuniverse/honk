@@ -292,6 +292,23 @@ mod tests {
             cap.used()
         );
         assert_eq!(root.used(), 0);
+        // Deliver 1 reply AFTER poll_shrink on the shrunk 1-slot receiver and verify budget
+        // stays at 0 B while GRO delivers the packet cleanly without retaining slab memory.
+        transport.send_packet(b"post-shrink").await.unwrap();
+        let mut wire = [0u8; 256];
+        let (wire_len, client_peer) = remote.recv_from(&mut wire).await.unwrap();
+        remote
+            .send_to(&wire[..wire_len], client_peer)
+            .await
+            .unwrap();
+        assert_eq!(transport.recv_packets(slots.buffers()).await.unwrap(), 1);
+        assert_eq!(
+            slots.buffers()[0].take_packet().unwrap(),
+            Some((&b"post-shrink"[..], target))
+        );
+        assert_eq!(slots.funded_slots(), 1);
+        assert_eq!(cap.used(), 0);
+        assert_eq!(root.used(), 0);
         drop((slots, transport, remote));
     }
 

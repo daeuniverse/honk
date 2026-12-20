@@ -542,17 +542,29 @@ impl ControlPlaneHandle {
                     None
                 };
                 #[cfg(all(feature = "embedded", packet_datapath))]
-                if app.as_ref().is_some_and(|a| a.direct())
-                    && self.is_virtual_dns_ip(original_dst.ip())
-                {
-                    drop(bare_sniff.take());
-                    drop(bare_copy.take());
+                let app_direct_dns = app.as_ref().is_some_and(|a| a.direct())
+                    && super::is_virtual_dns_ip(&self.virtual_dns_ips, original_dst.ip());
+                #[cfg(not(all(feature = "embedded", packet_datapath)))]
+                let app_direct_dns = false;
+                let intercept_dns = app_direct_dns
+                    || (original_dst.port() == 53
+                        && !pinned_route.as_ref().is_some_and(|route| {
+                            route.decision.must
+                                || route.mode.builtin_outbound() == Some(OutboundIndex::Block)
+                        })
+                        && !handoff
+                            .as_ref()
+                            .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8));
+                if intercept_dns {
+                    bare_sniff = None;
+                    bare_copy = None;
                     #[cfg(packet_datapath)]
-                    if let Some(worker) = worker.as_deref_mut() {
-                        worker.release_sniff_credit();
-                        worker.release_copy_credit();
+                    if let Some(w) = worker.as_deref_mut() {
+                        w.release_sniff_credit();
+                        w.release_copy_credit();
                     }
-                    if original_dst.port() != 53 {
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    if app_direct_dns && original_dst.port() != 53 {
                         if let Some(stream) = flow.bare_stream() {
                             stream.refuse_syn(honk_netstack::Refuse::Rst);
                         }
@@ -562,9 +574,15 @@ impl ControlPlaneHandle {
                     if let Some(stream) = flow.bare_stream() {
                         stream.decide_syn(None, || true)?;
                     }
-                    flow.serve_app_direct_virtual_dns(auxiliary).await?;
+                    if app_direct_dns {
+                        #[cfg(all(feature = "embedded", packet_datapath))]
+                        flow.serve_app_direct_virtual_dns(auxiliary).await?;
+                    } else {
+                        flow.serve_dns(&self.dns_controller, client_addr, original_dst, auxiliary)
+                            .await?;
+                    }
                     terminal = Some(TcpTerminal::DnsInterceptCompleted);
-                    let _retired = flow
+                    let retired = flow
                         .retire(
                             RetireAck {
                                 close: close.take(),
@@ -576,51 +594,10 @@ impl ControlPlaneHandle {
                         )
                         .await?;
                     #[cfg(packet_datapath)]
-                    if let Some(worker) = worker
-                        && matches!(_retired, input::Retirement::Transferred)
+                    if let Some(w) = worker
+                        && matches!(retired, input::Retirement::Transferred)
                     {
-                        worker.handed_off = true;
-                    }
-                    return Ok(());
-                }
-                if original_dst.port() == 53
-                    && !pinned_route.as_ref().is_some_and(|route| {
-                        route.decision.must
-                            || route.mode.builtin_outbound() == Some(OutboundIndex::Block)
-                    })
-                    && !handoff
-                        .as_ref()
-                        .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8)
-                {
-                    drop(bare_sniff.take());
-                    drop(bare_copy.take());
-                    #[cfg(packet_datapath)]
-                    if let Some(worker) = worker.as_deref_mut() {
-                        worker.release_sniff_credit();
-                        worker.release_copy_credit();
-                    }
-                    if let Some(stream) = flow.bare_stream() {
-                        stream.decide_syn(None, || true)?;
-                    }
-                    flow.serve_dns(&self.dns_controller, client_addr, original_dst, auxiliary)
-                        .await?;
-                    terminal = Some(TcpTerminal::DnsInterceptCompleted);
-                    let _retired = flow
-                        .retire(
-                            RetireAck {
-                                close: close.take(),
-                                outbound: None,
-                            },
-                            credit,
-                            true,
-                            None::<(_, Arc<Node>)>,
-                        )
-                        .await?;
-                    #[cfg(packet_datapath)]
-                    if let Some(worker) = worker
-                        && matches!(_retired, input::Retirement::Transferred)
-                    {
-                        worker.handed_off = true;
+                        w.handed_off = true;
                     }
                     return Ok(());
                 }
@@ -703,10 +680,10 @@ impl ControlPlaneHandle {
                     flow.sniff().await?
                 };
                 // Sniffing has finished (or was skipped): release its 8 KiB budget immediately.
-                drop(bare_sniff.take());
+                bare_sniff = None;
                 #[cfg(packet_datapath)]
-                if let Some(worker) = worker.as_deref_mut() {
-                    worker.release_sniff_credit();
+                if let Some(w) = worker.as_deref_mut() {
+                    w.release_sniff_credit();
                 }
                 if auxiliary.is_some_and(|binding| !binding.is_active()) {
                     terminal = Some(TcpTerminal::IntentionalRetirement);
@@ -1344,7 +1321,7 @@ impl ControlPlaneHandle {
                         }
                         Ok(worker::ReactorHandoff::Relay(flow, socket)) => (flow, socket),
                         Ok(worker::ReactorHandoff::Closed(flow)) => {
-                            drop(bare_copy.take());
+                            bare_copy = None;
                             worker.release_copy_credit();
                             if let Some(score) = &score_reporter {
                                 score.finish(crate::group::ScoreOutcome::Cancelled);
@@ -1424,10 +1401,10 @@ impl ControlPlaneHandle {
                     )
                     .await;
                 // Relay buffers are already dropped: release copy credit strictly before retire().
-                drop(bare_copy.take());
+                bare_copy = None;
                 #[cfg(packet_datapath)]
-                if let Some(worker) = worker.as_deref_mut() {
-                    worker.release_copy_credit();
+                if let Some(w) = worker.as_deref_mut() {
+                    w.release_copy_credit();
                 }
                 // A local reset can race auxiliary withdrawal. Only a live Direct join
                 // cancellation counts as a cancelled score attempt, not shutdown.

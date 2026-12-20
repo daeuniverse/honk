@@ -323,38 +323,27 @@ fn validate_diff_detects_tcp_udp_affinity_and_dns_fields() {
     assert_eq!(out["groups"]["changed_count"], 1);
 
     // Every Tier 1/2 DnsConfig field
-    let dns_cases: Vec<(&str, Box<dyn FnOnce(&mut Config)>)> = vec![
-        (
-            "client_subnet",
-            Box::new(|c| c.dns.client_subnet = "198.51.100.0/24".into()),
-        ),
-        (
-            "strategy",
-            Box::new(|c| c.dns.strategy = DnsStrategy::PreferIpv6),
-        ),
-        ("bind", Box::new(|c| c.dns.bind = "127.0.0.1:5353".into())),
-        ("hosts", Box::new(|c| c.dns.hosts.push("/etc/hosts".into()))),
-        ("cache", Box::new(|c| c.dns.cache.max_size += 1)),
-        (
-            "fixed_domain_ttl",
-            Box::new(|c| {
-                c.dns.fixed_domain_ttl.insert("example.test".into(), 60);
-            }),
-        ),
-        (
-            "resolver",
-            Box::new(|c| c.dns.resolver = Some(Resolvers::default())),
-        ),
-        (
-            "node_host",
-            Box::new(|c| c.dns.node_host = Some(RuleTable::default())),
-        ),
-        (
-            "routing.flat",
-            Box::new(|c| c.dns.routing.flat = Some(RuleTable::default())),
-        ),
+    type Mutator = fn(&mut Config);
+    let dns_cases: &[(&str, Mutator)] = &[
+        ("client_subnet", |c| {
+            c.dns.client_subnet = "198.51.100.0/24".into();
+        }),
+        ("strategy", |c| c.dns.strategy = DnsStrategy::PreferIpv6),
+        ("bind", |c| c.dns.bind = "127.0.0.1:5353".into()),
+        ("hosts", |c| c.dns.hosts.push("/etc/hosts".into())),
+        ("cache", |c| c.dns.cache.max_size += 1),
+        ("fixed_domain_ttl", |c| {
+            c.dns.fixed_domain_ttl.insert("example.test".into(), 60);
+        }),
+        ("resolver", |c| c.dns.resolver = Some(Resolvers::default())),
+        ("node_host", |c| {
+            c.dns.node_host = Some(RuleTable::default());
+        }),
+        ("routing.flat", |c| {
+            c.dns.routing.flat = Some(RuleTable::default());
+        }),
     ];
-    for (label, mutate) in dns_cases {
+    for &(label, mutate) in dns_cases {
         let mut candidate = base.clone();
         mutate(&mut candidate);
         let out = diff(&candidate);

@@ -271,7 +271,7 @@ impl Shared {
     fn is_virtual_dns_ip(&self, ip: std::net::IpAddr) -> bool {
         #[cfg(all(feature = "embedded", packet_datapath))]
         {
-            !self.virtual_dns_ips.is_empty() && self.virtual_dns_ips.contains(&ip.to_canonical())
+            super::connection::is_virtual_dns_ip(&self.virtual_dns_ips, ip)
         }
         #[cfg(not(all(feature = "embedded", packet_datapath)))]
         {
@@ -2891,7 +2891,7 @@ impl EndpointRuntime {
                     }
                 }
                 if lease.app().is_some_and(|a| a.direct())
-                    && handle.is_virtual_dns_ip(lease.original_dst().ip())
+                    && super::connection::is_virtual_dns_ip(&handle.virtual_dns_ips, lease.original_dst().ip())
                 {
                     return;
                 }

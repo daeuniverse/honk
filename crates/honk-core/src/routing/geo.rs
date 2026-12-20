@@ -502,27 +502,17 @@ pub fn validate_geo_file(path: &std::path::Path, is_geosite: bool) -> Result<(),
     if bytes.is_empty() {
         return Err("geo asset is empty".into());
     }
-    if is_geosite {
-        validate_geosite(&bytes).map_err(|e| e.to_string())?;
-        let categories = parse_geosite_full(&bytes).map_err(|e| e.to_string())?;
-        if categories.is_empty() {
-            return Err("geosite asset contains no categories".into());
-        }
-        for category in &categories {
-            for entry in &category.entries {
-                if entry.kind == GeositeKind::Regex {
-                    Regex::new(&entry.value).map_err(|e| {
-                        format!("invalid regex in geosite category {}: {e}", category.code)
-                    })?;
-                }
-            }
-        }
+    let count = if is_geosite {
+        validate_geosite(&bytes)
     } else {
-        validate_geoip(&bytes).map_err(|e| e.to_string())?;
-        let categories = parse_geoip_full(&bytes).map_err(|e| e.to_string())?;
-        if categories.is_empty() {
-            return Err("geoip asset contains no categories".into());
-        }
+        validate_geoip(&bytes)
+    }
+    .map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Err(format!(
+            "{} asset contains no categories",
+            if is_geosite { "geosite" } else { "geoip" }
+        ));
     }
     Ok(())
 }

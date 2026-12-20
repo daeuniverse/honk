@@ -18,6 +18,10 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, rustls};
 
+pub(crate) async fn hold_drain(service: &ExitIpService) -> tokio::sync::MutexGuard<'_, ()> {
+    service.drain.lock().await
+}
+
 pub(crate) fn tls(state: &NativeState, peers: [SocketAddr; 2], timeout: Duration) -> TlsAcceptor {
     tls_with_names(
         state,

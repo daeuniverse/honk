@@ -1144,6 +1144,83 @@ mod app {
     }
 
     #[tokio::test]
+    async fn stop_tunnel_aborts_policy_swap_racing_exit_ip_drain() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::stop_tunnel_aborts_policy_swap_racing_exit_ip_drain",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+        let (slow_tx, mut slow_rx) = mpsc::unbounded_channel();
+        e.set_uid_resolver(Some(Arc::new(move |_, src, _| {
+            if src.port() == 45002 {
+                let (release, wait) = std::sync::mpsc::channel();
+                let _ = slow_tx.send(release);
+                wait.recv_timeout(Duration::from_secs(10)).ok()
+            } else {
+                Some(A)
+            }
+        })))
+        .await;
+        let mut tun = Device::start(&e).await;
+        let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
+        let (_server_stream, _) = tun.open(&tcp, 45002, RuleDirect).await;
+
+        let state = match &e.inner.life.lock().await.mode {
+            Mode::Live(l) => Arc::clone(&l.state),
+            _ => panic!("expected live mode"),
+        };
+        let drain_hold =
+            crate::native_api::exit_ip::tests::hold_drain(&state.observation.exit_ip).await;
+        let before_stop = *e.inner.tunnel_stop.borrow();
+        let mut stop_watch = e.inner.tunnel_stop.subscribe();
+
+        // Start stop_tunnel(): it bumps tunnel_stop once and then parks inside
+        // exit_ip.cancel_and_drain() waiting on `drain_hold`.
+        let stop_task = tokio::spawn({
+            let inner = Arc::clone(&e.inner);
+            async move { EmbeddedEngine { inner }.stop_tunnel().await }
+        });
+        timeout(WAIT, stop_watch.wait_for(|&v| v != before_stop))
+            .await
+            .expect("stop_tunnel did not issue initial tunnel_stop bump")
+            .unwrap();
+
+        // Now race replace_app_routing_policy() AFTER the first tunnel_stop bump while
+        // stop_tunnel() is still parked in exit_ip.cancel_and_drain().
+        let mut swap = Box::pin(e.replace_app_routing_policy(Some(bypass())));
+        assert!(
+            timeout(Duration::from_millis(50), &mut swap).await.is_err(),
+            "replace_app_routing_policy should be parked in flow 45002 drain"
+        );
+        let release = timeout(WAIT, slow_rx.recv())
+            .await
+            .expect("slow resolver did not receive flow 45002 lookup")
+            .unwrap();
+
+        // Release exit_ip drain: stop_tunnel() re-acquires `life`, bumps tunnel_stop a second
+        // time, and runs live.stop() which clears app_routes. The racing swap must return Err.
+        drop(drain_hold);
+        timeout(WAIT, stop_task)
+            .await
+            .expect("stop_tunnel did not finish")
+            .unwrap()
+            .unwrap();
+        let swap_err = timeout(WAIT, swap)
+            .await
+            .expect("racing policy swap did not finish")
+            .unwrap_err();
+        assert!(
+            swap_err.to_string().contains("tunnel stopped"),
+            "racing policy swap must fail cleanly instead of returning Ok for a wiped policy: {swap_err:#}"
+        );
+        let _ = release.send(A);
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn live_stop_clears_app_routes_and_caps_embedded_wireguard_memory() {
         if crate::test_support::run_exact_in_child(
             "HONK_EMBED_CHILD",

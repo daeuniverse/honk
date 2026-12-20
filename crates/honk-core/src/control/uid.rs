@@ -370,7 +370,12 @@ pub(crate) mod app {
                         });
                         match outcome {
                             EnqueueResult::Queued => {
-                                self.state.store(OWNER_IN_FLIGHT, Ordering::Release);
+                                let _ = self.state.compare_exchange(
+                                    OWNER_ENQUEUING,
+                                    OWNER_IN_FLIGHT,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                );
                             }
                             EnqueueResult::Full => {
                                 self.state.store(OWNER_IDLE, Ordering::Release);
@@ -708,6 +713,12 @@ pub(crate) mod app {
             result.map_err(|_| {
                 anyhow::anyhow!("app policy {generation} published but retirement did not finish")
             })?;
+            anyhow::ensure!(
+                stop_rx
+                    .as_ref()
+                    .is_none_or(|rx| !rx.has_changed().unwrap_or(true)),
+                "tunnel stopped during app policy {generation} retirement"
+            );
             Ok(generation)
         }
     }

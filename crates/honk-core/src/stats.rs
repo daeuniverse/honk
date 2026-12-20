@@ -199,6 +199,16 @@ pub fn tun_write_pressure_drops() -> u64 {
     TUN_WRITE_PRESSURE_DROPS.load(Ordering::Relaxed)
 }
 
+#[cfg(all(test, packet_datapath))]
+static TUN_WRITE_PRESSURE_DROPS_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, packet_datapath))]
+pub(crate) async fn lock_tun_write_pressure_drops_for_test() -> tokio::sync::MutexGuard<'static, ()>
+{
+    TUN_WRITE_PRESSURE_DROPS_TEST_LOCK.lock().await
+}
+
 /// Terminal bare TUN TCP admission failures since plane creation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TcpAdmissionSnapshot {

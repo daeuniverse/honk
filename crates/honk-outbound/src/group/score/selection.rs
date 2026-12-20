@@ -967,7 +967,7 @@ impl GroupManager {
         let before_filter = (!rules.node_targets_only
             && effects.prepares_score()
             && group.policy == GroupPolicy::Score
-            && self.score_authority.0.load(Ordering::Acquire))
+            && self.score_authority.active.load(Ordering::Acquire))
         .then(|| unique_candidate_ids(&candidates))
         .flatten();
         let len = self.filter_alive_candidates(

@@ -535,6 +535,7 @@ impl ShadowsocksHandler {
         .await
         .map_err(|_| anyhow::anyhow!("Shadowsocks UDP: resolve {} timed out", lookup))?;
         let ips = ips?;
+        epoch.check()?;
 
         // Server-facing socket (bypass-marked so eBPF does not re-route it).
         let mut last = None;
@@ -558,10 +559,12 @@ impl ShadowsocksHandler {
                         break 'connect (sock, addr);
                     }
                     Err(e) => {
+                        epoch.check()?;
                         last = Some(crate::socket_error::PhysicalSocketError::annotate(ip, e));
                     }
                 }
             }
+            epoch.check()?;
             return Err(last
                 .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))
                 .into());

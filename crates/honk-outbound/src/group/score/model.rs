@@ -622,7 +622,7 @@ impl Score {
         self.sequence
     }
     pub(in crate::group) fn current(&self, owner: &Arc<ScoreAuthority>) -> bool {
-        owner.0.load(Ordering::Acquire)
+        owner.active.load(Ordering::Acquire)
             && self.owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, owner))
     }
     pub(in crate::group) fn reload(

@@ -236,7 +236,7 @@ pub struct AliveDialerSet {
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     auto_probe_enabled: tokio::sync::watch::Sender<bool>,
     auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
-    health_changed: tokio::sync::Notify,
+    health_changed: Arc<tokio::sync::Notify>,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
     health_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     so_mark: Option<u32>,
@@ -312,7 +312,7 @@ impl AliveDialerSet {
             health_mode,
             auto_probe_enabled: tokio::sync::watch::channel(true).0,
             auto_resolver_tasks: Mutex::default(),
-            health_changed: tokio::sync::Notify::new(),
+            health_changed: Arc::new(tokio::sync::Notify::new()),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
             health_resolver_tasks: Mutex::new(None),
             so_mark: None,
@@ -362,6 +362,10 @@ impl AliveDialerSet {
                     .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
             })
             .count()
+    }
+
+    pub(crate) fn health_changed_notify(&self) -> std::sync::Weak<tokio::sync::Notify> {
+        Arc::downgrade(&self.health_changed)
     }
 
     pub(super) fn has_recovery_work(&self) -> bool {

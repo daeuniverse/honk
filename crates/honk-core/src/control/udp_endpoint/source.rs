@@ -1065,27 +1065,14 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         };
         match result {
             Ok(n) => {
-                let bare = pool.bare_idle.is_some();
-                let now = tokio::time::Instant::now();
-                let funded = if bare && slots.funded_slots() > 1 {
-                    slots.poll_shrink(
-                        Some(owner.transport.as_ref()),
-                        n,
-                        || owner.transport.receive_backlog(),
-                        now,
-                    )
-                } else {
-                    slots.grow(
-                        Some(owner.transport.as_ref()),
-                        n,
-                        || owner.transport.receive_backlog(),
-                        pool.memory_budget.as_ref(),
-                        pool.live_cap.as_ref(),
-                        bare,
-                        now,
-                    )
-                };
-                owner.set_receive_slots(funded as u8);
+                let funded = slots.after_receive(
+                    pool,
+                    owner.transport.as_ref(),
+                    n,
+                    pool.bare_idle.is_some(),
+                    || owner.transport.receive_backlog(),
+                );
+                owner.set_receive_slots(funded);
             }
             Err(error) => {
                 receive::flush(pool, &mut pipe, &mut burst).await;

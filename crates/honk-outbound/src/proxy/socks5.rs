@@ -404,11 +404,10 @@ impl Socks5Handler {
         }
         let epoch = crate::util::current_network_epoch();
         let (socket, relay_addr, control) = Self::udp_association(node, connect_timeout).await?;
-        socket
-            .connect(relay_addr)
-            .await
-            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(relay_addr.ip(), e))?;
+        let connected = socket.connect(relay_addr).await;
         epoch.check()?;
+        connected
+            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(relay_addr.ip(), e))?;
         Ok(Socks5UdpTransport {
             socket,
             relay_ip: relay_addr.ip(),

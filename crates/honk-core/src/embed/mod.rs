@@ -475,6 +475,9 @@ impl EmbeddedEngine {
                 let Mode::Live(live) = &mut life.mode else {
                     unreachable!("capture transition holds the live owner")
                 };
+                if live.is_running() {
+                    inner.tunnel_stop.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 let result = live.stop().await;
                 inner.tunnel.set_state_tag(if live.is_standby() {
                     STATE_STANDBY

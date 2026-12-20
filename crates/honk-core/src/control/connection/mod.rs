@@ -43,6 +43,8 @@ mod context;
 
 pub(in crate::control) mod observation;
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(super) use context::is_virtual_dns_ip;
 pub(super) use context::{ConnectionGuard, ControlPlaneHandle};
 
 mod tcp;

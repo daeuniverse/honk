@@ -2335,7 +2335,7 @@ fn carrier_skips_old_authority_and_non_current_samples() {
         [None; 2]
     );
     let (gm, alive, q, _, _) = carrier_fixture(true);
-    gm.score_authority.0.store(false, Ordering::Release);
+    gm.score_authority.active.store(false, Ordering::Release);
     q.report(false, Both, Instant::now());
     gm.observe_transport_quality();
     assert!(!notified(&alive));

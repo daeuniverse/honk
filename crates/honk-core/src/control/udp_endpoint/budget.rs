@@ -120,6 +120,30 @@ impl ReceiveSlots {
         }
         self.funded_slots()
     }
+
+    pub(super) fn after_receive(
+        &mut self,
+        pool: &UdpEndpointPool,
+        transport: &dyn honk_outbound::PacketTransport,
+        received: usize,
+        bare: bool,
+        backlog: impl FnOnce() -> bool,
+    ) -> u8 {
+        let now = tokio::time::Instant::now();
+        (if bare && self.funded_slots() > 1 {
+            self.poll_shrink(Some(transport), received, backlog, now)
+        } else {
+            self.grow(
+                Some(transport),
+                received,
+                backlog,
+                pool.memory_budget.as_ref(),
+                pool.live_cap.as_ref(),
+                bare,
+                now,
+            )
+        }) as u8
+    }
 }
 
 pub(in crate::control) struct PoolMemory {

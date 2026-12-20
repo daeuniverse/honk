@@ -83,7 +83,11 @@ impl GroupManager {
                 plan.ordinary.extend(g.group.nodes.iter().copied());
             }
         }
+        let udp_pending = plan.has_udp_recovery_pending();
         *alive.score_schedule.write() = plan;
+        if udp_pending {
+            self.score_authority.notify_health_changed();
+        }
     }
 }
 impl Schedule {
@@ -259,7 +263,7 @@ impl Wave {
         if started < self.opened
             || ended < started
             || self.owner.as_ref().is_none_or(|o| !Arc::ptr_eq(o, owner))
-            || !owner.0.load(Ordering::Acquire)
+            || !owner.active.load(Ordering::Acquire)
         {
             return;
         }

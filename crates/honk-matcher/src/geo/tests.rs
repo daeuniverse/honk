@@ -94,3 +94,15 @@ fn geo_length_guard_rejects_a_wrapping_length() {
     decoder.read_tag().expect("tag");
     assert!(decoder.read_len_delimited().is_err());
 }
+
+#[test]
+fn validate_entries_counts_non_empty_categories() {
+    assert_eq!(validate_geosite(ATTR_FIXTURE).unwrap(), 2);
+    // Entry with missing code (no field 1) and entry with empty code (field 1 len 0).
+    let no_code = b"\x0a\x00\x0a\x02\x0a\x00";
+    assert_eq!(validate_geosite(no_code).unwrap(), 0);
+    assert_eq!(validate_geoip(no_code).unwrap(), 0);
+    // GeoIP entry: code "CN" + 1.2.3.0/24 (field 1 = bytes[1,2,3,0], field 2 = varint 24).
+    let geoip = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\x01\x02\x03\x00\x10\x18";
+    assert_eq!(validate_geoip(geoip).unwrap(), 1);
+}

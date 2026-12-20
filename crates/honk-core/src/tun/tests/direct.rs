@@ -923,6 +923,7 @@ async fn pressure_on_driver<const VNET: bool>() {
 
 #[tokio::test]
 async fn tun_write_pressure_consumes_queued_scatter_and_pending_records() {
+    let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
     tokio::time::timeout(Duration::from_secs(5), async {
         pressure_on_driver::<false>().await;
         pressure_on_driver::<true>().await;

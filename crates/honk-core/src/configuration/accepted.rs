@@ -34,52 +34,47 @@ pub(crate) struct SourceUpdate {
 }
 
 #[cfg(any(test, feature = "native-api"))]
-mod limits {
-    use super::*;
-    use honk_config::parser::SourceLimits;
+pub(crate) const MAX_SOURCE_BYTES: usize = honk_config::parser::SourceLimits::DEFAULT.max_bytes;
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) const MAX_SOURCES: usize = honk_config::parser::SourceLimits::DEFAULT.max_sources;
 
-    pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
-    pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
-
-    impl SourceUpdate {
-        pub(crate) fn new(
-            sources: Vec<SourceSnapshot>,
-            dependencies: Vec<DependencySnapshot>,
-            geo_sources: Option<crate::routing::GeoSourceSet>,
-        ) -> Self {
-            let budgeted = dependencies.iter().filter(|d| !d.asset);
-            let fits = !sources.is_empty()
-                && sources.len().saturating_add(budgeted.clone().count()) <= MAX_SOURCES
-                && sources
-                    .iter()
-                    .map(|s| s.content.len())
-                    .chain(budgeted.map(|d| d.bytes))
-                    .try_fold(0usize, usize::checked_add)
-                    .is_some_and(|n| n <= MAX_SOURCE_BYTES);
-            let index = fits
-                .then(|| SourceIndex::build(&sources).ok())
-                .flatten()
-                .map(Arc::new);
-            let hashes = if index.is_some() {
-                sources
-                    .iter()
-                    .map(|s| super::super::digest(s.content.as_bytes()))
-                    .collect()
-            } else {
-                Arc::default()
-            };
-            Self {
-                sources: sources.into(),
-                dependencies: dependencies.into(),
-                geo_sources,
-                index,
-                hashes,
-            }
+#[cfg(any(test, feature = "native-api"))]
+impl SourceUpdate {
+    pub(crate) fn new(
+        sources: Vec<SourceSnapshot>,
+        dependencies: Vec<DependencySnapshot>,
+        geo_sources: Option<crate::routing::GeoSourceSet>,
+    ) -> Self {
+        let budgeted = dependencies.iter().filter(|d| !d.asset);
+        let fits = !sources.is_empty()
+            && sources.len().saturating_add(budgeted.clone().count()) <= MAX_SOURCES
+            && sources
+                .iter()
+                .map(|s| s.content.len())
+                .chain(budgeted.map(|d| d.bytes))
+                .try_fold(0usize, usize::checked_add)
+                .is_some_and(|n| n <= MAX_SOURCE_BYTES);
+        let index = fits
+            .then(|| SourceIndex::build(&sources).ok())
+            .flatten()
+            .map(Arc::new);
+        let hashes = if index.is_some() {
+            sources
+                .iter()
+                .map(|s| super::digest(s.content.as_bytes()))
+                .collect()
+        } else {
+            Arc::default()
+        };
+        Self {
+            sources: sources.into(),
+            dependencies: dependencies.into(),
+            geo_sources,
+            index,
+            hashes,
         }
     }
 }
-#[cfg(any(test, feature = "native-api"))]
-pub(crate) use limits::{MAX_SOURCE_BYTES, MAX_SOURCES};
 
 #[cfg(feature = "native-api")]
 mod native_meta {
