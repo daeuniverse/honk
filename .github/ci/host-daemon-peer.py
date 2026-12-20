@@ -689,7 +689,11 @@ def udp_trial(fixture, source, target, action, *, sock=None, mark=0, fragment=Fa
     payload = os.urandom(2000 if fragment else 53)
     with contextlib.ExitStack() as owned:
         if sock is None:
-            sock = wg.socket_at(owned, 'dut', (source, 0), socket.SOCK_DGRAM)
+            # SNAT keeps the source port on UPLINK. Keep those tuples out of later ephemeral binds.
+            port = 0
+            if source == LOCAL[0]:
+                port = 19001 if fragment else 19000
+            sock = wg.socket_at(owned, 'dut', (source, port), socket.SOCK_DGRAM)
         if mark:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
             assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == mark
