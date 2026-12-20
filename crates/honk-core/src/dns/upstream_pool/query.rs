@@ -241,9 +241,7 @@ impl UpstreamPool {
             .await;
             let candidate = match candidate {
                 Ok(candidate) => candidate,
-                Err(error)
-                    if honk_outbound::util::socket_protection_terminal(error.as_ref()) =>
-                {
+                Err(error) if honk_outbound::util::socket_protection_terminal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(error) => return reuse_fallback().map(|pool| (pool, true)).ok_or(error),

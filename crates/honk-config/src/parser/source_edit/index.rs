@@ -295,11 +295,8 @@ impl SourceIndex {
             );
         };
         let mut dns_sections_meta = Vec::new();
-        dns::parse_section_observed(
-            &dns_sections,
-            &mut diagnostics,
-            &mut dns_rules,
-            |event| match event {
+        dns::parse_section_observed(&dns_sections, &mut diagnostics, &mut dns_rules, |event| {
+            match event {
                 dns::IndexedDns::Bind(span) => compat.host_field(Key::Bind, locate(span)),
                 dns::IndexedDns::Upstream(upstream, span, folded) => {
                     let name = upstream.name.to_ascii_lowercase();
@@ -315,8 +312,8 @@ impl SourceIndex {
                 dns::IndexedDns::Section(response, span) => {
                     dns_sections_meta.push((Some((response, anchor(span))), None));
                 }
-            },
-        )
+            }
+        })
         .map_err(|_| SourceEditError::default())?;
         for (section, upstream) in dns_sections_meta {
             if let Some((response, section_anchor)) = section {

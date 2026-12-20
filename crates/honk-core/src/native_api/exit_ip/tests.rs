@@ -18,6 +18,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, rustls};
 
+#[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) async fn hold_drain(service: &ExitIpService) -> tokio::sync::MutexGuard<'_, ()> {
     service.drain.lock().await
 }

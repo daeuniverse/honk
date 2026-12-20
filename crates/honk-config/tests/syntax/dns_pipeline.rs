@@ -577,10 +577,7 @@ fn source_index_retains_folded_physical_ranges() {
         idx.dns_routing.fallback.unwrap().location.span.start_line,
         9
     );
-    assert_eq!(
-        idx.dns_node_host.fallback.unwrap().location.source_index,
-        0
-    );
+    assert_eq!(idx.dns_node_host.fallback.unwrap().location.source_index, 0);
     let response = &idx.dns_resolver_responses["foo"];
     assert_eq!(response.rules.len(), 1);
     assert_eq!(

@@ -23,7 +23,9 @@ async fn startup_binds_multiple_partial_chains_after_cached_provider_restore() {
     let mut state =
         SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
     state.reconcile(vec![provider.clone()]);
-    state.prepare_startup_for(&mut config, Vec::new(), true).await;
+    state
+        .prepare_startup_for(&mut config, Vec::new(), true)
+        .await;
     assert!(
         state.observations.loads.read()[&provider.subscription.id]
             .load

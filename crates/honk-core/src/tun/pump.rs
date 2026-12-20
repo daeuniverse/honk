@@ -190,24 +190,19 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             }
             let io = self.io.as_ref().expect("live TUN FD");
             let open = || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing();
-            let (read_more, read_any) = self.rx.read_batch::<VNET, _, _>(
-                io,
-                cx,
-                now,
-                open,
-                read,
-                |tag, packet, rx| {
-                    admit(
-                        &self.endpoints,
-                        &self.admission,
-                        self.plain_scope,
-                        tag,
-                        packet,
-                        rx,
-                        now,
-                    )
-                },
-            )?;
+            let (read_more, read_any) =
+                self.rx
+                    .read_batch::<VNET, _, _>(io, cx, now, open, read, |tag, packet, rx| {
+                        admit(
+                            &self.endpoints,
+                            &self.admission,
+                            self.plain_scope,
+                            tag,
+                            packet,
+                            rx,
+                            now,
+                        )
+                    })?;
             if read_any {
                 latest = pump_now::<VNET>().max(latest);
             }

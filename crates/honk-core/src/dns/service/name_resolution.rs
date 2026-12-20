@@ -594,7 +594,10 @@ fn family_responses_propagates_socket_protection_refusal() {
         ipv6: None,
     };
     let err = refused.fail_on_packet_rejection().err().unwrap();
-    assert_eq!(local_refusal(err.as_ref()), Some(LocalRefusal::SocketProtection));
+    assert_eq!(
+        local_refusal(err.as_ref()),
+        Some(LocalRefusal::SocketProtection)
+    );
     let ordinary = FamilyResponses::<Vec<u8>> {
         ipv4: Some(Err(anyhow::anyhow!("timeout"))),
         ipv6: None,

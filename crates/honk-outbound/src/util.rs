@@ -7,13 +7,13 @@ pub(crate) mod protect_tests;
 pub(crate) mod receive_limits;
 #[cfg(target_os = "linux")]
 mod receive_window;
-pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
     open_outbound_socket, socket_protection_refused, socket_protection_terminal,
 };
 #[cfg(feature = "socket-protect")]
 pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 
 use std::io;
 use std::net::SocketAddr;
@@ -383,20 +383,24 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(&addrs, |e| socket_protection_terminal(e), |addr| {
-        let selection = &selection;
-        async move {
-            if let Some(selection) = selection {
-                selection.selected_ip(addr.ip());
+    crate::address_race::race_resolved_addrs(
+        &addrs,
+        |e| socket_protection_terminal(e),
+        |addr| {
+            let selection = &selection;
+            async move {
+                if let Some(selection) = selection {
+                    selection.selected_ip(addr.ip());
+                }
+                let peer = if proxy {
+                    TcpPeer::Proxy
+                } else {
+                    TcpPeer::Direct
+                };
+                connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
             }
-            let peer = if proxy {
-                TcpPeer::Proxy
-            } else {
-                TcpPeer::Direct
-            };
-            connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
-        }
-    })
+        },
+    )
     .await
     .unwrap_or_else(|| {
         Err(io::Error::new(
@@ -413,9 +417,11 @@ pub async fn connect_marked_resolved(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    crate::address_race::race_resolved_addrs(addrs, |e| socket_protection_terminal(e), |addr| {
-        connect_marked_addr(addr, mark, connect_timeout)
-    })
+    crate::address_race::race_resolved_addrs(
+        addrs,
+        |e| socket_protection_terminal(e),
+        |addr| connect_marked_addr(addr, mark, connect_timeout),
+    )
     .await
     .unwrap_or_else(|| {
         Err(io::Error::new(

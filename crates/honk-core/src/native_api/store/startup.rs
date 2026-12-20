@@ -46,7 +46,10 @@ pub(crate) fn load_operator_config_captured(
     };
     let source = loaded.sources[0].source.clone();
     let config = crate::admit_operator_config(loaded.config, source, diagnostics)?;
-    Ok((config, Some(SourceUpdate::new(loaded.sources, Vec::new(), None))))
+    Ok((
+        config,
+        Some(SourceUpdate::new(loaded.sources, Vec::new(), None)),
+    ))
 }
 
 pub(crate) struct DaemonSource {

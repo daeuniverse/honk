@@ -134,7 +134,10 @@ async fn cancelling_queued_automatic_refresh_clears_observed_state() {
     assert_eq!(observed(&state), None);
     state.set_active(true, &tx).await;
     assert_eq!(observed(&state), Some(RefreshState::Automatic));
-    state.observations.auto_update.store(false, Ordering::Release);
+    state
+        .observations
+        .auto_update
+        .store(false, Ordering::Release);
     state.start_pending(1);
     assert_eq!(observed(&state), None);
     state.reconcile(Vec::new());

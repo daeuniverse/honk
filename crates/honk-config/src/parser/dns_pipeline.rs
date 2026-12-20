@@ -193,7 +193,11 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
                     let (name, rhs) = t.kv().ok_or_else(|| {
                         bad(t, "expected a braced resolver declaration or name: target")
                     })?;
-                    let ctx = if out.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(name.raw())) {
+                    let ctx = if out
+                        .0
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(name.raw()))
+                    {
                         Table::Inline
                     } else {
                         Table::Resolver(name.raw())

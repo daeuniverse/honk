@@ -94,14 +94,18 @@ async fn pressure_checks_only_subscribed_nodes_and_emergency_uses_one_permit() {
         .await;
     let cached: SocketAddr = "127.0.0.2:80".parse().unwrap();
     *alive.check_url_ips.write() = vec![cached];
-    alive.run_cycle_for(Duration::from_secs(1), 1, true, false).await;
+    alive
+        .run_cycle_for(Duration::from_secs(1), 1, true, false)
+        .await;
     assert_eq!(alive.check_url_ips.read().as_slice(), &[cached]);
     for expected in [global, "udp", url] {
         assert_eq!(rx.try_recv().unwrap(), (score, expected.into(), true, 1));
     }
     assert!(rx.try_recv().is_err());
     alive.check_url_ips.write().clear();
-    alive.run_cycle_for(Duration::from_secs(1), 1, true, false).await;
+    alive
+        .run_cycle_for(Duration::from_secs(1), 1, true, false)
+        .await;
     assert_eq!(
         alive.check_url_ips.read().as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]

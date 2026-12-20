@@ -682,18 +682,25 @@ async fn cancelled_leaders_waiter_reacquires_the_current_epoch() {
 
 #[tokio::test]
 async fn suppress_client_aaaa_precedes_cache_and_preserves_other_purposes() {
-    let mut cfg = DnsConfig::default();
-    cfg.strategy = DnsStrategy::PreferIpv6;
+    let cfg = DnsConfig {
+        strategy: DnsStrategy::PreferIpv6,
+        ..Default::default()
+    };
     let mut f = Fixture::new(&cfg);
     f.ex.script("default", 1, Behavior::Ipv4([192, 0, 2, 1]));
     f.ex.script("default", 28, Behavior::Ip("2001:db8::1".parse().unwrap()));
     let aaaa = build_dns_query("example.com", 28);
-    let warm = f.run(QueryInput::new(&aaaa, IngressProfile::Tcp)).await.unwrap();
+    let warm = f
+        .run(QueryInput::new(&aaaa, IngressProfile::Tcp))
+        .await
+        .unwrap();
     assert_eq!(warm.rendered[7], 1);
     let before = f.ex.count("default", 28);
     for ingress in [
         IngressProfile::Tcp,
-        IngressProfile::Udp { advertised_size: 512 },
+        IngressProfile::Udp {
+            advertised_size: 512,
+        },
     ] {
         let mut q = QueryInput::new(&aaaa, ingress);
         q.suppress_client_aaaa = true;
