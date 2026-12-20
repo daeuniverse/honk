@@ -1239,6 +1239,8 @@ async fn underlying_resolver_lifetime_tracks_engine_and_tunnel_rollback() {
         Err(std::io::ErrorKind::PermissionDenied.into())
     }));
     assert!(engine.start_tunnel(bad).await.is_err());
+    assert_eq!(engine.state().await, "standby");
+    assert_eq!(*engine.subscribe_tunnel_state().borrow(), TunnelState::Idle);
     assert_eq!(lookup().await.unwrap(), [v6, v4]);
     let (mut cfg, peer) = pair(Protect::new());
     cfg.disable_ipv6 = true;

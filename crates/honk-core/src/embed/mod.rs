@@ -471,7 +471,6 @@ impl EmbeddedEngine {
                 }
                 state.observation.exit_ip.cancel_and_drain().await;
                 let mut life = inner.life.lock().await;
-                inner.tunnel.state.send_replace(TunnelState::Idle);
                 let Mode::Live(live) = &mut life.mode else {
                     unreachable!("capture transition holds the live owner")
                 };
@@ -479,11 +478,24 @@ impl EmbeddedEngine {
                     inner.tunnel_stop.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 let result = live.stop().await;
-                inner.tunnel.set_state_tag(if live.is_standby() {
-                    STATE_STANDBY
+                if live.is_standby() {
+                    inner.tunnel.state.send_replace(TunnelState::Idle);
+                    inner.tunnel.set_state_tag(STATE_STANDBY);
                 } else {
-                    STATE_FAILED
-                });
+                    inner.tunnel.state.send_if_modified(|state| {
+                        let TunnelState::Running { epoch } = *state else {
+                            return false;
+                        };
+                        *state = TunnelState::Failed {
+                            epoch,
+                            reason: "tunnel stop failed".into(),
+                            code: TunnelExitCode::WorkerError,
+                            os_errno: None,
+                        };
+                        true
+                    });
+                    inner.tunnel.set_state_tag(STATE_FAILED);
+                }
                 state.observation.exit_ip.resume();
                 result
             })

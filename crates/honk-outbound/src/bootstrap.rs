@@ -139,7 +139,7 @@ pub fn network_lookup(
         let deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
         remaining(Some(deadline))?;
         // Keep capacity with the blocking operation, even if its waiter goes away.
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
         let result = timeout_at(deadline, async {
             let permit = SLOTS
                 .acquire()

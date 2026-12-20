@@ -379,6 +379,7 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
             assert!(error.downcast_ref::<WorkerExited>().is_some(), "{error:#}");
         }
         assert_eq!(*events.borrow_and_update(), TunnelState::Idle);
+        assert_eq!(engine.state().await, "standby");
         assert_epoch_log!("started", "activated");
         assert_epoch_log!(
             "failed",

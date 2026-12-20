@@ -319,11 +319,12 @@ impl Live {
         }
         .await;
         if start.is_err() {
-            events.set_state_tag(if self.is_standby() {
-                super::STATE_STANDBY
+            if self.is_standby() {
+                events.state.send_replace(super::TunnelState::Idle);
+                events.set_state_tag(super::STATE_STANDBY);
             } else {
-                super::STATE_FAILED
-            });
+                events.set_state_tag(super::STATE_FAILED);
+            }
             self.gate.store(false, std::sync::atomic::Ordering::Release);
             self.fallback = preceding;
             bootstrap::set_fallback_resolvers(self.fallback.clone());
