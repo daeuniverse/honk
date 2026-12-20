@@ -382,7 +382,7 @@ pub(in crate::control) async fn forward_app_direct_dns(query: &[u8], tcp: bool) 
                     .map_err(std::io::Error::other)?;
                 is_matching_dns_reply(query, &buf)
                     .then(|| std::mem::take(&mut buf))
-                    .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
             } else {
                 let sock = honk_outbound::util::udp_bind_tokio_for_peer(
                     server,
@@ -402,7 +402,7 @@ pub(in crate::control) async fn forward_app_direct_dns(query: &[u8], tcp: bool) 
         });
         match tokio::time::timeout(attempt_timeout, attempt).await {
             Ok(Ok(reply)) => return reply,
-            Ok(Err(err)) if honk_outbound::util::socket_protection_refused(&err) => break,
+            Ok(Err(err)) if honk_outbound::util::socket_protection_terminal(&err) => break,
             Ok(Err(_)) | Err(_) => continue,
         }
     }

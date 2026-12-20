@@ -127,7 +127,7 @@ impl OuterUdp {
             let dual_stack = candidates.iter().any(SocketAddr::is_ipv4);
             match crate::util::marked_udp_socket_with_dual_stack(v6_any, dual_stack).await {
                 Ok(socket) => Some(socket),
-                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
+                Err(error) if crate::util::socket_protection_terminal(&error) => return Err(error),
                 Err(_) => None,
             }
         } else {

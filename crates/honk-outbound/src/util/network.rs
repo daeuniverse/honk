@@ -158,11 +158,31 @@ impl ProtectPolicy {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("outbound socket refused: {0}")]
-pub(crate) struct ProtectionError(#[source] pub(crate) io::Error);
+#[error("outbound socket refused: {source}")]
+pub(crate) struct ProtectionError {
+    #[source]
+    pub(crate) source: io::Error,
+    pub(crate) ipv6_disabled: bool,
+}
 
-fn protection_error(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), ProtectionError(error))
+fn protection_error(source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        ProtectionError {
+            source,
+            ipv6_disabled: false,
+        },
+    )
+}
+
+pub(crate) fn ipv6_disabled_error(source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        ProtectionError {
+            source,
+            ipv6_disabled: true,
+        },
+    )
 }
 
 #[inline]
@@ -174,6 +194,14 @@ pub fn socket_protection_refused(error: &io::Error) -> bool {
 pub fn has_socket_protection_error(error: &anyhow::Error) -> bool {
     cfg!(feature = "socket-protect")
         && crate::proxy::find_cause::<ProtectionError>(error.as_ref()).is_some()
+}
+
+/// True for protector or network-epoch refusals that should abort multi-target
+/// fallback, excluding IPv6-only tunnel gates so IPv4 fallbacks still run.
+#[inline]
+pub fn socket_protection_terminal(error: &(dyn std::error::Error + 'static)) -> bool {
+    cfg!(feature = "socket-protect")
+        && crate::proxy::find_cause::<ProtectionError>(error).is_some_and(|e| !e.ipv6_disabled)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,7 +233,7 @@ pub async fn open_outbound_socket(
         let (policy, epoch) = {
             let state = POLICY.read();
             if state.disable_ipv6 && domain == Domain::IPV6 {
-                return Err(protection_error(io::Error::new(
+                return Err(ipv6_disabled_error(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     "IPv6 outbound sockets disabled for this tunnel",
                 )));

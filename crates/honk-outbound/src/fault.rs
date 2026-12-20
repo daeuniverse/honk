@@ -207,10 +207,10 @@ mod tests {
     fn wrapped_protection_error_is_local_refusal() {
         let bare = io::Error::new(
             io::ErrorKind::Interrupted,
-            crate::util::ProtectionError(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "network changed",
-            )),
+            crate::util::ProtectionError {
+                source: io::Error::new(io::ErrorKind::Interrupted, "network changed"),
+                ipv6_disabled: false,
+            },
         );
         let wrapped = anyhow::Error::new(io::Error::other(bare)).context("outer transport");
         assert_eq!(

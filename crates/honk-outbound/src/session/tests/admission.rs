@@ -130,10 +130,10 @@ async fn late_janitor_start_uses_rebound_generation_limit() {
 async fn protection_refusal_skips_dial_backoff_and_retains_typed_error() {
     let raw = std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
-        crate::util::ProtectionError(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "refused",
-        )),
+        crate::util::ProtectionError {
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused"),
+            ipv6_disabled: false,
+        },
     );
     let retained = crate::proxy::retain_typed_io_error(&raw).expect("retain protection error");
     assert_eq!(
@@ -151,9 +151,13 @@ async fn protection_refusal_skips_dial_backoff_and_retains_typed_error() {
             .offer(move || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 async {
-                    Err::<Arc<TestSession>, _>(anyhow::Error::new(crate::util::ProtectionError(
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused"),
-                    )))
+                    Err::<Arc<TestSession>, _>(anyhow::Error::new(crate::util::ProtectionError {
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refused",
+                        ),
+                        ipv6_disabled: false,
+                    }))
                 }
             })
             .await

@@ -7,10 +7,10 @@ pub(crate) mod protect_tests;
 pub(crate) mod receive_limits;
 #[cfg(target_os = "linux")]
 mod receive_window;
-pub(crate) use network::ProtectionError;
+pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
-    open_outbound_socket, socket_protection_refused,
+    open_outbound_socket, socket_protection_refused, socket_protection_terminal,
 };
 #[cfg(feature = "socket-protect")]
 pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
@@ -383,7 +383,7 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(&addrs, socket_protection_refused, |addr| {
+    crate::address_race::race_resolved_addrs(&addrs, |e| socket_protection_terminal(e), |addr| {
         let selection = &selection;
         async move {
             if let Some(selection) = selection {
@@ -413,7 +413,7 @@ pub async fn connect_marked_resolved(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    crate::address_race::race_resolved_addrs(addrs, socket_protection_refused, |addr| {
+    crate::address_race::race_resolved_addrs(addrs, |e| socket_protection_terminal(e), |addr| {
         connect_marked_addr(addr, mark, connect_timeout)
     })
     .await

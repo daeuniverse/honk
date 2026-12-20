@@ -106,7 +106,10 @@ impl DnsService {
             if ip.is_ipv6()
                 && bootstrap::outbound_strategy(DnsStrategy::Both) == DnsStrategy::Ipv4Only
             {
-                anyhow::bail!("IPv6 outbound addresses disabled for this tunnel");
+                return Err(anyhow::Error::new(
+                    honk_outbound::fault::LocalRefusal::SocketProtection,
+                )
+                .context("IPv6 outbound addresses disabled for this tunnel"));
             }
             return Ok(literal(ip));
         }

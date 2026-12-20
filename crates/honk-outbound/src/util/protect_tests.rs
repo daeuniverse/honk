@@ -275,6 +275,52 @@ async fn ipv6_gate_precedes_physical_socket_creation_for_all_purposes() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("Ipv4Only"), "{err}");
+    assert!(socket_protection_refused(&err));
+    assert!(!socket_protection_terminal(&err));
+    assert_eq!(
+        crate::fault::local_refusal(&err),
+        Some(crate::fault::LocalRefusal::SocketProtection)
+    );
+    // IPv6-first resolved list still falls back to IPv4 when disable_ipv6 is set.
+    let v4_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v4_addr = v4_listener.local_addr().unwrap();
+    let stream = connect_marked_resolved(&[addr, v4_addr], None, Duration::from_secs(1))
+        .await
+        .expect("IPv6-disabled gate must not abort IPv4 fallback");
+    assert_eq!(stream.peer_addr().unwrap(), v4_addr);
+    // IPv6-first bootstrap resolvers filter to IPv4 instead of aborting lookup.
+    let v4_dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let v4_dns_addr = v4_dns.local_addr().unwrap();
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (n, peer) = v4_dns.recv_from(&mut buf).await.unwrap();
+        let mut resp = Vec::from(&buf[..n]);
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        v4_dns.send_to(&resp, peer).await.unwrap();
+    });
+    crate::bootstrap::set_fallback_resolvers(vec![
+        "[2001:db8::53]:53".parse().unwrap(),
+        v4_dns_addr,
+    ]);
+    let records = crate::bootstrap::resolve_records(
+        crate::bootstrap::BootstrapResolver::parse("udp://[2001:db8::54]:53"),
+        "v4-fallback.invalid",
+        honk_config::dns::DnsStrategy::Both,
+        None,
+        || std::future::ready(Ok(())),
+        &|| Ok(()),
+    )
+    .await
+    .expect("IPv6 bootstrap server must fall back to IPv4");
+    dns_task.await.unwrap();
+    assert_eq!(
+        records.ips,
+        vec!["192.0.2.7".parse::<std::net::IpAddr>().unwrap()]
+    );
+    crate::bootstrap::set_fallback_resolvers(Vec::new());
     assert!(socket_protection_refused(
         &marked_udp_socket("[::]:0".parse().unwrap())
             .await

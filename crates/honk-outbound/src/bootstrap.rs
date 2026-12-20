@@ -295,21 +295,27 @@ fn allowed(strategy: DnsStrategy, ip: IpAddr) -> bool {
 
 /// A caller pin is private to this dial, never a shared DNS answer.
 pub fn local_ip(host: &str, strategy: DnsStrategy) -> Option<io::Result<IpAddr>> {
-    let strategy = outbound_strategy(strategy);
+    let configured = strategy;
+    let strategy = outbound_strategy(configured);
     let host = host.trim_matches(['[', ']']);
     let ip = crate::runtime::pinned_server_address(host).or_else(|| host.parse().ok())?;
     Some(allowed(strategy, ip).then_some(ip).ok_or_else(|| {
-        io::Error::new(
+        let error = io::Error::new(
             io::ErrorKind::NotFound,
             format!("bootstrap resolve '{host}' returned no addresses allowed by {strategy:?}"),
-        )
+        );
+        if allowed(configured, ip) {
+            crate::util::ipv6_disabled_error(error)
+        } else {
+            error
+        }
     }))
 }
 
 type Charge<'a> = &'a (dyn Fn() -> io::Result<()> + Sync);
 
 fn terminal(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::QuotaExceeded || crate::util::socket_protection_refused(error)
+    error.kind() == io::ErrorKind::QuotaExceeded || crate::util::socket_protection_terminal(error)
 }
 
 fn remaining(deadline: Option<Instant>) -> io::Result<()> {
@@ -352,11 +358,13 @@ where
     #[cfg(feature = "socket-protect")]
     let fallback = FALLBACK.read().clone();
     #[cfg(feature = "socket-protect")]
-    let servers = servers.chain(
-        fallback
-            .iter()
-            .flat_map(|list| list.iter().copied().map(udp)),
-    );
+    let servers = servers
+        .chain(
+            fallback
+                .iter()
+                .flat_map(|list| list.iter().copied().map(udp)),
+        )
+        .filter(|s| !crate::util::ProtectPolicy::ipv4_only() || s.server.is_ipv4());
     let mut last_error = None;
     for server in servers {
         remaining(deadline)?;
@@ -649,7 +657,12 @@ async fn system_nameserver() -> Option<BootstrapResolver> {
             if fields.next()? != "nameserver" {
                 return None;
             }
-            Some(udp(SocketAddr::new(fields.next()?.parse().ok()?, 53)))
+            let ip: IpAddr = fields.next()?.parse().ok()?;
+            #[cfg(feature = "socket-protect")]
+            if crate::util::ProtectPolicy::ipv4_only() && !ip.is_ipv4() {
+                return None;
+            }
+            Some(udp(SocketAddr::new(ip, 53)))
         })
 }
 
@@ -670,10 +683,15 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
     let fallback = FALLBACK.read().clone();
     #[cfg(not(feature = "socket-protect"))]
     let fallback: Option<Arc<[SocketAddr]>> = None;
+    #[cfg(feature = "socket-protect")]
+    let ipv4_only = crate::util::ProtectPolicy::ipv4_only();
+    #[cfg(not(feature = "socket-protect"))]
+    let ipv4_only = false;
     if let Some(servers) = fallback {
         for resolver in configured
             .into_iter()
             .chain(servers.iter().copied().map(udp))
+            .filter(|s| !ipv4_only || s.server.is_ipv4())
         {
             match query_ech_with(resolver, host).await {
                 Ok(Some(answer)) => return Ok(Some(answer)),
@@ -681,7 +699,7 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
                 _ => {}
             }
         }
-    } else if let Some(resolver) = configured {
+    } else if let Some(resolver) = configured.filter(|s| !ipv4_only || s.server.is_ipv4()) {
         return query_ech_with(resolver, host).await;
     }
     match system_nameserver().await {
