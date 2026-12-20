@@ -790,7 +790,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                         DialSignal::Done
                                     }
                                     Ok(Err(e)) => {
-                                        let backoff = if crate::proxy::is_packet_rejection(&e) {
+                                        let backoff = if crate::fault::is_local_refusal(e.as_ref()) {
                                             None
                                         } else {
                                             Some(Self::record_dial_failure(&mut pool, &config))
@@ -871,7 +871,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 DialSignal::Failed(e) => {
                     let error = anyhow::Error::new(e);
                     if self.config.spread_sessions
-                        && !crate::proxy::is_packet_rejection(&error)
+                        && !crate::fault::is_local_refusal(error.as_ref())
                         && self.has_usable_session()
                     {
                         continue;

@@ -125,3 +125,44 @@ async fn late_janitor_start_uses_rebound_generation_limit() {
     .expect("janitor did not publish its replacement session");
     pool.shutdown();
 }
+
+#[tokio::test]
+async fn protection_refusal_skips_dial_backoff_and_retains_typed_error() {
+    let raw = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        crate::util::ProtectionError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refused",
+        )),
+    );
+    let retained = crate::proxy::retain_typed_io_error(&raw).expect("retain protection error");
+    assert_eq!(
+        crate::fault::local_refusal(&retained),
+        Some(crate::fault::LocalRefusal::SocketProtection)
+    );
+    let pool = Arc::new(pool(SessionPoolConfig {
+        dial_backoff: Duration::from_secs(60),
+        ..Default::default()
+    }));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        let attempts = Arc::clone(&attempts);
+        let err = pool
+            .offer(move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err::<Arc<TestSession>, _>(anyhow::Error::new(crate::util::ProtectionError(
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused"),
+                    )))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::fault::local_refusal(err.as_ref()),
+            Some(crate::fault::LocalRefusal::SocketProtection)
+        );
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "must not enter backoff");
+    pool.shutdown();
+}

@@ -41,8 +41,8 @@ struct FamilyResponses<T = Vec<u8>> {
 
 impl<T> FamilyResponses<T> {
     fn fail_on_packet_rejection(self) -> anyhow::Result<Self> {
-        let keep = |r| match r {
-            Some(Err(e)) if honk_outbound::proxy::is_packet_rejection(&e) => Err(e),
+        let keep = |r: Option<anyhow::Result<T>>| match r {
+            Some(Err(e)) if honk_outbound::fault::is_local_refusal(e.as_ref()) => Err(e),
             other => Ok(other),
         };
         Ok(Self {
@@ -580,4 +580,21 @@ async fn network_resolution_precedes_subtag_and_pinned_node_lookups() {
         ["192.0.2.90".parse::<IpAddr>().unwrap()]
     );
     assert_ne!(count.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn family_responses_propagates_socket_protection_refusal() {
+    use honk_outbound::fault::{LocalRefusal, local_refusal};
+    let refused = FamilyResponses::<Vec<u8>> {
+        ipv4: Some(Err(anyhow::Error::new(LocalRefusal::SocketProtection))),
+        ipv6: None,
+    };
+    let err = refused.fail_on_packet_rejection().err().unwrap();
+    assert_eq!(local_refusal(err.as_ref()), Some(LocalRefusal::SocketProtection));
+    let ordinary = FamilyResponses::<Vec<u8>> {
+        ipv4: Some(Err(anyhow::anyhow!("timeout"))),
+        ipv6: None,
+    };
+    assert!(ordinary.fail_on_packet_rejection().is_ok());
 }

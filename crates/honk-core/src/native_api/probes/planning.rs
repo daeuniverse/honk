@@ -685,7 +685,7 @@ fn resolution_result<T: Default>(
 ) -> Result<T, ApiError> {
     match result {
         Ok(value) => Ok(value),
-        Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+        Err(error) if honk_outbound::fault::is_local_refusal(error.as_ref()) => {
             Err(unsupported(refused, json!({"check":"resolution"})))
         }
         Err(error) => {

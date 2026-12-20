@@ -351,6 +351,12 @@ pub(crate) fn retain_typed_io_error(error: &io::Error) -> Option<io::Error> {
         if let Some(refusal) = source.downcast_ref::<crate::fault::LocalRefusal>() {
             return Some(io::Error::new(kind, *refusal));
         }
+        if source.downcast_ref::<crate::util::ProtectionError>().is_some() {
+            return Some(io::Error::new(
+                kind,
+                crate::fault::LocalRefusal::SocketProtection,
+            ));
+        }
         source = next_cause(source)?;
     }
 }
