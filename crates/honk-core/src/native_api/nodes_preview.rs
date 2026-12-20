@@ -223,5 +223,9 @@ mod tests {
             preview(&reversed, &secrets).unwrap().importable[0].name,
             "socks5-1"
         );
+        // Unencrypted VLESS `encryption=none` and short REALITY `sid` must not redact normal names.
+        let vless = "vless://11111111-2222-3333-4444-555555555555@example.invalid:443?encryption=none&security=reality&sni=example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01#HK-01-none";
+        let benign = preview(vless, &secrets).unwrap();
+        assert_eq!(benign.importable[0].name, "HK-01-none");
     }
 }

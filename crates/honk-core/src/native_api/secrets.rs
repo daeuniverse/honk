@@ -62,7 +62,10 @@ pub(super) fn visit_node_credentials<'a>(node: &'a Node, mut visit: impl FnMut(C
         OutboundConfig::Shadowsocks(o) => [o.password.as_deref(), None],
         OutboundConfig::Trojan(o) => [o.password.as_deref(), None],
         OutboundConfig::Vmess(o) => [o.uuid.as_deref(), None],
-        OutboundConfig::Vless(o) => [o.uuid.as_deref(), o.encryption.as_deref()],
+        OutboundConfig::Vless(o) => [
+            o.uuid.as_deref(),
+            o.encryption.as_deref().filter(|_| o.is_encrypted()),
+        ],
         OutboundConfig::Socks5(o) => [o.username.as_deref(), o.password.as_deref()],
         OutboundConfig::Hysteria2(o) => [o.auth.as_deref(), o.obfs.as_deref()],
         OutboundConfig::Tuic(o) => [o.uuid.as_deref(), o.password.as_deref()],
@@ -89,7 +92,9 @@ pub(super) fn visit_node_credentials<'a>(node: &'a Node, mut visit: impl FnMut(C
         .chain(node.tls().into_iter().flat_map(|tls| {
             [
                 tls.reality_public_key.as_deref(),
-                tls.reality_short_id.as_deref(),
+                tls.reality_short_id
+                    .as_deref()
+                    .filter(|s| s.len() >= MIN_MASKED_SECRET),
                 tls.ech_config.as_deref(),
                 tls.pin_sha256.as_deref(),
             ]
