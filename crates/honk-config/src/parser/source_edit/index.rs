@@ -302,11 +302,12 @@ impl SourceIndex {
             |event| match event {
                 dns::IndexedDns::Bind(span) => compat.host_field(Key::Bind, locate(span)),
                 dns::IndexedDns::Upstream(upstream, span, folded) => {
-                    compat.upstream(&upstream.name, folded, locate(span));
+                    let name = upstream.name.to_ascii_lowercase();
+                    compat.upstream(&name, folded, locate(span));
                     dns_sections_meta.push((
                         None,
                         Some((
-                            upstream.name.clone(),
+                            name,
                             (locate(span), UpstreamDisplay::from_upstream(upstream)),
                         )),
                     ));

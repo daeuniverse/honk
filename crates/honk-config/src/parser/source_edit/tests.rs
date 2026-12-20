@@ -1343,3 +1343,39 @@ fn affinity_source_edits_preserve_quotes_and_restore_the_default() {
         }
     }
 }
+
+#[test]
+fn source_index_normalizes_upstream_case_and_ignores_duplicate_resolver_responses() {
+    let valid = managed_source("dns {\n    upstream { AliDNS: 'udp://223.5.5.5:53' }\n}\n");
+    let index = SourceIndex::build(&valid.sources).unwrap();
+    assert!(index.upstreams.contains_key("alidns"));
+    let dup = "\
+dns {
+    upstream { AliDNS: 'udp://223.5.5.5:53' }
+    resolver {
+        R1 {
+            upstream: AliDNS
+            response { qname(a.example) -> accept }
+            response { qname(b.example) -> accept }
+        }
+        r1 {
+            upstream: AliDNS
+            response { qname(c.example) -> accept }
+        }
+    }
+}
+";
+    let mut snap = valid.sources[0].clone();
+    snap.content = Arc::from(dup);
+    let dup_index = SourceIndex::build(&[snap]).unwrap();
+    assert!(dup_index.upstreams.contains_key("alidns"));
+    assert_eq!(dup_index.dns_resolver_responses["r1"].rules.len(), 1);
+    assert!(
+        parse_dae_sources(
+            &[(PathBuf::from("main.dae"), Arc::from(dup))],
+            SourceLimits::default(),
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
+}
