@@ -11,22 +11,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn truncate_proxy_response(endpoint: &Endpoint, checked: tokio::sync::oneshot::Receiver<()>) {
     let conn = endpoint.accept().await.unwrap().await.unwrap();
-    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-    assert_eq!(
-        read_varint_stream(&mut recv).await.unwrap(),
-        H3_FRAME_HEADERS
-    );
-    let authenticated = Arc::new(AtomicBool::new(false));
-    handle_auth_request(
-        &mut send,
-        &mut recv,
-        Arc::clone(&authenticated),
-        TEST_PASSWORD,
-        false,
-        Some("0"),
-    )
-    .await;
-    assert!(authenticated.load(Ordering::Relaxed));
+    assert!(accept_auth(&conn, TEST_PASSWORD, false, Some("0")).await);
 
     let (mut send, mut recv) = conn.accept_bi().await.unwrap();
     assert_eq!(

@@ -114,6 +114,35 @@ fn qpack_test_encode(fields: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+fn filtered_endpoint(accept: impl FnMut(usize) -> bool + Send + 'static) -> Endpoint {
+    struct Ingress<F>(F);
+
+    impl<F: FnMut(usize) -> bool + Send + 'static> crate::quic::UdpFilter for Ingress<F> {
+        fn encode(
+            &mut self,
+            dest: SocketAddr,
+            packet: &[u8],
+            out: &mut Vec<u8>,
+        ) -> io::Result<SocketAddr> {
+            out.extend_from_slice(packet);
+            Ok(dest)
+        }
+
+        fn decode(&mut self, source: SocketAddr, packet: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            (self.0)(packet.len()).then_some((source, packet.len()))
+        }
+    }
+
+    let mut config = testutil::server_config(&[b"h3"], true).unwrap();
+    config.options.disable_pmtud = true;
+    Endpoint::filtered(
+        config,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(Box::new(Ingress(accept))),
+    )
+    .unwrap()
+}
+
 /// Minimal hysteria2 server: H3 auth exchange (password check, 233/404),
 /// TCP 0x401 streams answered OK and echoed, UDP datagrams echoed
 /// verbatim. Responses are encoded with the same QPACK forms (Huffman
@@ -248,7 +277,7 @@ async fn handle_server_stream(
             handle_auth_request(
                 &mut send,
                 &mut recv,
-                authenticated,
+                &authenticated,
                 password,
                 udp_enabled,
                 Some("0"),
@@ -262,10 +291,21 @@ async fn handle_server_stream(
     }
 }
 
-pub(super) async fn handle_auth_request(
-    send: &mut crate::quic::QuicSendStream,
+async fn accept_auth(conn: &QuicConnection, password: &str, udp: bool, rx: Option<&str>) -> bool {
+    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+    assert_eq!(
+        read_varint_stream(&mut recv).await.unwrap(),
+        H3_FRAME_HEADERS
+    );
+    let authenticated = AtomicBool::new(false);
+    handle_auth_request(&mut send, &mut recv, &authenticated, password, udp, rx).await;
+    authenticated.load(Ordering::Relaxed)
+}
+
+async fn handle_auth_request(
+    send: &mut QuicSendStream,
     recv: &mut crate::quic::QuicRecvStream,
-    authenticated: Arc<AtomicBool>,
+    authenticated: &AtomicBool,
     password: &str,
     server_udp_enabled: bool,
     server_rx: Option<&str>,
@@ -709,89 +749,115 @@ async fn test_invalid_port_hopping_rejected_before_dial() {
 }
 
 #[tokio::test]
-async fn upload_congestion_is_negotiated_before_connection_use_and_reset_on_redial() {
-    const PASSWORD: &str = "test-password";
+async fn upload_congestion_is_scoped_to_authenticated_connections() {
     const TIMEOUT: Duration = Duration::from_secs(5);
-    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
-    let cases = [
-        (Some("2500000"), Some(2_500_000)),
-        (Some("auto"), None),
-        (Some("0"), Some(12_500_000)),
-        (Some("25000000"), Some(12_500_000)),
-        (None, Some(12_500_000)),
-        (Some("invalid"), Some(12_500_000)),
-    ];
-    let _server = tokio::spawn(async move {
-        for response in cases
-            .map(|(response, _)| response)
-            .into_iter()
-            .chain([Some("2500000")])
-        {
-            let conn = endpoint.accept().await.unwrap().await.unwrap();
-            tokio::spawn(async move {
-                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                assert_eq!(
-                    read_varint_stream(&mut recv).await.unwrap(),
-                    H3_FRAME_HEADERS
-                );
-                handle_auth_request(
-                    &mut send,
-                    &mut recv,
-                    Arc::new(AtomicBool::new(false)),
-                    PASSWORD,
-                    true,
-                    response,
-                )
-                .await;
-                conn.closed().await;
-            });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let drop_next = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&drop_next);
+        let endpoint =
+            filtered_endpoint(move |len| len < 1000 || !armed.swap(false, Ordering::Relaxed));
+        let serve = async |password: &str, rx: Option<&str>| {
+            let peer = endpoint.accept().await.unwrap().await.unwrap();
+            assert_eq!(
+                accept_auth(&peer, password, true, rx).await,
+                password == TEST_PASSWORD
+            );
+            peer
+        };
+        let mut node = test_node(endpoint.local_addr().unwrap().port(), TEST_PASSWORD);
+        node.hysteria2_mut().unwrap().up_mbps = Some(100);
+        let handler = Hysteria2Handler::new();
+        let client = handler.build_client(&node, None).await.unwrap();
+
+        let mut rejected = None;
+        let attempt = client.quic.connection_with(TIMEOUT, async |conn| {
+            conn.assert_gcongestion(None);
+            let result = client.authenticate(conn.clone()).await;
+            conn.assert_gcongestion(None);
+            rejected = Some(conn);
+            result
+        });
+        let (result, _peer) = tokio::join!(attempt, serve("wrong-password", Some("2500000")));
+        assert!(result.err().unwrap().to_string().contains("404"));
+        assert!(rejected.unwrap().close_reason().is_some());
+
+        // Keep both ends alive so a redial cannot recycle an earlier connection's ID.
+        let mut live = HashMap::new();
+        let local = Some(12_500_000);
+        for (rx, rate) in [
+            (Some("auto"), None),
+            (Some("0"), local),
+            (Some("25000000"), local),
+            (Some("002500000"), Some(2_500_000)),
+            (None, local),
+            (Some(""), local),
+            (Some("invalid"), local),
+            (Some("+1"), local),
+            (Some("-100"), local),
+            (Some("123abc"), local),
+            (Some("99999999999999999999999999"), local),
+            (Some(" 1"), local),
+            (Some("1 "), local),
+            (Some("AUTO"), local),
+            (Some("auto "), local),
+        ] {
+            let (result, peer) = tokio::join!(client.connection(TIMEOUT), serve(TEST_PASSWORD, rx));
+            let (conn, state) = result.unwrap();
+            conn.assert_gcongestion(rate);
+            let (cached, reused) = client.connection(TIMEOUT).await.unwrap();
+            assert!(Arc::ptr_eq(&state, &reused));
+            cached.assert_gcongestion(rate);
+            assert!(
+                live.insert(conn.stable_id(), (conn, state, peer, rate))
+                    .is_none()
+            );
+            client.quic.release_cached().await;
         }
-        std::future::pending::<()>().await;
-        drop(endpoint);
-    });
-
-    let mut node = test_node(addr.port(), PASSWORD);
-    node.hysteria2_mut().unwrap().up_mbps = Some(100);
-    let handler = Hysteria2Handler::new();
-    let client = handler.build_client(&node, None).await.unwrap();
-    let mut retained = Vec::new();
-    for (response, expected) in cases {
-        let (conn, state) = client.connection(TIMEOUT).await.unwrap();
-        assert_ne!(
-            retained
-                .last()
-                .map(|(prev, _): &(QuicConnection, _)| prev.stable_id()),
-            Some(conn.stable_id())
+        let (result, peer) = tokio::join!(
+            client.connection(TIMEOUT),
+            serve(TEST_PASSWORD, Some("2500000"))
         );
-        assert_eq!(conn.brutal_rate_bytes_per_sec(), expected, "{response:?}");
-        retained.push((conn, state));
-        client.quic.release_cached().await;
-    }
-    assert_eq!(retained[0].0.brutal_rate_bytes_per_sec(), Some(2_500_000));
+        let (conn, state) = result.unwrap();
+        let base_rate = 2_500_000;
+        conn.assert_gcongestion(Some(base_rate));
 
-    node.hysteria2_mut().unwrap().up_mbps = None;
-    let client = handler.build_client(&node, None).await.unwrap();
-    let (conn, _state) = client.connection(TIMEOUT).await.unwrap();
-    assert_eq!(conn.brutal_rate_bytes_per_sec(), None);
-}
+        // Lose one full STREAM packet after auth. Complete the round trip so
+        // Brutal has at least 50 delivery samples before checking the cache.
+        drop_next.store(true, Ordering::Relaxed);
+        let (mut upload, mut response) = conn.open_bi().await.unwrap();
+        let payload = &[0; 96 * 1024];
+        upload.write_all(payload).await.unwrap();
+        upload.finish().unwrap();
+        let (mut reply, mut request) = peer.accept_bi().await.unwrap();
+        assert_eq!(request.read_to_end(payload.len()).await.unwrap(), payload);
+        reply.finish().unwrap();
+        response.read_to_end(0).await.unwrap();
+        assert!(!drop_next.load(Ordering::Relaxed));
+        let boosted = conn.brutal_rate_bytes_per_sec().unwrap();
+        assert!(boosted > base_rate, "Brutal rate stayed at {boosted}");
+        let (reused_conn, reused) = client.connection(TIMEOUT).await.unwrap();
+        assert!(Arc::ptr_eq(&state, &reused));
+        reused_conn.assert_gcongestion(Some(boosted));
 
-#[test]
-fn negotiate_rate_handles_zero_overflow_and_malformed_values() {
-    assert_eq!(negotiate_rate(0, Some("2500000")), None);
-    assert_eq!(negotiate_rate(12_500_000, Some("auto")), None);
-    assert_eq!(negotiate_rate(12_500_000, Some("0")), Some(12_500_000));
-    assert_eq!(
-        negotiate_rate(12_500_000, Some("99999999999999999999999999")),
-        Some(12_500_000)
-    );
-    assert_eq!(negotiate_rate(12_500_000, Some("-100")), Some(12_500_000));
-    assert_eq!(negotiate_rate(12_500_000, Some("123abc")), Some(12_500_000));
-    assert_eq!(negotiate_rate(12_500_000, Some("")), Some(12_500_000));
-    assert_eq!(negotiate_rate(12_500_000, Some("2500000")), Some(2_500_000));
-    assert_eq!(
-        negotiate_rate(12_500_000, Some("25000000")),
-        Some(12_500_000)
-    );
+        for (conn, _, _, rate) in live.values() {
+            assert!(conn.close_reason().is_none());
+            conn.assert_gcongestion(*rate);
+        }
+        client.quic.force_close().await;
+
+        for up in [None, Some(0)] {
+            node.hysteria2_mut().unwrap().up_mbps = up;
+            let client = handler.build_client(&node, None).await.unwrap();
+            let (result, _peer) = tokio::join!(
+                client.connection(TIMEOUT),
+                serve(TEST_PASSWORD, Some("2500000"))
+            );
+            result.unwrap().0.assert_gcongestion(None);
+            client.quic.force_close().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1750,19 +1816,7 @@ async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_dat
                 !settings.contains_key(&0x33) && !settings.contains_key(&0x276),
                 "advertised H3 DATAGRAM: {settings:?}"
             );
-            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
-            assert_eq!(read_varint_stream(&mut rx).await.unwrap(), 1);
-            let authenticated = Arc::new(AtomicBool::new(false));
-            handle_auth_request(
-                &mut tx,
-                &mut rx,
-                authenticated.clone(),
-                TEST_PASSWORD,
-                true,
-                Some("0"),
-            )
-            .await;
-            assert!(authenticated.load(Ordering::Relaxed));
+            assert!(accept_auth(&c, TEST_PASSWORD, true, Some("0")).await);
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             assert_eq!(
                 read_varint_stream(&mut rx).await.unwrap(),

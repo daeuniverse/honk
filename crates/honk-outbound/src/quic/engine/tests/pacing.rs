@@ -9,6 +9,63 @@ use super::super::{
     tx::TxBatch,
 };
 
+#[tokio::test]
+async fn hy2_brutal_backpressures_instead_of_closing_during_an_ack_gap() {
+    let node =
+        honk_config::node::Node::from_share_link("hy2://test@127.0.0.1:443?insecure=1&upmbps=5000")
+            .unwrap();
+    let options = TransportOptions {
+        congestion: QuicCongestion::Bbr,
+        disable_pmtud: true,
+        ..Default::default()
+    };
+    let cfg = crate::quic::client_config(&node, &[b"h3"], options)
+        .await
+        .unwrap();
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    for _ in 0..10 {
+        p.deliver_to_server();
+        p.advance(Duration::from_millis(100));
+        p.deliver_to_client(1500);
+        if p.client.conn.is_handshake_confirmed() {
+            break;
+        }
+    }
+    assert!(p.client.conn.is_handshake_confirmed());
+    p.client.conn.enable_brutal(625_000_000).unwrap();
+
+    // Adjacent datagrams can't share a packet. The packet budget runs out
+    // well before the 2 × BDP byte window at 100 ms RTT.
+    let pair = [
+        Bytes::from_static(&[0x41; 1160]),
+        Bytes::from_static(&[0x42; 440]),
+    ];
+    let resume = p.now + Duration::from_millis(210);
+    while p.now < resume {
+        while p.client.conn.dgram_send_queue_len() < 128 {
+            for data in &pair {
+                p.client.queue_datagram(data.clone()).unwrap();
+            }
+        }
+        p.deliver_to_server();
+        assert_eq!(p.client.conn.local_error(), None);
+        p.advance(Duration::from_micros(100));
+    }
+    let received = p.server.stats().dgram_recv;
+    assert!(
+        received > 50_000 && received < 65_536,
+        "received {received}"
+    );
+    assert!(p.client.conn.dgram_send_queue_len() > 0);
+    assert_eq!(p.deliver_to_server(), 0);
+    assert_eq!(p.client.conn.local_error(), None);
+
+    assert!(p.deliver_to_client(1500) > 0);
+    assert!(p.deliver_to_server() > 0);
+    assert!(p.server.stats().dgram_recv > received);
+    assert_eq!(p.client.conn.local_error(), None);
+}
+
 #[test]
 fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
     const RATE: u64 = 5_000_000;

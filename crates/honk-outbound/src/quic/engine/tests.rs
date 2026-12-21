@@ -31,6 +31,13 @@ impl crate::quic::QuicConnection {
         self.shared().core.lock().conn.brutal_rate_bytes_per_sec()
     }
 
+    #[track_caller]
+    pub(crate) fn assert_gcongestion(&self, brutal_rate: Option<u64>) {
+        let core = self.shared().core.lock();
+        assert_eq!(core.conn.gcongestion_enabled(), Some(true));
+        assert_eq!(core.conn.brutal_rate_bytes_per_sec(), brutal_rate);
+    }
+
     pub(crate) fn shared_local_addr(&self) -> SocketAddr {
         self.shared().local
     }
