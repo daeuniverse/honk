@@ -2,37 +2,38 @@
 
 安装步骤以及仅直连、代理、界面/API 的起步配置见[启动指南](./how-to-start.md#最小配置)，各字段的含义见参考文档。
 
+**模板与迁移快速导航：**
+- [`config.min.dae`](../../config.min.dae) — 最小 TC 起步模板（适合本机代理或 `--mock-ebpf` 开发）。
+- [`config.dae`](../../config.dae) — 生产级英文模板（包含新版 DNS v2、Score v2、订阅与 API）。
+- [`example.dae`](../../example.dae) — 带完整中文注释的示例模板，覆盖全部主要配置段。
+- **从 `dae` 或旧版 `honk` 迁移？** 先看[快速迁移指南](../migration/zh/quick-migration.md)。
+
 honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考](./reference/dialect.md)。下表列出运行时配置段和 CLI 入口。`include {}` 用于把配置拆到多个文件。
 
 | 配置段 | 用途 | 参考 |
 | --- | --- | --- |
 | `global` | 选择接口、拨号行为、健康检查与运行时路径。 | [Global 参考](./reference/global.md) |
 | `datapath` | 选择 TC、XDP 或 TUN；省略保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择) |
-| `node` | 用分享链接声明静态代理节点。 | [节点参考](./reference/nodes.md) |
+| `node` | 声明静态代理节点与链式节点。 | [节点参考](./reference/nodes.md) |
 | `group` | 在节点与嵌套代理组之间选择。 | [代理组参考](./reference/groups.md) |
 | `routing` | 应用有序流量规则与默认出站。 | [路由参考](./reference/routing.md) |
-| `dns` | 配置 listener、上游、请求/响应策略与缓存行为。 | [DNS 参考](./reference/dns.md) |
+| `dns` | 配置上游、解析器管线、扁平或旧版路由与缓存。 | [DNS 参考](./reference/dns.md) |
 | `subscription` | 获取远程节点列表。 | [订阅参考](./reference/subscription.md) |
 | `assets` | 为 geodata、外部 UI 和订阅设置下载默认值。 | [Assets 参考](./reference/assets.md) |
-| `experimental` | 启用独立原生 API、Clash API 或持久化缓存。 | [Experimental 参考](./reference/experimental.md) |
+| `experimental` | 启用原生 API（doona）、Clash API 或持久化状态缓存。 | [Experimental 参考](./reference/experimental.md) |
 | CLI | 选择配置、后端、目标文件或本地命令。 | [CLI 参考](./reference/cli.md) |
 
 内置出站 `direct` 和 `block` 在启动时注入，可以用在组和路由规则里。
 
 ## 配置格式
 
-入口文件和被包含的 `.dae` 文件必须使用 UTF-8，其他编码会被拒绝。
+入口文件和所有被包含的 `.dae` 文件必须使用 UTF-8。
 
-- 配置项放在 `section { ... }` 块中，每行一个 `key: value`。也接受 `global { log_level: debug }` 这样的单行块，以及嵌套的单行块。
-- URL、含空白的值，以及含 `:`、`+`、`#` 这类语法字符的值，建议加引号。标量值以及 `include`、`node`、`subscription` 条目都接受单引号或双引号。
-- 引号内的文本按字面读取：不解码 `\n` 等转义，反斜杠只防止下一个引号结束字符串。引号必须在同一行闭合。`filter: name(regex: '^edge\.example$')` 向正则引擎传入 `^edge\.example$`。
-- 在 matcher 参数和过滤、路由表达式里，成对的单引号或双引号内的逗号、右圆括号、`&&` 和 `->` 都按字面值保留；不过 `group(...)` 和 `qtype(...)` 仍会把带引号的逗号分隔文本当成列表。
-- 配置项或 matcher 接受列表时，用逗号分隔：`lan_interface: eth0, eth1` 或 `dport(80, 443)`。
-- `check_interval`、订阅 `interval` 这类以秒为单位的时长只接受整秒，可以不加后缀，也可以加 `s`、`m`、`h`；`1.5s` 无效。`ms` 值向上取整到整秒，`500ms` 就是 `1s`。无效值会产生 warning 并变成 `0`，而 `check_interval` 为 `0` 时会报错 `check_interval must be a positive duration`。
-- `check_tolerance` 这类毫秒配置项接受裸毫秒数、带 `ms` 的整数或带 `s` 的秒数，`1.5s` 就是 1500 ms。不足 1 ms 的小数部分会舍去；`1.5ms` 和 `m`、`h` 后缀无效。无效值会产生 warning 并保留默认值。
-- 引号外、词法单元开头的 `#` 开始注释；值内部的 `#` 按数据保留。链接的结束引号或订阅 `(UA)` 后缀后面紧贴的 `#` 也算注释，但会产生 `legacy-glued-hash` warning，所以注释前要留空白。词法单元开头的注释里，花括号不会闭合配置块。
-- 成对单引号或双引号内的花括号按数据处理。多余的右花括号 `}` 会被忽略，并报告一条诊断；有未闭合的块时，整个文档都会被拒绝。解析器能定位时，诊断会附上物理行号；错误文本不会回显任意输入内容。
-- 宽松配置段中的未知标量键产生诊断并被忽略，未知嵌套块按完整的已闭合子树跳过，不会将内容摊平到父块。只有文档列出的 `node` 和 `subscription` 包装块保留兼容遍历。未知的 `experimental` 外层设置及旧版 NFQUEUE 中不支持的内容都是错误。`datapath` 扩展采用严格规则：未知设置/块、重复设置/子块、无效值和不支持的组合会导致配置被拒绝，不会被忽略。见[方言参考](./reference/dialect.md#配置段与-include)。
+- **配置块与键值：** 配置项放在 `section { ... }` 块中，每行一个 `key: value`（也接受 `global { log_level: debug }` 这样的单行块）。左花括号 `{` 前必须留空白。
+- **引号与列表：** URL、含空白的值以及含 `:`、`+`、`#` 的值建议用单引号或双引号括起，并在同一行闭合。引号内按字面读取（不解码 `\n`，反斜杠只防止下一个引号结束字符串，因此 `name(regex: '^edge\.example$')` 向正则传入 `^edge\.example$`）。列表项用引号外的逗号分隔（`lan_interface: eth0, eth1`、`dport(80, 443)`），不要把整串列表放进同一对引号（`'eth0,eth1'` 会被解析成一个接口名）。matcher 里的引号保留 `,`、`)`、`&&` 和 `->` 的字面含义（`group(...)` 和 `qtype(...)` 仍会按逗号拆分）。
+- **时长格式：** 秒级配置项（`check_interval`、订阅 `interval`）只接受整秒（裸数字或 `s`/`m`/`h`；`ms` 向上取整；无效值报 warning 并变为 `0`，`check_interval` 会拒绝 `0`）。毫秒配置项（`check_tolerance`）接受裸毫秒、`ms` 或带小数的 `s`（如 `1.5s` = `1500` ms；无效值报 warning 并保留默认）。
+- **注释与花括号：** 引号外、词法单元开头的 `#` 开始注释；行内 `#` 前必须留空白（`val # note`，紧贴会触发 `legacy-glued-hash`），注释内不要写 `{`/`}`，且 `dns.upstream` 行尾不要加行内 `#`。引号内花括号按数据处理；多余的 `}` 报诊断并忽略，未闭合块直接拒绝文件。
+- **宽松段与严格段：** 宽松段中未知标量键报诊断并忽略，未知嵌套块按已闭合子树跳过（仅保留文档列出的 `node`/`subscription` 包装兼容）。未知的 `experimental` 外层设置和不支持的旧版 NFQUEUE 内容都是错误。**`datapath` 采用严格规则**：未知设置/块、重复设置/子块、无效值和不支持的组合都会拒绝配置，不会被忽略。见[方言参考](./reference/dialect.md#配置段与-include)。
 
 ### 使用 `include {}` 拆分配置
 
@@ -44,19 +45,24 @@ include {
 }
 ```
 
-`include` 条目是文件模式，不加引号或加引号都行，支持 `*`、`?`、`[]` glob。空路径、嵌套块和无效 glob 都是配置错误。模式按声明顺序依次执行，每个模式的匹配项按字典序加载；没有匹配的模式、目录，以及扩展名不是 `.dae` 的文件都会被跳过。路径分量 `**` 和 `*` 一样只匹配一层目录，不会递归，所以示例用 `config.d/*/*.dae` 加载 `config.d` 下一级目录里的文件。
+- **Glob 与加载顺序：** 条目为裸路径或带引号的 `.dae` glob（支持 `*`、`?`、`[]`；`**` 只匹配一层目录，不递归）。模式按声明顺序展开，每个模式的匹配项按字典序加载；未匹配模式、目录和非 `.dae` 文件会被跳过；允许空文件或纯注释片段。
+- **语法要点：** 建议在同一行写 `include {`（另起一行会触发 `legacy-include-opener`），行内 `#` 前留空白（路径里的字面 `#` 请加引号），且不能把片段拼接到未闭合的块中。
+- **目录限制与合并顺序：** 相对路径一律相对 `--config` 入口文件所在目录解析；越出该目录的绝对路径/符号链接以及重复或循环包含均被拒绝。无论 `include {}` 写在哪里，入口文件自身配置段都最先合并，随后按序合并被包含文件：后出现的标量覆盖先前值，集合条目（节点、订阅、组、DNS 上游、固定 TTL、路由规则）按序追加。
 
-被包含的空文件或纯注释 `.dae` 文件不提供配置段；dae 入口文档必须含块的要求不适用于这些片段。
+## 选择数据路径
 
-只有顶层 `include` 允许起始花括号另起一行，并会产生 `legacy-include-opener` warning；建议在同一行写 `include {`。`include` 的注释按词法单元规则处理：`path.dae # note` 加载 `path.dae`，而 `path.dae#note` 是字面 glob 模式，并产生 `legacy-include-hash` warning。字面 `#` 可以加引号，以免触发迁移 warning。字符串解析只检查 `include` 结构，不打开被包含的文件；`include` 也不能把片段拼接到尚未闭合的块里。
+在 `datapath` 中只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略 `datapath` 或写 `datapath {}` 都选择 TC。多个 `include` 文件可补充同一后端（XDP 接口列表按声明顺序追加）；重名接口、重复标量或混用后端都会被拒绝。
 
-所有相对 include 都相对传给 `--config` 的入口配置所在目录解析，嵌套 include 文件里的也一样。加载器会规范化入口目录和每个匹配项的路径；指向该目录之外的绝对路径或符号链接会被拒绝。同一个规范路径的文件，不管是直接重复加载还是循环加载，都会被拒绝。
+| 拓扑场景 | 后端 | 最小配置 | 关键规则与前置条件 |
+| --- | --- | --- | --- |
+| **TC — 单机本机代理** | TC（默认） | 省略 `datapath`，设 `global.wan_interface: auto` | Linux 6.12+（`ebpf`）。省略 `global.lan_interface`（绝不填 `lo`）。`lan_interface`/`wan_interface` 仅限 TC。 |
+| **TC — LAN 路由器 / 网关** | TC（默认） | 省略 `datapath`，设 `global.wan_interface: auto` + `global.lan_interface: br-lan` | TC 上 `nfqueue_enable` 默认 `true` 以暂存有歧义的 LAN UDP。需显式添加 `dip(geoip: private) && !dport(53) -> direct(must)` 保护路由器管理流量。 |
+| **XDP — 网关与主机出口** | `datapath { xdp { ... } }` | `global.nfqueue_enable: false` + `datapath.xdp`（`lan: bond0, wg0?`、`host: eth0`、`xsk: auto`） | 必须留空 `global.lan_interface`/`wan_interface`，设 `nfqueue_enable: false`（显式 `true` 拒绝）。默认路由上的本机出口放 `xdp.host`（需 `packet-ebpf`），**不要**放 `xdp.wan`。`xsk` 默认强制 `zerocopy`（不支持 ZC 的网卡改用 `auto`/`copy`）。仅裸 IP `xdp.lan` 允许 `?`。不支持 `--mock-ebpf`。 |
+| **TUN — 策略路由端点** | `datapath { tun { ... } }` | `global.nfqueue_enable: false` + `datapath.tun`（`name`、`address4`/`address6`、`table`、`rule_priority`、`capture`） | 必须留空 `global.lan_interface`/`wan_interface`，设 `nfqueue_enable: false`（显式 `true` 拒绝）。IPv4 TUN 要求 `net.ipv4.conf.all.rp_filter` 为 `0` 或 `2`（不能是 `1`）。`pname()` 需 `host_facts: true` + `queues: 1` + `packet-ebpf`；拒绝 `mac()` 与非零路由 mark。不支持 `--mock-ebpf`。 |
 
-入口文件自身的配置段始终最先合并，不受 `include` 块位置影响；之后依次合并每个被包含文件及其后代。后出现的标量 key 覆盖先前的值。节点、订阅、组、DNS 上游、固定 TTL 和路由规则这类集合条目，按合并顺序追加。
+### XDP 网关示例
 
-`datapath` 只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或写 `datapath {}` 都选择 TC。多个文件可补充同一后端；LAN、WAN 和 Host 列表按声明顺序追加，重名、重复标量或混用后端均拒绝。XDP 和 TUN 在省略 NFQUEUE 时自动关闭它，显式启用则拒绝。只有裸 IP LAN 可用 `?` 等待缺失接口，已存在的以太网口带 `?` 会被拒绝。Linux TUN Endpoint 使用 `tun { ... }`，配置自己的设备、地址、table、规则优先级和捕获前缀；见 [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint)。
-
-XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），还可把 `xsk` 设为 `auto`，由 honk 按每个成员选择绑定模式：
+XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），还可把 `xsk` 设为 `auto`，由 honk 按每个成员选择绑定模式。只有裸 IP LAN 可用 `?` 等待缺失接口；已存在的以太网口带 `?` 会被拒绝：
 
 ```dae
 datapath {
@@ -71,9 +77,41 @@ routing {
 }
 ```
 
-只有该地址的本机 listener 应接收 53 流量时才需要 DNS 规则，并须放在域名规则之前。见[网关准入与限制](./design/datapath.md#full-xdp-启动)。
+> **提示：** 在 XDP 上省略 `global.nfqueue_enable` 会自动关闭 NFQUEUE 并产生一条 `datapath-nfqueue-auto-disabled` Info 提示。生产 XDP 配置建议显式写上 `global { nfqueue_enable: false }`，并确保 `global.lan_interface`/`wan_interface` 未设置。
 
-XDP Endpoint LAN 可用共享的 DNS 路由事实，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立或更新 DNS 原生 UDP 流。除物理捕获口外，还可声明 `lan: bond0, wg0?` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。物理 LAN、辅助 LAN 和可选的[Host 出口](./reference/global.md#xdp-host-endpoint)在同一控制面内共享 DNS 路由事实；Host 出口需要 `packet-ebpf` 构建，物理 XDP WAN 既不发布也不查询这些事实。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。
+只有该地址的本机 listener 应接收 53 流量时才需要上面的 DNS 规则，并须放在域名规则之前。见[网关准入与限制](./design/datapath.md#full-xdp-启动)。
+
+XDP Endpoint LAN 可用共享的 DNS 路由事实，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由（需要重组的 IP 分片不能建立或更新 DNS 原生 UDP 流）。物理 LAN、[辅助 LAN](./reference/global.md#辅助-l3-lan)（`wg0?`）和可选的 [Host 出口](./reference/global.md#xdp-host-endpoint)（需要 `packet-ebpf` 构建）在同一控制面内共享这些事实；物理 XDP WAN 既不发布也不查询这些事实。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。
+
+### Linux TUN Endpoint 起步配置
+
+[Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint) 自行管理 TUN 设备、地址、路由表、连续 5 条策略规则优先级（`rule_priority` 至 `rule_priority + 4`）和捕获前缀。启用 IPv4 TUN 前需先确认 `net.ipv4.conf.all.rp_filter` 为 `0` 或 `2`：
+
+```dae
+# IPv4 TUN 前置条件：net.ipv4.conf.all.rp_filter 必须为 0 或 2（不能为 1）。
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    tun {
+        name: honk0
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128
+        table: 202
+        rule_priority: 10000
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+```
+
+详见[捕获后端选择](./reference/global.md#捕获后端选择)；若需迁移旧版平铺 `datapath.*` 键，请见[快速迁移指南](../migration/zh/quick-migration.md)。
 
 ## 运行时数据目录
 
@@ -157,6 +195,8 @@ dns {
     }
 }
 ```
+
+> **新部署建议：** 生产环境推荐使用新版 Tier 2 `dns {}` 与 `policy: score`（见 [`config.dae`](../../config.dae)、下文[构建代理组](#构建代理组)与 [DNS 设置](#dns-设置)）。`auto_config_kernel_parameter` 仅为兼容旧 `dae` 而保留，在 honk 中不起作用，新配置可直接省略。
 
 ## 完整配置
 
@@ -244,9 +284,13 @@ experimental {
 }
 ```
 
+> **新部署建议：** 上例展示的是兼容旧版的 Tier 0 `dns` 与 `policy: fallback`。全新配置建议参考 [`config.dae`](../../config.dae) 与下文 [DNS 设置](#dns-设置)，采用新版 Tier 2 `dns {}` 与 `policy: score`，并省略无实际作用的 `auto_config_kernel_parameter`。
+
 ## 选择接口
 
-- `lan_interface` 设为接收 LAN 转发流量的接口，多个接口用逗号分隔。
+`global.lan_interface` 和 `global.wan_interface` **仅适用于 TC 后端**；使用 `datapath { xdp { ... } }` 或 `datapath { tun { ... } }` 时必须将这两项留空。
+
+- `lan_interface` 设为接收 LAN 转发流量的接口，多个接口用引号外的逗号分隔（`eth0, eth1`，不要写成 `'eth0,eth1'`）。
 - `wan_interface` 设为承载本机发起流量的接口。`auto` 跟随 IPv4 默认路由接口；没有默认路由时保持待定，不会回退到 loopback 接口，等链路、地址或路由变化时再重新协调。
 - 只代理本机流量时省略 `lan_interface`：已配置的 WAN hook 仍会处理本机发起的 TCP 和 UDP。不要把 `lo` 当成 LAN 接口加进配置。
 
@@ -279,7 +323,25 @@ experimental {
 
 1. 选择成员：静态名称使用 `filter: name(...)`，订阅来源使用 `filter: subtag(...)`，嵌套组使用 `filter: group(...)`。
 2. `name(...)` 和 `subtag(...)` 谓词用 `&&` 组合表示 AND，用 `!` 对单个谓词取反。`group(...)` 必须独占整个 `filter:` 值，和 `&&` 或 `!` 组合在一起的行会附上诊断后被忽略。多个 `filter:` 行之间是 OR。既没有过滤条件也没有嵌套组时包含全部普通代理节点，不包含内置 `direct` 或 `block`；只有嵌套组时不会自动包含全部节点。
-3. 选择策略：可用 `selector`/`fixed`、`urltest`/`min_moving_avg`、`loadbalance`/`roundrobin`、`fallback` 或 `score`。用 `final` 指定策略选不出成员时的结果。
+3. 选择策略：推荐使用 `score`（Score v2 自动策略，结合真实 TCP/UDP 流量健康度且零调参旋钮），也可用 `selector`/`fixed`、`urltest`/`min_moving_avg`、`loadbalance`/`roundrobin` 或 `fallback`。用 `final` 指定策略选不出成员时的结果。
+
+大多数生产环境推荐用 `policy: score` 组建自动地区池，再由顶层 `policy: selector` 组做手动切换：
+
+```dae
+group {
+    hk {
+        filter: subtag('paid') && name(keyword: 'HK')
+        policy: score
+    }
+    proxy {
+        filter: group(hk)
+        filter: name('backup')
+        policy: selector
+        default: 'hk'
+        final: block
+    }
+}
+```
 
 组声明块头，以及 `->`、`fallback:` 后面的组名，即使含空格也不要加引号。这些位置的引号会成为名称的一部分，所以 `fallback: 'proxy'` 找不到组 `proxy`。`group(...)`、`final` 和 `default` 会去掉引号。子组和节点选择要放在不同的过滤行：
 
@@ -317,9 +379,61 @@ Selector 的 TCP 和 UDP 都跟随已选成员，不会因健康状态切到同�
 
 ## DNS 设置
 
-可保留旧请求/响应规则、向其添加命名解析器，或改用扁平客户端路由与独立节点策略。见[解析器管线](./reference/dns.md#解析器管线)。
+新配置推荐使用 **新版 DNS v2（Tier 2）**：`cache {}`、带显式 `-> direct` / `-> proxy` 的 `upstream {}`、命名 `resolver {}` 管线、扁平 `routing {}` 以及可选的 `node_host {}`。已有配置可继续保留旧版 `request`/`response` 路由。见[解析器管线](./reference/dns.md#解析器管线)。
 
-上游可以只写 `host:port`，默认走 UDP，也可以用 `udp://`、`tcp://`、`tcp+udp://`/`udp+tcp://`、`tls://`、`https://`、`quic://`，以及 `h3://` 或其别名 `http3://`。加上 `-> node-or-group` 可以强制拨号路径；只要所选叶节点具备对应 capability，上面这些 transport 都能走代理出站。DoQ 和 DoH3 要求叶节点提供 UDP-capable `PacketTransport`；缺少代理 registry 或 packet capability 时会 fail-closed。请求路由选择 `reject`、`asis` 或某个命名上游；响应路由选择 `accept`、`reject`，或用于有界重查询的命名上游：
+### 推荐的新版 DNS v2（Tier 2）配置
+
+```dae
+dns {
+    use_host: true
+    ipversion_prefer: 4
+    cache {
+        size: 10000
+    }
+
+    upstream {
+        # 直连 IP 上游无需 bootstrap 解析。
+        alidns: 'udp://223.5.5.5:53' -> direct
+        dnspod: 'udp://119.29.29.29:53' -> direct
+        # 经代理组访问的可信远程上游。
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+
+    resolver {
+        cn_direct {
+            upstream: fallback(alidns, dnspod, wait: 150ms)
+            ttl: 60..600
+        }
+        smart_cn: fallback(cn_direct, googledns, accept: resp_ip(geoip: cn))
+    }
+
+    # 可选：直连解析订阅节点域名（目标必须全链路 direct-safe）。
+    node_host {
+        subtag('paid') -> alidns
+    }
+
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        qname(geosite: category-ads-all) -> reject(nxdomain)
+        qname(geosite: cn) -> cn_direct
+        qname(geosite: geolocation-!cn) -> googledns
+        fallback: smart_cn
+    }
+}
+```
+
+**新版 DNS 要点及从旧版 `request`/`response` 迁移速查：**
+- **响应 IP 匹配器变更：** Tier 2 的 `accept:` 与 `response {}` 使用 `resp_ip(...)`，不再使用旧版 `ip(...)`。
+- **严禁跨层级混用（含 `include`）：** 不能混用扁平 `routing {}` 与 `request`/`response`（`mixed-dns-routing`）、`cache {}` 与 `optimistic_cache*`/`max_cache_size`（`mixed-dns-cache`），或 `node_host {}` 与旧版请求 `subtag()`（`mixed-dns-node-host`）。
+- **缓存 TTL 默认值变化：** 写 `cache {}` 后默认正向 `ttl` 从旧版 `600` 秒变为 `0`（遵循上游线缆 TTL），且拒绝 `size: 0`。
+- **Bootstrap 与节点域名解析：** 只要代理节点或 DoH/DoT 上游含域名，务必配置数字 IP 的 `global.bootstrap_resolver`（如 `'223.5.5.5:53'`；`fallback_resolver` 不会被运行时读取），至少保留一个 `-> direct` 上游，并确保 `node_host {}` 只指向 direct-safe 目标。
+- **语法护栏：** `upstream {}` 中 `#` 注释必须单独成行（行内 `#` 会报 `legacy-upstream-comment`）；多行管线续行时把 `->` 写在下一行开头；Tier 2 规则表请显式写 `fallback:`（`default:` 仅限旧版）。
+
+上游可以只写 `host:port`，默认走 UDP，也可以用 `udp://`、`tcp://`、`tcp+udp://`/`udp+tcp://`、`tls://`、`https://`、`quic://`，以及 `h3://` 或其别名 `http3://`。加上 `-> node-or-group` 可以强制拨号路径；只要所选叶节点具备对应 capability，上面这些 transport 都能走代理出站。DoQ 和 DoH3 要求叶节点提供 UDP-capable `PacketTransport`；缺少代理 registry 或 packet capability 时会 fail-closed。
+
+### 旧版 Tier 0 / 源 IP（`sip`）示例
+
+旧版 `request`/`response` 路由中，请求路由选择 `reject`、`asis` 或命名上游，响应路由选择 `accept`、`reject` 或用于有界重查询的命名上游：
 
 ```dae
 dns {
@@ -337,13 +451,11 @@ dns {
 }
 ```
 
-`sip(...)` 只能用在 request 里，把逻辑 DNS 客户端 IP 与主机地址或 CIDR 匹配。透明 53 端口和 `dns.bind` 查询使用 socket peer；为已通过 admission 的 TCP/UDP 流做的 DNS 查询使用该流的客户端地址。内部、bootstrap、prefetch 和 Clash API 查询没有客户端来源，所以 `sip(...)` 和 `!sip(...)` 都不匹配，直接走 fallback。有来源的流查询仍然没有被拦截 DNS 服务器的原始目的地址，所以选 `asis` 会 fail-closed。
+`sip(...)` 仅用于请求侧（同时支持 Tier 2 扁平 `routing {}` 与旧版 `request {}`），把逻辑 DNS 客户端 IP 与主机地址或 CIDR 匹配。透明 53 端口和 `dns.bind` 查询使用 socket peer；为已通过 admission 的 TCP/UDP 流做的 DNS 查询使用该流的客户端地址。内部、bootstrap、prefetch 和 Clash API 查询没有客户端来源，所以 `sip(...)` 和 `!sip(...)` 都不匹配，直接走 fallback。有来源的流查询仍然没有被拦截 DNS 服务器的原始目的地址，所以选 `asis` 会 fail-closed。
 
-`bind` 留空只关闭独立 listener，不关闭透明 53 端口拦截；[流量规则所有权](./reference/routing.md#出站目标与-must)仍然适用。
+`bind` 留空只关闭独立 listener，不关闭透明 53 端口拦截；[流量规则所有权](./reference/routing.md#出站目标与-must)仍然适用。独立 listener 的每种写法都要求显式端口：裸 `IP:port`（UDP）、`udp://host:port`、`tcp://host:port` 或 `tcp+udp://host:port`（host 为空表示通配地址）。除非有主机防火墙保护 LAN 侧暴露，否则只绑定 loopback。不写 `ipversion_prefer` 时为 `both`；设为 `4`/`6` 会同时决定 DNS 结果和 bootstrap 解析出的上游拨号顺序，首选地址族拨号失败时回退到另一个地址族。
 
-独立 listener 的每种写法都要求显式端口。只有裸 `IP:port` 走 UDP，此外还可以写 `udp://host:port`、`tcp://host:port` 或 `tcp+udp://host:port`；host 为空表示绑定通配地址。除非有主机防火墙保护 LAN 侧的暴露，否则只绑定 loopback。不写 `ipversion_prefer` 时策略是 `both`；设为 `4`/`6` 会同时决定 DNS 结果和 bootstrap 解析出的上游拨号顺序，首选地址族拨号失败时会回退到另一个地址族。
-
-`client_subnet` 默认关闭。要确定性的 ECS，就写固定 IPv4/CIDR；写 `auto` 则不用 DNS 或 HTTP，而是把公网路径上的第一个公网 hop 推断成 `/24`。自动推断会在 reload 和网络变化时刷新，有界探测失败时不生成 ECS。客户端自带的 ECS 始终优先。启用前先读参考文档里的隐私警告。
+`client_subnet` 默认关闭。要确定性的 ECS，写固定 IPv4/CIDR；写 `auto` 则不用 DNS 或 HTTP，而是把公网路径上的第一个公网 hop 推断成 `/24`。自动推断会在 reload 和网络变化时刷新，有界探测失败时不生成 ECS。客户端自带的 ECS 始终优先。启用前先读参考文档里的隐私警告。
 
 详见 [DNS 参考](./reference/dns.md)。
 
@@ -359,21 +471,26 @@ dns {
 
 详见 [订阅参考](./reference/subscription.md)。
 
-## 启用 Clash API、缓存文件与首包保留 UDP
+## 原生 API（doona）、Clash API、状态缓存与 NFQUEUE
 
-要使用原生 API，编译时要加上 `native-api`：用 `--features native-api` 或 `--features native-ui` 构建，full 和 `-native-api` 发布产物已经包含它。listener 需要 `experimental.native_api.enabled: true`，还要满足下面三个条件之一：配置 bearer `secret`、设置 `password_auth: true`，或在 loopback `listen` 上设置 `allow_anonymous_loopback: true`。honk 不限制 `secret` 的最短长度，请用足够长的随机值。默认监听地址是 `127.0.0.1:9527`，匿名 loopback 访问只用于本地开发。生效的原生字段都需要重启。用户态观测、事件和有界历史独立于 Clash；流量历史默认最多保留 3,600 点、3,600 秒，内存历史最多保留 600 点、600 秒。将 `record_traffic` 或 `record_memory` 设为 `false` 会在重启时释放对应缓冲。可选的 `ui` 目录里要已有可读的 `index.html`；也可以用 `--features native-ui` 配合 `ui: embedded`，内嵌固定版本的 doona。运行时不下载也不构建 UI。`ui: embedded-lite` 选择更轻量的 doona lite 预览版，同样需要 `native-ui`。
+### 原生 API（doona）
+- **构建与认证：** 按需启用，编译需加 `--features native-api` 或 `native-ui`（full 与 `-native-api` 发布产物已包含）。配置 `experimental.native_api.enabled: true`，并三选一配置认证：bearer `secret`（请使用足够长的随机值）、`password_auth: true`，或仅限本地开发的 loopback `allow_anonymous_loopback: true`。默认监听 `127.0.0.1:9527`，所有生效字段变更均需重启。
+- **UI 与历史：** `ui` 可指向含可读 `index.html` 的目录，或搭配 `--features native-ui` 使用 `ui: embedded` / `ui: embedded-lite`（轻量预览版），内嵌固定版本 doona，运行时不下载也不构建。观测与有界历史默认开启（流量 3,600 点 / 3,600 秒，内存 600 点 / 600 秒）；将 `record_traffic` 或 `record_memory` 设为 `false` 并重启可释放对应缓冲。
+- **配置写入与 `--store db`：** `config_write` 默认 `false`，需非空 `secret` 或 `password_auth` 才可开启，涵盖主文件节点/订阅增删改、整源 PUT、受限组 PATCH、非凭据 include 编辑及校验后的 geodata 更新（激活失败后不自动回滚已写入字节，避免并发外部编辑）。读取配置会遮蔽 listener secret，含凭据源文件只读。使用 `--store db` 时运行数据库当前修订，仅在库空时导入 `-c`。
+- 详见[原生设置](./reference/experimental.md#native_api)、[API 契约](./reference/api.md#原生-api)、[配置来源与重载安全](./reference/api.md#配置来源校验与操作)、[主文件条目与 geodata 管理](./reference/api.md#主文件条目与-geodata-管理)及[配置数据库](./reference/api.md#配置数据库--store-db)。
 
-启动时已经捕获来源的 `.dae` 配置，其来源元数据、离线校验和实际的 reload 操作都走现有的引擎。读取配置时返回已接受的正文，只遮蔽 listener secret 的值，重复的、被覆盖的以及出现在其他位置的值同样遮蔽。含凭据的源文件仍然只读，hash 仍按原始字节计算。源的 `path` 保持相对路径，`absolute_path` 另外给出规范化后的绝对路径。通过 admission 的匿名 loopback 请求读到和 bearer 认证请求相同的数据。`config_write` 默认 false，需要非空 secret 或 `password_auth` 才能打开。主文件里节点和 provider 的创建与删除、已授权的整源 PUT，以及对受限组的 PATCH，都复用同一套写入授权。启用 `config_write` 后，所有已被接受且不含凭据的 include 都能编辑源文件，但不能借此删除专用条目。配置的 geodata 更新会把校验过的不可变字节交给同一个 reload owner。激活失败后，已写入的字节不会自动回滚，所以要避免同时进行外部编辑。详见[原生设置](./reference/experimental.md#native_api)与 [主文件条目与 geodata 契约](./reference/api.md#主文件条目与-geodata-管理)。
+### Clash API
+- `experimental.clash_api.external_controller` 非空即启用；没有防火墙和非空 `secret` 保护时应只绑定 loopback（`secret` 为空会关闭认证）。
+- 相对路径 `external_ui` 依次查找 `<data_dir>`、`/var/share/honk` 和工作目录；都不存在时按 `assets.ui.url`（可用 `HONK_UI_DOWNLOAD_URL` 覆盖）与 `assets.ui.route`（默认继承 `assets.route`，未配则走普通路由）下载 ZIP 到 `data_dir` 下。
 
-使用 `--store db` 时，honk 运行数据库中的当前修订；启动时仅在数据库为空时导入 `-c` 文件，见[配置数据库](./reference/api.md#配置数据库--store-db)。
+### 状态缓存（`cache_file`）
+- 默认将 Selector 选择和延迟样本保存在 `<data_dir>/state/honk.db`。
+- 设 `experimental.cache_file.enabled: true` 后，在未启用原生 API 时还会保存 Clash 模式与 GLOBAL 选择（原生 API 启用时这两项保持临时）；再加 `store_dns: true` 可持久化符合条件的 DNS 应答。设 `enabled: false` 则上述状态均不保存。
+- 旧键 `path`、`cache_id`、`store_fakeip` 已失效；首次启动会自动导入并删除旧 `cache.db`（见[升级说明](./reference/experimental.md#从-cachedb-升级)）。
 
-`experimental.clash_api.external_controller` 非空时，Clash API 服务器就会启用。没有防火墙和非空 `secret` 保护时，应只绑定 loopback；secret 为空会关闭 API 认证。`external_ui` 写相对路径时，先在 `data_dir` 下找已有目录，再找 `/var/share/honk`，最后找工作目录；都没有就在 `data_dir` 下下载 dashboard。ZIP 来源由 `assets.ui.url` 决定，下载出口由 `assets.ui.route` 决定，没设置出口时继承 `assets.route`。URL 和出口都没配置时，分别使用内置 URL 和普通流量路由。`HONK_UI_DOWNLOAD_URL` 可以覆盖 ZIP URL。
-
-默认情况下，Selector 选择和延迟样本保存在 `<data_dir>/state/honk.db`。设置 `experimental.cache_file.enabled: true` 后，如果原生 API 没启用，还会保存 Clash 模式和 GLOBAL 选择；原生 API 启用时这两项只是临时状态，不持久化。再设置 `store_dns: true`，符合条件 DNS 应答也会持久化；设成 `false` 则这些状态都不保存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次启动时 honk 会导入并删除旧的 `cache.db`，见[升级说明](./reference/experimental.md#从-cachedb-升级)。
-
-TC 后端的 `global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `legacy-tc`（`ebpf` 会启用它），或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
-
-XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
+### NFQUEUE（首包保留 UDP）
+- **TC 后端：** `global.nfqueue_enable` 默认 `true`，通过固定队列 `320` 与自有 nftables 对象（`inet honk_nfqueue` / `udp_decision`；运行期间防火墙管理器不得修改）暂存有歧义的 LAN 转发 UDP。变更需重启；mock eBPF、缺少 `legacy-tc` 或前置检查失败时会记 warning 并在当前进程关闭 NFQUEUE，不改写配置文件。
+- **XDP / TUN 后端：** 省略 `global.nfqueue_enable` 时自动关闭并产生一条 `datapath-nfqueue-auto-disabled` Info；显式写 `false` 可静默。若 `global.nfqueue_enable` 或已弃用的 `experimental.udp_nfqueue.enabled` 任一为 `true`（即使另一处为 `false`），均会直接拒绝。
 
 详见 [Global 参考](./reference/global.md)、[Experimental 参考](./reference/experimental.md)与 [UDP NFQUEUE 设计](./design/nfqueue.md)。
 
@@ -421,6 +538,7 @@ cargo run --release -p honk-core -- \
 
 ## 相关文档
 
+- [快速迁移指南](../migration/zh/quick-migration.md)
 - [设计总览](./design/overview.md)
 - [Global 配置参考](./reference/global.md)
 - [DNS 发布运维](./operations/dns-rollout.md)

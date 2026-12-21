@@ -1,5 +1,7 @@
 # Migrate to datapath backend blocks
 
+> **Using default TC without a `datapath {}` block?** You need zero changes — omitting `datapath` still selects TC. See the [Quick Migration Guide](./quick-migration.md) for a full lookup across all subsystems.
+
 Select one backend under `datapath`. Omitting the section keeps the daemon on TC; `datapath {}` and `datapath { tc {} }` explicitly select TC. XDP and TUN use Endpoint for relayed flows. The old flat fields are rejected with `removed-datapath-setting`, not translated on load.
 
 | Old field under `datapath` | Replacement |

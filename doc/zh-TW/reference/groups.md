@@ -2,6 +2,34 @@
 
 `group { ... }` 設定代理群組及其成員選擇規則。每份設定最多可定義 250 個頂層使用者群組；更高的路由序號由 ABI 保留。
 
+## 快速開始
+
+```dae
+group {
+    hk {
+        filter: subtag('airport') && name(keyword: 'HK')
+        policy: score
+    }
+
+    jp {
+        filter: subtag('airport') && name(keyword: 'JP')
+        policy: score
+    }
+
+    proxy {
+        filter: group('hk', 'jp')
+        policy: selector
+        default: 'hk'
+    }
+}
+```
+
+自動群組推薦使用 `policy: score`（[Score v2](#score-策略)）：無需調參，依真實 TCP/UDP 流健康、慢速連線與目的地故障動態選路；手動切換子群組使用 `policy: selector` 搭配 `default:`。從 `dae` 或舊版 `honk` 遷移：`policy: honk` 會被拒絕（改用 `score`）；`min` 與 `random` 不受支援（告警並退回 `selector`），`min_moving_avg` 等同於 `urltest`（建議改用 `score`）；`fixed(0)` 對映為 `selector` 且忽略索引（改用 `selector` + `default:`）。
+
+## 完整選項範例
+
+下例展示可選的依群組欄位以及舊版 `dae` 策略別名（`min_moving_avg`、`select`）：
+
 ```dae
 group {
     hk {
@@ -42,7 +70,7 @@ group {
 | `tolerance` | `50` | URLTest 切換門檻，單位為毫秒，見 [`tolerance`](#tolerance)。 |
 | `idle_timeout` | `null` | 群組連續多少秒沒有被選用後暫停成員探測，見 [`idle_timeout`](#idle_timeout)。 |
 | `interrupt_connections` | `false` | 選擇變化時關閉受影響的使用者態傳輸，見 [`interrupt_connections`](#interrupt_connections)。 |
-| `tcp_udp_affinity` | `true` | UDP 優先使用本群組符合條件的 TCP 選擇。 [`tcp_udp_affinity`](#tcp_udp_affinity) |
+| `tcp_udp_affinity` | `true` | UDP 優先使用本群組符合條件的 TCP 選擇，見 [`tcp_udp_affinity`](#tcp_udp_affinity)。 |
 | `icon` | `null` | 原生群組讀取傳回的群組圖示，見 [`icon`](#icon)。 |
 | —（`check_interval`，dae 中不可設定） | `null` | 依群組的間隔欄位，單位為秒。目前的執行時不讀取該欄位，而使用全域間隔。 |
 | —（`id`，dae 中不可設定） | 隨機 UUID | 欄位缺少時產生的內部群組識別碼。 |

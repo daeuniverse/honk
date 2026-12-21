@@ -18,11 +18,11 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 
 ## 功能概览
 
-- 透明 TCP/UDP：默认通过 TC eBPF、`dae0`/`daens` 和编译路由处理 LAN 转发及本机发起的流量。显式配置的 [XDP 后端](doc/zh/design/datapath.md#full-xdp-启动)或 [TUN 后端](doc/zh/design/datapath.md#linux-tun-endpoint)使用 Endpoint 执行，不会自动回退。
+- 透明 TCP/UDP：面向 LAN 转发和本机发起的流量，提供三种[捕获后端](doc/zh/reference/global.md#捕获后端选择)且不会自动回退——默认 TC eBPF（`dae0`/`daens` 与编译路由，Linux 6.12+）、显式 XDP（LAN/Host 网关）或 TUN（独立 L3 捕获）。
 - 出站：SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess、VLESS、单 peer WireGuard、`direct` 和 `block`。Trojan/VMess/VLESS 支持 H2 XHTTP（`packet-up`、`stream-up`、`stream-one`），VMess 可显式开启 UoT v2。[链式节点](doc/zh/reference/nodes.md#链式节点)（`front -> land`）让 TCP 依次经过两到四个符合各跳限制的代理节点。UDP 链需要兼容的前缀及合格的 Trojan、VMess UoT v2、原生 VLESS 或 QUIC 出口。详见[协议限制](doc/zh/reference/nodes.md)。
 - 组策略：Selector（默认）、URLTest、LoadBalance、Fallback 和 Score。Score 使用业务观测与有界验证，详见[组策略参考](doc/zh/reference/groups.md#score-策略)。组的 [`exit`](doc/zh/reference/groups.md#出口) 把固定出口附加到选中的路径。多跳 UDP 的各跳要求与链式节点相同。
-- DNS：支持 UDP、TCP、DoT、DoH、DoQ、DoH3 上游，可经节点或组出站，并提供路由和缓存。
-- 配置与控制：dae 语法、订阅、重载、Clash 兼容 REST/WebSocket API，以及 `honk-tool` CLI 工具箱。
+- DNS：支持 UDP、TCP、DoT、DoH、DoQ、DoH3 上游（可经节点或组出站），提供 [DNS v2 解析器管线](doc/zh/reference/dns.md)（`resolver`、扁平 `routing`、`node_host`、`cache {}`）并兼容旧版 `request`/`response` 写法。
+- 配置与控制：dae 语法、订阅、重载、支持可选内嵌 doona 网页界面的[原生 API](doc/zh/reference/api.md)、Clash 兼容 REST/WebSocket API，以及 `honk-tool` CLI 工具箱。
 
 不提供 FakeIP 引擎、完整 mihomo 兼容性或 Windows/macOS 数据面。
 
@@ -65,11 +65,16 @@ Android 上可使用 [doona for Android](https://github.com/Zakkaus/doona-androi
 
 [文档索引](doc/README.md)汇总英文、简体中文和正体中文（台湾）的配置指南、原生与 Clash API 参考、子系统设计及运维指南。
 
+- **快速上手与最小配置：** [启动指南](doc/zh/how-to-start.md)与最小模板 [config.min.dae](config.min.dae)。
+- **配置指南与模板：** [配置指南](doc/zh/configuration.md)、面向实际部署的 [config.dae](config.dae) 与带中文注释的模板 [example.dae](example.dae)。
+- **Datapath 与 DNS v2 参考：** [捕获后端选择（`tc` / `xdp` / `tun`）](doc/zh/reference/global.md#捕获后端选择)与 [DNS v2 解析器管线](doc/zh/reference/dns.md#解析器管线)。
+- **迁移总览：** [快速迁移指南](doc/migration/zh/quick-migration.md)（从上游 `dae` 或旧版 `honk` 迁移）、[Datapath、DNS v2 与 Score v2 升级](doc/migration/zh/refactor-layer.md)与[数据路径后端子块迁移](doc/migration/zh/datapath-v2.md)。
+
 ## 版本与兼容性
 
 - 自 `v0.1.0` 起，发布遵循 [SemVer](https://semver.org/lang/zh-CN/)；带 `-alpha.N`、`-beta.N` 或 `-rc.N` 后缀的标签为预发布。`1.0` 之前，次版本可能改变配置或行为，升级前应阅读发布说明。
 - 透明代理需要 root 权限和所需内核选项。TC 后端需要 Linux 6.12+，TC 与 TUN `host_facts` 需要 bpffs。详见上方链接的启动指南。
-- 配置使用 [dae 语法](doc/zh/configuration.md)。修改已有部署前，请查阅 [NFQUEUE 运行说明](doc/zh/design/nfqueue.md)和 [VLESS 迁移指南](doc/zh/reference/nodes.md#从-vless_mode-迁移)。
+- 配置使用 [dae 语法](doc/zh/configuration.md)。升级或修改已有部署前，请先查阅[快速迁移指南](doc/migration/zh/quick-migration.md)，并按需查看 [Datapath、DNS v2 与 Score v2 升级](doc/migration/zh/refactor-layer.md)、[数据路径后端子块迁移](doc/migration/zh/datapath-v2.md)、[VLESS 迁移指南](doc/zh/reference/nodes.md#从-vless_mode-迁移)与 [NFQUEUE 运行说明](doc/zh/design/nfqueue.md)。
 - 原生 API 使用 `/api/v1`，其契约在 `1.0` 之前可能随次版本变化。`GET /api/v1/version` 返回契约标识。
 
 ## 开发

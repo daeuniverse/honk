@@ -1125,7 +1125,7 @@ Coverage is the runtime cache (`persistent:false`), not a SQLite inventory. Opaq
 
 The name, type and expiry selection happens before snapshot byte admission and cloning. Unselected cache entries do not consume the requested snapshot's budget. Negative-answer precedence and expiry selection use one observation instant.
 
-Every page also carries `usage {entries, entry_capacity}` for the whole runtime cache at snapshot time, ignoring the filters. `entry_capacity` is `max_cache_size` after clamping to 1–100,000. Both values are decimal strings, taken while every shard is locked, and later pages of one snapshot repeat them.
+Every page also carries `usage {entries, entry_capacity}` for the whole runtime cache at snapshot time, ignoring the filters. `entry_capacity` is the configured cache size (`dns.cache.size`, or legacy `dns.max_cache_size`) after clamping to 1–100,000. Both values are decimal strings, taken while every shard is locked, and later pages of one snapshot repeat them.
 
 Eviction is per shard and also bounded by cached answer bytes, so a shard can evict while the totals still show headroom. `usage.entries` also counts expired and non-exact slots that `total` excludes.
 

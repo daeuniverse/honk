@@ -1,242 +1,136 @@
+# honk production template (shipped as /etc/honk/example.dae). Guide: doc/en/configuration.md
+# Start: doc/en/how-to-start.md | Migration: doc/migration/en/quick-migration.md | Minimal: config.min.dae | ZH: example.dae
+# Datapath (omitting `datapath` uses TC via global.wan_interface / lan_interface).
+# For XDP or TUN, uncomment ONE block below, set nfqueue_enable: false, and omit TC interfaces.
+# Reference: doc/en/reference/global.md#capture-backend-selection
+# datapath {
+#     xdp {
+#         lan: eth1, wg0?        # physical LAN + optional raw-IP (WireGuard) auxiliary LAN
+#         host: eth0             # router's own egress (do NOT put default-route WAN in `wan`)
+#         xsk: auto              # zerocopy (default) | auto | copy
+#     }
+# }
+# datapath {
+#     tun {                      # IPv4 requires sysctl net.ipv4.conf.all.rp_filter = 0 or 2
+#         name: honk0
+#         address4: 198.18.0.1/32
+#         address6: fd00:686f:6e6b:100::1/128
+#         table: 202
+#         rule_priority: 10000
+#         capture {
+#             0.0.0.0/0
+#             ::/0
+#         }
+#     }
+# }
+
 global {
-    # Optional client DNS audit; compile honk-core with --features dns-syslog.
-    syslog_addr: ''
-    syslog_dns_enabled: false
-    syslog_cee_enabled: false
-    # Fixed RFC 5424 + JSON; optional CEE prefix. These settings require restart.
-    syslog_hostname: ''
-    syslog_app_name: 'honk'
-
-    wan_interface: bond0 # 使用 "auto" 自动侦测 WAN 接口。
-    lan_interface: podman0
+    # TC interfaces: auto tracks the lowest-metric IPv4 default route; uncomment lan_interface on routers.
+    wan_interface: auto
+    # lan_interface: br-lan
     log_level: info
-    dial_mode: domain++
-    allow_insecure: false
-    auto_config_kernel_parameter: true
-    # 运行时状态与相对资源根目录（须为绝对路径；修改后需重启）
-    data_dir: '/var/lib/honk'
-    # 运行日志追加写入 data_dir 下的文件（空值关闭文件输出）
     log_file: 'honk.log'
-    tcp_check_url: 'https://www.gstatic.com/generate_204'
-    tcp_check_http_method: HEAD
-    udp_check_dns: 'dns.google.com:53,8.8.8.8,2001:4860:4860::8888'
-    check_interval: 300s
-    bootstrap_resolver: '1.1.1.1:53'
-    # 订阅正文存入 <data_dir>/state/honk.db，供离线启动恢复；重载不读取已存正文。订阅的 cache 为 false 时不保存。
-    store_subscribe: true
-    # 持有有歧义 LAN 转发 UDP 首包；默认开启，修改后需重启。
+    data_dir: '/var/lib/honk'
+    dial_mode: domain++
+    bootstrap_resolver: '223.5.5.5:53'
+    # Hold ambiguous LAN-forwarded UDP first packets on TC (restart-only; set false for XDP/TUN).
     nfqueue_enable: true
-
-    # 预热与拨号预算(小中规模节点的推荐值;大订阅见 doc/zh/configuration.md)
-    # 大订阅基线关闭额外 UDP 预热；Selector 选择仍单独保活。
-    udp_warm_node_count: 0
-    # 大订阅诊断基线也关闭启动裸 TCP 预连接。
-    preconnect_node_count: 0
-    # 物理代理连接/握手上限（默认 64；Ready/已热复用和 direct/block 不占额度）
-    # max_concurrent_dials: 64
+    # Quote each udp_check_dns target individually if overriding defaults:
+    # udp_check_dns: 'dns.google:53', '8.8.8.8', '2001:4860:4860::8888'
 }
 
-# 代理节点链
 node {
-    iris-1: 'socks5://10.10.10.1:2077'
-    # Hysteria2 端口跳跃,两种等价写法（mport 参数 / 官方内嵌形式）:
-    # hy2-a: 'hysteria2://pass@example.com:443?mport=20000-30000&mhop=30#hy2-a'
-    # hy2-b: 'hysteria2://pass@example.com:443,20000-30000?mhop=30#hy2-b'
+    backup: 'socks5://192.0.2.2:1080'
 }
 
+# Subscriptions merge into memory and cache bodies in <data_dir>/state/honk.db.
 subscription {
-    sub: 'http://sub'(honk/1.0 like)
-    # 需要独立刷新周期时使用块形式；interval: 0 可禁用定期刷新
-    # sub2: {
-    #     url: 'http://sub'
-    #     ua: 'honk/1.0'
-    #     interval: '10000s'
-    # }
+    provider: 'https://example.com/subscription' {
+        interval: 6h
+        route: direct
+    }
 }
 
-# 对于中国大陆域名使用 alidns，其他使用 googledns 查询。
+# DNS v2 (Tier 2): wire-TTL cache, hedged CN direct, anti-pollution fallback, flat routing.
+# Reference: doc/en/reference/dns.md
 dns {
-    #ipversion_prefer: 4
-    # 向上游携带 ECS(客户端近似网段),改善 CDN 解析本地性;仅直连拨号注入
-    client_subnet: auto
-    # 独立 DNS 监听器（默认关闭；无认证递归,必须用防火墙限制来源）
-    # bind: 'tcp+udp://:1053'
-    # hosts 快照:true 加入 /etc/hosts,路径加载 OxiDNS 兼容规则文件;可重复
-    # use_host: true
-    upstream {
-        local: 'udp://127.0.0.1:53'
-        remote: 'tcp+udp://dns.google:53'
-        # 上游末尾的 -> tag 强制经指定节点/组拨号
-        # remote_doh: 'https://dns.google/dns-query' -> omg
+    use_host: true
+    ipversion_prefer: 4
+    # Enable ECS only when CDN locality requires it: client_subnet: auto
+    cache {
+        size: 10000
     }
+    upstream {
+        # Keep comments on separate lines in upstream; IP literals avoid bootstrap dependency
+        alidns: 'udp://223.5.5.5:53' -> direct
+        dnspod: 'udp://119.29.29.29:53' -> direct
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+    resolver {
+        cn_direct {
+            upstream: fallback(alidns, dnspod, wait: 150ms)
+            ttl: 60..600
+        }
+        smart_cn: fallback(cn_direct, googledns, accept: resp_ip(geoip: cn))
+    }
+    # Optional: add a node_host block to resolve subscription node hostnames directly (e.g. subtag(provider) -> alidns; target must use -> direct upstreams without ttl/response stages).
     routing {
-        request {
-            qtype(https) -> reject
-            qname(geosite:gfw) -> remote
-            fallback: local
-        }
-        response {
-            upstream(remote) -> accept
-            qname(geosite:private) -> accept
-            ip(geoip:cn) -> accept
-            fallback: remote
-        }
+        qtype(https, svcb) -> reject(nodata)
+        qname(geosite: category-ads-all) -> reject(nxdomain)
+        qname(geosite: cn) -> cn_direct
+        qname(geosite: geolocation-!cn) -> googledns
+        fallback: smart_cn
     }
 }
 
-# 代理组
+# Outbound groups: Score v2 (policy: score) adapts to live TCP/UDP flow health with zero tuning knobs.
+# Reference: doc/en/reference/groups.md
 group {
-    # 按订阅 tag 过滤示例：filter: subtag(sub) && !name(keyword: 'ExpireAt-')
-    # 固定节点
-    iris {
-        filter: name('iris-1')
-        policy: fixed(0)
+    manual {
+        filter: name('backup')
+        policy: selector
     }
-
-    # 按地区分组;score 策略基于真实流量按目标自适应选择可靠节点
-    # （无需 tolerance/url 等旋钮;健康检查失败自动排除）
+    auto {
+        policy: score
+        final: manual
+    }
     hk {
-        filter: name(keyword: '🇭🇰')
+        filter: subtag(provider) && name(keyword: 'HK', keyword: '🇭🇰')
         policy: score
-        final: iris
-    }
-    jp {
-        filter: name(keyword: '🇯🇵')
-        filter: name('tokyo')
-        policy: score
-        final: iris
-    }
-    kr {
-        filter: name(keyword: '🇰🇷')
-        policy: score
-        final: iris
-    }
-    tw {
-        filter: name(keyword: '🇹🇼')
-        policy: score
-        final: iris
-    }
-    sgp {
-        filter: name(keyword: '🇸🇬')
-        policy: score
-        final: iris
+        final: manual
     }
     us {
-        filter: name(keyword: '🇺🇸')
+        filter: subtag(provider) && name(keyword: 'US', keyword: '🇺🇸')
         policy: score
-        final: iris
+        final: manual
     }
-
-    # 通用代理（无地区过滤，用于未匹配到具体地区的流量）
-    omg {
-        policy: score
-        final: iris
-    }
-
-    # 嵌套组:子组的策略选择各贡献一个候选,本组在其上再跑一次自己的策略
-    asia {
-        filter: group('hk', 'jp', 'kr', 'tw', 'sgp')
-        policy: score
-        final: iris
+    proxy {
+        filter: group(auto, hk, us, manual)
+        policy: selector
+        default: 'auto'
+        final: manual
     }
 }
 
-# 路由规则
-# 参考: https://github.com/daeuniverse/dae/blob/main/docs/routing.md
+# Traffic routing (first-match-wins in declaration order). Ref: doc/en/reference/routing.md
 routing {
-    # ============================================================
-    # must_direct: DNS 服务、代理客户端、系统服务
-    # ============================================================
-    pname(dnsmasq, systemd-resolved) && l4proto(udp) && dport(53) -> direct(must)
-    pname(AdGuardHome) -> direct(must)
-    pname(mosdns) -> direct(must)
-    pname(NetworkManager) -> direct(must)
-    pname(systemd-networkd) -> direct(must)
-    pname(systemd-resolved) -> direct(must)
-    pname(dhcpcd) -> direct
-
-    # BT 下载
-    dscp(4) -> direct(must)
-    pname(qbittorrent) -> direct(must)
-
-    # 代理客户端直连（防止回环）
-    pname(iris) -> direct(must)
-    pname(iris-meta) -> direct(must)
-    pname(sing-box) -> direct(must)
-    pname(mihomo) -> direct(must)
-    pname(frpc) -> direct(must)
-    pname(einat) -> direct(must)
-
-    # 虚拟化
-    pname(qemu-system-x86) -> direct(must)
-
-    # 包管理器
-    pname(pacman) -> direct
-
-    sip(10.10.10.24/32) -> direct
-
-    # ============================================================
-    # GeoIP 规则
-    # ============================================================
-    # Broad private must-direct also bypasses LAN private DNS.
-    # Add && !dport(53) yourself if you want that DNS intercepted.
-    dip(geoip: private) -> direct(must)
-    dip(geoip: cn) -> direct(must)
-
-    # ============================================================
-    # 域名直连
-    # ============================================================
+    # Anti-loop for local system services
+    pname(NetworkManager, systemd-networkd, systemd-resolved, dnsmasq) -> direct(must)
+    # Private networks & multicast (honk never synthesizes gateway self-protection rules)
+    dip(geoip: private) && !dport(53) -> direct(must)
+    dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    # Optional QUIC block (VLESS/Vision allows UDP/443 by default): l4proto(udp) && dport(443) -> block
     domain(geosite: private) -> direct
-    domain(geosite: apple-cn) -> direct
-    domain(suffix: apple.com.cn) -> direct
-    domain(geosite: geolocation-cn) -> direct
-    domain(geosite: category-games@cn) -> direct
-    domain(geosite: category-ai-cn) -> direct
-    domain(geosite: onedrive) -> direct
-    domain(geosite: steam@cn) -> direct
-    domain(keyword: m-team) -> direct
-
-    # ============================================================
-    # 域名代理
-    # ============================================================
-    # AI 服务
-    domain(geosite: category-ai-!cn) -> sgp
-
-    # 域名规则（规则按书写顺序匹配，不按类型区分优先级；前面的 GeoIP 规则先匹配）
-    domain(geosite: netflix) -> sgp
-    domain(geosite: category-media, geosite: youtube) -> sgp
-    domain(geosite: bahamut) -> hk
-    domain(geosite: pixiv) -> hk
-    domain(geosite: nintendo) -> hk
-    domain(keyword: paradox) -> hk
-    domain(keyword: wemod) -> hk
-    domain(geosite: category-games) -> hk
-    domain(geosite: google) -> hk
-    domain(geosite: category-dev) -> hk
-
-    # IP 级别路由（排在上面的域名规则之后匹配）
-    dip(geoip: jp) -> jp
-    dip(geoip: telegram) -> sgp
-    # dip(x.x.x.x) -> tw  # 特定 IP 走台湾
-
-    # Google
-    domain(geosite: google) -> hk
-
-    # ============================================================
-    # 通用端口代理（未命中具体规则时走 omg）
-    # ============================================================
-    dport(22, 80, 443, 8080, 6443, 9090) -> omg
-
-    # ============================================================
-    # fallback
-    # ============================================================
-    fallback: direct
+    domain(geosite: cn) -> direct
+    dip(geoip: cn) -> direct
+    fallback: proxy
 }
 
+# Management APIs and state persistence (<data_dir>/state/honk.db). Ref: doc/en/reference/experimental.md
 experimental {
     clash_api {
         external_controller: '127.0.0.1:9090'
-        external_ui: 'yacd'
+        external_ui: 'zashboard'
         secret: ''
         default_mode: 'Rule'
     }
@@ -244,3 +138,14 @@ experimental {
         enabled: true
     }
 }
+
+# Optional Native API + embedded doona UI (requires full / native-ui build; restart-only):
+# experimental {
+#     native_api {
+#         enabled: true
+#         listen: '127.0.0.1:9527'
+#         password_auth: true
+#         config_write: true
+#         ui: 'embedded'
+#     }
+# }

@@ -1,5 +1,7 @@
 # 迁移到 datapath 后端子块
 
+> **使用默认 TC 且未写 `datapath {}`？** 无需任何改动——省略 `datapath` 仍使用 TC。全模块迁移速查见[快速迁移指南](./quick-migration.md)。
+
 在 `datapath` 下只选一个后端。省略整段时守护进程仍使用 TC；`datapath {}` 和 `datapath { tc {} }` 显式选择 TC。XDP 和 TUN 的中继流使用 Endpoint。旧的平铺字段会报 `removed-datapath-setting`，加载时不会自动改写。
 
 | `datapath` 下的旧字段 | 新写法 |
@@ -44,6 +46,6 @@ datapath {
 
 1. 使用带 `native-api` 的构建，对**现有**数据目录执行 `honk-core --data-dir /var/lib/honk config export --out recovered.dae`。目标文件不能已存在。导出会校验存储的摘要，将活动版本的源文件展开为一个文件，不要求它符合新配置语法。文件权限为 0600，默认恢复监听密钥；需要脱敏副本时用 `--without-secrets`。
 2. 按上表手动修改导出文件。旧配置不符合新语法是 `InvalidConfig`，不是 `Corrupt`。完整性校验失败不属于迁移问题，不要丢弃数据库。
-3. 可用迁移后的入口文件以文件模式启动，或导入空的配置库（保留旧库和备份）。若已有运行中且可写的数据库实例，通过[配置导入 API](../../zh/reference/api.md) 从同一个 `-c` 入口导入。仅修改 `-c` 不会覆盖库中已有的活动版本。
+3. 可用迁移后的入口文件以文件模式启动，或导入空的配置库（保留旧库和备份）。若已有运行中且可写的数据库实例，通过[配置导入 API](../../zh/reference/api.md#配置数据库--store-db) 从同一个 `-c` 入口导入。仅修改 `-c` 不会覆盖库中已有的活动版本。
 
 [后端配置参考](../../zh/reference/global.md#捕获后端选择) · [English](../en/datapath-v2.md)

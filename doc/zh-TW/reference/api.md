@@ -1071,7 +1071,7 @@ DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組�
 
 名稱、型別與過期篩選在快照的位元組 admission 與複製之前就完成；沒選中的快取記錄不佔本次快照預算。負回應優先順序與過期篩選使用同一個觀測時刻。
 
-每頁還帶 `usage {entries, entry_capacity}`，描述快照那一刻的整個執行時快取，不受過濾器影響。`entry_capacity` 是 `max_cache_size` 限制到 1–100,000 之後的值。兩個值都是十進位字串，在所有分片同時加鎖時讀取。
+每頁還帶 `usage {entries, entry_capacity}`，描述快照那一刻的整個執行時快取，不受過濾器影響。`entry_capacity` 是設定的快取容量（`dns.cache.size`，或舊版 `dns.max_cache_size`）限制到 1–100,000 之後的值。兩個值都是十進位字串，在所有分片同時加鎖時讀取。
 
 同一快照的後續頁會重複同樣的值。淘汰依分片處理，也受快取回應位元組數限制，因此某個分片可能已經在淘汰，而合計值看起來還有餘量。`usage.entries` 還會計入 `total` 不包含的過期記錄與非精確 key 記錄。
 
@@ -2069,7 +2069,7 @@ honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使
 
 一個節點可以同時計入多個明確原因。瞬時值跟隨目前執行時 generation；已排乾資源會從下一次快照中消失。
 
-## Related docs
+## 相關文件
 
 - [Experimental 設定](./experimental.md)
 - [NFQUEUE 設計](../design/nfqueue.md)

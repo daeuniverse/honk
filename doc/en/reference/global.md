@@ -1,6 +1,25 @@
-# Global configuration reference
+# Global and datapath configuration reference
 
-`global { ... }` configures process-wide settings.
+This page covers both `global { ... }` (process-wide settings, TC interfaces, marks, health checks, logging, and paths) and `datapath { tc {} | xdp { ... } | tun { ... } }` (capture backend selection).
+
+## Quick start: pick your datapath
+
+| Scenario | Datapath selection | Interfaces | NFQUEUE & key prerequisites |
+| --- | --- | --- | --- |
+| **TC — local host** | Omit `datapath` (or `datapath {}` / `datapath { tc {} }`) | `global.wan_interface: auto` (omit `lan_interface`; never use `lo`) | `nfqueue_enable` defaults to `true` (set `false` for `--mock-ebpf`). Linux 6.12+ with `ebpf` (`legacy-tc`). |
+| **TC — LAN router / gateway** | Omit `datapath` (or `datapath {}` / `datapath { tc {} }`) | `global.lan_interface: br0` (comma-separated for multiple) + optional `global.wan_interface: auto` | `nfqueue_enable: true` (default; holds ambiguous LAN UDP first packet). Linux 6.12+ with `ebpf` (`legacy-tc`). |
+| **XDP — gateway & host** | `datapath { xdp { ... } }` | `xdp.lan` (physical Ethernet/802.3ad bond + optional `?` raw-IP LANs such as `wg0?`), `xdp.wan` (physical only, no default route), `xdp.host` (router/host own egress). Leave `global.lan_interface` and `wan_interface` unset. | Set `global.nfqueue_enable: false` (omitting emits Info `datapath-nfqueue-auto-disabled`; `true` is rejected). `xsk` defaults to forced `zerocopy`; use `xsk: auto` or `copy` on NICs without zero-copy. `xdp.host` requires `packet-ebpf` (`ebpf`). |
+| **TUN — endpoint** | `datapath { tun { ... } }` | Nonpersistent TUN owned by honk (`name`, `address4`/`address6`, `table`, `rule_priority`, `capture { ... }`). Leave `global.lan_interface` and `wan_interface` unset. | Set `global.nfqueue_enable: false` (omitting emits Info; `true` is rejected). IPv4 TUN requires `net.ipv4.conf.all.rp_filter` set to `0` or `2` (strict `1` rejects startup). `host_facts: true` requires `queues: 1` and `packet-ebpf`. |
+
+Key backend and syntax constraints:
+
+- **TC-only interface keys:** `global.lan_interface` and `global.wan_interface` are TC-only; setting either with `datapath.xdp` or `datapath.tun` rejects startup.
+- **NFQUEUE mutual exclusion:** `global.nfqueue_enable: true` (or legacy `experimental.udp_nfqueue.enabled: true`) is rejected on XDP and TUN; set `nfqueue_enable: false` explicitly for zero diagnostics.
+- **`xdp.host` vs `xdp.wan`:** On XDP, startup rejects any physical `xdp.lan` or `xdp.wan` interface that carries a default route. Put a router or host's own default-route egress in `xdp.host`, not `xdp.wan`.
+- **XDP `xsk` default:** Omitting `xdp.xsk` forces `zerocopy` and never falls back to `copy`; set `xsk: auto` (or `xsk: copy`) for virtual NICs or drivers without AF_XDP zero-copy.
+- **TUN IPv4 `rp_filter`:** Set `sysctl net.ipv4.conf.all.rp_filter` to `0` or `2` before starting IPv4 TUN.
+
+Migrating from upstream `dae` or an older `honk` release? Start with the [Quick Migration Guide](../../migration/en/quick-migration.md), or see the focused notes for [flat `datapath` to v2](../../migration/en/datapath-v2.md), [XDP Host migration](../../migration/en/gateway-host.md), and [removed XDP core mode](../../migration/en/xdp-core.md).
 
 ## Example
 
@@ -32,63 +51,163 @@ global {
 }
 ```
 
+### Datapath starter recipes
+
+Zero-warning starter blocks for each capture backend (see [Capture backend selection](#capture-backend-selection) for full rules):
+
+**TC router (LAN clients + gateway host):** omitting `datapath` selects TC (equivalent to `datapath { tc {} }`). Remove `lan_interface` for local-host-only TC, and set `nfqueue_enable: false` for `--mock-ebpf` development.
+
+```dae
+global {
+    wan_interface: auto            # host-originated egress
+    lan_interface: br-lan          # forwarded LAN traffic (multiple: eth1, eth2)
+    log_level: info
+    dial_mode: domain++
+    bootstrap_resolver: '223.5.5.5:53'
+    nfqueue_enable: true           # default on TC; holds ambiguous LAN UDP first packet
+}
+```
+
+**XDP gateway + host (physical LAN + optional WireGuard LAN + host egress):** for Host-only XDP without physical LAN capture, omit `lan` and `xsk` (`datapath { xdp { host: eth0 } }`, default `workers: 1`, `packet-ebpf`/`ebpf` build).
+
+```dae
+global {
+    nfqueue_enable: false          # avoids datapath-nfqueue-auto-disabled Info; true is rejected on XDP
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+    # Leave lan_interface and wan_interface unset (TC-only).
+}
+
+datapath {
+    xdp {
+        lan: eth1, wg0?            # physical LAN root + optional raw-IP (WireGuard) auxiliary LAN
+        host: eth0                 # router's own egress (requires packet-ebpf; do not put default-route WAN in wan)
+        xsk: auto                  # zerocopy (default) | auto | copy
+        # workers: 2               # 1..=4 (default 1); needs >=W queues on one physical NIC and >=W CPUs
+        # dns_projection: true     # default true whenever lan or host is configured
+    }
+}
+```
+
+**TUN endpoint (isolated L3 capture):**
+
+```dae
+# Prerequisite for IPv4 TUN: sysctl net.ipv4.conf.all.rp_filter must be 0 or 2 (not 1).
+global {
+    nfqueue_enable: false          # avoids datapath-nfqueue-auto-disabled Info; true is rejected on TUN
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+    # Leave lan_interface and wan_interface unset (TC-only).
+}
+
+datapath {
+    tun {
+        name: honk0
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128  # omit for IPv4-only (also drop ::/0 below)
+        table: 202
+        rule_priority: 10000                 # reserves 10000..=10004 (must be unused and < 32766)
+        # mtu: 1500                          # default 1500 (1280..=65535)
+        # queues: 1                          # default 1 (1..=8); >1 requires host_facts: false
+        # host_facts: true                   # default false; enables pname() rules (needs queues: 1 and packet-ebpf)
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+```
+
 ## Fields
 
-The dae parser accepts some keys only for dae compatibility. honk stores these in `GlobalConfig`, but the current runtime does not consume them; the Meaning cell or the linked section says so for each such key.
-
-Every field is optional and uses the default in the table when omitted. `syslog_addr` becomes required when DNS audit is enabled.
+Every field in `global` is optional and uses the default in the tables below when omitted. `syslog_addr` becomes required when DNS audit is enabled.
 
 A restart is required to change `tproxy_port`, `tproxy_port_protect`, `pprof_port`, `so_mark_from_dae`, `log_level`, `log_file` (when its resolved destination changes), `syslog_addr`, `syslog_dns_enabled`, `syslog_cee_enabled`, `syslog_hostname`, `syslog_app_name`, `lan_interface`, `wan_interface`, `auto_config_kernel_parameter`, `nfqueue_enable` (except after an actual startup downgrade), `data_dir`, `store_subscribe`, or one of the health-check inputs in [Reloading health checks and TLS mode](#reloading-health-checks-and-tls-mode). A reload that changes a health-check input is rejected and keeps the active configuration.
 
-The five rows whose Key is `— (not settable in dae syntax)` are internal fields that dae syntax cannot set.
+### Active runtime settings
+
+#### Interception and marks
 
 | Key | Internal field | Default | Meaning |
 | --- | -------------- | ------- | ------- |
-| `tproxy_port` | `tproxy_port` | `12345` | TCP and UDP transparent-listener port; see [`tproxy_port`](#tproxy_port). |
-| `tproxy_port_protect` | `tproxy_port_protect` | `true` | Compatibility switch intended to prevent re-interception of the transparent port; the current runtime does not read it. |
-| `pprof_port` | `pprof_port` | `0` | Compatibility pprof HTTP port; see [`pprof_port`](#pprof_port). |
-| `so_mark_from_dae` | `so_mark_from_dae` | `0` (effective `0x100`) | Process-wide `SO_MARK` for honk-originated sockets and exact datapath bypass; see [Socket marks](#socket-marks). |
+| `tproxy_port` | `tproxy_port` | `12345` | TCP and UDP transparent-listener port (TC); see [`tproxy_port`](#tproxy_port). |
+| `so_mark_from_dae` | `so_mark_from_dae` | `0` (effective `0x100`) | Process-wide `SO_MARK` for honk-originated sockets and exact datapath bypass. **Hex-first in `.dae`** (bare `10` means `0x10` = 16; always write `0x100`); see [Socket marks](#socket-marks). |
+| `lan_interface` | `lan_interface` | `[]` | **TC-only** comma-separated LAN interfaces whose hooks intercept forwarded traffic (`eth0, eth1` or `'eth0', 'eth1'`, never `'eth0,eth1'`); rejected if non-empty on XDP/TUN. See [Interface semantics](#interface-semantics). |
+| `wan_interface` | `wan_interface` | `[]` | **TC-only** comma-separated WAN interfaces whose hooks intercept host-originated TCP and UDP (`auto` = lowest-metric IPv4 default route); rejected if non-empty on XDP/TUN. See [Interface semantics](#interface-semantics). |
+| `nfqueue_enable` | `nfqueue_enable` | TC: `true`; XDP/TUN: `false` | NFQUEUE hold for ambiguous LAN-forwarded UDP (TC only; rejected if `true` on XDP/TUN); see [`nfqueue_enable`](#nfqueue_enable). |
+
+#### Routing, dial, and TLS
+
+| Key | Internal field | Default | Meaning |
+| --- | -------------- | ------- | ------- |
+| `dial_mode` | `dial_mode` | `"domain"` | Destination-domain discovery and routing mode (`ip`, `domain`, `domain+`, `domain++`); see [`dial_mode`](#dial_mode). |
+| `bootstrap_resolver` | `bootstrap_resolver` | `""` | Marked UDP/TCP resolver for node hostnames and control-plane dials (also `direct` health-check target); see [`bootstrap_resolver`](#bootstrap_resolver). |
+| `tls_implementation` | `tls_implementation` | `"tls"` | `utls`, in any letter case, enables honk's Chrome-oriented ClientHello emulation, not exact browser identity. Every other value, including empty text and misspellings, selects the regular BoringSSL client profile without an error or warning. |
+
+#### Health checks, warm-up, and dial budget
+
+| Key | Internal field | Default | Meaning |
+| --- | -------------- | ------- | ------- |
+| `tcp_check_url` | `tcp_check_url` | `["https://www.gstatic.com/generate_204"]` | TCP/HTTP health-check URLs (first URL is also the Score QUIC probe target); see [`tcp_check_url`](#tcp_check_url). |
+| `tcp_check_http_method` | `tcp_check_http_method` | `"HEAD"` | HTTP method sent by the URL health check, such as `HEAD` or `GET`. An empty value is `HEAD`; an invalid method makes every HTTP probe fail as an invalid request. |
+| `udp_check_dns` | `udp_check_dns` | `["dns.google:53", "8.8.8.8", "2001:4860:4860::8888"]` | UDP health-check DNS targets (explicit non-empty list also authorizes routed UDP recovery); see [`udp_check_dns`](#udp_check_dns). |
+| `check_interval` | `check_interval_secs` | `30s` | Global health-check interval in whole seconds; see [`check_interval`](#check_interval). |
+| `check_tolerance` | `check_tolerance_ms` | `50ms` | Latency improvement URLTest requires before it switches members; see [`check_tolerance`](#check_tolerance). |
+| `preconnect_node_count` | `preconnect_node_count` | `"auto"` | Startup bare-TCP warm-up node count; see [`preconnect_node_count`](#preconnect_node_count). |
+| `udp_warm_node_count` | `udp_warm_node_count` | `0` | Per-group UDP warm-candidate count; see [`udp_warm_node_count`](#udp_warm_node_count). |
+| `max_concurrent_dials` | `max_concurrent_dials` | `64` | Per-generation cap on physical outbound connects and protocol handshakes; see [`max_concurrent_dials`](#max_concurrent_dials). |
+
+#### Logging, paths, shutdown, and DNS syslog
+
+| Key | Internal field | Default | Meaning |
+| --- | -------------- | ------- | ------- |
 | `log_level` | `log_level` | `"info"` | Startup log filter in `RUST_LOG` syntax; see [`log_level`](#log_level). |
 | `log_file` | `log_file` | `""` | Append-only log path; see [`log_file`](#log_file). |
-| `syslog_addr` | `syslog_addr` | `""` | TCP syslog destination; see [`syslog_addr`](#syslog_addr). |
-| `syslog_dns_enabled` | `syslog_dns_enabled` | `false` | Client DNS audit over RFC 5424 syslog; see [`syslog_dns_enabled`](#syslog_dns_enabled). |
+| `data_dir` | `data_dir` | `"/var/lib/honk"` | Root for generated state and relative runtime assets; see [Data directory and asset paths](#data-directory-and-asset-paths). |
+| `store_subscribe` | `store_subscribe` | `true` | Persist each last valid subscription body in `data_dir/state/honk.db` for startup recovery; reload carries active nodes without reading stored bodies. |
+| `shutdown_wait_connections` | `shutdown_wait_connections` | `false` | Opt-in TC business-connection grace on shutdown (no effect on XDP/TUN); see [Shutdown](#shutdown). |
+| `syslog_addr` | `syslog_addr` | `""` | TCP syslog destination; required when `syslog_dns_enabled: true`. See [`syslog_addr`](#syslog_addr). |
+| `syslog_dns_enabled` | `syslog_dns_enabled` | `false` | Client DNS audit over RFC 5424 syslog (requires `dns-syslog` feature); see [`syslog_dns_enabled`](#syslog_dns_enabled). |
 | `syslog_cee_enabled` | `syslog_cee_enabled` | `false` | `@cee: ` prefix for CEE receivers; see [`syslog_cee_enabled`](#syslog_cee_enabled). |
 | `syslog_hostname` | `syslog_hostname` | `""` | RFC 5424 sender hostname; see [`syslog_hostname`](#syslog_hostname). |
 | `syslog_app_name` | `syslog_app_name` | `"honk"` | Application name in the RFC 5424 header only: 1–48 printable ASCII bytes without spaces. |
+
+### Compatibility no-ops (accepted from `dae`, no runtime effect)
+
+The dae parser accepts these keys only for `dae` compatibility. honk stores them in `GlobalConfig`, but the current runtime does not consume them; omit them in new configurations.
+
+| Key | Internal field | Default | Meaning |
+| --- | -------------- | ------- | ------- |
+| `tproxy_port_protect` | `tproxy_port_protect` | `true` | Compatibility switch intended to prevent re-interception of the transparent port; the current runtime does not read it. |
+| `pprof_port` | `pprof_port` | `0` | Compatibility pprof HTTP port; see [`pprof_port`](#pprof_port). |
 | `disable_waiting_network` | `disable_waiting_network` | `false` | Compatibility key; the current startup path does not read it. Unresolved `auto` interfaces already remain pending without blocking startup. |
-| `shutdown_wait_connections` | `shutdown_wait_connections` | `false` | Opt-in business-connection grace on shutdown; see [Shutdown](#shutdown). |
-| `lan_interface` | `lan_interface` | `[]` | Comma-separated LAN interfaces whose hooks intercept forwarded traffic; see [Interface semantics](#interface-semantics). |
-| `wan_interface` | `wan_interface` | `[]` | Comma-separated WAN interfaces whose hooks intercept host-originated TCP and UDP; see [Interface semantics](#interface-semantics). |
 | `auto_config_kernel_parameter` | `auto_config_kernel_parameter` | `false` | Compatibility switch for automatic sysctl setup; see [`auto_config_kernel_parameter`](#auto_config_kernel_parameter). |
-| `nfqueue_enable` | `nfqueue_enable` | TC: `true`; XDP/TUN: `false` | NFQUEUE hold for ambiguous LAN-forwarded UDP; see [`nfqueue_enable`](#nfqueue_enable). |
-| `data_dir` | `data_dir` | `"/var/lib/honk"` | Root for generated state and relative runtime assets; see [Data directory and asset paths](#data-directory-and-asset-paths). |
-| `store_subscribe` | `store_subscribe` | `true` | Persist each last valid subscription body in `data_dir/state/honk.db` for startup recovery; reload carries active nodes without reading stored bodies. |
-| `tcp_check_url` | `tcp_check_url` | `["https://www.gstatic.com/generate_204"]` | TCP/HTTP health-check URLs; see [`tcp_check_url`](#tcp_check_url). |
-| `tcp_check_http_method` | `tcp_check_http_method` | `"HEAD"` | HTTP method sent by the URL health check, such as `HEAD` or `GET`. An empty value is `HEAD`; an invalid method makes every HTTP probe fail as an invalid request. |
-| `udp_check_dns` | `udp_check_dns` | `["dns.google:53", "8.8.8.8", "2001:4860:4860::8888"]` | UDP health-check DNS targets; see [`udp_check_dns`](#udp_check_dns). |
-| `check_interval` | `check_interval_secs` | `30s` | Global health-check interval in whole seconds; see [`check_interval`](#check_interval). |
-| `check_tolerance` | `check_tolerance_ms` | `50ms` | Latency improvement URLTest requires before it switches members; see [`check_tolerance`](#check_tolerance). |
-| `dial_mode` | `dial_mode` | `"domain"` | Destination-domain discovery and routing mode; see [`dial_mode`](#dial_mode). |
 | `allow_insecure` | `allow_insecure` | `false` | Compatibility global TLS-verification fallback; see [`allow_insecure`](#allow_insecure). |
 | `sniffing_timeout` | `sniffing_timeout_ms` | `30ms` | Compatibility sniffing timeout; see [`sniffing_timeout`](#sniffing_timeout). |
-| `tls_implementation` | `tls_implementation` | `"tls"` | `utls`, in any letter case, enables honk's Chrome-oriented ClientHello emulation, not exact browser identity. Every other value, including empty text and misspellings, selects the regular BoringSSL client profile without an error or warning. |
 | `utls_imitate` | `utls_imitate` | `"chrome_auto"` | Compatibility fingerprint request; see [`utls_imitate`](#utls_imitate). |
 | `tls_fragment` | `tls_fragment` | `false` | Compatibility TLS ClientHello-fragmentation switch; the current TLS connector does not read it. |
 | `tls_fragment_length` | `tls_fragment_length` | `""` | Compatibility fragmentation-length range; the current TLS connector does not read it. |
 | `tls_fragment_interval` | `tls_fragment_interval` | `""` | Compatibility fragmentation-interval range; the current TLS connector does not read it. |
 | `mptcp` | `mptcp` | `false` | Compatibility MPTCP switch; the current dial path does not read it. |
-| `bootstrap_resolver` | `bootstrap_resolver` | `""` | Marked resolver for node hostnames and control-plane dials; see [`bootstrap_resolver`](#bootstrap_resolver). |
-| `fallback_resolver` | `fallback_resolver` | `"8.8.8.8:53"` | Compatibility fallback-resolver value; the current runtime does not read it. |
+| `fallback_resolver` | `fallback_resolver` | `"8.8.8.8:53"` | Compatibility fallback-resolver value; the current runtime does not read it (use [`bootstrap_resolver`](#bootstrap_resolver) instead). |
 | `bandwidth_max_tx` | `bandwidth_max_tx` | `""` | Compatibility transmit-bandwidth hint, such as `'200 mbps'`; the current runtime does not read it. |
 | `bandwidth_max_rx` | `bandwidth_max_rx` | `""` | Compatibility receive-bandwidth hint; the current runtime does not read it. |
-| `preconnect_node_count` | `preconnect_node_count` | `"auto"` | Startup bare-TCP warm-up node count; see [`preconnect_node_count`](#preconnect_node_count). |
-| `udp_warm_node_count` | `udp_warm_node_count` | `0` | Per-group UDP warm-candidate count; see [`udp_warm_node_count`](#udp_warm_node_count). |
-| `max_concurrent_dials` | `max_concurrent_dials` | `64` | Per-generation cap on physical outbound connects and protocol handshakes; see [`max_concurrent_dials`](#max_concurrent_dials). |
-| — (not settable in dae syntax) | `tproxy_mark` | `0x08000000` | Fixed fwmark shared by userspace policy routing and the compiled eBPF datapath. |
-| — (not settable in dae syntax) | `udphop_interval_secs` | `30s` | Legacy global UDP-hop interval. The current dialers do not read it; protocol-specific hopping uses node fields. |
-| — (not settable in dae syntax) | `connect_timeout_ms` | `3000ms` | Stage timeout used by proxy connects, protocol preparation, preconnect, health probes, and control-plane dials. Transparent TCP candidate races and UDP transport preparation also share an absolute budget of `max(10s, 4 × connect_timeout)`; this adds no configuration key. |
-| — (not settable in dae syntax) | `dns_resolve_timeout_ms` | `2000ms` | Timeout for control-plane DNS resolution, including targets that must be converted to an IP before dialing. |
-| — (not settable in dae syntax) | `relay_idle_timeout_secs` | `300s` | Legacy relay-idle timeout field. The current relay path does not read it. |
+
+### Internal-only fields (not settable in `.dae`)
+
+These five `GlobalConfig` fields cannot be set in dae syntax (putting them in `global {}` produces `unknown-key` and is ignored).
+
+| Internal field | Default | Meaning |
+| -------------- | ------- | ------- |
+| `tproxy_mark` | `0x08000000` | Fixed fwmark shared by userspace policy routing and the compiled eBPF datapath. |
+| `udphop_interval_secs` | `30s` | Legacy global UDP-hop interval. The current dialers do not read it; protocol-specific hopping uses node fields. |
+| `connect_timeout_ms` | `3000ms` | Stage timeout used by proxy connects, protocol preparation, preconnect, health probes, and control-plane dials. Transparent TCP candidate races and UDP transport preparation also share an absolute budget of `max(10s, 4 × connect_timeout)`; this adds no configuration key. |
+| `dns_resolve_timeout_ms` | `2000ms` | Timeout for control-plane DNS resolution, including targets that must be converted to an IP before dialing. |
+| `relay_idle_timeout_secs` | `300s` | Legacy relay-idle timeout field. The current relay path does not read it. |
+
+## Field details
 
 ### tproxy_port
 
@@ -280,7 +399,7 @@ Empty or failed bootstrap resolution uses `/etc/hosts`, then marked DNS to the f
 
 The same address, without its scheme, is the target of the periodic `direct` health check, which falls back to `223.5.5.5:53`.
 
-A DNS [`subtag()` rule](./dns.md#node-server-hosts) can claim a subscription's node hostnames instead.
+For subscription node hostnames, a modern DNS [`node_host` block](./dns.md#node-server-hosts) (`dns { node_host { ... } }`)—or a legacy `subtag()` rule in `dns.routing.request`—can claim resolution instead.
 
 ```dae
 global {
@@ -312,9 +431,12 @@ Ready-pool hits and logical streams opened on an already warm transport do not c
 
 ## List values
 
-`[]` in the Default column means an empty list. dae has no list literal, and `lan_interface: []` creates an interface named `[]`; clear an interface list with `lan_interface: ''` or `wan_interface: ''`. `tcp_check_url: ''` keeps one empty item, which disables HTTP probing.
+`[]` in the Default column means an empty list. dae has no list literal, and `lan_interface: []` creates an interface literally named `[]`; clear an interface list with `lan_interface: ''` or `wan_interface: ''`. `tcp_check_url: ''` keeps one empty item, which disables HTTP probing.
 
-Quote `tcp_check_url` and `udp_check_dns` items one by one or leave them bare. Quoting the whole list, as in `'dns.google:53,8.8.8.8'`, still works but warns with `legacy-quoted-list`.
+Quote list items one by one or leave them bare:
+
+- For `lan_interface` and `wan_interface`, write `eth0, eth1` or `'eth0', 'eth1'`. Wrapping the entire comma-separated list in one pair of quotes (`'eth0,eth1'`) creates **one** interface literally named `eth0,eth1`, not two.
+- For `tcp_check_url` and `udp_check_dns`, quoting the whole list—as in `'dns.google:53,8.8.8.8'`—still splits for legacy compatibility but warns with `legacy-quoted-list`.
 
 ## Removed keys
 
@@ -348,7 +470,7 @@ This is neither a graceful restart nor a total exit deadline: [owned cleanup and
 
 `so_mark_from_dae: 0` (or omission) retains the historical effective mark `0x100`. A nonzero value replaces `0x100` instead of OR-ing with it. honk applies the mark exactly before connect/send, including proxy carriers, bootstrap/DNS traffic, health checks, subscriptions and UI downloads. The datapath bypass compares this exact configured value: merely containing bit `0x100` is not an exemption. TC clears the inherited mark on accepted transparent TCP sockets. TUN and XDP Host set and verify the bypass mark on DNS, Clash and native API listeners before binding; accepted service sockets keep it. Required physical egress sockets propagate mark failures, including permission errors.
 
-The dae global scalar keeps honk's hexadecimal-first lexical parsing: `10` and `0x10` both mean 16. Malformed or overflowing text produces a diagnostic and falls back to raw `0`, hence effective `0x100`. Prefer explicit `0x` notation. This differs from [direct rule marks](./routing.md#policy-routing-marks), where unprefixed values are decimal and malformed values reject the configuration.
+The dae global scalar keeps honk's **hexadecimal-first** lexical parsing: bare `10` and `0x10` both mean **16** (decimal), not 10. Malformed or overflowing text produces a diagnostic and falls back to raw `0`, hence effective `0x100`. Always write an explicit `0x` prefix (such as `0x100`). This differs from [direct rule marks](./routing.md#policy-routing-marks), where unprefixed values like `direct(mark: 10)` are decimal (`10`) and malformed values reject the configuration.
 
 Validation rejects the reserved bits `0xc0000000` for both global and rule marks. For the global mark it also rejects the TPROXY bit `0x08000000`, which daens routes to its local listeners; the global mark therefore reserves `0xc8000000`.
 
@@ -372,12 +494,12 @@ honk starts UDP DNS target initialization at startup, within the health-check ti
 
 ## Traffic entry and interception
 
-TC is the default interception backend. Opt in to [Linux TUN Endpoint](#linux-tun-endpoint) through datapath configuration.
+TC is the default interception backend. Opt in to [Linux XDP](#capture-backend-selection) (gateway and/or [Host Endpoint](#xdp-host-endpoint)) or [Linux TUN Endpoint](#linux-tun-endpoint) through `datapath { ... }`.
 
-- `lan_interface` hooks intercept traffic that LAN clients send through the host, for example clients that use it as their gateway.
-- `wan_interface` hooks intercept TCP and UDP that the host itself originates.
-- The datapath sends flows that need userspace handling through `dae0` into the `daens` namespace. There, `sk_lookup` assigns them to the transparent TCP or UDP listener on `tproxy_port`. NFQUEUE staging (`nfqueue_enable`) holds ambiguous LAN-forwarded UDP instead.
-- The mock backend intercepts nothing.
+- **TC (default):** `lan_interface` hooks intercept traffic that LAN clients forward through the host, and `wan_interface` hooks intercept TCP and UDP that the host itself originates. Flows needing userspace handling travel through `dae0` into the `daens` namespace, where `sk_lookup` delivers them to the transparent TCP or UDP listener on `tproxy_port`; NFQUEUE staging (`nfqueue_enable`) holds ambiguous LAN-forwarded UDP.
+- **XDP (`datapath.xdp`):** physical `lan`/`wan` ports capture packets via AF_XDP (plus TCX ingress and private `honk-l3-<n>` TUNs for [auxiliary raw-IP LANs](#auxiliary-l3-lan)), while `xdp.host` intercepts locally originated egress via TCX and private `honk-host-<n>` TUNs. Relayed TCP/UDP terminates locally in Endpoint without `dae0`, `daens`, or NFQUEUE.
+- **TUN (`datapath.tun`):** routes matching `capture { ... }` prefixes enter a daemon-owned Linux TUN via five owned RPDB rules and terminate locally in Endpoint without TC hooks, `dae0`/`daens`, or NFQUEUE.
+- **Mock (`--mock-ebpf`):** intercepts nothing (TC only; rejected by XDP and TUN).
 
 honk provides no `mixed-port`, `redir-port`, HTTP or SOCKS proxy listeners. The Clash API's `GET /configs` reports `port`, `socks-port` and `mixed-port` as `0`. Its `tun` object reports the accepted TUN configuration, including `enable`. Readiness is reported separately. Besides transparent listeners, honk listens only on the optional [DNS listener](./dns.md#standalone-listener-bind) and the API listeners configured in [experimental](./experimental.md). See the [TC packet walk](../design/overview.md#packet-walk).
 
@@ -404,7 +526,7 @@ The link type chooses the program family:
 | GRE / IP6GRE | `_l3` only when `IFF_POINTOPOINT` is set and `IFF_BROADCAST` is not; otherwise refused |
 | `lo`, `vcan`, InfiniBand, 802.15.4, nlmon, and every other type | refused |
 
-The table describes the classifier, not a verified-device support matrix. The IPv4 GRE and `collect_md` GRE kernel tests inspect flags and TCX hooks, not tunnel payload forwarding. Real IP6GRE, IPIP, SIT, IP6TNL, PPP, RAWIP, tun and wireguard devices are unverified by this change; GRE and all of these L3/NONE families also lack end-to-end traffic coverage.
+The table describes the classifier, not a verified-device support matrix. The IPv4 GRE and `collect_md` GRE kernel tests inspect flags and TCX hooks, not tunnel payload forwarding. Real IP6GRE, IPIP, SIT, IP6TNL, PPP, RAWIP, tun and wireguard devices remain unverified on real hardware; GRE and all of these L3/NONE families also lack end-to-end traffic coverage.
 
 An `_l3` program parses an Ethernet header instead of bare IP when two things hold. The kernel reports the network header 14 bytes into the frame, and bytes 12–13 match the packet's protocol. This happens on a device set up as Ethernet and then retyped, for example to RAWIP. A frame whose linear head exceeds 65550 bytes is still parsed as bare IP. Bare IP sent through an AF_PACKET raw socket on an L3 bond is misread as Ethernet when its source-address bytes equal the EtherType; such a sender needs `CAP_NET_RAW`, which already permits setting honk's bypass mark. Kernel tests cover a TAP retyped to RAWIP, not real modem hardware.
 
@@ -456,7 +578,7 @@ Other relative runtime paths preserve legacy installations as follows. Except fo
 
 ## Capture backend selection
 
-Omit `datapath` to keep the daemon on TC, or select TC explicitly with `datapath { tc {} }`. Select Linux XDP with an `xdp` block:
+Omit `datapath` to keep the daemon on TC, or select TC explicitly with `datapath {}` or `datapath { tc {} }`. Select Linux XDP with an `xdp` block:
 
 ```dae
 global {
@@ -469,6 +591,19 @@ datapath {
     }
 }
 ```
+
+At least one interface across `xdp.lan`, `xdp.wan`, or `xdp.host` is required.
+
+| `xdp` field | Default | Values, limits, and admission |
+| --- | --- | --- |
+| `lan` | `[]` | Comma-separated explicit interface names (1–15 ASCII `[A-Za-z0-9_.-]`; rejects `.`, `..`, `lo`, and case-insensitive `auto`); appends across repeated lines/includes. Holds physical Ethernet/802.3ad-bond roots and [auxiliary raw-IP (`ARPHRD_NONE`) links](#auxiliary-l3-lan). Only `lan` accepts a trailing unquoted `?` immediately after the name (e.g., `wg0?` or `'wg0'?`; rejects `'wg0?'`, `wg0 ?`, and existing Ethernet with `?`). Limits: `lan + wan <= 24`, optional `?` L3 LANs `<= 8` (requires at least one non-optional physical candidate in `lan` or `wan`), physical roots `<= 16`; names must be unique across `lan`/`wan`/`host` (`wg0` and `wg0?` collide). No default route may exit through a captured LAN port. Restart required. |
+| `wan` | `[]` | Comma-separated physical-only explicit names (`<= 16`; `lan + wan <= 24`; never accepts `?`; unique across `lan`/`wan`/`host`). Startup rejects any default route exiting through a captured port—put a router/host's own default-route egress in `host` instead. Restart required. |
+| `host` | `[]` | Comma-separated local-egress explicit names (`0..=4`; never accepts `?` because `host` already waits for missing links; unique across all three lists and non-overlapping with physical/auxiliary capture trees). May run alone (Host-only requires `packet-ebpf`/`ebpf` and default `workers: 1`). See [XDP Host Endpoint](#xdp-host-endpoint). Restart required. |
+| `xsk` | `zerocopy` (forced) | `zerocopy`, `auto`, or `copy` for physical AF_XDP capture. Omission forces `zerocopy` and does **not** fall back to `copy`; `auto` selects per member from capabilities and required segments. Omitted and explicit `zerocopy` are equivalent on reload; changing effective mode requires restart. Host uses no AF_XDP queue. |
+| `workers` | `1` | Canonical single digit `1`, `2`, `3`, or `4`. `W > 1` requires at least one non-optional physical candidate in `lan`/`wan`, at least one physical member with `W` bidirectional queues, and `>= W` CPUs in inherited affinity. Host-only requires `1`. Restart required. |
+| `dns_projection` | `true` (when `lan` or `host` is set) | Strict `true` or `false`. Permitted only when `lan` or `host` is non-empty; WAN-only XDP rejects any explicit boolean. See [XDP Endpoint DNS projection](#xdp-endpoint-dns-projection). Restart required. |
+| `poll_mode` | `adaptive` (policy) | `event` or `adaptive`. Both start in Event; Busy activates only with matching `busy_poll` and `calibration`. **Hot-reloadable** (resets local qualification, not process quota or debt). See [Bounded adaptive polling](#bounded-adaptive-polling). |
+| `busy_poll { ... }` | none | Optional singleton block of 9 required unsigned decimal integers + optional singleton `calibration { ... }` child. **Hot-reloadable.** See [Bounded adaptive polling](#bounded-adaptive-polling). |
 
 Endpoint terminates relayed Direct TCP/UDP locally and opens new outbound sockets; selecting XDP does not make every packet a relay. See [migrating a flat datapath configuration](../../migration/en/datapath-v2.md).
 
@@ -767,7 +902,9 @@ is claimed without completed, reviewed evidence for the exact bound context.
 
 ## Related docs
 
+- [Quick Migration Guide](../../migration/en/quick-migration.md)
 - [Configuration guide](../configuration.md)
+- [Linux capture datapaths design](../design/datapath.md)
 - [Node reference](./nodes.md)
 - [Group reference](./groups.md)
 - [Group design](../design/groups.md)

@@ -2,15 +2,19 @@
 
 `routing { ... }` defines ordered traffic matchers and their outbound targets.
 
-## XDP Endpoint gateway
+## Quick start
 
-D1 follows the authored rule order. Its static pass requires a terminal Direct action. Ordinary Direct needs Rule mode, a non-53 destination and direct finality; a statically decidable `direct(must)` can cover port 53. The static pass cannot skip an earlier block/proxy.
+```dae
+routing {
+    dip(geoip: private) && !dport(53) -> direct(must)
+    dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    domain(geosite: cn) -> direct
+    dip(geoip: cn) -> direct
+    fallback: proxy
+}
+```
 
-At a reachable domain or geosite predicate, the static pass stops. Only [DNS projection](./global.md#xdp-endpoint-dns-projection) from a trusted input can qualify a pure TCP SYN or a complete UDP datagram for native routing, never traffic to port 53. Source MAC, IP, ports, protocol and DSCP are available; LAN pname is Missing, so a positive pname does not match and its negation does. Without Host, honk reports pname rules through `pname_routing` degradation, and local-origin flows remain kernel traffic. D1 reads mode at runtime.
-
-After a DNS fact lookup, Rule-mode ordinary unmarked `direct` can use the kernel route in all four dial modes: `ip`, `domain`, `domain+`, and `domain++`. This does not change static decisions or allow a DNS-derived pass to port 53.
-
-For a local DNS listener, place an appropriate static rule before domain rules, for example `dip(10.10.10.1) && dport(53) -> direct(must)`; honk does not synthesize this rule.
+Keep `dip(geoip: private) && !dport(53) -> direct(must)` near the top: honk never synthesizes local-interface or gateway-IP rules (see [Explicit local rules](#explicit-local-rules)), so this keeps LAN/router traffic off proxy health while `!dport(53)` preserves transparent DNS interception. Migrating from `dae`: `must_rules {}` is ignored (`unknown-block`) and `must_direct` / `must_proxy` are rejected — write `<outbound>(must)` (such as `direct(must)`) directly inside `routing {}`.
 
 ## Full example
 
@@ -290,11 +294,21 @@ TCP and UDP destination port `53` are exempt from health drops on LAN ingress an
 
 For an outage-tolerant gateway:
 
-- Add an explicit private-network `direct(must)` rule where appropriate; decide whether it should also bypass private DNS, as described above.
+- Add an explicit private-network rule such as `dip(geoip: private) && !dport(53) -> direct(must)` so private-network traffic does not depend on proxy health while transparent LAN DNS stays intercepted; omit `&& !dport(53)` only if private DNS should also be bypassed, as described above.
 - Point `fallback:` at a [`fallback`-policy group](./groups.md) containing at least two nodes, not at one node.
 - Keep at least one DNS upstream on a direct path.
 
 For [`datapath.xdp` and `datapath.tun`](./global.md#capture-backend-selection), a `direct` flow sent to Endpoint is relayed over a new socket. This is distinct from an XDP packet admitted for native forwarding.
+
+## XDP Endpoint gateway
+
+D1 follows the authored rule order. Its static pass requires a terminal Direct action. Ordinary Direct needs Rule mode, a non-53 destination and direct finality; a statically decidable `direct(must)` can cover port 53. The static pass cannot skip an earlier block/proxy.
+
+At a reachable domain or geosite predicate, the static pass stops. Only [DNS projection](./global.md#xdp-endpoint-dns-projection) from a trusted input can qualify a pure TCP SYN or a complete UDP datagram for native routing, never traffic to port 53. Source MAC, IP, ports, protocol and DSCP are available; LAN pname is Missing, so a positive pname does not match and its negation does. Without Host, honk reports pname rules through `pname_routing` degradation, and local-origin flows remain kernel traffic. D1 reads mode at runtime.
+
+After a DNS fact lookup, Rule-mode ordinary unmarked `direct` can use the kernel route in all four dial modes: `ip`, `domain`, `domain+`, and `domain++`. This does not change static decisions or allow a DNS-derived pass to port 53.
+
+For a local DNS listener, place an appropriate static rule before domain rules, for example `dip(10.10.10.1) && dport(53) -> direct(must)`; honk does not synthesize this rule.
 
 ## Related docs
 
