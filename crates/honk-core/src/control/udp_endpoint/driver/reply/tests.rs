@@ -42,9 +42,12 @@ impl Flow {
 
     fn new(mtu: u32, bulk: usize, uso: bool, batches: impl IntoIterator<Item = Batch>) -> Self {
         let (scope, owner, root) = burst::scope(mtu, bulk, uso);
-        let pool =
-            UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Replies(scope.clone())), root)
-                .unwrap();
+        let pool = UdpEndpointPool::with_packet_reply_factory(
+            (2, None),
+            Arc::new(Replies(scope.clone())),
+            root,
+        )
+        .unwrap();
         let transport = Reads::scripted(batches);
         let endpoint = Arc::new(UdpEndpoint::new(transport.clone(), DST, uuid::Uuid::nil()));
         Self {
@@ -59,6 +62,7 @@ impl Flow {
     async fn run(&self) -> io::Result<()> {
         receive_loop(
             self.endpoint.clone(),
+            None,
             Arc::new(
                 self.pool
                     .create_reply_socket(self.scope.scope(), DST, None)?,

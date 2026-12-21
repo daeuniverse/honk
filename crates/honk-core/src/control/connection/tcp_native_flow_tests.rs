@@ -298,27 +298,54 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
     assert_eq!(runtime_rule["mode"], "rule");
     assert_eq!(runtime_rule["source"], "runtime");
     assert_eq!(runtime_rule["revision"], 4);
-    let (result, receipt) = tokio::sync::oneshot::channel();
-    commands
-        .send(ControlCommand::ReloadConfig {
-            request_id: 1,
-            config: Box::new((*accepted).clone()),
-            diagnostics: Vec::new(),
-            sources: None,
-            expected_group_revision: None,
-            result,
-        })
+    let activate = async |request_id, config| {
+        let (result, receipt) = tokio::sync::oneshot::channel();
+        commands
+            .send(ControlCommand::ReloadConfig {
+                request_id,
+                config: Box::new(config),
+                diagnostics: Vec::new(),
+                sources: None,
+                expected_group_revision: None,
+                result,
+            })
+            .await
+            .unwrap();
+        assert!(receipt.await.unwrap().outcome.accepted());
+    };
+    activate(1, (*accepted).clone()).await;
+    assert_eq!(response(get_mode(), 200).await, runtime_rule);
+    let pin = response(put(json!({"mode":"global","target":{"kind":"group","id":catalog.snapshot().groups["Egress"]}})), 200).await;
+    let mut events = request(Method::GET, "/api/v1/events?kinds=runtime.updated")
+        .header("accept", "text/event-stream")
+        .send()
         .await
         .unwrap();
-    assert!(receipt.await.unwrap().outcome.accepted());
-    let mut reset = initial;
-    reset["revision"] = json!(5);
-    assert_eq!(response(get_mode(), 200).await, reset);
+    assert_eq!(events.status(), 200);
+    let mut frames = String::new();
+    let next = async |events: &mut reqwest::Response, frames: &mut String, kind: &str| {
+        while !frames.contains("\n\n") {
+            let chunk = events.chunk().await.unwrap().unwrap();
+            frames.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let end = frames.find("\n\n").unwrap() + 2;
+        assert!(frames.drain(..end).collect::<String>().starts_with(kind));
+    };
+    next(&mut events, &mut frames, "event: stream.ready").await;
+    let mut removed = (*accepted).clone();
+    removed.groups.clear();
+    activate(2, removed).await;
+    next(&mut events, &mut frames, "event: runtime.updated").await;
+    drop(events);
+    let mut stopped = response(get_mode(), 200).await;
+    assert_eq!(stopped["mode"], "rule");
+    assert!(stopped["target"].is_null());
+    assert!(stopped["revision"].as_u64().unwrap() > pin["revision"].as_u64().unwrap());
     control.shutdown().await.unwrap();
     let _plane = serving.await.unwrap();
     refused(rule(), 503, "temporarily_unavailable").await;
-    reset["writable"] = json!(false);
-    assert_eq!(response(get_mode(), 200).await, reset);
+    stopped["writable"] = json!(false);
+    assert_eq!(response(get_mode(), 200).await, stopped);
     server.shutdown().await;
 }
 

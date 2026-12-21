@@ -207,6 +207,26 @@ fn ancestor_symlinks_are_rejected() {
 }
 
 #[test]
+fn ancestors_without_read_permission_are_walked_through() {
+    // Android lets an app search `/data` and `/data/data` but not read them.
+    let outer = tempfile::tempdir().unwrap();
+    let unreadable = outer.path().join("unreadable");
+    let data = unreadable.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let path = data.join("geoip.dat");
+    fs::write(&path, [0xff, 0, 1]).unwrap();
+    fs::set_permissions(&unreadable, Permissions::from_mode(0o311)).unwrap();
+    let installed = SourceFile::open_binary(&path, LIMIT).and_then(|file| {
+        let hash = file.sha256();
+        file.stage(&hash, &[0xff, 2])?.replace(|| Ok(()))
+    });
+    // Restored first so the temporary directory can be removed.
+    fs::set_permissions(&unreadable, Permissions::from_mode(0o700)).unwrap();
+    assert!(installed.unwrap().durability_confirmed);
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 2]);
+}
+
+#[test]
 fn reads_and_replacements_enforce_byte_limit_and_regular_utf8_files() {
     let (directory, path) = fixture();
     assert!(matches!(

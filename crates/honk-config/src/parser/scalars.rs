@@ -193,7 +193,7 @@ impl ListOptions {
         filter_empty: true,
         legacy_notice: true,
     };
-    const CHECK_TARGETS: Self = Self {
+    pub(super) const CHECK_TARGETS: Self = Self {
         aggregate_compat: true,
         legacy_unquote_items: true,
         filter_empty: false,

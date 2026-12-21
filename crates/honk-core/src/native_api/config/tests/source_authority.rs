@@ -658,11 +658,7 @@ fn every_secret_bearing_accepted_source_warns_even_when_writes_are_disabled() {
     .unwrap();
     let owner = crate::native_api::observation::NativeObservation::new(&loaded.config);
     let service = &owner.configuration;
-    let update = SourceUpdate {
-        sources: loaded.sources,
-        dependencies: vec![],
-        geo_sources: None,
-    };
+    let update = SourceUpdate::new(loaded.sources, Vec::new(), None);
     service
         .sources
         .accept(service.sources.prepare_accept(&update), 1);

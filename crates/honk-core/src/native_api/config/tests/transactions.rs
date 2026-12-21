@@ -93,7 +93,7 @@ async fn rule_details_use_accepted_expressions_without_exposing_source_content()
     );
 
     let candidate = fixture.originals["locked.dae"].replace("!dport(53)", "!dport(853)");
-    std::fs::write(fixture.path("locked.dae"), candidate).unwrap();
+    std::fs::write(fixture.path("locked.dae"), &candidate).unwrap();
     assert_eq!(fixture.get("/api/v1/rules").await, before);
     assert_eq!(
         ok(trace().send().await.unwrap()).await["evaluations"],
@@ -104,7 +104,13 @@ async fn rule_details_use_accepted_expressions_without_exposing_source_content()
     let after = fixture.get("/api/v1/rules").await;
     assert_ne!(after["generation_id"], before["generation_id"]);
     assert_ne!(after["rules"][1]["rule_id"], before["rules"][1]["rule_id"]);
-    assert_eq!(after["rules"][1]["source"], before["rules"][1]["source"]);
+    let location = &after["rules"][1]["source"];
+    assert_eq!(location["source_id"], rule_source["source_id"]);
+    assert_eq!(location["content_sha256"], sha256(&candidate));
+    assert_eq!(
+        location["span"]["end_column"].as_u64().unwrap(),
+        rule_source["span"]["end_column"].as_u64().unwrap() + 1
+    );
     assert_eq!(
         after["rules"][1]["expression"],
         "domain( regex: 'a->b#c') && !dport(853)"
@@ -277,6 +283,10 @@ async fn sighup_queued_behind_a_source_write_loads_the_written_bytes() {
     assert_eq!(after["generation_id"], first["generation_id"]);
     assert_eq!(after["revision"], first["revision"]);
     assert_eq!(source(&after, &candidate)["id"], main["id"]);
+    assert_eq!(
+        fixture.get("/api/v1/rules").await["fallback"]["source"]["content_sha256"],
+        sha256(&candidate)
+    );
     let terminal = fixture.terminal(&operation).await;
     assert_eq!(terminal["status"], "succeeded");
     fixture.assert_last_reload(&terminal).await;

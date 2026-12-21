@@ -37,7 +37,7 @@ fn hub() -> Arc<EventHub> {
 }
 
 fn all() -> Filter {
-    Filter::new(63, None)
+    Filter::new((1 << KINDS.len()) - 1, None)
 }
 
 fn subscribe(hub: &Arc<EventHub>, filter: Filter, cursor: Option<&str>) -> Subscription {
@@ -75,6 +75,94 @@ fn assert_expired(hub: &Arc<EventHub>, filter: Filter, cursor: &str) {
         Err(error) => error.into_response(),
     };
     assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+fn socket_fact(n: u16) -> honk_outbound::socket_error::PhysicalSocketError {
+    honk_outbound::socket_error::PhysicalSocketError {
+        dialed_ip: std::net::Ipv4Addr::new(192, 0, (n >> 8) as u8, n as u8).into(),
+        os_error: honk_outbound::socket_error::SocketOsError::PermissionDenied,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn socket_storm_suppression_allocates_nothing() {
+    const CHILD: &str = "HONK_SOCKET_STORM_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_api::events::tests::socket_storm_suppression_allocates_nothing",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let hub = hub();
+    let emitter = SocketErrorEmitter::new(Arc::clone(&hub));
+    let allocations = |f: &dyn Fn()| {
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        f();
+        let delta = region.change();
+        assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+    };
+    hub.set_recording(false);
+    allocations(&|| emitter.report(socket_fact(0)));
+    hub.set_recording(true);
+    emitter.report(socket_fact(0));
+    assert_eq!(hub.state.lock().sequence, 1);
+    allocations(&|| emitter.report(socket_fact(0)));
+    for n in 1..8 {
+        emitter.report(socket_fact(n));
+    }
+    allocations(&|| {
+        for n in 8..1024 {
+            emitter.report(socket_fact(n));
+        }
+    });
+    assert_eq!(hub.state.lock().sequence, 8);
+    tokio::time::advance(Duration::from_millis(9999)).await;
+    allocations(&|| emitter.report(socket_fact(8)));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    emitter.report(socket_fact(0));
+    assert_eq!(hub.state.lock().sequence, 9);
+}
+
+#[test]
+fn socket_event_rejects_unknown_reasons_and_non_ip_addresses() {
+    let hub = hub();
+    for (ip, reason) in [
+        ("origin.invalid", "permission_denied"),
+        ("127.0.0.1:53", "host_unreachable"),
+        ("::1", "other"),
+    ] {
+        assert!(
+            hub.payload(
+                "x-honk.socket_error",
+                &json!({"dialed_ip":ip,"os_error":reason}),
+                None
+            )
+            .is_none()
+        );
+    }
+    let (_, bytes) = hub
+        .payload(
+            "x-honk.socket_error",
+            &json!({"dialed_ip":"::ffff:192.0.2.1","os_error":"permission_denied","url":"private"}),
+            None,
+        )
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["dialed_ip"], "192.0.2.1");
+    assert_eq!(value.as_object().unwrap().len(), 4);
+    assert!(value.get("url").is_none());
 }
 
 #[tokio::test]

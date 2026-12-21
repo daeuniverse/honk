@@ -358,7 +358,7 @@ async fn test_relay_auto_live_progress_matches_stats() {
     let relay = tokio::spawn(async move {
         let (client, client_addr) = listener.accept().await.unwrap();
         let upstream = TcpStream::connect(echo).await.unwrap();
-        relay_auto(client, upstream, client_addr, echo, Some(progress)).await
+        relay_auto(client, upstream, client_addr, echo, Some(progress), None).await
     });
 
     let mut client = TcpStream::connect(front).await.unwrap();

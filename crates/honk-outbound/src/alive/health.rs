@@ -404,6 +404,9 @@ impl AliveDialerSet {
                 .get_or_create_collection(node_id, idx)
                 .mark_probe_unavailable();
         }
+        if changed || force {
+            self.health_changed.notify_waiters();
+        }
         Some(ProbeChange::from_evidence(
             changed && !force,
             first || changed,

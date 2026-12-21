@@ -135,7 +135,13 @@ pub fn set_urltest_resolver(hook: UrltestResolver) {
     *URLTEST_RESOLVER.write() = Some(hook);
 }
 
-pub const URLTEST_MAX_CONCURRENT: usize = 10;
+pub const URLTEST_MAX_CONCURRENT: usize = 32;
+
+/// Manual probe width. The generation ceiling already includes the FD budget;
+/// physical connects still acquire the generation and process permits.
+pub fn urltest_concurrency(generation: &crate::runtime::OutboundRuntimeRegistry) -> usize {
+    URLTEST_MAX_CONCURRENT.min(generation.dial_limit())
+}
 
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,
@@ -564,7 +570,7 @@ async fn urltest_group_impl(
     cancel: ProbeCancellation,
 ) -> Vec<(String, anyhow::Result<Duration>)> {
     let timeout = urltest_timeout(timeout);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(urltest_concurrency(generation)));
     let url = url.to_string();
     let mut join_set = tokio::task::JoinSet::new();
     for (node, ticket) in members {

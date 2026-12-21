@@ -350,6 +350,61 @@ fn test_parse_subscription_skips_proxy_plugins() {
     assert_eq!(simple_nodes[0].name, "plain");
 }
 
+#[test]
+fn redirect_policy_checks_each_scheme_but_keeps_the_initial_private_scope() {
+    const PLAIN: &str = "http://source.invalid/sub";
+    const SECURE: &str = "https://source.invalid/sub";
+    const PRIVATE: &str = "http://127.0.0.1/private";
+    const OTHER: &str = "ftp://source.invalid/sub";
+    for (urls, count, stage) in [
+        (&[PLAIN][..], 1, None),
+        (&[PLAIN, PLAIN][..], 2, None),
+        (&[PLAIN, SECURE][..], 2, None),
+        (&[SECURE, PLAIN][..], 1, Some(Some("redirect_downgrade"))),
+        (
+            &[PLAIN, SECURE, PLAIN][..],
+            2,
+            Some(Some("redirect_downgrade")),
+        ),
+        (&[PRIVATE, PLAIN, PRIVATE][..], 3, None),
+        (&[PLAIN, PRIVATE][..], 1, Some(None)),
+        (&[SECURE, OTHER][..], 1, Some(None)),
+    ] {
+        let sub = Subscription {
+            url: urls[0].into(),
+            ..Default::default()
+        };
+        let origin = url::Url::parse(urls[0]).unwrap();
+        let mut current = origin.clone();
+        let mut visited = vec![urls[0]];
+        let mut error = None;
+        for &next_str in &urls[1..] {
+            let next = current.join(next_str).unwrap();
+            match check_subscription_redirect(&origin, &current, &next, &sub) {
+                Ok(()) => {
+                    visited.push(next_str);
+                    current = next;
+                }
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        assert_eq!(visited, urls[..count]);
+        match stage {
+            None => assert!(error.is_none()),
+            Some(expected) => {
+                let error = error.unwrap();
+                assert_eq!(failure_code(&error), "fetch_failed");
+                let failure = failure_stage(&error);
+                assert_eq!(failure.as_ref().map(|f| f.stage), expected);
+                assert!(failure.is_none_or(|f| f.via.is_none() && f.socket_error.is_none()));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn subscription_redirects_retain_same_origin_auth_and_strip_it_permanently() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -452,42 +507,46 @@ async fn configured_subscription_user_agent_reaches_fetch_request() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 256];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let size = stream.read(&mut chunk).await.unwrap();
-            assert!(size > 0);
-            request.extend_from_slice(&chunk[..size]);
-        }
-        assert!(String::from_utf8_lossy(&request).lines().any(|line| {
-            line.trim_end_matches('\r')
-                .eq_ignore_ascii_case("user-agent: provider/2.0")
-        }));
-        let body = "socks5://127.0.0.1:1080#node";
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+        for agent in ["provider/2.0", "inherited/1.0"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.contains(&format!("user-agent: {agent}\r\n")));
+            assert_eq!(request.matches("user-agent:").count(), 1);
+            let body = "socks5://127.0.0.1:1080#node";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+                .await
+                .unwrap();
+        }
     });
     let config = honk_config::parser::parse_dae_config(&format!(
-            "subscription {{\nprovider: {{\nurl: 'http://{address}/sub'\nua: 'provider/2.0'\ninterval: 0\ndownload_detour: direct\n}}\n}}"
-        ))
-        .unwrap();
-
-    let nodes = SubscriptionManager::new()
-        .unwrap()
-        .fetch(&config.subscriptions[0])
-        .await
-        .unwrap();
+        r#"
+        assets {{
+            subscription {{ ua: 'inherited/1.0' }}
+        }}
+        subscription {{
+            provider: 'http://{address}/sub' {{ ua: 'provider/2.0' }}
+            other: 'http://{address}/other'
+        }}
+    "#
+    ))
+    .unwrap();
+    let manager = SubscriptionManager::new().unwrap();
+    for mut sub in config.subscriptions {
+        sub.download_detour = "direct".into();
+        assert_eq!(manager.fetch(&sub).await.unwrap().len(), 1);
+    }
     server.await.unwrap();
-    assert_eq!(nodes.len(), 1);
 }
 
 #[tokio::test]
@@ -593,7 +652,7 @@ async fn fetch_error_chain_redacts_subscription_url() {
         assert!(
             request
                 .lines()
-                .any(|line| { line.trim_end_matches('\r').eq_ignore_ascii_case(&expected) })
+                .any(|line| line.trim_end_matches('\r').eq_ignore_ascii_case(&expected))
         );
         stream
             .write_all(

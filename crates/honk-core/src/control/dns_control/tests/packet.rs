@@ -1,5 +1,82 @@
 use super::*;
 
+#[cfg(all(feature = "embedded", packet_datapath, target_os = "linux"))]
+#[tokio::test]
+async fn embedded_aaaa_withdraws_only_the_ipv6_fact() {
+    use crate::dns::runtime::{
+        DnsRuntime, DnsRuntimeParts, RoutingProjectionSnapshot, RuntimeGeneration,
+    };
+    let query = honk_dns::wire::build_dns_query("example.com", 28);
+    let v6: std::net::Ipv6Addr = "2001:db8::17".parse().unwrap();
+    let v4: std::net::IpAddr = [192, 0, 2, 17].into();
+    let mut answer = query.clone();
+    answer[2..4].copy_from_slice(&[0x81, 0x80]);
+    answer[7] = 1;
+    answer.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+    answer.extend_from_slice(&v6.octets());
+    let (controller, upstream) = test_controller(answer, Duration::ZERO);
+    let router = host_dns_test_router();
+    let snapshot = Arc::new(RoutingProjectionSnapshot::new(1, router.clone()));
+    controller
+        .runtime_provider()
+        .publish(DnsRuntime::new(DnsRuntimeParts {
+            generation: RuntimeGeneration::new(1),
+            resources: controller.resources(),
+            routing_projection: snapshot.clone(),
+            outbound_runtime: None,
+            transport: Arc::new(NoopRuntimeTransport),
+        }));
+    let projection = controller.routing_projection();
+    projection
+        .prepare_snapshot_publication()
+        .commit(snapshot.clone(), None);
+    let fact = |ip| {
+        projection
+            .packet_domain_bitmap(ip, &router, 1)
+            .unwrap()
+            .bitmap
+    };
+    let admission = controller.admit_query_in(false, true).unwrap();
+    let ips = [v4];
+    assert!(projection.try_submit(
+        &|| false,
+        &snapshot,
+        crate::dns::projection::ProjectionObservation::Positive {
+            domain: "example.com",
+            family: honk_outbound::alive::IpVersion::V4,
+            ips: &ips,
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(60),
+            source: crate::dns::projection::ProjectionSource::Fresh,
+        }
+    ));
+    let telemetry = crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false);
+    let result = controller
+        .answer_query(&admission, &telemetry, DnsRequestMeta::EMPTY, &|| false)
+        .await
+        .unwrap();
+    assert!(result.wire().ends_with(&v6.octets()));
+    assert!(fact(v6.into()).is_some());
+    assert!(fact(v4).is_some());
+    drop(admission);
+
+    let before = upstream.calls.load(Ordering::Relaxed);
+    controller
+        .dns_service()
+        .suppress_client_aaaa
+        .store(true, Ordering::Relaxed);
+    let admission = controller.admit_query_in(false, true).unwrap();
+    let result = controller
+        .answer_query(&admission, &telemetry, DnsRequestMeta::EMPTY, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(&result.wire()[6..8], &[0, 0]);
+    assert!(fact(v6.into()).is_none());
+    assert!(fact(v4).is_some());
+    assert_eq!(upstream.calls.load(Ordering::Relaxed), before);
+    drop(admission);
+    controller.shutdown(Duration::from_secs(1)).await;
+}
+
 #[tokio::test]
 async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
     struct Answers;

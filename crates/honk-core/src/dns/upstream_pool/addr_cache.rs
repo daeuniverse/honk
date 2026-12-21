@@ -51,7 +51,8 @@ pub(super) struct Answer {
 }
 
 impl Answer {
-    fn new(Records { mut ips, min_ttl }: Records) -> Self {
+    fn new(records: Records) -> Self {
+        let mut ips = records.ips;
         // Records are distinct and preferred-family first. Reserve a secondary seat.
         if ips.len() > 8 {
             if let Some(&other) = ips.iter().find(|ip| ip.is_ipv4() != ips[0].is_ipv4())
@@ -61,8 +62,9 @@ impl Answer {
             }
             ips.truncate(8);
         }
-        let expires =
-            min_ttl.map(|ttl| Instant::now() + Duration::from_secs(ttl.clamp(5, 300).into()));
+        let expires = records
+            .min_ttl
+            .map(|ttl| Instant::now() + Duration::from_secs(ttl.clamp(5, 300).into()));
         Self { ips, expires }
     }
 
@@ -275,6 +277,7 @@ mod tests {
             let answer = Arc::new(Answer::new(Records {
                 ips: ips.clone(),
                 min_ttl: Some(ttl),
+                sort_by_strategy: false,
             }));
             assert_eq!(answer.ips.len(), 8);
             assert!(answer.ips[7].is_ipv6());

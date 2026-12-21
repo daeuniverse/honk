@@ -374,7 +374,14 @@ impl Stack {
             };
             self.cache = Some((tuple, id));
             if let Some(Flow::Tcp(t)) = slot.flow.as_mut() {
-                let input = t.input(now, &h, &seg[off..], gso, self.pool.at(now));
+                let input = t.input(
+                    now,
+                    &h,
+                    &seg[off..],
+                    gso,
+                    self.pool.at(now),
+                    self.cfg.fin_wait2_timeout,
+                );
                 if REPORT && input.accepted {
                     report.outcome = ReceiveOutcome::TcpAccepted(id);
                 }
@@ -388,6 +395,7 @@ impl Stack {
         if reopen.is_none()
             && let Some(&index) = self.table.timewait.get(&tuple)
         {
+            let mut refreshed = false;
             let slot = &mut self.table.slots[index as usize];
             if let Some(Flow::TimeWait(t)) = slot.flow.as_mut() {
                 let args = (
@@ -395,14 +403,15 @@ impl Stack {
                     t.snd_nxt,
                     t.rcv_nxt,
                     t.max_snd_wnd,
-                    t.ts_recent,
+                    t.ts_recent(),
                 );
                 let fin =
                     crate::tcp::valid_timewait_fin(&h, args.0, args.1, args.2, args.3, args.4);
                 if fin {
-                    t.expiry = now + crate::tcp::TIME_WAIT;
-                    if t.ts_recent.is_some() {
-                        t.ts_recent = h.options.timestamps.map(|v| v.0);
+                    t.expiry = t.expiry.max(now + crate::tcp::TIME_WAIT);
+                    refreshed = true;
+                    if t.has_ts_recent {
+                        t.set_ts_recent(h.options.timestamps.map(|v| v.0));
                     }
                 }
                 let accepted = fin
@@ -422,6 +431,9 @@ impl Stack {
                         generation: slot.generation,
                     });
                 }
+            }
+            if refreshed {
+                self.table.touch_timewait(index);
             }
             self.timers.refresh(&mut self.table, index);
             return Rx::Consumed;

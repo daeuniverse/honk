@@ -754,6 +754,48 @@ impl UdpFilter for Filter {
     }
 }
 #[tokio::test]
+async fn direct_send_failure_identifies_the_filtered_wire_peer() {
+    struct Redirect(SocketAddr);
+    impl UdpFilter for Redirect {
+        fn encode(
+            &mut self,
+            _: SocketAddr,
+            bytes: &[u8],
+            wire: &mut Vec<u8>,
+        ) -> io::Result<SocketAddr> {
+            wire.extend_from_slice(bytes);
+            Ok(self.0)
+        }
+        fn decode(&mut self, _: SocketAddr, _: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            None
+        }
+    }
+    let wire = SocketAddr::from(([127, 0, 0, 2], 443));
+    let remote = SocketAddr::from(([127, 0, 0, 3], 8443));
+    let socket = direct();
+    socket.plain_send.lock().push_back(Err(libc::ENETUNREACH));
+    let io = DriverIo::direct(Arc::new(socket)).with_filter(Some(Box::new(Redirect(wire))));
+    let result = bounded(QuicConnection::connect(
+        Driver::new(
+            io,
+            remote,
+            settings("filtered-refusal", Default::default()),
+            Default::default(),
+        )
+        .unwrap(),
+        None,
+    ))
+    .await;
+    let error = result.expect_err("driver reports its failed physical send");
+    let fact = crate::socket_error::PhysicalSocketError::extract(error.as_ref()).unwrap();
+    assert_eq!(fact.dialed_ip, wire.ip());
+    assert_eq!(
+        fact.os_error,
+        crate::socket_error::SocketOsError::NetworkUnreachable
+    );
+}
+
+#[tokio::test]
 async fn salamander_wire_uses_hop_port_and_restores_base_peer() {
     bounded(async {
         let inbound = Arc::<AtomicUsize>::default();
@@ -965,4 +1007,49 @@ async fn dropping_unfinished_reader_stops_only_its_peer_stream() {
         assert!(conn.shutdown(Duration::from_secs(1)).await);
     })
     .await;
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn direct_udp_transport_obeys_physical_socket_purpose() {
+    use crate::proxy::SocketPurpose;
+    use crate::util::{ProtectPolicy, SocketProtector, socket_protection_refused};
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::engine::tests::direct::direct_udp_transport_obeys_physical_socket_purpose",
+    ) {
+        return;
+    }
+    struct Reject;
+    impl SocketProtector for Reject {
+        fn protect(&self, _: std::os::fd::RawFd) -> io::Result<()> {
+            panic!("missing purpose")
+        }
+        fn protect_for(&self, _: std::os::fd::RawFd, purpose: SocketPurpose) -> io::Result<()> {
+            Err(match purpose {
+                SocketPurpose::ProxyOrControl => io::ErrorKind::PermissionDenied,
+                SocketPurpose::AppDirect => io::ErrorKind::Unsupported,
+                SocketPurpose::RuleDirect => {
+                    panic!("QUIC DirectUdp is not a direct policy decision")
+                }
+            }
+            .into())
+        }
+    }
+    ProtectPolicy::Active(Arc::new(Reject)).install(None, true);
+    let peer = "192.0.2.1:443".parse().unwrap();
+    let ctrl = DirectUdp::bind(peer).await.err().unwrap();
+    assert!(socket_protection_refused(&ctrl));
+    assert_eq!(ctrl.kind(), io::ErrorKind::PermissionDenied);
+    let dns = SocketPurpose::AppDirect
+        .scope(DirectUdp::bind(peer))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(dns.kind(), io::ErrorKind::Unsupported);
+    assert!(socket_protection_refused(&dns));
+    let v6 = DirectUdp::bind("[::1]:443".parse().unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(v6.kind(), io::ErrorKind::AddrNotAvailable);
 }

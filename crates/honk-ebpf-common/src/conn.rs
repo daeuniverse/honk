@@ -1,4 +1,5 @@
 use crate::{RoutingMeta, TASK_COMM_LEN};
+#[cfg(feature = "ebpf-types")]
 use network_types::{
     eth::EthHdr,
     icmp::Icmpv6Hdr,
@@ -8,6 +9,7 @@ use network_types::{
 };
 
 /// Stable tuple-map element; payload snapshots and mutations hold the native lock.
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FlowMapValue<T> {
@@ -16,6 +18,7 @@ pub struct FlowMapValue<T> {
     pub value: T,
 }
 
+#[cfg(feature = "ebpf-types")]
 impl<T> FlowMapValue<T> {
     pub const fn new(value: T) -> Self {
         Self {
@@ -26,6 +29,7 @@ impl<T> FlowMapValue<T> {
     }
 }
 
+#[cfg(feature = "ebpf-types")]
 impl<T: Default> Default for FlowMapValue<T> {
     fn default() -> Self {
         Self::new(T::default())
@@ -103,12 +107,14 @@ const _: () = assert!(core::mem::offset_of!(ConnState, reserved) == 68);
 /// Native/direct and failed/incomplete publications never set this eligibility bit.
 pub const TCP_SYN_ORIGINAL_INTERCEPT: u16 = 1 << 0;
 
-const _: () = assert!(core::mem::offset_of!(FlowMapValue<ConnState>, lock) == 0);
-const _: () = assert!(core::mem::offset_of!(FlowMapValue<ConnState>, value) == 8);
-const _: () = assert!(core::mem::size_of::<FlowMapValue<ConnState>>() == 80);
-const _: () = assert!(core::mem::size_of::<FlowMapValue<crate::RedirectEntry>>() == 48);
-const _: () =
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    assert!(core::mem::offset_of!(FlowMapValue<ConnState>, lock) == 0);
+    assert!(core::mem::offset_of!(FlowMapValue<ConnState>, value) == 8);
+    assert!(core::mem::size_of::<FlowMapValue<ConnState>>() == 80);
+    assert!(core::mem::size_of::<FlowMapValue<crate::RedirectEntry>>() == 48);
     assert!(core::mem::size_of::<FlowMapValue<crate::redirect_need::RoutingHandoffEntry>>() == 80);
+};
 
 // Matches the C enum bpf_stats_key.
 // The C enum's underlying type defaults to int (32-bit); use u32 for compatibility.
@@ -254,6 +260,7 @@ const _UDP_DECISION_STATE_VALUES: () = assert!(
 /// Persistent allocator value shared by the BPF sequence map and userspace.
 /// `next` is the full raw token so older binaries can resume allocation after
 /// a rollback; `exhausted` retains their ABI and is set only at the final token.
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct UdpDecisionSequence {
@@ -262,6 +269,7 @@ pub struct UdpDecisionSequence {
     pub exhausted: u32,
 }
 
+#[cfg(feature = "ebpf-types")]
 impl Default for UdpDecisionSequence {
     fn default() -> Self {
         Self {
@@ -272,18 +280,19 @@ impl Default for UdpDecisionSequence {
     }
 }
 
-const _UDP_DECISION_SEQUENCE_SIZE: () = assert!(core::mem::size_of::<UdpDecisionSequence>() == 12);
-const _UDP_DECISION_SEQUENCE_ALIGN: () = assert!(core::mem::align_of::<UdpDecisionSequence>() == 4);
-const _UDP_DECISION_SEQUENCE_LOCK_OFFSET: () =
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    assert!(core::mem::size_of::<UdpDecisionSequence>() == 12);
+    assert!(core::mem::align_of::<UdpDecisionSequence>() == 4);
     assert!(core::mem::offset_of!(UdpDecisionSequence, lock) == 0);
-const _UDP_DECISION_SEQUENCE_NEXT_OFFSET: () =
     assert!(core::mem::offset_of!(UdpDecisionSequence, next) == 4);
-const _UDP_DECISION_SEQUENCE_EXHAUSTED_OFFSET: () =
     assert!(core::mem::offset_of!(UdpDecisionSequence, exhausted) == 8);
+};
 
 /// The SYN skb carrier has 56 bits; never truncate a wider allocation domain.
 pub const FLOW_INCARNATION_MAX: u64 = (1 << 56) - 1;
 
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlowIncarnationSequence {
@@ -292,6 +301,7 @@ pub struct FlowIncarnationSequence {
     pub next: u64,
 }
 
+#[cfg(feature = "ebpf-types")]
 impl Default for FlowIncarnationSequence {
     fn default() -> Self {
         Self {
@@ -302,11 +312,14 @@ impl Default for FlowIncarnationSequence {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<FlowIncarnationSequence>() == 16);
-const _: () = assert!(core::mem::align_of::<FlowIncarnationSequence>() == 8);
-const _: () = assert!(core::mem::offset_of!(FlowIncarnationSequence, lock) == 0);
-const _: () = assert!(core::mem::offset_of!(FlowIncarnationSequence, padding) == 4);
-const _: () = assert!(core::mem::offset_of!(FlowIncarnationSequence, next) == 8);
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    assert!(core::mem::size_of::<FlowIncarnationSequence>() == 16);
+    assert!(core::mem::align_of::<FlowIncarnationSequence>() == 8);
+    assert!(core::mem::offset_of!(FlowIncarnationSequence, lock) == 0);
+    assert!(core::mem::offset_of!(FlowIncarnationSequence, padding) == 4);
+    assert!(core::mem::offset_of!(FlowIncarnationSequence, next) == 8);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,6 +340,7 @@ pub fn tcp_conn_state_expired(state: &ConnState, elapsed_ns: u64) -> bool {
     state.state == TcpState::TcpStateClosing as u8 && elapsed_ns > TCP_CONN_STATE_CLOSING_TIMEOUT_NS
 }
 
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ParseTransportCtx {
@@ -345,9 +359,7 @@ pub struct ParseTransportCtx {
 
 // Every field is counted, including explicit padding and the lock's u32 value.
 const _: () = {
-    use aya_ebpf_bindings::bindings::bpf_spin_lock;
     use core::mem::size_of;
-    assert!(size_of::<bpf_spin_lock>() == size_of::<u32>());
     assert!(
         size_of::<ConnState>()
             == 1 + 1
@@ -364,11 +376,18 @@ const _: () = {
                 + 4
                 + 4
     );
-    assert!(size_of::<UdpDecisionSequence>() == size_of::<bpf_spin_lock>() + 4 + 4);
-    assert!(size_of::<FlowIncarnationSequence>() == size_of::<bpf_spin_lock>() + 4 + 8);
     assert!(size_of::<RetirementFence>() == 8 + 4 + 4);
     assert!(size_of::<FragmentKey>() == 16 + 16 + 4 + 1 + 3);
     assert!(size_of::<FragmentVerdict>() == 4 + 4 + 8);
+};
+
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    use aya_ebpf_bindings::bindings::bpf_spin_lock;
+    use core::mem::size_of;
+    assert!(size_of::<bpf_spin_lock>() == size_of::<u32>());
+    assert!(size_of::<UdpDecisionSequence>() == size_of::<bpf_spin_lock>() + 4 + 4);
+    assert!(size_of::<FlowIncarnationSequence>() == size_of::<bpf_spin_lock>() + 4 + 8);
     assert!(
         size_of::<FlowMapValue<ConnState>>()
             == size_of::<bpf_spin_lock>() + 4 + size_of::<ConnState>()

@@ -272,6 +272,8 @@ impl ControlPlaneHandle {
                     })
                 }
                 Err(error) => {
+                    crate::logging::audit_dial_failure("udp", &error);
+                    stats.report_socket_error(error.as_ref());
                     if let Some(attempt) = &mut native_attempt {
                         attempt.tcp_finished(Some(&error), node);
                     }

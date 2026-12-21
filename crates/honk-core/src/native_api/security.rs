@@ -41,13 +41,17 @@ impl RequestRate {
     }
 
     pub(super) fn admit(&self, id: &RequestId) -> Result<(), ApiError> {
+        self.admit_with_limit(id, REQUESTS_PER_MINUTE)
+    }
+
+    pub(super) fn admit_with_limit(&self, id: &RequestId, limit: u32) -> Result<(), ApiError> {
         let now = Instant::now();
         let mut window = self.0.lock();
         let elapsed = now.duration_since(window.0);
         if elapsed >= std::time::Duration::from_secs(60) {
             *window = (now, 0);
         }
-        if window.1 == REQUESTS_PER_MINUTE {
+        if window.1 >= limit {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::RateLimited,

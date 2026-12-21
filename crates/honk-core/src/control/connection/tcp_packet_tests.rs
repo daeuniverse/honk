@@ -240,7 +240,9 @@ async fn silent_packet_client_times_out_without_outbound_fault() -> anyhow::Resu
                 let handle = plane.spawn_handle();
                 let flow = reader.take().unwrap();
                 let task =
-                    tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
+                    tokio::spawn(
+                        async move { handle.serve_packet_connection(flow, None, None).await },
+                    );
                 let (peer, _) = listener.accept().await?;
                 while outbound.snapshot().active_conns != 1 {
                     tokio::task::yield_now().await;
@@ -1154,7 +1156,8 @@ async fn packet_tcp_refuses_reserved_mark_before_legacy_socket_dial() -> anyhow:
         let replacement = Arc::new(Router::from_config(&routing)?);
         handle.published.update_for_test(|g| g.router = replacement);
     }
-    let serving = tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
+    let serving =
+        tokio::spawn(async move { handle.serve_packet_connection(flow, None, None).await });
     wire.settle(&serving).await?;
     assert!(serving.await?.is_err());
     assert!(
@@ -1242,7 +1245,8 @@ async fn upstream_read_deadline_after_payload_counts_as_an_outbound_error() -> a
             .stats
             .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group);
         let (mut wire, flow) = Wire::connect(dst)?;
-        let task = tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
+        let task =
+            tokio::spawn(async move { handle.serve_packet_connection(flow, None, None).await });
         let (mut peer, _) = listener.accept().await?;
         peer.write_all(b"y").await?;
         wire.until(|wire| wire.received == b"y").await?;
@@ -1269,7 +1273,7 @@ async fn packet_tcp_routes_real_loopback_and_keeps_close_until_output_release() 
             handle.connection_tracker.enable();
             let worker = handle.clone();
             let serving =
-                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
             let (mut server, _) =
                 tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
             wire.send(b"packet request");
@@ -1374,7 +1378,8 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
             .update_for_test(|g| g.config = Arc::new(next));
         *mode.write() = crate::mode::ModeState::new("Global", "block");
         let worker = handle.clone();
-        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+        let serving =
+            tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
         let (mut server, _) =
             tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
         wire.send(b"admitted");
@@ -1448,7 +1453,7 @@ async fn packet_tcp_sniffing_preserves_domain_plus_and_initial_must() -> anyhow:
             let handle = plane.spawn_handle();
             let worker = handle.clone();
             let serving =
-                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
             let request = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
             wire.send(request);
             if blocked {
@@ -1515,7 +1520,8 @@ async fn packet_tcp_sniff_keeps_the_admitted_process() -> anyhow::Result<()> {
     let handle = plane.spawn_handle();
     handle.connection_tracker.enable();
     let worker = handle.clone();
-    let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+    let serving =
+        tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
     let request = b"GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n";
     wire.send(request);
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
@@ -1598,7 +1604,7 @@ async fn packet_tcp_dns_policy_precedes_framed_controller_and_must_uses_real_pro
             let handle = plane.spawn_handle();
             let worker = handle.clone();
             let serving =
-                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
             wire.send(&framed);
             match disposition {
                 "block" => {
@@ -1724,7 +1730,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             )?;
             let handle = plane.spawn_handle();
             let serving =
-                tokio::spawn(async move { handle.serve_packet_connection(stream, None).await });
+                tokio::spawn(async move { handle.serve_packet_connection(stream, None, None).await });
             let mut request = dns_query_payload();
             request[13] = b'w';
             wan.send(&[&(request.len() as u16).to_be_bytes()[..], &request].concat());
@@ -1754,7 +1760,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
 
         let handle = plane.spawn_handle();
         let worker = handle.clone();
-        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
         let query = dns_query_payload();
         let mut framed = (query.len() as u16).to_be_bytes().to_vec();
         framed.extend_from_slice(&query);
@@ -1798,7 +1804,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             wire.pump();
             let worker = handle.clone();
             let serving =
-                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None, None).await });
             if target == destination {
                 tokio::select! {
                     result = wire.until(|_| serving.is_finished()) => result?,

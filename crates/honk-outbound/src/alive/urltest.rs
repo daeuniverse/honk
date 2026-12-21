@@ -437,6 +437,7 @@ impl AliveDialerSet {
         if e.alive && e.consecutive_failures >= probe_failure_threshold(ProbeDomain::Tcp) {
             e.alive = false;
             drop(states);
+            self.health_changed.notify_waiters();
             self.notify_policy_change();
         }
     }
@@ -469,14 +470,18 @@ impl AliveDialerSet {
 
     /// Cached resolved IPs for a custom check URL, resolving on first use
     /// (same caching + literal-fallback semantics as the global check URL).
-    pub(super) async fn check_ips_for_url(&self, url: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    pub(super) async fn check_ips_for_url(
+        &self,
+        url: &str,
+        cancel: &super::ProbeCancellation,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
         if let Some(ips) = self.url_check_ips.read().get(url) {
             return Ok(ips.clone());
         }
         let ips = match honk_config::check::decode_health_http_target(url) {
             Ok(target) => {
                 let port = target.port();
-                match self.resolve_host(target.host(), port).await {
+                match self.resolve_host_in(target.host(), port, cancel).await {
                     Ok(addrs) => Self::merge_check_addrs(addrs, url, port),
                     Err(error) => {
                         let literals = Self::merge_check_addrs(Vec::new(), url, port);

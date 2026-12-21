@@ -35,6 +35,7 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     sink_error: Option<io::Error>,
     send_started: Option<Instant>,
     idle: Option<Instant>,
+    delivery: Option<Delivery>,
     read_retry: Option<Instant>,
     write_retry: Option<Instant>,
     cleanup: UdpDriverCleanupGuard,
@@ -99,6 +100,7 @@ impl DirectUdpFlow {
             sink_error: None,
             send_started: None,
             idle: None,
+            delivery: None,
             read_retry: None,
             write_retry: None,
             cleanup,
@@ -236,6 +238,11 @@ impl DirectUdpFlow {
             self.followers = initial.followers.into_iter();
             self.start = None;
         }
+        // A partial TUN submission retains only the uncommitted suffix. Do
+        // not offer it again if credit and the bare deadline wake together.
+        if self.context.bare_idle.is_some() && self.idle.is_some_and(|at| turn.now >= at) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+        }
         if self.ack.is_none() {
             let has_tx = !self.tx.is_empty()
                 || self.followers.len() != 0
@@ -277,7 +284,7 @@ impl DirectUdpFlow {
                 if let Some(ack) = self.ack.take() {
                     let _ = ack.send(Ok(()));
                 }
-                self.idle = Some(now + REPLY_IDLE_TIMEOUT);
+                self.idle = Some(now + ReplyIdle::window(self.context.bare_idle, false));
                 self.socket.wake();
             }
         }
@@ -380,7 +387,8 @@ impl DirectUdpFlow {
         self.single_head = sent < offered;
         let mut bytes = 0;
         for _ in 0..sent {
-            let length = self.tx.pop_front().expect("submitted prefix").data.len();
+            let packet = self.tx.pop_front().expect("submitted prefix");
+            let length = packet.data.len();
             bytes += length;
             let c = &self.context;
             accepted_send(&c.endpoint);
@@ -393,11 +401,21 @@ impl DirectUdpFlow {
                 self.send_started.filter(|_| self.first),
                 Ok(None),
                 turn.ns,
+                c.bare_idle.is_none(),
             )
             .expect("successful socket submission");
             self.transmitted(turn.now);
         }
         bytes
+    }
+
+    fn report_physical_send(&self, error: &io::Error) {
+        if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::from_syscall(
+            self.socket.target().ip(),
+            error,
+        ) {
+            self.context.stats.report_physical_failure(fact);
+        }
     }
 
     fn send_failed(&mut self, error: io::Error, turn: &Turn) -> io::Result<bool> {
@@ -418,6 +436,7 @@ impl DirectUdpFlow {
             self.send_started.filter(|_| self.first),
             Err(classify_send_error(&c.endpoint, error)),
             turn.ns,
+            c.bare_idle.is_none(),
         )
         .unwrap_err();
         if self.first || !matches!(failure, PacketSendFailure::Congestion(_)) {
@@ -447,11 +466,16 @@ impl DirectUdpFlow {
             return Err(error);
         }
         if pending {
+            // Only physical output has asynchronous publication receipts.
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
         loop {
+            if self.context.bare_idle.is_some() && self.delivery.is_none() {
+                self.delivery = Some(self.context.endpoint.begin_delivery()?);
+            }
             self.read_batch(drive, turn)?;
             if self.rx.is_empty() {
+                self.delivery = None;
                 break;
             }
             if turn.packets == 0 || turn.bytes == 0 {
@@ -472,7 +496,9 @@ impl DirectUdpFlow {
                 }
             }
             if self.rx.is_empty() {
-                self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                if self.context.bare_idle.is_none() {
+                    self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                }
                 continue;
             }
             let mut slices = [&[][..]; TURN];
@@ -518,8 +544,14 @@ impl DirectUdpFlow {
             if let Some(error) = batch.error {
                 self.sink_error = Some(self.context.endpoint.delivery_error(error));
             }
-            self.idle = (!self.sink.pending() && self.rx.is_empty())
-                .then_some(turn.now + REPLY_IDLE_TIMEOUT);
+            if let Some(idle) = self.context.bare_idle {
+                if batch.accepted != 0 {
+                    self.idle = Some(turn.now + idle.replied);
+                }
+            } else {
+                self.idle = (!self.sink.pending() && self.rx.is_empty())
+                    .then_some(turn.now + REPLY_IDLE_TIMEOUT);
+            }
             if self.sink.pending() {
                 return Ok(());
             }

@@ -371,9 +371,11 @@ impl Socks5Handler {
         node: &Node,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<(UdpSocket, SocketAddr, TcpStream)> {
+        let epoch = crate::util::current_network_epoch();
         let addr = format!("{}:{}", node.host(), node.port);
         debug!("SOCKS5 UDP: connecting control channel to {}", addr);
-        let mut control = crate::util::connect_outbound(&addr, connect_timeout).await?;
+        let mut control = crate::util::connect_proxy(&addr, connect_timeout).await?;
+        epoch.check()?;
         let config = node.socks5().unwrap();
         let relay_addr = Self::udp_associate(
             &mut control,
@@ -381,17 +383,11 @@ impl Socks5Handler {
             config.password.as_deref(),
         )
         .await?;
+        epoch.check()?;
 
         // Bind with the relay's address family, not the control connection's
         // family: SOCKS5 may return a v4 relay over a v6 control connection.
-        let bind_addr: SocketAddr = if relay_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("hardcoded IPv4 bind address")
-        } else {
-            "[::]:0".parse().expect("hardcoded IPv6 bind address")
-        };
-        let udp_socket = tokio::net::UdpSocket::from_std(
-            crate::util::udp_bind_for_peer(bind_addr, relay_addr).await?,
-        )?;
+        let udp_socket = crate::util::udp_bind_tokio_for_peer(relay_addr, epoch).await?;
         debug!("SOCKS5 UDP: bound to {}", udp_socket.local_addr()?);
 
         Ok((udp_socket, relay_addr, control))
@@ -406,10 +402,15 @@ impl Socks5Handler {
         if target_domain.is_some_and(|domain| domain.len() > usize::from(u8::MAX)) {
             anyhow::bail!("SOCKS5 UDP domain exceeds 255 bytes");
         }
+        let epoch = crate::util::current_network_epoch();
         let (socket, relay_addr, control) = Self::udp_association(node, connect_timeout).await?;
-        socket.connect(relay_addr).await?;
+        let connected = socket.connect(relay_addr).await;
+        epoch.check()?;
+        connected
+            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(relay_addr.ip(), e))?;
         Ok(Socks5UdpTransport {
             socket,
+            relay_ip: relay_addr.ip(),
             control,
             recv_buf: Default::default(),
             target_addr: target,
@@ -430,6 +431,7 @@ enum WireSource<'a> {
 #[derive(Debug)]
 struct Socks5UdpTransport {
     socket: UdpSocket,
+    relay_ip: std::net::IpAddr,
     control: TcpStream,
     // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
     recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,

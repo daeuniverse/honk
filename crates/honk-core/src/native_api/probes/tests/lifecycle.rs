@@ -2,6 +2,7 @@ use super::*;
 
 struct PrivateChildProbe {
     panic: bool,
+    owner: Arc<()>,
 }
 
 #[async_trait::async_trait]
@@ -29,8 +30,10 @@ impl honk_outbound::proxy::TcpOutbound for PrivateChildProbe {
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
         let scope = honk_outbound::runtime::TaskScope::capture();
         let panic = self.panic;
+        let owner = Arc::clone(&self.owner);
         let child = scope
             .spawn(async move {
+                let _owner = owner;
                 if panic {
                     panic!("private protocol child failed");
                 }
@@ -70,7 +73,10 @@ async fn private_child_panic_fails_operation_and_pause_without_negating_measurem
         let mut registry = honk_outbound::proxy::ProxyRegistry::new();
         registry.register(honk_outbound::proxy::ProtocolEntry::new(
             honk_config::types::NodeProtocol::Direct,
-            Arc::new(PrivateChildProbe { panic }),
+            Arc::new(PrivateChildProbe {
+                panic,
+                owner: Arc::new(()),
+            }),
         ));
         Arc::get_mut(&mut state).unwrap().proxy_registry = Arc::new(registry);
         let service = &state.observation.probes;
@@ -129,6 +135,58 @@ async fn private_child_panic_fails_operation_and_pause_without_negating_measurem
         worker.await.unwrap();
         peer.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn attempt_timeout_joins_the_private_child_before_returning() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.global.tcp_check_url = vec![format!("http://{}/held", listener.local_addr().unwrap())];
+    let mut state = state(config).await;
+    let mut registry = honk_outbound::proxy::ProxyRegistry::new();
+    let owner = Arc::new(());
+    registry.register(honk_outbound::proxy::ProtocolEntry::new(
+        honk_config::types::NodeProtocol::Direct,
+        Arc::new(PrivateChildProbe {
+            panic: false,
+            owner: owner.clone(),
+        }),
+    ));
+    Arc::get_mut(&mut state).unwrap().proxy_registry = Arc::new(registry);
+    let mut input = request(
+        json!({"type":"node","node_id":honk_config::config::DIRECT_NODE_ID}),
+        "http",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    input["attempt_timeout_ms"] = json!(500);
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_cancel, stop) = watch::channel(false);
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        receive_headers(&mut stream).await;
+        assert_eq!(Arc::strong_count(&owner), 3);
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    };
+    let measure = async {
+        execute(&state, &mut plan, Instant::now() + DEADLINE, stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            Arc::strong_count(&owner),
+            2,
+            "private child still retaining the runtime"
+        );
+        assert_eq!(plan.result.results[0].error, Some("deadline"));
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(peer, measure)
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

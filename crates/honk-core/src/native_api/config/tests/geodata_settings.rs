@@ -159,6 +159,19 @@ async fn custom_port_override_verifies_and_activates_after_failed_mirrors() {
 
 #[tokio::test]
 async fn a_failed_download_names_its_asset_and_the_rejected_status() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_GEO_UPDATE_WARN_CHILD",
+        "native_api::config::tests::geodata_settings::a_failed_download_names_its_asset_and_the_rejected_status",
+    ) {
+        return;
+    }
+    let output = tempfile::NamedTempFile::new().unwrap();
+    tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .try_init()
+        .unwrap();
     let site = geosite("new.example");
     let mirror = Mirror::new(vec![
         ("/geosite.dat", "200 OK", site),
@@ -185,6 +198,23 @@ async fn a_failed_download_names_its_asset_and_the_rejected_status() {
     assert_eq!(details["asset"], "geoip");
     assert_eq!(details["http_status"], 403);
     assert_eq!(details["committed"], false);
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    let fields = log
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()["fields"].take())
+        .find(|f| f["message"] == "Geodata update failed")
+        .unwrap();
+    assert_eq!(fields["diagnostic_code"], "checksum_failed");
+    assert_eq!(
+        serde_json::from_str::<Value>(fields["details"].as_str().unwrap()).unwrap(),
+        *details
+    );
+    assert!(
+        fields["hint"]
+            .as_str()
+            .unwrap()
+            .contains("geodata.verify_checksum")
+    );
     fixture.shutdown().await;
     mirror.close().await;
 }
@@ -344,6 +374,97 @@ async fn auto_update_stays_settable_while_the_configuration_names_urls() {
         settings["geodata"]["auto_update"],
         json!({"enabled": false, "interval_hours": 24, "cron": "30 4 * * 1-5"})
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn log_level_conditions_guard_only_the_current_override() {
+    let fixture = Fixture::new_with_state(Access::Admin, |root, _| {
+        std::fs::create_dir(root.join("state")).unwrap();
+    })
+    .await;
+    let response = fixture.request(Method::GET, SETTINGS).send().await.unwrap();
+    assert!(!response.headers().contains_key("etag"));
+    let initial = ok(response).await;
+    assert_eq!(initial["log"].get("level_version"), Some(&Value::Null));
+    let patch = async |tag: &str, body: Value| {
+        fixture
+            .request(Method::PATCH, SETTINGS)
+            .header("if-match", tag)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let level = json!({"log":{"level":"debug"}});
+    error(
+        patch("*", level.clone()).await,
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
+    )
+    .await;
+    let first = ok(patch_settings(&fixture, level.clone()).await).await;
+    let version = |value: &Value| {
+        uuid::Uuid::parse_str(value["log"]["level_version"].as_str().unwrap()).unwrap()
+    };
+    let first = version(&first);
+    let tag = format!("\"{first}\"");
+    for malformed in ["", "unquoted"] {
+        error(
+            patch(malformed, level.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    for stale in [format!("W/{tag}"), "\"different\"".to_owned()] {
+        error(
+            patch(&stale, level.clone()).await,
+            StatusCode::PRECONDITION_FAILED,
+            "stale_revision",
+        )
+        .await;
+    }
+    for bad in [
+        json!({"log":{"buffered_records":128}}),
+        json!({"log":{"level":"warn"},"geodata":{"verify_checksum":false}}),
+        json!({"log":{"level":"warn"},"subscriptions":{"auto_update":false}}),
+    ] {
+        error(
+            patch(&tag, bad).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    let unrelated =
+        ok(patch_settings(&fixture, json!({"log":{"buffered_records":128}})).await).await;
+    assert_eq!(version(&unrelated), first);
+    assert_eq!(unrelated["geodata"], initial["geodata"]);
+    assert_eq!(unrelated["subscriptions"], initial["subscriptions"]);
+    let (one, two) = tokio::join!(patch(&tag, level.clone()), patch(&tag, level.clone()));
+    let (won, lost) = if one.status().is_success() {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert!(!won.headers().contains_key("etag"));
+    let second = version(&ok(won).await);
+    assert_ne!(second, first);
+    error(lost, StatusCode::PRECONDITION_FAILED, "stale_revision").await;
+    let next = version(&ok(patch("*", level.clone()).await).await);
+    assert_ne!(next, second);
+    reload(&fixture).await;
+    assert_eq!(
+        fixture.get(SETTINGS).await["log"].get("level_version"),
+        Some(&Value::Null)
+    );
+    error(
+        patch(&format!("\"{next}\""), level).await,
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
+    )
+    .await;
     fixture.shutdown().await;
 }
 

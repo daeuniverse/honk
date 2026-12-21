@@ -31,6 +31,8 @@ use super::{ApiError, ErrorCode, error, timestamp, types::RequestId};
 use crate::observe::Events;
 
 pub(super) mod http;
+mod socket;
+pub(crate) use socket::SocketErrorEmitter;
 
 pub(super) const MAX_EVENTS: usize = 512;
 pub(super) const MAX_CLIENTS: usize = 16;
@@ -51,17 +53,19 @@ enum Kind {
     FlowGap,
     OperationUpdated,
     GenerationChanged,
+    SocketError,
     Log,
 }
 
 /// The kinds an event subscriber may filter on.
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 7] = [
     Kind::StreamReady,
     Kind::RuntimeUpdated,
     Kind::FlowUpdated,
     Kind::FlowGap,
     Kind::OperationUpdated,
     Kind::GenerationChanged,
+    Kind::SocketError,
 ];
 
 pub(super) fn kind_names() -> [&'static str; KINDS.len()] {
@@ -77,6 +81,7 @@ impl Kind {
             Self::FlowGap => "flow.gap",
             Self::OperationUpdated => "operation.updated",
             Self::GenerationChanged => "generation.changed",
+            Self::SocketError => "x-honk.socket_error",
             Self::Log => "log",
         }
     }
@@ -314,11 +319,46 @@ impl EventHub {
         }
     }
 
-    fn publish(&self, kind: Kind, flow: Option<&str>, make: impl FnOnce() -> Option<Payload>) {
+    fn publish_kind(&self, kind: Kind, flow: Option<&str>, make: impl FnOnce() -> Option<Payload>) {
         let epoch = self.capture_epoch();
         if !epoch.is_multiple_of(2) {
             self.publish_record(make().map(|p| (kind, p)), flow, None, epoch);
         }
+    }
+
+    pub(super) fn publish(&self, kind: &str, data: Value, flow_id: Option<&str>) {
+        let epoch = self.capture_epoch();
+        if !epoch.is_multiple_of(2) {
+            let payload = self
+                .payload(kind, &data, flow_id)
+                .map(|(kind, bytes)| (kind, Payload::Encoded(bytes)));
+            self.publish_record(payload, flow_id, None, epoch);
+        }
+    }
+
+    fn payload(&self, kind: &str, data: &Value, flow_id: Option<&str>) -> Option<(Kind, Bytes)> {
+        let kind = Kind::parse(kind)?;
+        let mut payload = json!({
+            "instance_id": self.instance_id,
+            "observed_at": timestamp(SystemTime::now()),
+        });
+        let object = payload.as_object_mut()?;
+        match kind {
+            Kind::SocketError if flow_id.is_none() => {
+                let ip: std::net::IpAddr = data.get("dialed_ip")?.as_str()?.parse().ok()?;
+                let reason = data.get("os_error")?.as_str()?;
+                let _: honk_outbound::socket_error::SocketOsError =
+                    serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<
+                        serde::de::value::Error,
+                    >::new(reason))
+                    .ok()?;
+                object.insert("dialed_ip".into(), json!(ip.to_canonical()));
+                object.insert("os_error".into(), json!(reason));
+            }
+            _ => return None,
+        }
+        let bytes = serde_json::to_vec(&payload).ok()?;
+        (bytes.len() <= MAX_PAYLOAD_BYTES).then_some((kind, Bytes::from(bytes)))
     }
 
     fn encoded(&self, mut fields: Value) -> Payload {
@@ -329,7 +369,7 @@ impl EventHub {
     }
 
     fn publish_update(&self, flow_id: &str, revision: u64, clock: impl FnOnce() -> SystemTime) {
-        self.publish(Kind::FlowUpdated, Some(flow_id), || {
+        self.publish_kind(Kind::FlowUpdated, Some(flow_id), || {
             identifier(flow_id)?;
             (1..=MAX_SAFE_UINT)
                 .contains(&revision)
@@ -461,6 +501,10 @@ impl EventHub {
         self.epoch.load(Ordering::Acquire)
     }
 
+    fn has_active_recording(&self) -> bool {
+        !self.capture_epoch().is_multiple_of(2)
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut state = self.state.lock();
         if !self.epoch.load(Ordering::Acquire).is_multiple_of(2) {
@@ -499,10 +543,21 @@ impl EventHub {
     }
 
     pub(super) fn operation_updated(&self, data: Value) {
-        self.publish(Kind::OperationUpdated, None, || {
+        self.publish_kind(Kind::OperationUpdated, None, || {
             let id = identifier(data.get("resource_id")?.as_str()?)?;
             let status = data.get("status")?.as_str()?;
-            matches!(status, "queued" | "running" | "succeeded" | "failed").then(|| self.encoded(json!({"resource_id":id,"status":status,"href":format!("/api/v1/operations/{id}")})))
+            if !matches!(status, "queued" | "running" | "succeeded" | "failed") {
+                return None;
+            }
+            let mut payload = json!({
+                "resource_id": id,
+                "status": status,
+                "href": format!("/api/v1/operations/{id}"),
+            });
+            if let Some(target) = data.get("target_id") {
+                payload["target_id"] = json!(identifier(target.as_str()?)?);
+            }
+            Some(self.encoded(payload))
         });
     }
 
@@ -807,19 +862,19 @@ impl Events for EventHub {
         self.publish_update(flow_id, revision, SystemTime::now);
     }
     fn runtime_updated(&self) {
-        self.publish(Kind::RuntimeUpdated, None, || {
+        self.publish_kind(Kind::RuntimeUpdated, None, || {
             Some(self.encoded(json!({"href":"/api/v1/runtime"})))
         });
     }
     fn generation_changed(&self, previous: u64, generation: u64) {
-        self.publish(Kind::GenerationChanged, None, || {
+        self.publish_kind(Kind::GenerationChanged, None, || {
             let previous = format!("{}:{previous}", self.instance_id);
             let current = format!("{}:{generation}", self.instance_id);
             Some(self.encoded(json!({"previous_generation_id":identifier(&previous)?,"generation_id":identifier(&current)?})))
         });
     }
     fn flow_gap(&self, flow_id: Option<&str>, reason: &'static str, dropped_records: u64) {
-        self.publish(Kind::FlowGap, flow_id, || {
+        self.publish_kind(Kind::FlowGap, flow_id, || {
             (matches!(reason, "evicted" | "recording_changed" | "buffer_overflow") && flow_id.is_none_or(|id| identifier(id).is_some()))
                 .then(|| self.encoded(json!({"resource_id":flow_id,"reason":reason,"dropped_records":dropped_records.to_string()})))
         });

@@ -30,7 +30,7 @@ impl Wire {
                 })
                 .collect();
             f.pool = Arc::new(UdpEndpointPool::build_pool(
-                8,
+                (8, None),
                 Arc::new(BoundReplies(sockets)),
                 budget.map(|b| budget::PoolMemory::new(8, b.clone()).unwrap()),
             ));

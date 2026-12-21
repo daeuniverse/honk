@@ -46,7 +46,10 @@ pub(crate) fn load_operator_config_captured(
     };
     let source = loaded.sources[0].source.clone();
     let config = crate::admit_operator_config(loaded.config, source, diagnostics)?;
-    Ok((config, Some(update(loaded.sources))))
+    Ok((
+        config,
+        Some(SourceUpdate::new(loaded.sources, Vec::new(), None)),
+    ))
 }
 
 pub(crate) struct DaemonSource {
@@ -239,12 +242,12 @@ impl DatabaseStartup {
                 loaded.sources[0].source.clone(),
                 diagnostics,
             )?;
-            same_data_dir(&config, data_dir)?;
+            same_data_dir(&config, data_dir, AdmissionProfile::Daemon)?;
             no_clash_api(&config)?;
             return Ok(Self {
                 store,
                 config,
-                sources: update(loaded.sources),
+                sources: SourceUpdate::new(loaded.sources, Vec::new(), None),
                 import: None,
                 head: Some(head),
             });
@@ -261,7 +264,7 @@ impl DatabaseStartup {
         Ok(Self {
             store,
             config: fresh.config,
-            sources: update(fresh.stripped.clone()),
+            sources: SourceUpdate::new(fresh.stripped.clone(), Vec::new(), None),
             import: Some(Import {
                 stripped: fresh.stripped,
                 forbidden: fresh.forbidden,
@@ -287,7 +290,7 @@ impl DatabaseStartup {
         let (head, rows) = store.revision_rows(true)?;
         if head.is_none() && rows.is_empty() {
             let fresh = FreshImport::load(entry, data_dir, diagnostics, profile)?;
-            let sources = update(fresh.stripped);
+            let sources = SourceUpdate::new(fresh.stripped, Vec::new(), None);
             Self::check_embedded_sources(&fresh.config, &sources.sources, data_dir, diagnostics)?;
             store.initialize(
                 &sources.sources,
@@ -305,7 +308,8 @@ impl DatabaseStartup {
         }
         let error = match head {
             Some(n) => match Self::embedded_revision(&store, n, data_dir, diagnostics) {
-                Ok(ready) => return Ok(EmbeddedStartup::Ready(Box::new(ready))),
+                Ok(Some(ready)) => return Ok(EmbeddedStartup::Ready(Box::new(ready))),
+                Ok(None) => anyhow!("active configuration revision does not exist"),
                 Err(e) => e,
             },
             None => anyhow!("configuration database has no active revision"),
@@ -313,7 +317,10 @@ impl DatabaseStartup {
         for row in rows {
             if Some(row.number) != head
                 && !row.sources.is_empty()
-                && Self::embedded_revision(&store, row.number, data_dir, &mut Vec::new()).is_ok()
+                && matches!(
+                    Self::embedded_revision(&store, row.number, data_dir, &mut Vec::new()),
+                    Ok(Some(_))
+                )
             {
                 return Ok(EmbeddedStartup::Recovery(
                     store,
@@ -330,23 +337,42 @@ impl DatabaseStartup {
         number: i64,
         data_dir: &Path,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> anyhow::Result<Self> {
-        let loaded = store
-            .load_revision(number, diagnostics)?
-            .ok_or(StoreError::Invalid)?;
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(loaded) = store.load_revision(number, diagnostics)? else {
+            return Ok(None);
+        };
         let profile = AdmissionProfile::EmbeddedBareTun;
         let config =
             profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
-        same_data_dir(&config, data_dir)?;
-        no_clash_api(&config)?;
+        let source = &loaded.sources[0].source;
+        same_data_dir(&config, data_dir, profile).map_err(|_| {
+            DetailedConfigError::new(
+                honk_config::error::ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                honk_config::diagnostic::SettingPath::new("global").field("data_dir"),
+                "The configuration data directory differs from the embedded data directory",
+            )
+        })?;
+        no_clash_api(&config).map_err(|_| {
+            DetailedConfigError::new(
+                honk_config::error::ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                honk_config::diagnostic::SettingPath::new("experimental")
+                    .field("clash_api")
+                    .field("external_controller"),
+                "Database mode runs without the Clash API",
+            )
+        })?;
         Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
-        Ok(Self {
+        Ok(Some(Self {
             store: store.clone(),
             config,
-            sources: update(loaded.sources),
+            sources: SourceUpdate::new(loaded.sources, Vec::new(), None),
             import: None,
             head: Some(number),
-        })
+        }))
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
@@ -416,7 +442,8 @@ impl FreshImport {
         profile: AdmissionProfile,
     ) -> anyhow::Result<Self> {
         let captured = match profile {
-            AdmissionProfile::Daemon => load_operator_config_captured(entry, diagnostics),
+            AdmissionProfile::Daemon => load_operator_config_captured(entry, diagnostics)
+                .map(|(config, update)| (config, update.map(|u| u.sources))),
             #[cfg(all(feature = "embedded", packet_datapath))]
             AdmissionProfile::EmbeddedBareTun => Config::from_dae_file_with_sources(
                 entry,
@@ -424,7 +451,7 @@ impl FreshImport {
                 SourceLimits::DEFAULT,
                 diagnostics,
             )
-            .map(|loaded| (loaded.config, Some(update(loaded.sources)))),
+            .map(|loaded| (loaded.config, Some(loaded.sources.into()))),
         };
         let (config, sources) = captured.with_context(|| {
             format!(
@@ -432,16 +459,14 @@ impl FreshImport {
                 entry.display()
             )
         })?;
-        let originals = sources
-            .ok_or_else(|| anyhow!("--store db imports a dae source tree"))?
-            .sources;
+        let originals = sources.ok_or_else(|| anyhow!("--store db imports a dae source tree"))?;
         let native = &config.experimental.native_api;
         ensure!(
             (profile.in_process() || native.enabled) && profile.can_write(native),
             "--store db needs experimental.native_api with enabled, config_write and a credential"
         );
         no_clash_api(&config)?;
-        same_data_dir(&config, data_dir)?;
+        same_data_dir(&config, data_dir, profile)?;
         let (loaded, forbidden) =
             import_tree(entry, &config, &originals).map_err(|error| match error {
                 ImportError::SecretCopy(path) => anyhow!(
@@ -478,17 +503,17 @@ fn db_exists(data_dir: &Path) -> bool {
     std::fs::symlink_metadata(data_dir.join(STATE_DIR).join(DB_FILE)).is_ok()
 }
 
-fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
-    SourceUpdate {
-        sources,
-        dependencies: Vec::new(),
-        geo_sources: None,
-    }
-}
-
-pub(crate) fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
+fn same_data_dir(
+    config: &Config,
+    data_dir: &Path,
+    profile: AdmissionProfile,
+) -> anyhow::Result<()> {
+    let configured = Path::new(&config.global.data_dir);
     ensure!(
-        Path::new(&config.global.data_dir) == data_dir,
+        configured == data_dir
+            || (profile.in_process()
+                && configured.is_absolute()
+                && configured.canonicalize().is_ok_and(|dir| dir == data_dir)),
         "global.data_dir {} differs from --data-dir {}",
         config.global.data_dir,
         data_dir.display()

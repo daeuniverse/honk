@@ -17,7 +17,7 @@ async fn packet_projection_requires_exact_published_generation_and_rebuilds_pred
             .packet_bitmap(ip, &old.matcher, 1)
             .unwrap()
             .unwrap()
-            .bitmap[0],
+            .words()[0],
         1
     );
     assert!(
@@ -33,7 +33,7 @@ async fn packet_projection_requires_exact_published_generation_and_rebuilds_pred
             .packet_bitmap(ip, &next.matcher, 2)
             .unwrap()
             .unwrap()
-            .bitmap[0],
+            .words()[0],
         2
     );
     assert!(projection.packet_bitmap(ip, &old.matcher, 1).is_err());
@@ -53,7 +53,7 @@ async fn packet_projection_requires_exact_published_generation_and_rebuilds_pred
             .packet_bitmap(late, &next.matcher, 2)
             .unwrap()
             .unwrap()
-            .bitmap,
+            .words(),
         [0; 8]
     );
     assert_eq!(projection.project(&next).len(), 2);

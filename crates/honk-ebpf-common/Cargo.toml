@@ -9,11 +9,13 @@ license.workspace = true
 # Both sides must agree on struct layouts and map keys.
 
 [features]
-aya-pod = ["dep:aya"]
+default = ["ebpf-types"]
+ebpf-types = ["dep:aya-ebpf-bindings", "dep:network-types"]
+aya-pod = ["dep:aya", "ebpf-types"]
 
 [dependencies]
-aya-ebpf-bindings.workspace = true
-network-types.workspace = true
+aya-ebpf-bindings = { workspace = true, optional = true }
+network-types = { workspace = true, optional = true }
 
 # aya is userspace-only; exclude it from BPF target builds.
 [target.'cfg(not(target_arch = "bpf"))'.dependencies]

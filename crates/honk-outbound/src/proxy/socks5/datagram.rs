@@ -80,7 +80,9 @@ impl AtomicDatagrams for Socks5UdpTransport {
             ready!(self.socket.poll_send_ready(cx))?;
             match self.with_header(target, domain, |header| {
                 self.socket.try_io(Interest::WRITABLE, || {
-                    wire::send(&self.socket, payloads.len(), |i| [header, payloads[i]])
+                    wire::send(&self.socket, payloads.len(), |i| [header, payloads[i]]).map_err(
+                        |e| crate::socket_error::PhysicalSocketError::annotate(self.relay_ip, e),
+                    )
                 })
             }) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,

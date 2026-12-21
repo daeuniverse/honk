@@ -62,6 +62,15 @@ struct PendingWrite {
 /// `(key, expire_at_unix, entry)`.
 pub(crate) type DnsRow = (String, u64, Vec<u8>);
 
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct UsageTotals {
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
+    pub(crate) connections: u64,
+}
+
+pub(crate) type UsageHours = std::collections::BTreeMap<i64, UsageTotals>;
+
 /// What became of a DNS batch that did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DnsWrite {
@@ -84,38 +93,11 @@ pub(crate) struct Maintenance {
     pub(crate) dns_expired_at: Option<u64>,
 }
 
-pub(crate) type UsageHours = std::collections::BTreeMap<i64, (u64, u64)>;
 type UsageAck = tokio::sync::oneshot::Sender<Result<(), CacheDbError>>;
 
 impl From<(Arc<UsageHours>, i64, UsageAck)> for Write {
     fn from((rows, cutoff, ack): (Arc<UsageHours>, i64, UsageAck)) -> Self {
         Self::Usage(rows, cutoff, ack)
-    }
-}
-
-impl Writer {
-    fn write_usage(&mut self, rows: &UsageHours, cutoff: i64) -> Result<(), CacheDbError> {
-        let transaction = self.connection.transaction()?;
-        {
-            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes)
-                VALUES (?1, ?2, ?3) ON CONFLICT(bucket_start) DO UPDATE SET
-                upload_bytes = min(upload_bytes, 9223372036854775807 - excluded.upload_bytes) + excluded.upload_bytes,
-                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes")?;
-            for (&hour, &(up, down)) in rows {
-                insert.execute(params![hour, unix(up), unix(down)])?;
-            }
-        }
-        transaction.execute(
-            "DELETE FROM traffic_usage_hourly WHERE bucket_start < ?1",
-            [cutoff],
-        )?;
-        if !fits(&transaction, self.budget_pages)? {
-            drop(transaction);
-            self.skip();
-            return Err(CacheDbError::Budget);
-        }
-        transaction.commit()?;
-        Ok(())
     }
 }
 
@@ -296,6 +278,36 @@ impl Writer {
         }
         transaction.commit()?;
         Ok(DnsWrite::Written)
+    }
+
+    fn write_usage(&mut self, rows: &UsageHours, cutoff: i64) -> Result<(), CacheDbError> {
+        let transaction = self.connection.transaction()?;
+        {
+            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes, connection_count)
+                VALUES (?1, ?2, ?3, ?4) ON CONFLICT(bucket_start) DO UPDATE SET
+                upload_bytes = min(upload_bytes, 9223372036854775807 - excluded.upload_bytes) + excluded.upload_bytes,
+                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes,
+                connection_count = min(connection_count, 9223372036854775807 - excluded.connection_count) + excluded.connection_count")?;
+            for (&hour, row) in rows {
+                insert.execute(params![
+                    hour,
+                    unix(row.upload_bytes),
+                    unix(row.download_bytes),
+                    unix(row.connections)
+                ])?;
+            }
+        }
+        transaction.execute(
+            "DELETE FROM traffic_usage_hourly WHERE bucket_start < ?1",
+            [cutoff],
+        )?;
+        if !fits(&transaction, self.budget_pages)? {
+            drop(transaction);
+            self.skip();
+            return Err(CacheDbError::Budget);
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     fn maintain(&mut self, work: &Maintenance) -> rusqlite::Result<()> {
@@ -700,6 +712,7 @@ impl CacheDb {
             .unwrap_or_else(|_| Err((CacheDbError::Closed, Vec::new())))
     }
 
+    /// Calls `visit(key, entry)` for every DNS row, one row at a time.
     /// Stops scanning as soon as the visitor returns false.
     pub(crate) fn for_each_dns(
         &self,

@@ -4,10 +4,11 @@ use honk_config::{
 };
 use serde::Serialize;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Default, Clone)]
@@ -53,12 +54,21 @@ pub struct EmbedOptions {
     pub data_dir: PathBuf,
     pub initial_config: PathBuf,
     pub fallback_dns: Vec<SocketAddr>,
+    /// Blocking underlying-network lookup, including startup and standby downloads.
+    /// An error or empty answer is final: no system or fallback DNS retry.
+    pub network_resolver: Option<super::NetworkResolver>,
     pub worker_threads: usize,
     pub max_blocking_threads: usize,
     pub thread_hooks: ThreadHooks,
     pub logging: EmbedLogging,
     pub tun_memory_budget_bytes: usize,
+    /// Exact pool slots. Startup fails if the FD or tunnel budget cannot fund them.
+    /// Live drivers and buffers still depend on available credit.
     pub max_udp_endpoints: usize,
+    /// Nonzero wait for the first delivered reply (10s with `new`).
+    pub udp_unreplied_timeout: Duration,
+    /// Nonzero wait after each delivered reply (30s with `new`). Uploads do not renew it.
+    pub udp_replied_timeout: Duration,
 }
 impl EmbedOptions {
     pub fn new(data_dir: impl Into<PathBuf>, initial_config: impl Into<PathBuf>) -> Self {
@@ -71,19 +81,75 @@ impl EmbedOptions {
             data_dir,
             initial_config: initial_config.into(),
             fallback_dns: Vec::new(),
+            network_resolver: None,
             worker_threads: 2,
             max_blocking_threads: 16,
             thread_hooks: ThreadHooks::default(),
             tun_memory_budget_bytes: 24 << 20,
             max_udp_endpoints: 256,
+            udp_unreplied_timeout: Duration::from_secs(10),
+            udp_replied_timeout: Duration::from_secs(30),
         }
     }
+
+    pub(super) fn canonicalize_paths(&mut self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        self.data_dir = self.data_dir.canonicalize()?;
+        // Once imported, a database revision does not need the seed file to exist.
+        self.initial_config = honk_config::paths::canonicalize_existing_prefix(
+            &std::path::absolute(&self.initial_config)?,
+        )?;
+        Ok(())
+    }
 }
+
+/// Source of an unexpected exit of an activated bare TUN worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelExitCode {
+    ReadError,
+    WriteError,
+    Eof,
+    EndpointClosed,
+    OwnerDropped,
+    WorkerPanic,
+    /// An error outside the TUN read/write path, e.g. endpoint admission.
+    WorkerError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelState {
+    Idle,
+    Running {
+        epoch: u64,
+    },
+    Failed {
+        epoch: u64,
+        reason: String,
+        code: TunnelExitCode,
+        /// Original OS error number, if the failing operation supplied one.
+        os_errno: Option<i32>,
+    },
+}
+
+/// The packet worker exited with an error, but the plane, capture budget and flushes are clean.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct WorkerExited(pub anyhow::Error);
+
 pub struct TunnelConfig {
     pub tun_fd: OwnedFd,
     pub mtu: u16,
     pub protector: Arc<dyn honk_outbound::util::SocketProtector>,
     pub fallback_dns: Vec<SocketAddr>,
+    /// Override the engine resolver for this capture. None inherits the engine default.
+    pub network_resolver: Option<super::NetworkResolver>,
+    /// Return NODATA for client AAAA, resolve outbound names as IPv4 only,
+    /// and refuse physical IPv6 sockets until the tunnel retires.
+    pub disable_ipv6: bool,
+    /// Virtual TUN DNS server IPs (e.g., Android `172.19.0.2`). `AppDirect` queries
+    /// to port 53 on these IPs forward raw wire DNS directly to active `fallback_dns`
+    /// over `SocketPurpose::AppDirect`; non-53 ports to these IPs are refused locally.
+    pub virtual_dns_ips: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize)]

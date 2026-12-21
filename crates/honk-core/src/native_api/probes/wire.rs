@@ -1,4 +1,7 @@
 use super::*;
+use crate::native_api::diagnostic_dial::{
+    DialClassification, bounded, classify_dial_error, pinned_operation,
+};
 use futures::StreamExt;
 use honk_outbound::proxy::{PacketOutbound as _, TcpOutbound as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,15 +15,35 @@ pub(super) async fn execute(
     let mut cleanup = Ok(());
     for skipped in &plan.skipped {
         for &row in &skipped.rows {
-            plan.result.results[row].error = Some("address_unavailable");
+            plan.result.results[row].error = Some(
+                if plan.context.spec.kind == Kind::TcpConnect && !plan.context.network.is_current()
+                {
+                    "local_refusal"
+                } else {
+                    "address_unavailable"
+                },
+            );
             plan.result.results[row].observed_at = timestamp(skipped.observed_at);
         }
     }
     let context = &plan.context;
+    let width = honk_outbound::urltest::urltest_concurrency(&context.registry);
+    let group_id = plan
+        .result
+        .target
+        .group_id()
+        .map(|id| Uuid::parse_str(id).expect("catalog UUID"));
+    // An explicit group URL is private even if its spelling matches the global one.
+    let global = context.spec.kind != Kind::Http
+        || context
+            .group
+            .as_deref()
+            .and_then(|name| context.manager.group(name))
+            .is_none_or(|group| group.check_url.is_none());
     let mut pending = plan.attempts.iter();
     let mut running = futures::stream::FuturesUnordered::new();
     loop {
-        while running.len() < honk_outbound::urltest::URLTEST_MAX_CONCURRENT
+        while running.len() < width
             && let Some(attempt) = pending.next()
         {
             let stop = stop.clone();
@@ -31,7 +54,8 @@ pub(super) async fn execute(
                 if Instant::now() >= deadline {
                     return (attempt, Err("deadline"));
                 }
-                let outcome = attempt_wire(context, attempt, deadline, stop).await;
+                let until = deadline.min(Instant::now() + context.spec.attempt_timeout);
+                let outcome = attempt_wire(context, attempt, until, stop).await;
                 (attempt, Ok(outcome))
             });
         }
@@ -94,30 +118,53 @@ pub(super) async fn execute(
             observed_at,
             error,
         };
-        for &index in &candidate.rows {
-            let row = &mut plan.result.results[index];
-            let context = match &plan.context.spec.target {
-                Target::Group { group_id } => Some(GroupProbeContext {
-                    group_id: Uuid::parse_str(group_id).expect("catalog UUID"),
-                    member_id: Uuid::parse_str(&row.member_id).expect("catalog member UUID"),
-                }),
-                Target::Node { .. } => None,
-            };
-            row.health_updated = completed
+        // One node sample per physical measurement, independent of member aliases.
+        let mut publish = || {
+            let node_updated = completed
+                && global
                 && state
                     .alive_set
-                    .complete_probe(&candidate.ticket, context, observation);
-            row.state = if sample.is_some() {
-                "healthy"
-            } else if completed {
-                "unavailable"
-            } else {
-                "unknown"
-            };
-            row.latency_ms = sample.map(|sample| sample.latency.as_secs_f64() * 1000.0);
-            row.warmth = warmth;
-            row.error = error;
-            row.observed_at = timestamp(observed_at);
+                    .complete_probe(&candidate.ticket, None, observation);
+            for &index in &candidate.rows {
+                let row = &mut plan.result.results[index];
+                row.health_updated = if let Some(group_id) = group_id {
+                    let context = GroupProbeContext {
+                        group_id,
+                        member_id: Uuid::parse_str(&row.member_id).expect("catalog member UUID"),
+                    };
+                    completed
+                        && state.alive_set.complete_probe(
+                            &candidate.ticket,
+                            Some(context),
+                            observation,
+                        )
+                } else {
+                    node_updated
+                };
+                row.state = if sample.is_some() {
+                    "healthy"
+                } else if completed {
+                    "unavailable"
+                } else {
+                    "unknown"
+                };
+                row.latency_ms = sample.map(|sample| sample.latency.as_secs_f64() * 1000.0);
+                row.warmth = warmth;
+                row.error = error;
+                row.socket_error = outcome.socket_error;
+                row.observed_at = timestamp(observed_at);
+            }
+        };
+        if context.spec.kind != Kind::TcpConnect || !completed {
+            publish();
+        } else if context.network.with_current(publish).is_err() {
+            // No part of an old attempt (including member aliases) can
+            // publish into the new network, even after a successful connect.
+            for &index in &candidate.rows {
+                let row = &mut plan.result.results[index];
+                row.error = Some("local_refusal");
+                row.observed_at = timestamp(SystemTime::now());
+            }
         }
     }
     plan.result.selection_after = planning::selections(
@@ -132,25 +179,11 @@ pub(super) async fn execute(
     cleanup
 }
 
-pub(super) async fn bounded<T>(
-    deadline: Instant,
-    mut cancel: watch::Receiver<bool>,
-    future: impl Future<Output = T>,
-) -> std::io::Result<T> {
-    if *cancel.borrow() {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    tokio::select! {
-        biased;
-        _ = cancel.changed() => Err(std::io::ErrorKind::Interrupted.into()),
-        result = tokio::time::timeout_at(deadline, future) => result.map_err(|_| std::io::ErrorKind::TimedOut.into()),
-    }
-}
-
 pub(super) struct AttemptOutcome {
     pub(super) sample: Option<ProbeMeasurement>,
     pub(super) completed: bool,
     pub(super) error: Option<&'static str>,
+    socket_error: Option<PhysicalSocketError>,
     pub(super) observed_at: SystemTime,
     pub(super) cleanup: Result<(), honk_outbound::runtime::RuntimeCleanupError>,
 }
@@ -165,30 +198,26 @@ impl AttemptOutcome {
                 sample: Some(sample),
                 completed: true,
                 error: None,
+                socket_error: None,
                 observed_at: sample.observed_at,
                 cleanup: Ok(()),
             },
             Err(error) => {
-                let io = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-                    .map(std::io::Error::kind);
-                let reason = if io == Some(std::io::ErrorKind::Interrupted) && *cancel.borrow() {
-                    "cancelled"
-                } else if io == Some(std::io::ErrorKind::TimedOut) && Instant::now() >= deadline {
-                    "deadline"
-                } else if honk_outbound::proxy::dial_failure_scope(error.as_ref())
-                    == honk_outbound::proxy::DialFailureScope::LocalRejection
-                    || io == Some(std::io::ErrorKind::Interrupted)
-                {
-                    "local_refusal"
-                } else {
-                    "probe_failed"
+                let reason = match classify_dial_error(&error, deadline, cancel) {
+                    DialClassification::Cancelled => "cancelled",
+                    DialClassification::Deadline => "deadline",
+                    DialClassification::ProtocolUnsupported | DialClassification::LocalRefusal => {
+                        "local_refusal"
+                    }
+                    DialClassification::Timeout | DialClassification::Failed => "probe_failed",
                 };
                 Self {
                     sample: None,
                     completed: reason == "probe_failed",
                     error: Some(reason),
+                    socket_error: (reason == "probe_failed")
+                        .then(|| PhysicalSocketError::extract(error.as_ref()))
+                        .flatten(),
                     observed_at: SystemTime::now(),
                     cleanup: Ok(()),
                 }
@@ -200,11 +229,13 @@ impl AttemptOutcome {
             sample: None,
             completed: false,
             error: Some("local_refusal"),
+            socket_error: None,
             observed_at: SystemTime::now(),
             cleanup: Ok(()),
         }
     }
 }
+
 async fn attempt_wire(
     plan: &Context,
     attempt: &Attempt,
@@ -214,14 +245,22 @@ async fn attempt_wire(
     let addr = attempt.addr;
     let candidate = &attempt.candidate;
     if plan.spec.kind == Kind::TcpConnect {
+        if !plan.network.is_current() {
+            return AttemptOutcome::refused();
+        }
         let result = bounded(deadline, cancel.clone(), async {
             let _permit = plan.registry.acquire_dial_permit().await;
             let start = std::time::Instant::now();
-            let socket = honk_outbound::util::connect_marked_addr(
+            let mut connect = std::pin::pin!(honk_outbound::util::connect_marked_addr(
                 addr,
                 Some(honk_outbound::util::bypass_mark()),
                 deadline.saturating_duration_since(Instant::now()),
-            )
+            ));
+            // A permit may have waited across a network change. Fence each
+            // poll through socket admission/connect, never the async wait.
+            let socket = std::future::poll_fn(|cx| {
+                plan.network.with_current(|| connect.as_mut().poll(cx))?
+            })
             .await?;
             let sample = ProbeMeasurement {
                 latency: start.elapsed(),
@@ -288,12 +327,8 @@ async fn attempt_wire(
             .await?
         }
     };
-    let result = runtime
-        .scope_tasks(
-            plan.registry
-                .scope_server_pins(attempt.servers.clone(), operation),
-        )
-        .await;
+    let result =
+        pinned_operation(&runtime, &plan.registry, attempt.servers.clone(), operation).await;
     let mut outcome = AttemptOutcome::completed(result, deadline, &cancel);
     drop(runtime);
     // Never cancel this owner boundary: close must drain every factory/driver
@@ -334,6 +369,18 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_address_not_available_is_still_a_completed_failure() {
+        let (_stop, cancel) = watch::channel(false);
+        let outcome = AttemptOutcome::completed(
+            Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into()),
+            Instant::now() + DEADLINE,
+            &cancel,
+        );
+        assert!(outcome.completed);
+        assert_eq!(outcome.error, Some("probe_failed"));
+    }
+
+    #[test]
     fn typed_probe_refusals_are_not_completed_health_samples() {
         use honk_outbound::proxy::{MissingProtocolHandler, PacketRejection};
 
@@ -347,6 +394,7 @@ mod tests {
             let outcome = AttemptOutcome::completed(Err(error), Instant::now(), &receiver);
             assert!(!outcome.completed);
             assert_eq!(outcome.error, Some("local_refusal"));
+            assert_eq!(outcome.socket_error, None);
         }
     }
 

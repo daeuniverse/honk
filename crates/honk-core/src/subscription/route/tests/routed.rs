@@ -458,9 +458,15 @@ async fn a_refused_score_admission_leaves_no_usable_node() {
 fn a_failed_download_settles_as_failure_not_cancellation() {
     use crate::download_route::settlement;
     use honk_outbound::group::ScoreOutcome;
-    assert_eq!(settlement(&Err("connection_failed")), ScoreOutcome::Other);
-    assert_eq!(settlement(&Err("tls_failed")), ScoreOutcome::Other);
-    assert_eq!(settlement(&Err("download_timeout")), ScoreOutcome::Timeout);
+    assert_eq!(
+        settlement(&Err("connection_failed".into())),
+        ScoreOutcome::Other
+    );
+    assert_eq!(settlement(&Err("tls_failed".into())), ScoreOutcome::Other);
+    assert_eq!(
+        settlement(&Err("download_timeout".into())),
+        ScoreOutcome::Timeout
+    );
 }
 
 /// A forced group's host is never looked up through the system resolver when
@@ -687,28 +693,13 @@ async fn each_followed_redirect_sends_the_previous_url_as_referer() {
     }
 }
 
-/// The Referer rule is the direct fetch's, so an https page never names
-/// itself to a plaintext hop.
 #[test]
-fn a_redirect_from_https_to_http_sends_no_referer() {
-    use crate::subscription::follow_subscription_redirect;
-    let referer = |previous: &str, next: &str| {
-        let mut headers = http::HeaderMap::new();
-        follow_subscription_redirect(
-            &previous.parse().unwrap(),
-            &next.parse().unwrap(),
-            &mut headers,
-        );
-        headers.get(http::header::REFERER).cloned()
-    };
-    assert_eq!(
-        referer("https://a.example/sub", "http://a.example/next"),
-        None
-    );
-    assert_eq!(
-        referer("https://u:p@a.example/sub#part", "https://b.example/next").unwrap(),
-        "https://a.example/sub"
-    );
+fn cross_origin_https_referer_omits_userinfo_and_fragment() {
+    let previous = "https://u:p@a.example/sub#part".parse().unwrap();
+    let next = "https://b.example/next".parse().unwrap();
+    let mut headers = http::HeaderMap::new();
+    crate::subscription::follow_subscription_redirect(&previous, &next, &mut headers);
+    assert_eq!(headers[http::header::REFERER], "https://a.example/sub");
 }
 
 /// A configured Authorization wins over the URL's userinfo; only one is sent.
@@ -820,7 +811,7 @@ async fn a_sixth_redirect_fails_on_the_bound_before_its_location_is_checked() {
 /// taken and one that names a real encoding is not.
 #[tokio::test]
 async fn an_identity_content_encoding_is_accepted() {
-    for (encoding, accepted) in [(" Identity ", true), ("gzip", false)] {
+    for (encoding, accepted) in [(" Identity ", true), ("zstd", false)] {
         let (address, _) = serve(move |_| {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Encoding:{encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",

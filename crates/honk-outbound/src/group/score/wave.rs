@@ -83,7 +83,11 @@ impl GroupManager {
                 plan.ordinary.extend(g.group.nodes.iter().copied());
             }
         }
+        let udp_pending = plan.has_udp_recovery_pending();
         *alive.score_schedule.write() = plan;
+        if udp_pending {
+            self.score_authority.notify_health_changed();
+        }
     }
 }
 impl Schedule {
@@ -203,6 +207,19 @@ impl Schedule {
         }
         w
     }
+
+    /// Whether any Score UDP shard currently has an open/half-open circuit breaker
+    /// awaiting background recovery.
+    pub(crate) fn has_udp_recovery_pending(&self) -> bool {
+        let Some(owner) = &self.owner else {
+            return false;
+        };
+        let slot = SelectionNetwork::Udp.slot();
+        self.pools.iter().any(|p| {
+            let s = p.shards[slot].lock();
+            s.current(owner) && s.members.values().any(|m| !m.closed())
+        })
+    }
 }
 impl Wave {
     pub(crate) async fn http_probe<E>(
@@ -246,7 +263,7 @@ impl Wave {
         if started < self.opened
             || ended < started
             || self.owner.as_ref().is_none_or(|o| !Arc::ptr_eq(o, owner))
-            || !owner.0.load(Ordering::Acquire)
+            || !owner.active.load(Ordering::Acquire)
         {
             return;
         }

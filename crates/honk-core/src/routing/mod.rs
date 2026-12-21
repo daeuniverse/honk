@@ -1,7 +1,7 @@
 //! Routing engine: compiles rules and determines outbound for connections.
 
 use honk_config::routing::{RoutingConfig, RoutingRule};
-use honk_ebpf_common::{DomainRouting, ROUTING_FACT_CAPACITY};
+use honk_ebpf_common::DomainRouting;
 use std::{net::IpAddr, sync::Arc};
 
 mod domain;
@@ -12,6 +12,8 @@ mod ir;
 mod lan_protection;
 
 pub(crate) mod native;
+pub(crate) use domain::DomainFacts;
+pub use domain::DomainLimit;
 use domain::DomainRegistry;
 pub(crate) use geo::{GeoRequirements, GeoSourceSet};
 pub use honk_matcher::ip::IpMatcher;
@@ -29,7 +31,7 @@ pub use ir::{CompiledCondition, CompiledPredicate, PortRange};
 // subcommands); separate from the routing hot path.
 pub use geo::{
     GeoipCategory, GeoipScan, GeositeCategory, GeositeEntry, GeositeKind, GeositeScan,
-    find_geoip_dat, find_geosite_dat,
+    find_geoip_dat, find_geosite_dat, validate_geo_file,
 };
 const KERNEL_COMM_VISIBLE_LEN: usize = honk_ebpf_common::TASK_COMM_LEN - 1;
 
@@ -162,6 +164,7 @@ impl Router {
             },
             &sources,
             &mut SharedMatchers::default(),
+            crate::DatapathProfile::Daemon,
         )
     }
 
@@ -174,7 +177,12 @@ impl Router {
         routing: &RoutingConfig,
         geo_sources: &GeoSourceSet,
     ) -> anyhow::Result<Self> {
-        Self::from_config_sharing(routing, geo_sources, &mut SharedMatchers::default())
+        Self::from_config_sharing(
+            routing,
+            geo_sources,
+            &mut SharedMatchers::default(),
+            crate::DatapathProfile::Daemon,
+        )
     }
 
     /// Builds with matchers shared with the other router of the same build.
@@ -182,6 +190,7 @@ impl Router {
         routing: &RoutingConfig,
         geo_sources: &GeoSourceSet,
         shared: &mut SharedMatchers,
+        profile: crate::DatapathProfile,
     ) -> anyhow::Result<Self> {
         let fallback = RouteAction {
             outbound: routing.default_outbound.clone(),
@@ -189,7 +198,7 @@ impl Router {
             mark: routing.default_mark,
             direct_mark_index: None,
         };
-        Self::build(&routing.rules, fallback, geo_sources, shared)
+        Self::build(&routing.rules, fallback, geo_sources, shared, profile)
     }
 
     fn build(
@@ -197,14 +206,16 @@ impl Router {
         mut fallback: RouteAction,
         geo_sources: &GeoSourceSet,
         shared: &mut SharedMatchers,
+        profile: crate::DatapathProfile,
     ) -> anyhow::Result<Self> {
         let requirements = GeoRequirements::for_traffic(rules);
         let assets = geo_sources.assets(&requirements);
         let geo_fingerprint = geo_sources.fingerprint_for(&requirements);
-        let mut registry = DomainRegistry::default();
+        let mut registry = DomainRegistry::new(profile);
         let mut compiled = Vec::with_capacity(rules.len());
 
         for (source_index, rule) in rules.iter().enumerate() {
+            registry.rule = source_index + 1;
             let mut conditions = Vec::new();
             for not in [false, true] {
                 append_conditions(
@@ -330,14 +341,20 @@ impl Router {
         self.domain_matchers.len()
     }
 
+    /// Kernel map export only. A userspace-only policy cannot be narrowed to an ABI row.
     pub fn domain_bitmap(&self, domain: &str) -> Option<DomainRouting> {
+        self.domain_facts(domain)?.kernel()
+    }
+
+    pub(crate) fn domain_facts(&self, domain: &str) -> Option<DomainFacts> {
         if self.domain_matchers.is_empty() {
             return None;
         }
-        let mut bitmap = DomainRouting::default();
+        let mut bitmap = DomainFacts::new(self.domain_matchers.len());
+        let words = bitmap.words_mut();
         for (id, matcher) in self.domain_matchers.iter().enumerate() {
             if matcher.matches(domain) {
-                bitmap.bitmap[id / 32] |= 1 << (id % 32);
+                words[id / 32] |= 1 << (id % 32);
             }
         }
         Some(bitmap)
@@ -375,14 +392,18 @@ impl Router {
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
     ) -> Option<RouteMatch<'a>> {
-        self.route_with_sink(conn, domain_bitmap, &mut eval::NoopTraceSink)
+        self.route_with_sink(
+            conn,
+            domain_bitmap.map(|row| row.bitmap.as_slice()),
+            &mut eval::NoopTraceSink,
+        )
     }
 
     #[inline]
-    fn route_with_sink<'a>(
+    pub(crate) fn route_with_sink<'a>(
         &'a self,
         conn: &ConnectionInfo,
-        domain_bitmap: Option<&DomainRouting>,
+        domain_bitmap: Option<&[u32]>,
         sink: &mut (impl eval::TraceSink<CompiledCondition> + ?Sized),
     ) -> Option<RouteMatch<'a>> {
         let input = PredicateInput {
@@ -456,14 +477,16 @@ impl Router {
         &self,
         predicate: &CompiledPredicate,
         input: PredicateInput<'_>,
-        domain_bitmap: Option<&DomainRouting>,
+        domain_bitmap: Option<&[u32]>,
         deadline: Option<std::time::Instant>,
     ) -> Option<bool> {
         match predicate {
             CompiledPredicate::Domain(id) => domain_bitmap
                 .map(|bitmap| {
                     let id = *id as usize;
-                    id < ROUTING_FACT_CAPACITY && bitmap.bitmap[id / 32] & (1 << (id % 32)) != 0
+                    bitmap
+                        .get(id / 32)
+                        .is_some_and(|word| word & (1 << (id % 32)) != 0)
                 })
                 .or_else(|| {
                     input.domain.map(|domain| {
@@ -794,7 +817,7 @@ fn parse_port_ranges(ports: &[String]) -> anyhow::Result<Vec<PortRange>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod golden;

@@ -317,7 +317,7 @@ impl Control {
 impl TimeWait {
     pub(super) fn ack_header(&self, now: Instant, epoch: Instant) -> wire::tcp::Header {
         let mut options = wire::tcp::Options::default();
-        if let Some(recent) = self.ts_recent {
+        if let Some(recent) = self.ts_recent() {
             options.timestamps = Some((
                 self.ts_offset
                     .wrapping_add(now.saturating_duration_since(epoch).as_millis() as u32),

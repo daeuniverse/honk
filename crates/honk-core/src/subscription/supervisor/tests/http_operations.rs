@@ -170,7 +170,7 @@ async fn shutdown_cancels_periodic_and_explicit_fetches_without_losing_replay() 
     state.reconcile(vec![periodic, explicit.clone(), queued.clone()]);
     for id in [explicit.subscription.id, queued.subscription.id] {
         state.pending.retain(|pending| *pending != id);
-        state.flights.remove(&id);
+        state.take_flight(id);
     }
     let instance = uuid::Uuid::new_v4().to_string();
     let operations = Arc::new(OperationStore::new(

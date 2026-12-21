@@ -20,6 +20,8 @@ use tracing::warn;
 
 mod transport;
 pub(in crate::control) use transport::{DnsDatagramSession, PacketDnsScopeRetired};
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(in crate::control) use transport::{forward_app_direct_dns, serve_app_direct_tcp_dns};
 
 #[cfg(test)]
 mod tests;
@@ -238,7 +240,7 @@ impl DnsController {
     pub(crate) fn project_routes(
         &self,
         snapshot: &crate::dns::projection::RoutingProjectionSnapshot,
-    ) -> Vec<(std::net::IpAddr, honk_ebpf_common::DomainRouting)> {
+    ) -> Vec<(std::net::IpAddr, crate::routing::DomainFacts)> {
         self.routing_projection.project(snapshot)
     }
 
@@ -285,6 +287,11 @@ impl DnsController {
 
     pub fn cache(&self) -> Arc<honk_dns::cache::DnsCacheService> {
         self.dns_service.cache()
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn try_acquire_udp_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.udp_query_limit).try_acquire_owned().ok()
     }
 
     /// Acquire a generation-pinned query admission. The runtime lease and

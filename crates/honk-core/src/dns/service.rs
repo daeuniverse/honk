@@ -19,6 +19,8 @@ pub(crate) mod name_resolution;
 pub struct DnsService {
     backend: Arc<DnsServiceBackend>,
     flush_generation: watch::Sender<u64>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) suppress_client_aaaa: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) controls: Arc<cache_control::CacheControl>,
     pub(crate) observer: crate::observe::DnsObserver,
     pub(crate) audit: crate::audit::DnsAudit,
@@ -74,6 +76,8 @@ impl DnsService {
         Self {
             backend: Arc::new(DnsServiceBackend::Standalone(resources)),
             flush_generation,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: Arc::default(),
             controls: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
@@ -85,6 +89,8 @@ impl DnsService {
         Self {
             backend: Arc::new(DnsServiceBackend::Runtime(provider)),
             flush_generation,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: Arc::default(),
             controls: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
@@ -123,6 +129,7 @@ impl DnsService {
             None,
             CacheAccess::Normal,
             false,
+            false,
             None,
             None
         ));
@@ -139,14 +146,21 @@ impl DnsService {
         metadata: DnsRequestMeta,
         evidence: Option<&mut RouteSource>,
     ) -> anyhow::Result<DnsOutcome> {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let suppress_client_aaaa = self
+            .suppress_client_aaaa
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        let suppress_client_aaaa = false;
         let resolve = std::pin::pin!(runtime.runtime().resources().resolve(
             query,
             metadata,
             None,
             CacheAccess::Normal,
             false,
+            suppress_client_aaaa,
             None,
-            evidence
+            evidence,
         ));
         self.operation()
             .run(self.observer.run(Some(runtime), resolve))

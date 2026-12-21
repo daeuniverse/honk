@@ -1,6 +1,4 @@
-use super::runtime::{
-    CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission, run_tcp_admission_scaler,
-};
+use super::runtime::{CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission};
 use super::udp_ingress::{UdpLoopState, udp_listener_loop};
 use super::*;
 use std::collections::HashSet;
@@ -124,6 +122,9 @@ impl HealthUpdates {
 impl ControlPlane {
     pub(in crate::control) async fn configure_health_loop(&mut self) {
         let alive_set = self.alive_set.clone();
+        alive_set
+            .set_auto_probe_enabled(self.autonomous_plane)
+            .await;
         let interval_secs = {
             let c = self.published.load().config.clone();
             c.global.check_interval_secs
@@ -205,9 +206,13 @@ impl ControlPlane {
                 })
             };
             let dns_probe = UdpDnsProbeTarget::new(dns_raw, Some(resolver));
-            match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
-                Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
-                _ => info!("UDP DNS health target initialization deferred to later health checks"),
+            if self.autonomous_plane {
+                match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
+                    Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
+                    _ => info!(
+                        "UDP DNS health target initialization deferred to later health checks"
+                    ),
+                }
             }
             alive_set.set_udp_probe(Arc::new(ProxyUdpProber::new(
                 self.published().downgrade(),
@@ -243,7 +248,8 @@ impl ControlPlane {
             self.tcp_sniff_neg_cache.clone(),
         ));
         tasks.push(self.connection_pool.spawn_janitor());
-        tasks.push(tokio::spawn(run_tcp_admission_scaler(
+        #[cfg(target_os = "linux")]
+        tasks.push(tokio::spawn(super::runtime::run_tcp_admission_scaler(
             self.concurrency_limit.clone(),
             self.resource_budget,
             self.stats.clone(),
@@ -258,19 +264,46 @@ impl ControlPlane {
                 dns.current().reap_idle_resources();
             }
         }));
-        tasks.push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(5));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                groups.load().group_manager.observe_transport_quality();
-            }
-        }));
+        let stats = Arc::clone(&self.stats);
+        tasks.push(tokio::spawn(run_transport_quality_observer(groups, stats)));
         self.start_preconnect().await;
         let generation = self.published.load().runtime_registry.clone();
         self.start_udp_warm_coordinator(generation.clone()).await;
         self.start_selector_warm_coordinator(generation).await;
         maintenance
+    }
+}
+
+async fn run_transport_quality_observer(
+    groups: PublishedGenerationHandle,
+    stats: Arc<StatsManager>,
+) {
+    let wake = stats.transport_quality_work();
+    loop {
+        crate::pool::wait_for_pool_work(&wake, || {
+            stats.set_transport_quality_parked(true);
+            let has_work = stats.has_active_connections()
+                || groups.load().group_manager.has_pending_quality_samples();
+            if has_work {
+                stats.set_transport_quality_parked(false);
+            }
+            has_work
+        })
+        .await;
+        stats.set_transport_quality_parked(false);
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            #[cfg(test)]
+            crate::test_support::autonomous_turn();
+            groups.load().group_manager.observe_transport_quality();
+            if !stats.has_active_connections()
+                && !groups.load().group_manager.has_pending_quality_samples()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -1150,5 +1183,89 @@ mod retirement_join_tests {
             assert!(task.is_none());
         }
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_idle_transport_quality_observer_zero_wakeups_over_120s() {
+        use std::task::Context;
+
+        let node = crate::control::tests::support::canonical_socks5("n1", "127.0.0.1", 1080, None);
+        let node_id = node.id;
+        let config = Config {
+            nodes: vec![node],
+            groups: vec![Group {
+                name: "proxy".into(),
+                policy: GroupPolicy::Score,
+                nodes: vec![node_id],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cp = crate::control::tests::support::control_plane(config);
+        let groups = cp.published();
+        let stats = Arc::clone(&cp.stats);
+        let quality = groups
+            .load()
+            .runtime_registry
+            .get(&node_id)
+            .unwrap()
+            .transport_quality();
+
+        let mut observer = std::pin::pin!(run_transport_quality_observer(
+            groups.clone(),
+            Arc::clone(&stats),
+        ));
+        let (counter, waker) = crate::test_support::counting_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let turns_before = crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed);
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        counter.store(0, Ordering::SeqCst);
+
+        // Advance 120s (24x 5s intervals) with 0 active connections and 0 samples: 0 wakeups.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "idle observe_transport_quality must park at 0 Hz over 120s"
+        );
+        assert_eq!(
+            crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed),
+            turns_before
+        );
+
+        // Opening an active connection wakes the observer immediately.
+        let guard = stats
+            .track_outbound(stats.outbound_tracker("proxy", crate::stats::OutboundKind::Group));
+        assert!(
+            counter.load(Ordering::SeqCst) >= 1,
+            "active connection must wake transport_quality observer"
+        );
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+
+        // One final tick observes zero active connections and re-parks at 0 Hz.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        counter.store(0, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "observer must re-park at 0 Hz after connections close"
+        );
+
+        // A carrier pressure report while idle must also wake the observer immediately.
+        quality.report(
+            false,
+            honk_outbound::transport_quality::PressureReason::Loss,
+            std::time::Instant::now(),
+        );
+        assert!(
+            counter.load(Ordering::SeqCst) >= 1,
+            "carrier quality report must wake parked observer"
+        );
+        assert!(observer.as_mut().poll(&mut cx).is_pending());
+        assert!(!groups.load().group_manager.has_pending_quality_samples());
     }
 }

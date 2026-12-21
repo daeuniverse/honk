@@ -1,3 +1,4 @@
+use crate::routing::DomainFacts;
 use honk_ebpf_common::DomainRouting;
 use honk_outbound::alive::IpVersion;
 use std::cmp::Reverse;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
-use super::{ProjectionObservation, ProjectionSource, RoutingProjectionSnapshot, or_bitmap};
+use super::{ProjectionObservation, ProjectionSource, RoutingProjectionSnapshot};
 type OwnerKey = Arc<str>;
 
 /// A name's owner within one address-family slot. A mapped-IPv6 AAAA answer
@@ -34,11 +35,11 @@ pub(super) const ZERO_IP_CAPACITY: usize = crate::ebpf::maps::DOMAIN_MAP_CAPACIT
 #[derive(Debug, Default)]
 pub(super) struct IpOwners {
     pub(super) members: HashSet<FamilyOwner>,
-    contributions: Vec<(DomainRouting, u32)>,
+    contributions: Vec<(DomainFacts, u32)>,
 }
 
 impl IpOwners {
-    fn insert(&mut self, member: FamilyOwner, bitmap: Option<DomainRouting>) {
+    fn insert(&mut self, member: FamilyOwner, bitmap: Option<DomainFacts>) {
         if self.members.insert(member)
             && let Some(bitmap) = bitmap
         {
@@ -46,14 +47,14 @@ impl IpOwners {
         }
     }
 
-    fn add_bitmap(contributions: &mut Vec<(DomainRouting, u32)>, bitmap: DomainRouting) {
+    fn add_bitmap(contributions: &mut Vec<(DomainFacts, u32)>, bitmap: DomainFacts) {
         match contributions.iter_mut().find(|(known, _)| *known == bitmap) {
             Some((_, count)) => *count += 1,
             None => contributions.push((bitmap, 1)),
         }
     }
 
-    fn remove(&mut self, member: &FamilyOwner, bitmap: Option<DomainRouting>) {
+    fn remove(&mut self, member: &FamilyOwner, bitmap: Option<DomainFacts>) {
         if self.members.remove(member)
             && let Some(bitmap) = bitmap
         {
@@ -69,24 +70,25 @@ impl IpOwners {
         }
     }
 
-    fn aggregate(&self) -> Option<DomainRouting> {
+    fn aggregate(&self) -> Option<DomainFacts> {
         let mut contributions = self.contributions.iter().map(|(bitmap, _)| bitmap);
-        let mut aggregate = *contributions.next()?;
+        let mut aggregate = contributions.next()?.clone();
         for bitmap in contributions {
-            or_bitmap(&mut aggregate, bitmap);
+            aggregate.union(bitmap);
         }
         Some(aggregate)
     }
 }
 
 fn insert_bounded(
-    entries: &mut BTreeMap<IpAddr, DomainRouting>,
+    entries: &mut BTreeMap<IpAddr, DomainFacts>,
     zero_ips: &mut BTreeSet<IpAddr>,
     ip: IpAddr,
-    bitmap: DomainRouting,
-) -> Option<(IpAddr, DomainRouting)> {
+    bitmap: DomainFacts,
+) -> Option<(IpAddr, DomainFacts)> {
+    let zero = bitmap.is_zero();
     entries.insert(ip, bitmap);
-    if bitmap.bitmap == [0; 8] {
+    if zero {
         zero_ips.insert(ip);
     } else {
         zero_ips.remove(&ip);
@@ -111,7 +113,7 @@ pub(super) struct DomainOwner {
     pub(super) ips: BTreeSet<IpAddr>,
     /// The name's bitmap under `DesiredState::snapshot`; `None` means no
     /// domain predicate exists, unlike a present-zero bitmap.
-    pub(super) bitmap: Option<DomainRouting>,
+    pub(super) bitmap: Option<DomainFacts>,
     pub(super) expires_at: Instant,
     pub(super) cache_revision: Option<u64>,
     pub(super) sequence: u64,
@@ -153,7 +155,7 @@ pub(super) struct DesiredState {
     pub(super) snapshot: Arc<RoutingProjectionSnapshot>,
     pub(super) owners: [HashMap<OwnerKey, DomainOwner>; 2],
     pub(super) reverse: BTreeMap<IpAddr, IpOwners>,
-    pub(super) desired: BTreeMap<IpAddr, DomainRouting>,
+    pub(super) desired: BTreeMap<IpAddr, DomainFacts>,
     zero_ips: BTreeSet<IpAddr>,
     capacity_warning_emitted: bool,
     pub(super) applied: BTreeMap<IpAddr, DomainRouting>,
@@ -210,7 +212,7 @@ impl DesiredState {
         now: Instant,
     ) -> Option<(DomainRouting, Instant)> {
         let key = ip.to_canonical();
-        let bitmap = *self.desired.get(&key)?;
+        let bitmap = self.desired.get(&key)?.kernel()?;
         self.gateway_expiry(key, bitmap, now)
             .map(|until| (bitmap, until))
     }
@@ -228,7 +230,7 @@ impl DesiredState {
         };
         if !(1..=32).contains(&owners.members.len())
             || *count as usize != owners.members.len()
-            || *shared != bitmap
+            || shared.kernel() != Some(bitmap)
         {
             return None;
         }
@@ -398,13 +400,13 @@ impl DesiredState {
                     .filter(|ip| !owner.ips.contains(ip) || !self.desired.contains_key(*ip))
                     .copied()
                     .collect::<Vec<_>>();
-                (Arc::clone(key), owner.bitmap, removed, added)
+                (Arc::clone(key), owner.bitmap.clone(), removed, added)
             });
 
         let (owner_key, bitmap) = match &existing {
-            Some((key, bitmap, _, _)) => (Arc::clone(key), *bitmap),
+            Some((key, bitmap, _, _)) => (Arc::clone(key), bitmap.clone()),
             None => match self.owners[1 - family].get_key_value(domain) {
-                Some((key, sibling)) => (Arc::clone(key), sibling.bitmap),
+                Some((key, sibling)) => (Arc::clone(key), sibling.bitmap.clone()),
                 None => (Arc::<str>::from(domain), self.snapshot.bitmap_for(domain)),
             },
         };
@@ -436,7 +438,7 @@ impl DesiredState {
             for ip in removed {
                 let key = *ip;
                 if let Some(owners) = self.reverse.get_mut(&key) {
-                    owners.remove(&member, bitmap);
+                    owners.remove(&member, bitmap.clone());
                     if owners.members.is_empty() {
                         self.reverse.remove(&key);
                     }
@@ -447,7 +449,7 @@ impl DesiredState {
                 self.reverse
                     .entry(*ip)
                     .or_default()
-                    .insert(member.clone(), bitmap);
+                    .insert(member.clone(), bitmap.clone());
                 affected.push(*ip);
             }
             let owner = self.owners[family]
@@ -468,7 +470,7 @@ impl DesiredState {
                 self.reverse
                     .entry(*ip)
                     .or_default()
-                    .insert(member.clone(), bitmap);
+                    .insert(member.clone(), bitmap.clone());
                 affected.push(*ip);
             }
             self.owners[family].insert(
@@ -581,7 +583,7 @@ impl DesiredState {
         for ip in &owner.ips {
             let key = *ip;
             if let Some(owners) = self.reverse.get_mut(&key) {
-                owners.remove(&member, owner.bitmap);
+                owners.remove(&member, owner.bitmap.clone());
                 if owners.members.is_empty() {
                     self.reverse.remove(&key);
                 }
@@ -598,12 +600,7 @@ impl DesiredState {
     fn recompute_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>, _now: Instant) {
         for ip in ips {
             let next = self.reverse.get(&ip).and_then(IpOwners::aggregate);
-            let unchanged = match (self.desired.get(&ip), next.as_ref()) {
-                (Some(current), Some(next)) => current.bitmap == next.bitmap,
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
-            };
-            if unchanged {
+            if self.desired.get(&ip) == next.as_ref() {
                 continue;
             }
             let evicted = if let Some(next) = next {
@@ -612,7 +609,8 @@ impl DesiredState {
                         #[cfg(target_os = "linux")]
                         if victim != ip
                             && let Some(bank) = &self.gateway_bank
-                            && self.gateway_expiry(victim, _bitmap, _now).is_some()
+                            && let Some(row) = _bitmap.kernel()
+                            && self.gateway_expiry(victim, row, _now).is_some()
                         {
                             bank.revoke_ip(victim);
                         }
@@ -657,14 +655,16 @@ impl DesiredState {
                 .chain(self.applied.keys())
             {
                 let next = desired.get(ip);
-                if self.desired.get(ip) != next || self.applied.get(ip) != next {
+                if self.desired.get(ip) != next
+                    || self.applied.get(ip).copied() != next.and_then(DomainFacts::kernel)
+                {
                     self.dirty_ips.insert(*ip);
                 }
             }
         }
         self.zero_ips = desired
             .iter()
-            .filter_map(|(ip, bitmap)| (bitmap.bitmap == [0; 8]).then_some(*ip))
+            .filter_map(|(ip, bitmap)| bitmap.is_zero().then_some(*ip))
             .collect();
         self.desired = desired;
     }
@@ -720,7 +720,7 @@ impl DesiredState {
             owner.cache_revision = None;
             owner.bitmap = v4.get(domain).map_or_else(
                 || self.snapshot.bitmap_for(domain),
-                |sibling| sibling.bitmap,
+                |sibling| sibling.bitmap.clone(),
             );
         }
         for owners in self.reverse.values_mut() {
@@ -730,6 +730,7 @@ impl DesiredState {
                     .get(domain)
                     .expect("projection IP lost its domain owner")
                     .bitmap
+                    .clone()
                 {
                     IpOwners::add_bitmap(&mut owners.contributions, bitmap);
                 }
@@ -742,28 +743,29 @@ impl DesiredState {
     pub(super) fn project(
         &self,
         snapshot: &RoutingProjectionSnapshot,
-    ) -> BTreeMap<IpAddr, DomainRouting> {
-        let mut bitmaps = HashMap::<&str, Option<DomainRouting>>::new();
+    ) -> BTreeMap<IpAddr, DomainFacts> {
+        let mut bitmaps = HashMap::<&str, Option<DomainFacts>>::new();
         self.project_by(|owners| {
             owners
                 .members
                 .iter()
-                .fold(None, |mut aggregate, (domain, _)| {
-                    if let Some(bitmap) = *bitmaps
+                .filter_map(|(domain, _)| {
+                    bitmaps
                         .entry(domain)
                         .or_insert_with(|| snapshot.bitmap_for(domain))
-                    {
-                        or_bitmap(aggregate.get_or_insert_default(), &bitmap);
-                    }
-                    aggregate
+                        .clone()
+                })
+                .reduce(|mut lhs, rhs| {
+                    lhs.union(&rhs);
+                    lhs
                 })
         })
     }
 
     fn project_by<'a>(
         &'a self,
-        mut aggregate: impl FnMut(&'a IpOwners) -> Option<DomainRouting>,
-    ) -> BTreeMap<IpAddr, DomainRouting> {
+        mut aggregate: impl FnMut(&'a IpOwners) -> Option<DomainFacts>,
+    ) -> BTreeMap<IpAddr, DomainFacts> {
         let mut entries = BTreeMap::new();
         let mut zero_ips = BTreeSet::new();
         for (ip, owners) in &self.reverse {
@@ -819,9 +821,9 @@ impl DesiredState {
             || self.reverse.get(ip).and_then(IpOwners::aggregate).is_none()
     }
 
-    pub(super) fn bitmap(&mut self, ip: IpAddr) -> Option<DomainRouting> {
+    pub(super) fn bitmap(&mut self, ip: IpAddr) -> Option<DomainFacts> {
         self.expire(Instant::now());
-        self.desired.get(&ip.to_canonical()).copied()
+        self.desired.get(&ip.to_canonical()).cloned()
     }
 
     #[cfg(test)]

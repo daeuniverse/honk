@@ -33,19 +33,15 @@ impl Command {
 
 pub(crate) struct Background {
     health: Option<tokio::task::JoinHandle<()>>,
-    maintenance: lifecycle::OwnedTasks,
 }
 impl Background {
     pub(crate) async fn stop(mut self, plane: &mut ControlPlane) -> anyhow::Result<()> {
         plane.health_task = self.health.take();
-        let maintenance = self.maintenance.abort_and_join().await;
-        let shutdown = plane.finish_embedded().await;
-        maintenance.and(shutdown)
+        plane.finish_embedded().await
     }
 
     pub(crate) async fn abort_without_plane(mut self) -> anyhow::Result<()> {
-        let health = lifecycle::abort_and_join(&mut self.health).await;
-        health.and(self.maintenance.abort_and_join().await)
+        lifecycle::abort_and_join(&mut self.health).await
     }
 }
 
@@ -107,10 +103,10 @@ impl ControlPlane {
             standby_udp: self.udp_pool.clone(),
             hooks,
         });
+        self.autonomous_plane = false;
         self.configure_health_loop().await;
         Ok(Background {
             health: self.health_task.take(),
-            maintenance: self.start_userspace_maintenance().await,
         })
     }
     pub(super) async fn embedded_command(&mut self, command: Command) {
@@ -138,7 +134,7 @@ impl ControlPlane {
                     .await;
                 self.connection_pool.clear();
                 let dns = self.dns_service().invalidate_for_network_change().await;
-                self.alive_set.notify_network_change();
+                self.notify_network_change_consumers(true);
                 let _ = reply.send(out.and(dns));
             }
         }

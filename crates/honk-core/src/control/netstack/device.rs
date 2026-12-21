@@ -41,10 +41,13 @@ pub(crate) enum TunOutput {
     Closed,
     Progress,
     Packet(usize),
+    Dropped,
 }
 
 pub(super) struct DeviceBindings {
     pub(super) configured_slots: usize,
+    #[cfg(feature = "embedded")]
+    live_flows: usize,
     pub(super) tun_work: AtomicBool,
     pub(super) published: AtomicBool,
     pub(super) direct_relay_runtime: OnceLock<DirectRelayOwner>,
@@ -52,9 +55,11 @@ pub(super) struct DeviceBindings {
 }
 
 impl DeviceBindings {
-    pub(super) fn new(configured_slots: usize) -> Self {
+    pub(super) fn new(configured_slots: usize, _live_flows: u32) -> Self {
         Self {
             configured_slots,
+            #[cfg(feature = "embedded")]
+            live_flows: _live_flows as usize,
             tun_work: AtomicBool::new(false),
             published: AtomicBool::new(false),
             direct_relay_runtime: OnceLock::new(),
@@ -64,6 +69,38 @@ impl DeviceBindings {
 }
 
 impl PacketScope {
+    #[cfg(feature = "embedded")]
+    pub(crate) fn bare_tun(
+        mtu: u16,
+        budget: &Arc<MemoryBudget>,
+    ) -> io::Result<(Self, PacketOwner)> {
+        let (live, max_waiters) = realm::flow_limits(budget.limit(), 1);
+        if max_waiters == 0 {
+            return Err(capacity());
+        }
+        let mut cfg = Config::new(rand::random());
+        cfg.mode = Mode::Transparent {
+            exclude: Default::default(),
+        };
+        cfg.mtu = mtu;
+        cfg.max_flows = live as u32;
+        cfg.memory_limit = budget.limit() / 2;
+        cfg.fin_wait2_timeout = std::time::Duration::from_secs(15);
+        // At 24 MiB, keep 256 live floors and 640 more slab slots for compact TIME_WAIT.
+        let limits = RuntimeLimits {
+            max_slots: live * 7 / 2,
+            control_frames: CAPTURE_CONTROL_FRAMES,
+            bulk_frames: if usize::from(mtu) > 4096 { 16 } else { 64 },
+            max_waiters,
+        };
+        Self::new(cfg, Arc::clone(budget), limits, Instant::now())
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(in crate::control) fn live_tcp_limit(&self) -> usize {
+        self.0.device.live_flows
+    }
+
     pub(crate) fn install_udp_queue(
         &self,
         queue: &Arc<crate::control::udp_endpoint::direct::Queue>,
@@ -142,6 +179,7 @@ struct TunFrame {
     bytes: Option<Box<[u8]>>,
     payload: Option<Box<honk_netstack::TcpPayload>>,
     accepted: bool,
+    dropped: bool,
 }
 
 impl TunFrame {
@@ -153,8 +191,13 @@ impl TunFrame {
                 inner.release_tun_payload();
             }
         }
-        if self.accepted && self.queued.tun_staged {
-            inner.unpublished_tun -= 1;
+        if self.accepted {
+            if self.queued.tun_staged {
+                inner.unpublished_tun -= 1;
+            }
+            if self.dropped {
+                inner.dropped_tun += 1;
+            }
         }
         if release {
             inner.release_output(self.queued.into(), self.bytes);
@@ -277,7 +320,7 @@ impl TunWriter<'_> {
         let mut state = shared.inner.lock();
         if let Some(frame) = self.frame.take() {
             let inner = state.active_mut().expect("exclusive TUN driver");
-            if frame.accepted && frame.queued.tun_staged {
+            if frame.accepted && frame.queued.tun_staged && !frame.dropped {
                 shared.device.published.store(false, Ordering::Release);
             }
             if frame.finish(inner) && inner.credit_waiters != 0 && !inner.custody.closing {
@@ -293,11 +336,14 @@ impl TunWriter<'_> {
         resume_wake_panic(wakes);
     }
 
+    /// Write a single standalone TUN record. The sink can only do synchronous device I/O;
+    /// `Ok(true)` accepts the whole record, `Ok(false)` consumes it as a local drop without
+    /// counting it as transmitted, and `Err` leaves it uncommitted.
     pub(crate) fn write_tun(
         &mut self,
         now: Instant,
         class: TxClass,
-        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<bool>,
     ) -> io::Result<TunOutput> {
         let serial = self.driver.serial_tun;
         let mut scope = self.lock();
@@ -336,15 +382,21 @@ impl TunWriter<'_> {
             let index = state.index(lease);
             let frames = &mut state.protocol.frames;
             let mut split = 0;
-            let max_len = state.protocol.frame_size;
-            let caps = state.protocol.cpu_tx_caps;
             let control = class == TxClass::Control;
+            let max_len = if control {
+                state.protocol.control_frame_size
+            } else {
+                state.protocol.frame_size
+            };
+            let caps = state.protocol.cpu_tx_caps;
+            let mut written = true;
             let mut submit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
                 if tx.len == 0 || tx.len > max_len {
                     return Err(invalid("invalid scatter output extent"));
                 }
                 if !staged {
-                    return emit(header, parts, tx);
+                    written = emit(header, parts, tx)?;
+                    return Ok(());
                 }
                 let frame = frames[index].as_mut().expect("reserved output storage");
                 split = header.len();
@@ -421,6 +473,9 @@ impl TunWriter<'_> {
                         .expect("complete reserved TUN output");
                     reservation.lease = None;
                     if !staged {
+                        if !written {
+                            reservation.inner.dropped_tun += 1;
+                        }
                         reservation.inner.release(queued.into());
                         let notify = reservation.inner.credit_waiters != 0
                             && !reservation.inner.custody.closing;
@@ -428,7 +483,11 @@ impl TunWriter<'_> {
                         if notify {
                             Self::notify_credit(&mut scope);
                         }
-                        return Ok(TunOutput::Packet(tx.len));
+                        return Ok(if written {
+                            TunOutput::Packet(tx.len)
+                        } else {
+                            TunOutput::Dropped
+                        });
                     }
                     // The protocol has handed off to the lease, not to the kernel.
                     // No older packet of this class exists. Retry ahead of new producers.
@@ -463,11 +522,12 @@ impl TunWriter<'_> {
             bytes: inner.frames[index].take(),
             payload,
             accepted: false,
+            dropped: false,
         };
         drop(scope);
         let frame = self.frame.insert(frame);
         let packet = frame.bytes.as_deref().expect("TUN lease owns storage");
-        if let Some(pin) = &frame.payload
+        let written = if let Some(pin) = &frame.payload
             && pin.payload_len() != 0
         {
             let mut parts = [&[][..]; honk_netstack::TCP_PAYLOAD_PARTS];
@@ -475,7 +535,7 @@ impl TunWriter<'_> {
                 &packet[..queued.tx.len - pin.payload_len()],
                 pin.parts(&mut parts),
                 queued.tx,
-            )?;
+            )?
         } else {
             let (header, payload) = packet[..queued.tx.len].split_at(split);
             let parts = [payload];
@@ -483,10 +543,11 @@ impl TunWriter<'_> {
                 header,
                 &parts[..usize::from(!payload.is_empty())],
                 queued.tx,
-            )?;
-        }
+            )?
+        };
         frame.accepted = true;
-        if queued.tun_staged {
+        frame.dropped = !written;
+        if queued.tun_staged && written {
             self.driver
                 .scope
                 .0
@@ -494,6 +555,10 @@ impl TunWriter<'_> {
                 .published
                 .store(true, Ordering::Release);
         }
-        Ok(TunOutput::Packet(queued.tx.len))
+        Ok(if written {
+            TunOutput::Packet(queued.tx.len)
+        } else {
+            TunOutput::Dropped
+        })
     }
 }

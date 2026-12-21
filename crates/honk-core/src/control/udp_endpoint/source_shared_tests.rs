@@ -305,7 +305,7 @@ impl Fixture {
             generation,
             runtime,
             pool: Arc::new(UdpEndpointPool::build_pool(
-                capacity,
+                (capacity, None),
                 Arc::new(bound),
                 budget.map(|b| budget::PoolMemory::new(capacity, Arc::clone(b)).unwrap()),
             )),
@@ -1644,4 +1644,95 @@ async fn spent_source_rotates_without_blame() {
         drop(old);
         f.shutdown().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bare_udp_source_windows_preserve_younger_silent_siblings() {
+    for after in [30, 3] {
+        let root = honk_netstack::MemoryBudget::new(24 << 20);
+        let mut f = Fixture::at(false, 2, "127.0.0.1:1080".parse().unwrap(), Some(&root)).await;
+        let replied = Duration::from_secs(after);
+        Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {
+            unreplied: Duration::from_secs(10),
+            replied,
+        });
+        let cap = f.pool.live_cap.clone().unwrap();
+        let mapped = |i| f.pool.get(ScopeId::HOST, f.client(), f.target(i)).is_some();
+        f.prime_failure_threshold();
+        let first = f.flow(0, b"a").await;
+        tokio::time::advance(Duration::from_secs(8)).await;
+        let second = f.flow(1, b"b").await;
+        let transport = f.transport();
+        f.enqueue(f.client(), f.target(0), b"upload");
+        transport.wait_sent(3).await;
+        assert!(mapped(0) && mapped(1));
+        assert!(cap.used() > 3 * budget::RECEIVE_BYTES && cap.used() <= cap.limit());
+        eprintln!(
+            "source views=2 carriers=1 live={} root={}",
+            cap.used(),
+            root.used()
+        );
+        tokio::time::advance(Duration::from_millis(2010)).await;
+        f.wait_until("silent view expiry", || !mapped(0)).await;
+        assert!(
+            mapped(1) && f.node_alive(),
+            "expiry killed a younger view or its source"
+        );
+        transport.reply(f.target(1), b"delivered");
+        f.wait_until("sibling delivery", || second.has_reply())
+            .await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(replied - Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+        assert!(mapped(1));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        f.wait_until("last view and carrier expiry", || {
+            !mapped(1) && f.pool.sources.is_empty()
+        })
+        .await;
+        drop((first, second, transport));
+        f.shutdown().await;
+        assert_eq!((root.used(), cap.used()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn bare_udp_eviction_fences_late_source_reply_without_penalty() {
+    let mut f = Fixture::new(false, 2).await;
+    Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {
+        unreplied: Duration::from_secs(10),
+        replied: Duration::from_secs(30),
+    });
+    f.prime_failure_threshold();
+    let a = f.flow(0, b"a").await;
+    let b = f.flow(1, b"b").await;
+    let t = f.transport();
+    a.expire_for_test();
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    assert!(matches!(
+        f.pool.reserve_or_enqueue(
+            ScopeId::HOST,
+            f.client(),
+            f.target(2),
+            b"new",
+            permit,
+            &f.stats
+        ),
+        EndpointReservation::CapacityRejected
+    ));
+    f.wait_until("old driver exit", || a.ref_count() == 0).await;
+    assert!(a.retired() && !b.retired() && f.node_alive());
+    assert_eq!(
+        f.score
+            .score_verification_for_network("score", SelectionNetwork::Udp)
+            .unwrap()
+            .1
+            .state,
+        ScoreVerificationState::Provisional
+    );
+    t.reply(f.target(0), b"late");
+    t.reply(f.target(1), b"live");
+    assert_eq!(received(&f.client).await, (b"live".to_vec(), f.target(1)));
+    drop((a, b, t));
+    f.shutdown().await;
 }

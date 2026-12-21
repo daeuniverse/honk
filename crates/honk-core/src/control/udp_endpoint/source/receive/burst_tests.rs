@@ -24,7 +24,7 @@ impl Tun {
         let (scope, device, memory) = burst::scope(1500, bulk, uso);
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
-                4,
+                (4, None),
                 Arc::new(SystemUdpReplySocketFactory),
                 memory,
             )

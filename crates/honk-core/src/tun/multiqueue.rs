@@ -181,7 +181,9 @@ impl Worker {
                         if let Some(ack) = ready.take() { let _ = ack.send(()); }
                         more
                     };
-                    if more || poll_deadline(timer.as_mut(), self.driver.deadline(), cx).is_ready() {
+                    if more
+                        || poll_deadline(timer.as_mut(), self.driver.deadline(), now, cx).is_ready()
+                    {
                         Poll::Ready(None::<anyhow::Result<()>>)
                     } else { Poll::Pending }
                 })) => if let Err(error) = result {

@@ -139,6 +139,7 @@ impl DnsResources {
         forced: Option<&str>,
         cache: CacheAccess,
         compatibility: bool,
+        suppress_client_aaaa: bool,
         verification: Option<&std::sync::atomic::AtomicBool>,
         evidence: Option<&mut RouteSource>,
     ) -> Result<DnsOutcome, ExchangeError> {
@@ -150,6 +151,7 @@ impl DnsResources {
             cache,
             project: true,
             compatibility,
+            suppress_client_aaaa,
         };
         let guard = crate::observe::flows::dns::LookupGuard::start(query, meta);
         let mut counted = CountedTrace(BranchTrace::new(guard.is_some()));

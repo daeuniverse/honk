@@ -311,7 +311,7 @@ async fn truncated_upstream_response_is_not_cached_or_projected() {
     let projected_again = controller.project_routes(&snapshot);
     assert_eq!(projected_again.len(), 1);
     assert_eq!(projected_again[0].0, projected[0].0);
-    assert_eq!(projected_again[0].1.bitmap, projected[0].1.bitmap);
+    assert_eq!(projected_again[0].1, projected[0].1);
     persister.shutdown().await.expect("persistence shutdown");
     assert!(database.load_dns().expect("persisted rows").is_empty());
     controller.shutdown(Duration::from_secs(1)).await;

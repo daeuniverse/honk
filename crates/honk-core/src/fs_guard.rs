@@ -52,7 +52,7 @@ impl PinnedDir {
             .map(Self)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn from_file(file: File) -> Self {
         Self(file)
     }

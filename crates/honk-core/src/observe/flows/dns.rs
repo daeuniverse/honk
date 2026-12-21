@@ -848,7 +848,7 @@ fn finish_exchange(raw: &[u8], guard: &mut LookupGuard, result: Result<&[u8], &a
         }
         Err(error) => {
             let code = guard.state.data.lock().error.unwrap_or_else(|| {
-                if honk_outbound::proxy::is_packet_rejection(error) {
+                if honk_outbound::fault::is_local_refusal(error.as_ref()) {
                     "local_refusal"
                 } else {
                     "upstream_failed"
@@ -1147,7 +1147,7 @@ pub(crate) async fn outbound_scope<T, F: Future<Output = anyhow::Result<T>>>(
         result.as_ref().err().map(|error| {
             if was_cancelled {
                 super::record::FlowError::Cancelled
-            } else if honk_outbound::proxy::is_packet_rejection(error) {
+            } else if honk_outbound::fault::is_local_refusal(error.as_ref()) {
                 super::record::FlowError::LocalRefusal
             } else {
                 super::record::FlowError::DialFailed

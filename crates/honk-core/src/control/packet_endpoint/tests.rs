@@ -8,8 +8,8 @@ mod realm;
 mod source;
 pub(in crate::control) mod startup;
 #[cfg(target_os = "linux")]
-mod tcp_budget;
-mod udp;
+pub(in crate::control) mod tcp_budget;
+pub(in crate::control) mod udp;
 
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
 impl PacketEndpoints {
@@ -32,12 +32,21 @@ fn udp_client_on(realm: &PacketRealm, ip: std::net::IpAddr, worker: usize) -> So
 }
 
 pub(in crate::control) fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, PacketOwner) {
+    limited_scope(budget, 8, 1024)
+}
+
+fn limited_scope(
+    budget: &Arc<MemoryBudget>,
+    max_slots: usize,
+    half_open: u32,
+) -> (PacketScope, PacketOwner) {
     let mut config = StackConfig::new([73; 32]);
     config.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),
     };
     config.mtu = 1280;
     config.max_flows = 8;
+    config.half_open_max = half_open;
     config.memory_limit = 2 << 20;
     config.tcp_rcv_buf_max = 4096;
     config.tcp_snd_buf_max = 8192;
@@ -45,7 +54,7 @@ pub(in crate::control) fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, Pac
         config,
         Arc::clone(budget),
         RuntimeLimits {
-            max_slots: 8,
+            max_slots,
             control_frames: 2,
             bulk_frames: 2,
             max_waiters: 8,
@@ -98,7 +107,13 @@ async fn local_plane_with(
 fn syn_packet(destination: SocketAddr, packet: &mut [u8]) -> usize {
     wire::tcp::emit_packet(
         packet,
-        "192.0.2.10".parse().unwrap(),
+        if destination.is_ipv4() {
+            "192.0.2.10"
+        } else {
+            "2001:db8::10"
+        }
+        .parse()
+        .unwrap(),
         destination.ip(),
         &wire::tcp::Header {
             src_port: 41000,
@@ -486,7 +501,7 @@ async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
     ] {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
-                capacity,
+                (capacity, None),
                 Arc::new(Replies(Arc::from([
                     PacketRealm::singleton(scope.clone()).unwrap()
                 ]))),
@@ -547,7 +562,7 @@ fn retained_udp_bytes_keep_their_charge_after_lease_and_pool_drop() {
     let baseline = budget.used();
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -591,7 +606,7 @@ fn retirement_metadata_stays_reserved_until_exact_removal_completion() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -743,7 +758,7 @@ fn already_funded_followers_remain_admissible_at_the_memory_ceiling() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -855,7 +870,7 @@ async fn idle_udp_task_credit_is_returned_by_periodic_maintenance() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([PacketRealm::singleton(scope).unwrap()]))),
             Arc::clone(&budget),
         )

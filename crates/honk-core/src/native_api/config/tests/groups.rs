@@ -844,6 +844,22 @@ async fn static_member_ids_round_trip_duplicate_names_and_subgroups() {
     let direct = Config::builtin_direct_node().id.to_string();
     let block = Config::builtin_block_node().id.to_string();
     let g = named_group(&fixture, "G").await;
+    let summaries = fixture.get("/api/v1/groups").await;
+    let summary = summaries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == g["id"])
+        .unwrap();
+    assert_eq!(summary["source"], g["source"]);
+    assert_eq!(
+        g["source"]["content_sha256"],
+        sha256(&fixture.originals["editable.dae"])
+    );
+    assert!(
+        g["source"]["span"]["end_line"].as_u64().unwrap()
+            > g["source"]["span"]["start_line"].as_u64().unwrap()
+    );
     let child = named_group(&fixture, "Child").await["id"].take();
     let unrepresentable = named_group(&fixture, "Other|Child").await["id"].take();
     let ids = g["members"]
@@ -1120,6 +1136,275 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
     );
     assert_eq!(named_group(&fixture, "Old").await["id"], old["id"]);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+const GROUPS: &str = "/api/v1/groups";
+
+fn new_group(name: &str, node: &str) -> Value {
+    json!({"name":name,"policy":{"kind":"selector","native":"selector"},"member_ids":[node]})
+}
+
+#[tokio::test]
+async fn create_group_publishes_exact_members_and_settings_in_main() {
+    let fixture = Fixture::new_custom(Access::Admin,false,|_,files| {
+        files.insert("editable.dae", "node {\n leaf: 'socks5://127.0.0.1:11401'\n hub: 'socks5://127.0.0.1:11402'\n}\ngroup { Child { filter: name('leaf') } }\n".into());
+    }).await;
+    let child = named_group(&fixture, "Child").await;
+    let node = child["config"]["member_ids"][0].as_str().unwrap();
+    let input = json!({"name":"Work group","policy":{"kind":"urltest","native":"urltest"},"member_ids":[node,child["id"]],"default_member_id":node,"exit":"hub","final_outbound":"block","tolerance":73,"idle_timeout":600,"interrupt_connections":true,"check_url":"http://127.0.0.1:9/health"});
+    assert_eq!(
+        fixture.get("/api/v1/capabilities").await["resources"]["groups"]["can_create"],
+        true
+    );
+    let made = created(
+        fixture
+            .request(Method::POST, GROUPS)
+            .json(&input)
+            .send()
+            .await
+            .unwrap(),
+        "groups",
+    )
+    .await;
+    let now = named_group(&fixture, "Work group").await;
+    assert_eq!(made["id"], now["id"]);
+    assert_eq!(made["config_revision"], now["config_revision"]);
+    assert_eq!(made["config"], now["config"]);
+    assert_eq!(made["policy"], input["policy"]);
+    for field in [
+        "exit",
+        "final_outbound",
+        "default_member_id",
+        "tolerance",
+        "idle_timeout",
+        "interrupt_connections",
+        "check_url",
+    ] {
+        assert_eq!(made["config"][field], input[field], "{field}");
+    }
+    assert_eq!(made["members"].as_array().unwrap().len(), 2);
+    for id in input["member_ids"].as_array().unwrap() {
+        assert!(
+            made["config"]["member_ids"]
+                .as_array()
+                .unwrap()
+                .contains(id)
+        );
+    }
+    assert!(
+        made["capabilities"]["mutable_config"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("exit"))
+    );
+    assert!(made["runtime"]["health"].is_array());
+    assert!(
+        std::fs::read_to_string(fixture.path("main.dae"))
+            .unwrap()
+            .contains("Work group {")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("editable.dae")).unwrap(),
+        fixture.originals["editable.dae"]
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_group_rejects_cross_source_duplicates_and_empty_members_without_writing() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        files.insert(
+            "editable.dae",
+            "group { Taken { filter: name('direct') } }\n".into(),
+        );
+    })
+    .await;
+    let before = fixture.get(CONFIG).await;
+    let files = disk(fixture.directory.path());
+    let direct = Config::builtin_direct_node().id.to_string();
+    for (field, value, status, code) in [
+        (
+            "name",
+            json!("Taken"),
+            StatusCode::CONFLICT,
+            "state_conflict",
+        ),
+        (
+            "member_ids",
+            json!([]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "member_ids",
+            json!([direct, direct]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "member_ids",
+            json!([uuid::Uuid::nil()]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "name",
+            json!("direct"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "name",
+            json!("block"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "name",
+            json!("must_rules"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "name",
+            json!("must_direct"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "name",
+            json!("asis"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "name",
+            json!(format!("g-{SECRET}")),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        ),
+        (
+            "exit",
+            json!("absent-node"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "exit",
+            json!("block"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "tolerance",
+            json!(42),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "idle_timeout",
+            json!(-1),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "default_member_id",
+            json!(uuid::Uuid::nil()),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "check_url",
+            json!("ftp://example.test/path"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            "unexpected",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ] {
+        let mut body = new_group("Candidate", &direct);
+        body[field] = value;
+        let response = fixture
+            .request(Method::POST, GROUPS)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        error(response, status, code).await;
+    }
+    assert_eq!(fixture.get(CONFIG).await, before);
+    assert_eq!(disk(fixture.directory.path()), files);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_group_respects_main_source_permissions_and_revision_fence() {
+    let direct = Config::builtin_direct_node().id.to_string();
+    let body = new_group("Work", &direct);
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let (entered, resume) = fixture.pause_before_replace();
+    let send = fixture.request(Method::POST, GROUPS).json(&body).send();
+    let original = &fixture.originals["main.dae"];
+    let external = format!("{original}# manual edit\n");
+    let alter = async {
+        entered.await.unwrap();
+        std::fs::write(fixture.path("main.dae"), &external).unwrap();
+        resume.send(()).unwrap();
+    };
+    let (response, ()) = tokio::join!(send, alter);
+    error(response.unwrap(), StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+        external
+    );
+    assert_eq!(fixture.get(GROUPS).await, json!([]));
+    fixture.shutdown().await;
+    for access in [Access::Metadata, Access::Anonymous] {
+        let fixture = Fixture::new(access, false).await;
+        assert_eq!(
+            fixture.get("/api/v1/capabilities").await["resources"]["groups"]["can_create"],
+            false
+        );
+        error(
+            fixture
+                .request(Method::POST, GROUPS)
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        fixture.shutdown().await;
+    }
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        files
+            .get_mut("main.dae")
+            .unwrap()
+            .push_str(&format!("# {SECRET}\n"));
+    })
+    .await;
+    assert_eq!(
+        fixture.get("/api/v1/capabilities").await["resources"]["groups"]["can_create"],
+        false
+    );
+    error(
+        fixture
+            .request(Method::POST, GROUPS)
+            .json(&body)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "capability_not_supported",
+    )
+    .await;
     fixture.shutdown().await;
 }
 

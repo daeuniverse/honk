@@ -510,7 +510,7 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
         assert_eq!(receive(&packet[..length]), PacketReceive::default());
         assert_eq!(
             endpoints
-                .queue_datagram(&scope, source, dns, 0, None, None, None, |_| Some(
+                .queue_datagram(&scope, source, dns, 0, None, None, None, |_, _| Some(
                     DatagramPayload::Borrowed(&[])
                 ))
                 .unwrap_err()
@@ -616,7 +616,7 @@ async fn udp_initializer_keeps_the_physical_peer_mac_on_the_tracked_transport() 
                 None,
                 PacketSource::completed(&mut Some(work)),
                 None,
-                |_| Some(DatagramPayload::Borrowed(&mac)),
+                |_, _| Some(DatagramPayload::Borrowed(&mac)),
             )
             .unwrap();
         let mut buf = [0; 6];
@@ -674,7 +674,7 @@ async fn udp_initializer_keeps_its_process_on_the_existing_transport() {
                     None,
                     PacketSource::completed(&mut Some(work)),
                     None,
-                    |_| Some(DatagramPayload::Borrowed(payload)),
+                    |_, _| Some(DatagramPayload::Borrowed(payload)),
                 )
                 .unwrap()
         };
@@ -918,7 +918,7 @@ async fn host_dns_rejects_routing_captured_before_source_cell_reuse() {
                 facts: &facts,
             }),
             None,
-            |_| Some(DatagramPayload::Borrowed(&query)),
+            |_, _| Some(DatagramPayload::Borrowed(&query)),
         );
         drop((replacement, pressure));
         endpoints.close();

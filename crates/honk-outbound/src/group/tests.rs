@@ -10,6 +10,38 @@ mod selector_networks;
 mod udp_selection;
 
 #[test]
+fn diagnostic_peek_does_not_rotate_or_guess_nested_automatic_groups() {
+    let nodes = [make_node(nid("a"), "a"), make_node(nid("b"), "b")];
+    let groups = [
+        make_group(
+            "rr",
+            GroupPolicy::LoadBalance,
+            nodes.iter().map(|n| n.id).collect(),
+        ),
+        make_group(
+            "cold",
+            GroupPolicy::URLTest,
+            nodes.iter().map(|n| n.id).collect(),
+        ),
+        make_subgroup("parent", GroupPolicy::Selector, &["rr"]),
+        make_subgroup("nested", GroupPolicy::Selector, &["cold"]),
+    ];
+    let m = GroupManager::new(&groups, &nodes);
+    let untouched = GroupManager::new(&groups, &nodes);
+    for name in ["rr", "cold", "parent", "nested"] {
+        assert!(m.peek_tcp_target(name, IpVersion::V4).is_none());
+    }
+    assert_eq!(
+        m.select_node("rr").unwrap().id,
+        untouched.select_node("rr").unwrap().id
+    );
+    assert!(
+        m.get_urltest_selection_for_network("cold", SelectionNetwork::Tcp)
+            .is_none()
+    );
+}
+
+#[test]
 fn direct_selector_plan_fast_path_preserves_choice_default_and_health() {
     let a = make_node(nid("plan-a"), "plan-a");
     let b = make_node(nid("plan-b"), "plan-b");
@@ -354,6 +386,94 @@ fn test_not_found() {
     let m = GroupManager::new(&[make_group("g", GroupPolicy::Selector, vec![n.id])], &[n]);
     assert!(m.select_node("nope").is_none());
     assert!(m.get_group_policy("nope").is_none());
+}
+
+#[test]
+fn automatic_incumbent_survives_front_insertion_and_equal_failures() {
+    let [a, b] = [nid("new"), nid("incumbent")];
+    let nodes = [make_node(a, "new"), make_node(b, "incumbent")];
+    let alive = Arc::new(AliveDialerSet::new());
+    let build = |ids: Vec<_>| {
+        GroupManager::with_alive_set(
+            &[
+                make_group("url", GroupPolicy::URLTest, ids.clone()),
+                make_group("fb", GroupPolicy::Fallback, ids),
+            ],
+            &nodes,
+            Some(alive.clone()),
+        )
+    };
+    let old = build(vec![b]);
+    for group in ["url", "fb"] {
+        assert_eq!(old.select_node(group).unwrap().id, b);
+    }
+    // Reusing a display tag for a different node must not transfer its seat.
+    let other = make_node(nid("replacement"), "incumbent");
+    let replacement = GroupManager::new(
+        &[
+            make_group("url", GroupPolicy::URLTest, vec![other.id]),
+            make_group("fb", GroupPolicy::Fallback, vec![other.id]),
+        ],
+        &[other],
+    );
+    replacement.migrate_selector_choices_from(&old);
+    assert_eq!(replacement.get_urltest_selection("url"), None);
+    assert_eq!(replacement.get_fallback_selection("fb"), None);
+    let manager = build(vec![a, b]);
+    manager.migrate_selector_choices_from(&old);
+    let (domain, family) = (ProbeDomain::Tcp, IpVersion::V4);
+    let pick = |group| manager.select_node(group).unwrap().id;
+    let check = || {
+        let cold = manager.peek_selection_plan_for_domain("url", domain, family);
+        assert_eq!(cold.mode, SelectionPlanMode::ColdUrlTest);
+        assert_eq!(cold.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [b, a]);
+        assert_eq!(pick("url"), b);
+        assert_eq!(pick("fb"), b);
+    };
+    check();
+    for id in [a, b] {
+        alive.apply_signal(ProbeFailure(id, domain, family));
+        alive.record_dial_failure(id, domain, family);
+        alive.record_dial_failure(id, domain, family);
+        assert!(alive.is_failure_demoted(id, domain, family));
+    }
+    check();
+    for _ in 0..2 {
+        alive.apply_signal(ProbeSuccess(a, domain, family, Duration::from_millis(12)));
+    }
+    alive.apply_signal(ForceDown(b, domain, family));
+    assert_eq!(pick("url"), a);
+    assert_eq!(pick("fb"), a);
+}
+
+#[test]
+fn urltest_incumbent_holds_equal_strikes_but_not_a_strictly_better_tier() {
+    let [a, b] = [nid("a"), nid("b")];
+    let nodes = [make_node(a, "a"), make_node(b, "b")];
+    let alive = Arc::new(AliveDialerSet::new());
+    let m = GroupManager::with_alive_set(
+        &[make_group("g", GroupPolicy::URLTest, vec![a, b])],
+        &nodes,
+        Some(alive.clone()),
+    );
+    let (domain, family) = (ProbeDomain::Tcp, IpVersion::V4);
+    let pick = || m.select_node("g").unwrap().id;
+    let probe =
+        |id, ms| alive.apply_signal(ProbeSuccess(id, domain, family, Duration::from_millis(ms)));
+    probe(b, 30);
+    assert_eq!(pick(), b);
+    probe(a, 30);
+    for id in [a, b] {
+        alive.record_dial_failure(id, domain, family);
+        alive.record_dial_failure(id, domain, family);
+    }
+    assert_eq!(pick(), b);
+    probe(a, 200);
+    probe(a, 200);
+    assert_eq!(pick(), a, "healthy beats a faster demoted incumbent");
+    probe(b, 20);
+    probe(b, 20);
+    assert_eq!(pick(), b, "measured gain exceeds tolerance");
 }
 
 #[test]
@@ -2858,7 +2978,7 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     assert!(!alive.is_alive_for_url("a", url));
     assert!(!alive.is_alive_for_url("b", url));
     alive
-        .run_recovery_check_cycle_concurrent(Duration::from_secs(1), 2)
+        .run_recovery_cycle(Duration::from_secs(1), 2, false)
         .await;
     assert_eq!(calls.lock().as_slice(), &[(a, url.to_owned())]);
     assert!(alive.is_alive_for_url("a", url));

@@ -48,7 +48,7 @@ pub(super) fn failure(error: anyhow::Error) -> ExchangeError {
         return ExchangeError::SpeculativeIneligible;
     }
     let terminal = honk_outbound::proxy::is_packet_rejection(&error)
-        || honk_outbound::util::has_socket_protection_error(&error);
+        || honk_outbound::util::socket_protection_terminal(error.as_ref());
     ExchangeError::upstream(error, terminal)
 }
 
@@ -241,7 +241,7 @@ impl UpstreamPool {
             .await;
             let candidate = match candidate {
                 Ok(candidate) => candidate,
-                Err(error) if honk_outbound::util::has_socket_protection_error(&error) => {
+                Err(error) if honk_outbound::util::socket_protection_terminal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(error) => return reuse_fallback().map(|pool| (pool, true)).ok_or(error),
@@ -552,7 +552,7 @@ impl UpstreamPool {
                             .as_ref()
                             .is_some_and(|v| v.iter().any(|a| *a != route.target)))
                     && !honk_outbound::proxy::is_packet_rejection(&e)
-                    && !honk_outbound::util::has_socket_protection_error(&e)
+                    && !honk_outbound::util::socket_protection_terminal(e.as_ref())
                     && !e.is::<honk_outbound::group::SpeculativeIneligible>() =>
             {
                 state.first_failure = Some((route.target, e));

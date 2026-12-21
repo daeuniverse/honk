@@ -4,7 +4,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
@@ -17,54 +17,39 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
-use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
+use super::{ConnectionTrackingGuard, NativeState, Peer, router};
 use crate::observe::Events;
 
-pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
+pub(super) fn sample_traffic(
+    state: Arc<NativeState>,
+    stop: watch::Receiver<bool>,
+) -> impl Future<Output = ()> {
+    if state.settings.record_memory {
+        state.observation.telemetry.start_memory_history();
+    }
+    sample_loop(state, stop)
+}
+
+async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous: Option<(Instant, Option<(u64, u64)>)> = None;
-    let mut previous_cpu: Option<(Instant, Duration)> = None;
     let mut trace_failing = false;
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             _ = interval.tick() => {
-                state.observation.settings.maintain(&state.observation);
+                let (now, totals) = state.capture_traffic();
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
-                state.observation.core.flows.maintain(std::time::Instant::now());
-                let now = Instant::now();
-                let totals = state.stats.traffic_totals();
                 if let Some(usage) = &state.usage
-                    && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
+                    && let Err(error) = usage.sample(totals, state.stats.connection_totals(), chrono::Utc::now().timestamp(), now).await
                 {
                     crate::logging::warn_throttled!(%error, "traffic usage write deferred");
                 }
-                let rates = previous.and_then(|(instant, old)| {
-                    let elapsed = now.duration_since(instant);
-                    let (old_up, old_down) = old?;
-                    let (up, down) = totals?;
-                    let up = up.checked_sub(old_up)?;
-                    let down = down.checked_sub(old_down)?;
-                    if elapsed.is_zero() { return None; }
-                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok();
-                    Some(TrafficRates { window_seconds: elapsed.as_secs_f64(), upload_bytes_per_second: rate(up), download_bytes_per_second: rate(down) })
-                });
-                let (mut tcp, mut udp) = (0u64, 0u64);
-                state.tracker.visit(|entry| match entry.network { "tcp" => tcp += 1, "udp" => udp += 1, _ => {} });
-                *state.sample.write() = Some(TrafficSummary {
-                    scope: "visible", observed_by: "userspace", counter_since: Some(timestamp(*state.stats.counters.as_ref())), sampled_at: Some(timestamp(SystemTime::now())),
-                    connections: TrafficConnections { tcp: Some(tcp), udp: Some(udp), total: Some(tcp + udp) },
-                    bytes: TrafficBytes { upload: totals.map(|bytes| bytes.0.to_string()), download: totals.map(|bytes| bytes.1.to_string()) }, rates,
-                });
-                previous = Some((now, totals));
-                let cpu = process_cpu_time().map(|time| (now, time));
-                *state.cpu_percent.write() = previous_cpu.zip(cpu).and_then(|(old, new)| cpu_percent(old, new));
-                previous_cpu = cpu;
-                let sample = state.sample.read().clone().expect("sample published above");
-                state.observation.telemetry.sample(&sample).await;
+                state.sample_cpu(now);
+                if state.observation.telemetry.record_memory() {
+                    state.observation.telemetry.refresh_memory().await;
+                }
                 state.observation.events.runtime_updated();
             }
         }
@@ -97,7 +82,7 @@ async fn reconcile_kernel_trace(state: &NativeState, failing: &mut bool) {
     }
 }
 
-fn process_cpu_time() -> Option<Duration> {
+pub(super) fn process_cpu_time() -> Option<Duration> {
     nix::time::clock_gettime(nix::time::ClockId::CLOCK_PROCESS_CPUTIME_ID)
         .ok()
         .map(Duration::from)
@@ -481,6 +466,7 @@ async fn supervise(
     if let Some(auth) = &state.auth {
         auth.close();
     }
+    observation.exit_ip.shutdown().await;
     let _ = probes_stop.send(true);
     if probes_running {
         let _ = probes.await;

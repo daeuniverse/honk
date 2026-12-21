@@ -13,7 +13,7 @@ use honk_dns::{
     query::{DnsRequestMeta, DnsRequestOrigin, IngressProfile},
     wire::build_dns_query,
 };
-use honk_outbound::bootstrap::BootstrapResolver;
+use honk_outbound::bootstrap::{self, BootstrapResolver};
 use std::{net::IpAddr, sync::Arc};
 
 pub(crate) struct PinnedNameResolver {
@@ -44,10 +44,11 @@ impl PinnedNameResolver {
             ipv4: None,
             ipv6: None,
         };
-        if self.resources.strategy != DnsStrategy::Ipv6Only {
+        let strategy = bootstrap::outbound_strategy(self.resources.strategy);
+        if strategy != DnsStrategy::Ipv6Only {
             responses.ipv4 = Some(self.resolve_family(domain, 1).await);
         }
-        if self.resources.strategy != DnsStrategy::Ipv4Only {
+        if strategy != DnsStrategy::Ipv4Only {
             responses.ipv6 = Some(self.resolve_family(domain, 28).await);
         }
         let responses = responses.fail_on_packet_rejection()?;
@@ -83,7 +84,7 @@ impl PinnedNameResolver {
     ) -> anyhow::Result<Vec<IpAddr>> {
         let domain = normalize_domain(host)?;
         if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Ok(vec![ip]);
+            return super::outbound_addresses(&domain, vec![ip]);
         }
         self.resolve_domain(&domain, alias_first).await
     }
@@ -104,6 +105,10 @@ impl PinnedNameResolver {
         // Destinations select before admission; a physical alias selects its own target instead.
         let destination_claim = (!alias_first).then(claim);
         let lookup = Box::pin(async {
+            #[cfg(feature = "socket-protect")]
+            if let Some(lookup) = bootstrap::network_lookup(domain, self.resources.strategy, None) {
+                return Ok(lookup.await?);
+            }
             if alias_first && let Some(alias) = self.resources.node_host_alias(domain)? {
                 crate::observe::flows::dns::policy(domain, "node_host_alias", Vec::new, false);
                 return self.resolve_pinned_alias(domain, alias).await;
@@ -114,7 +119,7 @@ impl PinnedNameResolver {
             }
         });
         let resolve = std::pin::pin!(operation.run(lookup));
-        match &self.runtime {
+        let addresses = match &self.runtime {
             Some(runtime) => {
                 use honk_outbound::proxy::PacketRejection;
                 use tokio::sync::TryAcquireError;
@@ -129,7 +134,8 @@ impl PinnedNameResolver {
                 self.service.observer.run(Some(runtime), resolve).await??
             }
             None => self.service.observer.run(None, resolve).await??,
-        }
+        }?;
+        super::outbound_addresses(domain, addresses)
     }
 
     async fn resolve_family(&self, domain: &str, qtype: u16) -> anyhow::Result<DnsOutcome> {
@@ -140,6 +146,7 @@ impl PinnedNameResolver {
                 DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
                 None,
                 CacheAccess::Normal,
+                false,
                 false,
                 None,
                 None,
@@ -294,6 +301,7 @@ async fn run(
                             DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
                             forced,
                             options.cache,
+                            false,
                             false,
                             None,
                             Some(&mut route),

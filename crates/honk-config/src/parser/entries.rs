@@ -217,18 +217,26 @@ pub(super) fn parse_subscription_section(
     assets: &AssetsConfig,
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<Vec<Subscription>, super::ParseFailure> {
-    parse_subscription_section_indexed(section, assets, diagnostics, |_, _| {})
+    let mut subscriptions = Vec::new();
+    parse_subscription_section_indexed(section, assets, diagnostics, |row, _| {
+        subscriptions.push(row)
+    })?;
+    Ok(subscriptions)
 }
 
-/// A legacy wrapper header may itself emit a subscription while owning other
-/// entries. Its absent span forbids deleting that header along with its children.
+pub(super) struct SubscriptionSpans {
+    pub declaration: Span,
+    pub ua: Option<Span>,
+    /// A legacy wrapper may declare a subscription and own independent children.
+    pub removable: bool,
+}
+
 pub(super) fn parse_subscription_section_indexed(
     section: &[Segment<'_, '_>],
     assets: &AssetsConfig,
     diagnostics: &mut ParserDiagnostics<'_>,
-    mut on_entry: impl FnMut(&Subscription, Option<Span>),
-) -> Result<Vec<Subscription>, super::ParseFailure> {
-    let mut subscriptions = Vec::new();
+    mut on_entry: impl FnMut(Subscription, SubscriptionSpans),
+) -> Result<(), super::ParseFailure> {
     let mut entry_index = 0;
     for root in section {
         let Some(body) = root.body_with(super::cursor::BodySyntax::Entries) else {
@@ -239,22 +247,20 @@ pub(super) fn parse_subscription_section_indexed(
                 &child,
                 assets,
                 diagnostics,
-                &mut subscriptions,
                 &mut entry_index,
                 &mut on_entry,
             )?;
         }
     }
-    Ok(subscriptions)
+    Ok(())
 }
 
 fn visit_subscription_segment<'d, 'a>(
     segment: &Segment<'d, 'a>,
     assets: &AssetsConfig,
     diagnostics: &mut ParserDiagnostics<'_>,
-    subscriptions: &mut Vec<Subscription>,
     entry_index: &mut usize,
-    on_entry: &mut impl FnMut(&Subscription, Option<Span>),
+    on_entry: &mut impl FnMut(Subscription, SubscriptionSpans),
 ) -> Result<(), super::ParseFailure> {
     diagnostics.at_section("subscription", Text::segment(segment));
     let block = block_tag(segment)
@@ -263,10 +269,16 @@ fn visit_subscription_segment<'d, 'a>(
     if let Some((tag, url)) = block {
         *entry_index += 1;
         diagnostics.subscription_text(Text::segment(segment).trim(), *entry_index);
-        let subscription =
+        let (subscription, ua) =
             parse_subscription_block(segment, tag, url, *entry_index, assets, diagnostics)?;
-        on_entry(&subscription, Some(segment.span()));
-        subscriptions.push(subscription);
+        on_entry(
+            subscription,
+            SubscriptionSpans {
+                declaration: segment.span(),
+                ua,
+                removable: true,
+            },
+        );
         return Ok(());
     }
 
@@ -283,20 +295,19 @@ fn visit_subscription_segment<'d, 'a>(
         }
         *entry_index += 1;
         diagnostics.entry_text(entry, *entry_index);
-        if let Some((subscription, _)) = parse_subscription_entry(entry, assets, diagnostics) {
-            on_entry(&subscription, None);
-            subscriptions.push(subscription);
+        if let Some((subscription, _, ua)) = parse_subscription_entry(entry, assets, diagnostics) {
+            on_entry(
+                subscription,
+                SubscriptionSpans {
+                    declaration: header.span,
+                    ua,
+                    removable: false,
+                },
+            );
         }
         if let Some(body) = segment.body_with(super::cursor::BodySyntax::Entries) {
             for child in body {
-                visit_subscription_segment(
-                    &child,
-                    assets,
-                    diagnostics,
-                    subscriptions,
-                    entry_index,
-                    on_entry,
-                )?;
+                visit_subscription_segment(&child, assets, diagnostics, entry_index, on_entry)?;
             }
         }
         return Ok(());
@@ -308,9 +319,17 @@ fn visit_subscription_segment<'d, 'a>(
     }
     *entry_index += 1;
     diagnostics.entry_text(text, *entry_index);
-    if let Some((subscription, span)) = parse_subscription_entry(text, assets, diagnostics) {
-        on_entry(&subscription, Some(span));
-        subscriptions.push(subscription);
+    if let Some((subscription, declaration, ua)) =
+        parse_subscription_entry(text, assets, diagnostics)
+    {
+        on_entry(
+            subscription,
+            SubscriptionSpans {
+                declaration,
+                ua,
+                removable: true,
+            },
+        );
     }
     Ok(())
 }
@@ -377,10 +396,11 @@ fn collect_subscription_fields<'d, 'a>(
         }
         if let Some((key, value)) = text.kv() {
             diagnostics.register_field(key.raw(), value);
+            let raw_value = value;
             let value = value.unquote();
             match key.raw() {
                 "url" if legacy => fields.url = Some(value),
-                "ua" => fields.user_agent = Some(value),
+                "ua" => fields.user_agent = Some(raw_value),
                 "interval" => fields.interval = Some(value),
                 "cache" => fields.cache = Some(value),
                 "route" => fields.route = Some(value),
@@ -414,7 +434,7 @@ fn parse_subscription_block<'d, 'a>(
     index: usize,
     assets: &AssetsConfig,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Result<Subscription, super::ParseFailure> {
+) -> Result<(Subscription, Option<Span>), super::ParseFailure> {
     let mut subscription = Subscription {
         name: canonical_tag(tag),
         source: Some(DeclaringSource(Text::segment(segment).source.reference())),
@@ -444,7 +464,7 @@ fn parse_subscription_block<'d, 'a>(
         subscription.url = url.raw().to_owned();
     }
     if let Some(user_agent) = fields.user_agent {
-        subscription.user_agent = Some(user_agent.raw().to_owned());
+        subscription.user_agent = Some(user_agent.unquote().raw().to_owned());
     }
     if let Some(detour) = fields.route.or(fields.download_detour) {
         subscription.download_detour = detour.raw().to_owned();
@@ -475,14 +495,14 @@ fn parse_subscription_block<'d, 'a>(
             },
         );
     }
-    Ok(subscription)
+    Ok((subscription, fields.user_agent.map(|value| value.span)))
 }
 
 fn parse_subscription_entry(
     text: Text<'_, '_>,
     assets: &AssetsConfig,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Option<(Subscription, Span)> {
+) -> Option<(Subscription, Span, Option<Span>)> {
     if text.has_error() {
         // Keep the lexer diagnostic; do not add a second malformed-entry warning.
         return None;
@@ -511,11 +531,12 @@ fn parse_subscription_entry(
         Subscription {
             name,
             url,
-            user_agent: user_agent.or(base.user_agent.clone()),
+            user_agent: user_agent.map(canonical_ua).or(base.user_agent.clone()),
             source: Some(DeclaringSource(text.source.reference())),
             ..base
         },
         text.source.span(text.span.start, end),
+        user_agent.map(|value| value.span),
     ))
 }
 
@@ -547,7 +568,7 @@ fn embedded_tag<'d, 'a>(
 fn parse_subscription_value<'d, 'a>(
     value: Text<'d, 'a>,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Option<(Text<'d, 'a>, Option<String>, usize)> {
+) -> Option<(Text<'d, 'a>, Option<Text<'d, 'a>>, usize)> {
     let value = value.trim();
     let Some(quote) = value.quoted_prefix() else {
         return Some((value, None, value.span.end));
@@ -591,7 +612,7 @@ fn parse_subscription_value<'d, 'a>(
         );
         return None;
     }
-    Some((quote, Some(canonical_ua(ua_text)), tail.span.start))
+    Some((quote, Some(ua_text), tail.span.start))
 }
 
 fn canonical_ua(value: Text<'_, '_>) -> String {

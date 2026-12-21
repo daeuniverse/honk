@@ -107,11 +107,28 @@ impl Inner {
                 ReceiveOptions::new(ingress_at, meta),
                 |source, _| on_source(source),
             );
-            if let Some(routing) = routing
+            // Reassembly capacity failures have no verified TCP header. A verified
+            // TCP capacity drop on an open stack can only come from passive_open.
+            if let Some(stats) = &self.bare_stats
+                && matches!(rx, Rx::Dropped(DropReason::Capacity | DropReason::HalfOpen))
+                && report.source.is_some_and(|s| s.tcp_flags.is_some())
+                && stack.accepting()
+            {
+                stats.record_pre_accept_drop();
+            }
+            if (routing.is_some() || self.bare_stats.is_some())
                 && let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
             {
                 let vacant = self.protocol.slots.iter().position(Option::is_none);
-                self.bind_new_flow(id, &report, Some(routing), vacant, None);
+                self.bind_new_flow(id, &report, routing, vacant, None);
+                if self.bare_stats.is_some()
+                    && let Some(index) = vacant
+                {
+                    self.protocol.slots[index].as_mut().unwrap().syn = Some(BareSyn::Pending(
+                        ingress_at,
+                        honk_outbound::util::current_network_epoch(),
+                    ));
+                }
             }
             return (rx, report);
         }
@@ -195,6 +212,9 @@ impl Inner {
             .source
             .expect("new TCP admission has a validated tuple");
         let Some(index) = vacant else {
+            if let Some(stats) = &self.bare_stats {
+                stats.record_pre_accept_drop();
+            }
             self.stack
                 .as_mut()
                 .expect("live scope stack")

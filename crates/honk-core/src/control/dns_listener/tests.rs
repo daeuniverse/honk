@@ -841,13 +841,13 @@ async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
                 .unwrap()
                 .bitmap
                 .unwrap();
-            assert_ne!(bitmap.bitmap[0], 0);
+            assert_ne!(bitmap.words()[0], 0);
             assert!(
                 controller
                     .routing_projection()
                     .project(&projection)
                     .iter()
-                    .any(|&(key, value)| key == ip && value == bitmap)
+                    .any(|(key, value)| *key == ip && *value == bitmap)
             );
         }
         provider.begin_pause();

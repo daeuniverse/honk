@@ -378,7 +378,7 @@ mod tests {
         let value = json!({"items": [1, 2, "abc"]});
         let expected = serde_json::to_vec(&value).unwrap().len();
         assert_eq!(
-            crate::api::encoded_len(&value, usize::MAX).unwrap(),
+            crate::json::encoded_len(&value, usize::MAX).unwrap(),
             expected
         );
     }

@@ -1,8 +1,11 @@
 //! Native file permissions, HTTP projections and configuration work admission.
 
+mod compat;
+pub(crate) use compat::CompatReport;
 mod coordinator;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) use coordinator::ConfigCoordinator;
+mod diff;
 mod http;
 mod revisions;
 
@@ -13,16 +16,18 @@ pub(crate) async fn recovery_validate(
     request: Request,
 ) -> Result<Response, ApiError> {
     let request = http::decode_validation(request).await?;
-    tokio::task::spawn_blocking(move || {
-        let mut docs=Vec::new();let mut ids=HashMap::new();
-        for (i,s) in request.sources.into_iter().enumerate(){let path=match s.path {Some(p)=>store.resolve(&p)?,None if i==0=>store.entry().to_owned(),None=>store.entry().with_file_name(format!("source-{}.dae",i+1))};if ids.insert(path.clone(),s.id.unwrap_or_else(||format!("source-{}",i+1))).is_some(){return Err(invalid());} docs.push((path,Arc::<str>::from(s.content)));}
-        let mut notices=Vec::new();let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {Config::from_dae_sources_in_memory(store.entry(),&docs.into_iter().collect(),SourceLimits::DEFAULT,&mut notices).and_then(|loaded| {
-            super::offline::validate_for_coordinator(super::AdmissionProfile::EmbeddedBareTun,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[]).map(|v|honk_config::parser::LoadedConfig{config:v.config,sources:v.sources})
-        })};
-        if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
-        let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
-        Ok(Json(json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())})).into_response())
-    }).await.map_err(|_|unavailable())?
+    let response = tokio::task::spawn_blocking(move || {
+        coordinator::validate_sources_blocking(
+            request,
+            super::store::SourceStore::Db(store),
+            super::AdmissionProfile::EmbeddedBareTun,
+            data_dir,
+            None,
+        )
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    Ok(Json(response).into_response())
 }
 
 pub(super) use http::{administrative_projection, create, get, reload, replace, source, validate};
@@ -70,17 +75,50 @@ use super::{
 use crate::configuration::{
     Accepted, AcceptedSources, MAX_SOURCE_BYTES, MAX_SOURCES, SourceUpdate,
 };
+use honk_config::parser::source_edit::{SectionAnchor, SourceIndex, SourceLocation, SourceSpan};
 
 /// Replacement and creation content bound: the body limit less the creation
 /// envelope with a 1024-byte path, even if JSON escapes every path byte.
 pub(super) const MAX_CONTENT_BYTES: usize = super::security::MAX_BODY_BYTES - 4096;
 
-/// A rule's source id, redacted display file and masked location.
-pub(crate) type LocatedRule = (
-    String,
-    String,
-    honk_config::parser::source_edit::RuleSourceLocation,
-);
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct DeclarationSource {
+    pub(crate) source_id: String,
+    pub(crate) content_sha256: String,
+    pub(crate) span: SourceSpan,
+}
+
+impl Accepted {
+    pub(crate) fn declaration(&self, loc: SourceLocation) -> DeclarationSource {
+        let path = &self.update.sources[loc.source_index].path;
+        DeclarationSource {
+            source_id: self.ids[path].clone(),
+            content_sha256: self.hashes[loc.source_index].clone(),
+            span: loc.span,
+        }
+    }
+
+    pub(crate) fn subscription_location(
+        &self,
+        ordinal: usize,
+        row: &honk_config::subscription::Subscription,
+    ) -> Option<&honk_config::parser::source_edit::SubscriptionLocation> {
+        let loc = self.index.subscriptions.get(ordinal)?;
+        (self.update.sources[loc.declaration.source_index]
+            .source
+            .index()
+            == row.source.as_ref()?.0.index())
+        .then_some(loc)
+    }
+}
+
+pub(crate) struct LocatedRule {
+    pub(super) declaration: DeclarationSource,
+    pub(super) file: String,
+    pub(super) byte_span: Option<std::ops::Range<usize>>,
+    pub(super) segments: Vec<std::ops::Range<usize>>,
+    pub(super) expression: String,
+}
 
 fn source_path(accepted: &Accepted, index: usize) -> &Path {
     let root = accepted.update.sources[0]
@@ -102,6 +140,7 @@ pub(crate) struct ConfigService {
     operations: Arc<OperationStore>,
     pub(crate) sources: Arc<AcceptedSources>,
     sender: Mutex<Option<mpsc::Sender<Work>>>,
+    geodata_cancel: Mutex<tokio::sync::watch::Sender<bool>>,
     last_reload: RwLock<Option<Value>>,
     phase: RwLock<Option<tokio::sync::watch::Receiver<crate::control::EnginePhase>>>,
     /// The secret set for the accepted sources, keyed by the `SourceUpdate` it was built from.
@@ -123,6 +162,7 @@ enum RecordState {
 enum Work {
     GeoUpdate {
         plan: Box<super::geodata::GeoUpdatePlan>,
+        cancel: tokio::sync::watch::Sender<bool>,
         reservation: Reservation,
     },
     Manage {
@@ -146,6 +186,7 @@ enum Work {
     Create {
         path: String,
         content: String,
+        include_in: Option<(String, IfMatch)>,
         reservation: Reservation,
     },
     Reload {
@@ -156,6 +197,7 @@ enum Work {
     },
     ActivateRevision {
         number: i64,
+        condition: Option<IfMatch>,
         reservation: Reservation,
     },
     Validate {
@@ -163,13 +205,6 @@ enum Work {
         response: oneshot::Sender<Result<Value, ApiError>>,
     },
     Sighup,
-}
-
-impl Accepted {
-    fn group_source(&self, name: &str) -> Option<usize> {
-        let (groups, _) = self.indexed.0.as_ref();
-        groups.get(name).copied()
-    }
 }
 
 impl ConfigService {
@@ -186,8 +221,9 @@ impl ConfigService {
             clash_secret,
             instance_id,
             operations,
-            sources: Arc::new(AcceptedSources::default()),
+            sources: Arc::new(AcceptedSources::new(profile.into())),
             sender: Mutex::new(None),
+            geodata_cancel: Mutex::new(tokio::sync::watch::channel(false).0),
             last_reload: RwLock::new(None),
             phase: RwLock::new(None),
             secrets: Mutex::new(None),
@@ -274,7 +310,7 @@ impl ConfigService {
         self.manage_admission().is_ok()
     }
 
-    /// The refusal `/nodes` and `/providers` writes get while the main source cannot take them.
+    /// The refusal managed entry writes get while the main source cannot take them.
     pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
@@ -319,6 +355,7 @@ impl ConfigService {
     ) -> Result<(), ApiError> {
         self.enqueue(Work::GeoUpdate {
             plan: Box::new(plan),
+            cancel: self.geodata_cancel.lock().clone(),
             reservation,
         })
     }
@@ -452,9 +489,9 @@ impl ConfigService {
                 .read()
                 .as_ref()
                 .is_some_and(|accepted| {
-                    accepted
-                        .group_source(name)
-                        .is_some_and(|index| self.source_writable(accepted, index))
+                    accepted.index.groups.get(name).is_some_and(|location| {
+                        self.source_writable(accepted, location.source_index)
+                    })
                 })
     }
 
@@ -471,34 +508,53 @@ impl ConfigService {
         })
     }
 
+    pub(crate) fn group_source(&self, name: &str) -> Option<DeclarationSource> {
+        let guard = self.sources.accepted.read();
+        let accepted = guard.as_ref()?;
+        Some(accepted.declaration(*accepted.index.groups.get(name)?))
+    }
+
+    pub(crate) fn fallback_anchor(
+        &self,
+        select: impl FnOnce(&SourceIndex) -> Option<SectionAnchor>,
+    ) -> Option<Value> {
+        let guard = self.sources.accepted.read();
+        let accepted = guard.as_ref()?;
+        let anchor = select(&accepted.index)?;
+        Some(
+            json!({"source_id": accepted.ids[&accepted.update.sources[anchor.source_index].path],
+            "content_sha256": accepted.hashes[anchor.source_index], "section_span": anchor.section_span, "insert_at": anchor.insert_at}),
+        )
+    }
+
     pub(crate) fn rule_source(&self, index: Option<usize>) -> Option<LocatedRule> {
         self.located_rule(|sources| match index {
-            Some(index) => sources.rules.get(index),
-            None => sources.fallback.as_ref(),
+            Some(index) => sources.routing.rules.get(index),
+            None => sources.routing.fallback.as_ref(),
         })
     }
 
     pub(super) fn located_rule(
         &self,
         pick: impl FnOnce(
-            &honk_config::parser::source_edit::RuleSourceIndex,
+            &honk_config::parser::source_edit::SourceIndex,
         ) -> Option<&honk_config::parser::source_edit::RuleSourceLocation>,
     ) -> Option<LocatedRule> {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
-        let (_, rules) = accepted.indexed.0.as_ref();
-        let location = pick(rules)?;
-        let source = &accepted.update.sources[location.source_index];
+        let location = pick(&accepted.index)?;
+        let declaration = accepted.declaration(location.location);
         let secrets = self.secrets(Some(accepted));
-        let mut location = location.clone();
-        location.expression = secrets.mask(&location.expression).0;
-        Some((
-            accepted.ids[&source.path].clone(),
-            secrets
-                .mask(&source_path(accepted, location.source_index).to_string_lossy())
+        let expression = secrets.mask(&location.expression).0;
+        Some(LocatedRule {
+            declaration,
+            file: secrets
+                .mask(&source_path(accepted, location.location.source_index).to_string_lossy())
                 .0,
-            location,
-        ))
+            byte_span: (!location.segments.is_empty()).then(|| location.byte_span.clone()),
+            segments: location.segments.clone(),
+            expression,
+        })
     }
 
     fn source_value(
@@ -515,7 +571,7 @@ impl ConfigService {
             "id":accepted.ids[&source.path], "path":path,
             "kind":if index==0 {"main"} else {"include"},
             "content_sha256":accepted.hashes[index], "bytes":source.content.len(),
-            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.indexed.1),
+            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.meta.accepted_at),
             "line_count":source.content.lines().count(), "content":content,
         });
         if let Some(reason) = read_only_reason {
@@ -632,7 +688,7 @@ pub(super) fn denied() -> ApiError {
         None,
     )
 }
-fn not_found() -> ApiError {
+pub(crate) fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::ResourceNotFound,
@@ -640,7 +696,7 @@ fn not_found() -> ApiError {
         None,
     )
 }
-fn too_large() -> ApiError {
+pub(super) fn too_large() -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::RequestTooLarge,
@@ -671,6 +727,7 @@ fn exists() -> ApiError {
         "A configuration source already exists at this path",
         None,
     )
+    .with_details(json!({"reason":"already_exists"}))
 }
 fn changed() -> ApiError {
     ApiError::new(
@@ -680,11 +737,11 @@ fn changed() -> ApiError {
         None,
     )
 }
-fn stale() -> ApiError {
+pub(crate) fn stale() -> ApiError {
     ApiError::new(
         StatusCode::PRECONDITION_FAILED,
         ErrorCode::StaleRevision,
-        "Configuration changed on disk",
+        "The configuration revision changed",
         None,
     )
 }
@@ -706,14 +763,14 @@ pub(crate) fn request_header<'a>(
 /// An `If-Match` condition evaluated as RFC 9110 §13.1.1 defines. Weak tags are dropped on
 /// parsing because they never match.
 #[derive(Clone, Debug)]
-pub(super) enum IfMatch {
+pub(crate) enum IfMatch {
     Any,
     Tags(Vec<String>),
 }
 
 impl IfMatch {
     /// Reads every `If-Match` field line as one list; `None` when the header is absent.
-    pub(super) fn from_request(request: &Request) -> Result<Option<Self>, ApiError> {
+    pub(crate) fn from_request(request: &Request) -> Result<Option<Self>, ApiError> {
         let rejected = |kind| invalid().with_details(json!({"header":"if-match","kind":kind}));
         let mut lines = Vec::new();
         for value in request.headers().get_all("if-match") {
@@ -767,6 +824,14 @@ impl IfMatch {
             Self::Tags(tags) => tags.iter().any(|tag| tag == current),
         }
     }
+
+    pub(crate) fn check_head(&self, head: Option<i64>) -> Result<(), ApiError> {
+        if head.is_some_and(|h| self.matches(&h.to_string())) {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
 }
 
 pub(crate) fn json_type(request: &Request) -> Result<(), ApiError> {
@@ -797,20 +862,84 @@ struct ValidationSource {
 struct ValidationRequest {
     sources: Vec<ValidationSource>,
     mode: String,
+    #[serde(default)]
+    include_diff: bool,
 }
 
-#[derive(serde::Serialize)]
-struct ConfigDiagnosticSpan {
-    start_line: usize,
-    start_column: usize,
-    end_line: usize,
-    end_column: usize,
+fn check_unused_sources(
+    submitted: &[(PathBuf, Arc<str>)],
+    loaded: &[SourceSnapshot],
+) -> Result<(), honk_config::error::DetailedConfigError> {
+    for (path, content) in submitted {
+        if !loaded.iter().any(|source| source.path == *path) {
+            honk_config::parser::check_dae_source(path, content)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {
+    matches!(
+        error.diagnostic.code,
+        "config-source-limit"
+            | "config-byte-limit"
+            | "dependency-byte-limit"
+            | "dependency-source-limit"
+    )
+}
+pub(super) fn diagnostics_error(
+    diagnostics: &[DetailedDiagnostic],
+    sources: &[SourceSnapshot],
+    fallback: Option<&str>,
+    accepted_ids: Option<&HashMap<PathBuf, String>>,
+) -> ApiError {
+    let generated = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.path.clone(), format!("source-{}", index + 1)))
+        .collect();
+    let ids = accepted_ids.unwrap_or(&generated);
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY,ErrorCode::UnsupportedValue,"Configuration validation failed",None)
+        .with_details(json!({"diagnostics":diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,ids,fallback)).collect::<Vec<_>>()}))
+}
+pub(super) fn config_error(
+    error: honk_config::error::DetailedConfigError,
+    diagnostics: &[DetailedDiagnostic],
+    sources: &[SourceSnapshot],
+    fallback: Option<&str>,
+    ids: Option<&HashMap<PathBuf, String>>,
+) -> ApiError {
+    if is_limit(&error) {
+        return too_large();
+    }
+    let mut all = diagnostics.to_vec();
+    if !all.iter().any(|row| row == error.diagnostic.as_ref()) {
+        all.push(*error.diagnostic);
+    }
+    diagnostics_error(&all, sources, fallback, ids)
+}
+pub(crate) fn revision_error(error: anyhow::Error, diagnostics: &[DetailedDiagnostic]) -> ApiError {
+    match error.downcast::<honk_config::error::DetailedConfigError>() {
+        Ok(error) => {
+            let ids = error
+                .diagnostic
+                .source
+                .sources()
+                .metadata()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, source)| Some((source.path?, format!("source-{}", i + 1))))
+                .collect();
+            config_error(error, diagnostics, &[], Some("source-1"), Some(&ids))
+        }
+        Err(_) => unavailable().with_details(json!({"stage":"store"})),
+    }
 }
 
 fn diagnostic_span(
     diagnostic: &DetailedDiagnostic,
     source: Option<&SourceSnapshot>,
-) -> Option<ConfigDiagnosticSpan> {
+) -> Option<SourceSpan> {
     let range = diagnostic.span.as_ref()?;
     if range.start > range.end {
         return None;
@@ -838,13 +967,30 @@ fn diagnostic_span(
             (start, advance(start, bytes.get(range.clone())?))
         }
     };
-    Some(ConfigDiagnosticSpan {
+    Some(SourceSpan {
         start_line: start.0,
         start_column: start.1,
         end_line: end.0,
         end_column: end.1,
     })
 }
+
+const DIAGNOSTIC_FIELD_ROOTS: &[&str] = &[
+    "global",
+    "datapath",
+    "node",
+    "nodes",
+    "group",
+    "groups",
+    "routing",
+    "dns",
+    "subscription",
+    "subscriptions",
+    "assets",
+    "experimental",
+    "config",
+    "include",
+];
 
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
@@ -881,9 +1027,25 @@ fn project_diagnostic(
         .as_ref()
         .map(|position| position.start_column)
         .or(diagnostic.byte_column.filter(|_| exact));
-    json!({"level":match diagnostic.severity{Severity::Error=>"error",Severity::Warning=>"warning",Severity::Info=>"info"},
-        "source_id":source_id,"line":line,"column":column,
-        "span":span,"code":diagnostic.code,"message":diagnostic.message})
+    let mut row = json!({
+        "level": match diagnostic.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        },
+        "source_id": source_id,
+        "line": line,
+        "column": column,
+        "span": span,
+        "code": diagnostic.code,
+        "message": diagnostic.message,
+    });
+    if let Some(field) =
+        super::nodes_preview::static_setting_field(&diagnostic.setting, DIAGNOSTIC_FIELD_ROOTS)
+    {
+        row["field"] = json!(field);
+    }
+    row
 }
 
 /// A new source path as clients spell it: relative normal segments naming a `.dae` file.

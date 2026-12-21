@@ -335,6 +335,8 @@ upstream {
 
 旧版 Tier 0/1 表位于 `routing.request` 和 `routing.response`。Tier 2 用直接写在 `routing` 下的平铺规则替换它们；其谓词和阶段见[解析器管线](#解析器管线)。第一条匹配的规则生效。同一个条件里的参数按 OR 组合；用 `&&` 连起来的条件按 AND 组合。条件前加 `!` 表示取反。
 
+要按路由规则拒绝 AAAA，可在 `dns.routing.request` 中使用 `qtype(aaaa) -> reject`。嵌入方也可以为单次隧道设置 `TunnelConfig.disable_ipv6: true`：客户端的 AAAA 查询会收到不缓存的 NOERROR/NODATA，即使 hosts 中有地址。传入 `false` 保留正常双栈 DNS。这不会关闭 IPv6 套接字、改变 IPv6 字面地址连接，也不筛除 SVCB（64）或 HTTPS（65）记录。节点域名和原生 API 诊断仍按配置解析。
+
 在 `request` 和 `response` 规则里，matcher 参数内的单引号或双引号可以保护 `,`、`)`、`&&`、`->`、`#` 和 `//`。只有引号外、词法单元开头的 `#` 才开始注释，前面的空格或制表符可以留。紧贴前文的 `#` 仍是数据。`//` 不是注释：行尾写斜杠注释会让规则无效，产生 `legacy-slash-comment` warning，整条规则被省略；应改用 `#`。`qtype('a,aaaa')` 仍然选中两种类型，并产生 `legacy-quoted-list` warning；建议裸写，或者逐项加引号。
 
 未知、格式错误或不支持的条件会产生带位置的 warning，整条规则被省略，不会只丢掉合取里的一个条件。未知的 QTYPE 名称产生 `invalid-qtype`，混合列表和取反条件也一样；应改正名称或改用数字类型码。显式写的 `qtype()` 仍不匹配任何类型。无效的 `qname` 或 `subtag` 正则表达式，以及空的 `sip()`，能通过解析，但会让启动或 reload 失败。

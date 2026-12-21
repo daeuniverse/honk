@@ -8,6 +8,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use honk_config::assets::GeodataDefaults;
 use honk_config::cron::Cron;
 use honk_config::experimental::{MAX_GEODATA_URL_BYTES, NativeApiConfig, parse_geodata_url};
+use honk_outbound::socket_error::PhysicalSocketError;
 use parking_lot::Mutex;
 use rusqlite::OptionalExtension as _;
 use rusqlite::TransactionBehavior;
@@ -436,6 +437,7 @@ struct Status {
     last_updated_at: Option<SystemTime>,
     next_check_at: Option<SystemTime>,
     last_error: Option<String>,
+    socket_error: Option<PhysicalSocketError>,
     failures: u32,
     schedule_unavailable: bool,
     fetched: [Option<Fetched>; 2],
@@ -447,6 +449,7 @@ impl Status {
             last_checked_at: self.last_checked_at.and_then(unix_secs),
             last_updated_at: self.last_updated_at.and_then(unix_secs),
             last_error: self.last_error.clone(),
+            socket_error: self.socket_error,
             failures: self.failures,
         }
     }
@@ -461,6 +464,8 @@ struct StoredStatus {
     last_checked_at: Option<u64>,
     last_updated_at: Option<u64>,
     last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_error: Option<PhysicalSocketError>,
     failures: u32,
 }
 
@@ -471,6 +476,7 @@ impl From<StoredStatus> for Status {
             last_checked_at: stored.last_checked_at.and_then(time),
             last_updated_at: stored.last_updated_at.and_then(time),
             last_error: stored.last_error,
+            socket_error: stored.socket_error,
             failures: stored.failures,
             ..Self::default()
         }
@@ -758,7 +764,10 @@ impl Sources {
     /// Records a finished attempt, manual or automatic; `replaced` when it
     /// changed a loaded file. A status the state db cannot store is kept in
     /// memory and logged.
-    pub(crate) fn record(&self, outcome: Result<(Vec<Fetched>, bool), String>) {
+    pub(crate) fn record(
+        &self,
+        outcome: Result<(Vec<Fetched>, bool), (String, Option<PhysicalSocketError>)>,
+    ) {
         let now = SystemTime::now();
         let stored = {
             let mut status = self.status.lock();
@@ -767,6 +776,7 @@ impl Sources {
                 Ok((fetched, replaced)) => {
                     status.failures = 0;
                     status.last_error = None;
+                    status.socket_error = None;
                     if replaced {
                         status.last_updated_at = Some(now);
                     }
@@ -776,7 +786,8 @@ impl Sources {
                         }
                     }
                 }
-                Err(code) => {
+                Err((code, socket_error)) => {
+                    status.socket_error = socket_error;
                     status.failures = status.failures.saturating_add(1);
                     status.last_error = Some(code);
                 }
@@ -824,7 +835,7 @@ impl Sources {
             "last_error": status.last_error.as_ref().map(|code| json!({
                 "code": code,
                 "message": "Geodata update did not complete successfully",
-                "details": null,
+                "details": status.socket_error.map(|fact| json!({"socket_error": fact})),
             })),
         })
     }

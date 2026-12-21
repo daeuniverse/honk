@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tracing::{debug, trace};
 use uuid::Uuid;
 
@@ -69,6 +70,18 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// typically reap idle tunnels sooner.
 const READY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(300);
+
+pub(crate) async fn wait_for_pool_work(signal: &Notify, has_work: impl Fn() -> bool) {
+    loop {
+        let changed = signal.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if has_work() {
+            return;
+        }
+        changed.await;
+    }
+}
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) struct ReadyKey {
@@ -105,6 +118,7 @@ struct TimedStream {
 
 pub struct ConnectionPool {
     state: Mutex<PoolState>,
+    deposited: Notify,
     capacity_limit: u64,
     idle_timeout: Duration,
     ready_idle_timeout: Duration,
@@ -227,6 +241,7 @@ impl ConnectionPool {
     pub(crate) fn with_capacity_limit(capacity_limit: usize) -> Self {
         Self {
             state: Mutex::new(PoolState::default()),
+            deposited: Notify::new(),
             capacity_limit: capacity_limit.min(MAX_TOTAL_ENTRIES) as u64,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             ready_idle_timeout: READY_IDLE_TIMEOUT,
@@ -470,6 +485,9 @@ impl ConnectionPool {
             }
         }
         state.total += 1;
+        if state.total == 1 {
+            self.deposited.notify_one();
+        }
         debug!(?key, total = state.total, "Pool deposit");
         true
     }
@@ -588,10 +606,17 @@ impl ConnectionPool {
     pub(crate) fn spawn_janitor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            let period = Duration::from_secs(10);
             loop {
-                interval.tick().await;
-                pool.prune_expired().await;
+                wait_for_pool_work(&pool.deposited, || pool.state.lock().total != 0).await;
+                let mut interval = tokio::time::interval(period);
+                loop {
+                    interval.tick().await;
+                    pool.prune_expired().await;
+                    if pool.state.lock().total == 0 {
+                        break;
+                    }
+                }
             }
         })
     }

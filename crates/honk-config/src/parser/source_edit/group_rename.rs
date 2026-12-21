@@ -171,6 +171,71 @@ fn rename_in_group(
     Ok(())
 }
 
+fn reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "direct" | "block" | "routing" | "must_rules" | "control_plane_routing"
+    )
+}
+
+fn validate_group_name(name: &str) -> Result<(), SourceEditError> {
+    if reserved_name(name)
+        || name.is_empty()
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || quote_scalar(name, None).is_err()
+    {
+        return Err(SourceEditError::default());
+    }
+    let probe = format!("group {{\n{name} {{}}\n}}\nrouting {{\nfallback: {name}\n}}\n");
+    let cfg = parser::parse_dae_config_with_detailed_diagnostics(&probe, &mut Vec::new())
+        .map_err(|_| SourceEditError::default())?;
+    if cfg.groups.len() != 1
+        || cfg.groups[0].name != name
+        || cfg.routing.default_outbound != name
+        || cfg.routing.default_must
+    {
+        return Err(SourceEditError::default());
+    }
+    Ok(())
+}
+
+impl SourceSnapshot {
+    /// Append a group with explicit members without rewriting its siblings or expanding includes.
+    pub fn append_group_source(
+        &self,
+        name: &str,
+        fields: &[(super::GroupField, String)],
+        members: &[super::StaticGroupMember<'_>],
+    ) -> Result<String, SourceEditError> {
+        use std::fmt::Write as _;
+        validate_group_name(name)?;
+        if matches!(name, "asis" | "must_direct") || members.is_empty() {
+            return Err(SourceEditError::default());
+        }
+        let mut entry = format!("{name} {{\n");
+        for (field, value) in fields {
+            let value = match field {
+                super::GroupField::Exit => super::quote_dae_scalar(value),
+                _ => quote_scalar(value, None),
+            }?;
+            writeln!(entry, "        {}: {value}", field.key()).unwrap();
+        }
+        for member in members {
+            writeln!(entry, "        filter: {}", member.expression()?).unwrap();
+            if entry.len() + self.content.len() > SourceLimits::DEFAULT.max_bytes {
+                return Err(SourceEditError::size_limit());
+            }
+        }
+        entry.push_str("    }");
+        Ok(super::append_entry(
+            &managed_document(self)?,
+            "group",
+            &entry,
+        ))
+    }
+}
+
 /// A new group name enters both declaration headers and raw routing targets. Validate those
 /// grammars once, before any source can receive the replacement text.
 pub struct GroupRename<'a> {
@@ -180,32 +245,10 @@ pub struct GroupRename<'a> {
 
 impl<'a> GroupRename<'a> {
     pub fn new(old: &'a str, new: &'a str) -> Result<Self, SourceEditError> {
-        let reserved = |name: &str| {
-            matches!(
-                name,
-                "direct" | "block" | "routing" | "must_rules" | "control_plane_routing"
-            )
-        };
-        if old.is_empty()
-            || reserved(old)
-            || reserved(new)
-            || new.is_empty()
-            || new.trim() != new
-            || new.chars().any(char::is_control)
-            || quote_scalar(new, None).is_err()
-        {
+        if old.is_empty() || reserved_name(old) {
             return Err(SourceEditError::default());
         }
-        let probe = format!("group {{\n{new} {{}}\n}}\nrouting {{\nfallback: {new}\n}}\n");
-        let cfg = parser::parse_dae_config_with_detailed_diagnostics(&probe, &mut Vec::new())
-            .map_err(|_| SourceEditError::default())?;
-        if cfg.groups.len() != 1
-            || cfg.groups[0].name != new
-            || cfg.routing.default_outbound != new
-            || cfg.routing.default_must
-        {
-            return Err(SourceEditError::default());
-        }
+        validate_group_name(new)?;
         Ok(Self { old, new })
     }
 
@@ -273,9 +316,9 @@ impl<'a> GroupRename<'a> {
                         std::slice::from_ref(&root),
                         &AssetsConfig::default(),
                         &mut diagnostics,
-                        |_, span| {
-                            if let Some(span) = span {
-                                entries.push(span.start);
+                        |_, spans| {
+                            if spans.removable {
+                                entries.push(spans.declaration.start);
                             }
                         },
                     )

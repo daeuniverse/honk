@@ -291,6 +291,7 @@ impl ExperimentalInput {
             cache_file: self.cache_file,
             native_api: self.native_api.config,
             legacy_udp_nfqueue: self.udp_nfqueue,
+            nfqueue_input: Default::default(),
         }
     }
 }
