@@ -709,6 +709,92 @@ async fn test_invalid_port_hopping_rejected_before_dial() {
 }
 
 #[tokio::test]
+async fn upload_congestion_is_negotiated_before_connection_use_and_reset_on_redial() {
+    const PASSWORD: &str = "test-password";
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let cases = [
+        (Some("2500000"), Some(2_500_000)),
+        (Some("auto"), None),
+        (Some("0"), Some(12_500_000)),
+        (Some("25000000"), Some(12_500_000)),
+        (None, Some(12_500_000)),
+        (Some("invalid"), Some(12_500_000)),
+    ];
+    let _server = tokio::spawn(async move {
+        for response in cases
+            .map(|(response, _)| response)
+            .into_iter()
+            .chain([Some("2500000")])
+        {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            tokio::spawn(async move {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert_eq!(
+                    read_varint_stream(&mut recv).await.unwrap(),
+                    H3_FRAME_HEADERS
+                );
+                handle_auth_request(
+                    &mut send,
+                    &mut recv,
+                    Arc::new(AtomicBool::new(false)),
+                    PASSWORD,
+                    true,
+                    response,
+                )
+                .await;
+                conn.closed().await;
+            });
+        }
+        std::future::pending::<()>().await;
+        drop(endpoint);
+    });
+
+    let mut node = test_node(addr.port(), PASSWORD);
+    node.hysteria2_mut().unwrap().up_mbps = Some(100);
+    let handler = Hysteria2Handler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let mut retained = Vec::new();
+    for (response, expected) in cases {
+        let (conn, state) = client.connection(TIMEOUT).await.unwrap();
+        assert_ne!(
+            retained
+                .last()
+                .map(|(prev, _): &(QuicConnection, _)| prev.stable_id()),
+            Some(conn.stable_id())
+        );
+        assert_eq!(conn.brutal_rate_bytes_per_sec(), expected, "{response:?}");
+        retained.push((conn, state));
+        client.quic.release_cached().await;
+    }
+    assert_eq!(retained[0].0.brutal_rate_bytes_per_sec(), Some(2_500_000));
+
+    node.hysteria2_mut().unwrap().up_mbps = None;
+    let client = handler.build_client(&node, None).await.unwrap();
+    let (conn, _state) = client.connection(TIMEOUT).await.unwrap();
+    assert_eq!(conn.brutal_rate_bytes_per_sec(), None);
+}
+
+#[test]
+fn negotiate_rate_handles_zero_overflow_and_malformed_values() {
+    assert_eq!(negotiate_rate(0, Some("2500000")), None);
+    assert_eq!(negotiate_rate(12_500_000, Some("auto")), None);
+    assert_eq!(negotiate_rate(12_500_000, Some("0")), Some(12_500_000));
+    assert_eq!(
+        negotiate_rate(12_500_000, Some("99999999999999999999999999")),
+        Some(12_500_000)
+    );
+    assert_eq!(negotiate_rate(12_500_000, Some("-100")), Some(12_500_000));
+    assert_eq!(negotiate_rate(12_500_000, Some("123abc")), Some(12_500_000));
+    assert_eq!(negotiate_rate(12_500_000, Some("")), Some(12_500_000));
+    assert_eq!(negotiate_rate(12_500_000, Some("2500000")), Some(2_500_000));
+    assert_eq!(
+        negotiate_rate(12_500_000, Some("25000000")),
+        Some(12_500_000)
+    );
+}
+
+#[tokio::test]
 async fn test_downlink_mbps_is_serialized_as_bytes_per_second() {
     let mut node = test_node(443, TEST_PASSWORD);
     node.hysteria2_mut().unwrap().down_mbps = Some(1);
@@ -716,7 +802,7 @@ async fn test_downlink_mbps_is_serialized_as_bytes_per_second() {
         .build_client(&node, None)
         .await
         .unwrap();
-    let frame = auth_request_frame(TEST_PASSWORD, client.rx_bytes_per_second);
+    let frame = client.auth_request_frame();
     let mut offset = 0;
     assert_eq!(parse_varint(&frame, &mut offset), Some(H3_FRAME_HEADERS));
     let section_len = parse_varint(&frame, &mut offset).unwrap() as usize;
