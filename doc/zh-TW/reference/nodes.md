@@ -51,7 +51,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
 | `xhttp` | object? | 省略 | 扁平結構化輸入與輸出中的標準 XHTTP 參數。見 [`xhttp`](#xhttp)。 |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 認證與 salamander 密碼。 |
-| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal 傳送端與接收端頻寬提示。 |
+| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 頻寬提示](#hysteria2)。 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` 埠清單與 `mhop` 跳躍秒數。見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC 接收視窗。見 [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window)。 |
 | `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 相容別名，對應 `quic_disable_mtu_discovery`。 |
@@ -605,7 +605,7 @@ Clash 匯入會比較 `servername`、`server-name` 和 `sni`；記錄格式還�
 | --- | --- |
 | userinfo secret | `hy2_auth`；保留完整 `user:password`，而不是只取 password |
 | `obfs=salamander&obfs-password=...` | 小寫 `salamander` 配合非空密碼設定 `hy2_obfs`。混淆名稱缺失或為空，或密碼缺失或為空時關閉混淆。未知混淆名稱使連結被拒絕。 |
-| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；以 Mbps 為單位的整數，不帶單位。未設定上傳速率、上傳速率為零或伺服器傳回 `auto` 時使用 BBR。否則 Brutal 採用本機設定與伺服器回應中較小的非零速率為基準，並可最多提高速率 25% 以補償封包遺失；下載速率以 bytes/s 通告。 |
+| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；填入整數，單位為 Mbps，不加後綴。上傳速率未設定、為零或伺服器傳回 `Hysteria-CC-RX: auto` 時繼續使用 BBR。否則 Brutal 以上傳速率為基準。只有正數回應值（位元組/秒，僅限 ASCII 數字，最大值為 `u64::MAX`）才限制該基準。請求以同名標頭按位元組/秒通告下載速率，未設定時傳送 `0`。 |
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`；見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `pinSHA256` | `tls_pin_sha256`，替代 PKI/主機名稱驗證 |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC 接收視窗覆蓋值，單位為位元組 |

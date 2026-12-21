@@ -1,3 +1,4 @@
 Fixed
 
-- Honor Hysteria2 server upload bandwidth negotiation and compensate for packet loss in Brutal sends, up to 25% above the negotiated base rate.
+- Hysteria2 now honors `Hysteria-CC-RX: auto` and server limits on the base upload rate. Brutal can send up to 25% faster to compensate for packet loss.
+- QUIC pauses data instead of closing the connection when delayed acknowledgments fill the packet budget.
