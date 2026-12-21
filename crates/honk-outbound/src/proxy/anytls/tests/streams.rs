@@ -1155,3 +1155,78 @@ async fn retire_observes_reservation_rolled_back_during_drain() {
     let metrics = pool.metrics();
     assert_eq!((metrics.sessions, metrics.streams), (0, 0));
 }
+
+#[tokio::test]
+async fn demux_reads_one_coalesced_burst_without_header_polls() {
+    let (client, mut server) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(client);
+    let (read, stats) = crate::test_support::stream_frame::observed_read(read);
+    let session = AnyTlsSession::establish(
+        "burst",
+        Box::new(read),
+        Box::new(write),
+        TEST_AUTH,
+        bytes::Bytes::from_static(TEST_SETTINGS),
+        test_padding(),
+        test_inbound_payload_budget(),
+    )
+    .await
+    .unwrap();
+    let mut stream = session
+        .open_stream_direct(b"target".to_vec(), session.try_reserve().unwrap())
+        .await
+        .unwrap();
+    let mut burst = Vec::new();
+    for i in 0..12 {
+        write_frame(&mut burst, CMD_PSH, stream.sid, &[i; 1024])
+            .await
+            .unwrap();
+    }
+    stats.polls.store(0, Ordering::Relaxed);
+    server.write_all(&burst).await.unwrap();
+    for i in 0..12 {
+        let mut data = [0; 1024];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, [i; 1024]);
+    }
+    let polls = stats.polls.load(Ordering::Relaxed);
+    assert!(
+        (1..=2).contains(&polls),
+        "demux burst plus pending read: {polls}"
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn cached_route_rejects_replacement_and_cannot_hold_a_channel_open() {
+    let (session, _server) = establish_test_session("routes").await;
+    let make = || {
+        let (tx, rx) = mpsc::channel(1);
+        let receive = Arc::new(parking_lot::Mutex::new(TcpReceiveState::new(rx)));
+        let owner = TcpInbound::new(&receive);
+        session.register_sink(17, StreamSink::Tcp(tx.clone()), Some(owner.clone()));
+        let Some(inbound::Route::Tcp(route)) = inbound::Route::resolve(&session, 17) else {
+            panic!()
+        };
+        (tx, receive, owner, route)
+    };
+    let (old, rx, _owner, route) = make();
+    assert!(route.sender(&session).is_some());
+    let (new, next, _next_owner, current) = make();
+    assert!(route.sender(&session).is_none());
+    drop(old);
+    assert!(rx.lock().rx.is_closed());
+    let budget = &session.inbound_payload_budget;
+    let available = budget.available_permits();
+    let (credit, _) = budget.acquire(&session, 17, 1).await.unwrap();
+    session
+        .dispatch_payload(&route, bytes::Bytes::from_static(b"x"), credit.unwrap())
+        .await;
+    assert_eq!(budget.available_permits(), available);
+    assert!(next.lock().rx.is_empty());
+    session.end_stream(17, false);
+    assert!(current.sender(&session).is_none());
+    drop(new);
+    assert!(next.lock().rx.is_closed());
+    session.close();
+}

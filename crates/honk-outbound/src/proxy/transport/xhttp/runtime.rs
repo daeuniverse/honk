@@ -222,7 +222,7 @@ impl XhttpRuntime {
                 let tls = maybe_tls_wrap_concrete(&node, tcp, timeout).await?;
                 let peer = match &tls {
                     MaybeTls::Plain(tcp) => tcp.peer_addr(),
-                    MaybeTls::Tls(tls) => tls.get_ref().peer_addr(),
+                    MaybeTls::Tls(tls) => tls.get_ref().get_ref().peer_addr(),
                 };
                 let stream = tls.boxed();
                 let stream: Box<dyn AsyncReadWrite> = match permit {

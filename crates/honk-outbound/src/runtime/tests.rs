@@ -50,7 +50,7 @@ fn canonical_node(name: &str) -> Node {
 }
 fn assert_admission(error: RuntimeRegistryError, code: &'static str, index: usize) {
     let index = index + 1;
-    let RuntimeRegistryError::Admission(error) = error else {
+    let RuntimeRegistryError::Admission { error, .. } = error else {
         panic!("expected canonical registry admission error");
     };
     assert_eq!(error.diagnostic.code, code);
@@ -873,14 +873,29 @@ fn implicit_tls_preflight_precedes_runtime_reuse() {
         let build = |n: &Node| {
             OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(n), 64, Some(&first))
         };
-        assert!(matches!(build(&n), Err(RuntimeRegistryError::Tls(None))));
+        let err = build(&n).unwrap_err();
+        let debug = format!("{err:?}");
+        let report = format!("{debug} {:#}", anyhow::Error::from(err));
+        assert!(report.contains("node 'implicit'"), "{report}");
+        assert!(report.contains("tls_pin_sha256"), "{report}");
+        assert!(!report.contains("private-pin"), "{report}");
         let tls = n.tls_mut().unwrap();
         tls.pin_sha256 = None;
         tls.ech_config_path = Some(format!("/missing-{}", uuid::Uuid::new_v4()));
         let err = build(&n).unwrap_err();
-        assert!(!format!("{err:?}").contains("missing-"));
+        let report = format!("{:#}", anyhow::Error::from(err));
         assert!(
-            matches!(err,RuntimeRegistryError::Tls(Some(e)) if e.kind()==std::io::ErrorKind::NotFound)
+            report.starts_with("node 'implicit' failed TLS preflight: TLS ECH configuration"),
+            "{report}"
         );
+        let err = build(&n).unwrap_err();
+        assert!(!format!("{err:?}").contains("missing-"));
+        assert!(matches!(
+            err,
+            RuntimeRegistryError::Tls {
+                error: crate::tls::TlsPreflightError { io: Some(e) },
+                ..
+            } if e.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 }

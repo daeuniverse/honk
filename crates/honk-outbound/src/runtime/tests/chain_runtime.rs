@@ -169,7 +169,7 @@ fn chain_follows_a_replaced_hop_into_the_new_generation() {
     nodes[2] = node("land", NodeProtocol::SS);
     assert!(matches!(
         OutboundRuntimeRegistry::build_reusing(&nodes, 64, Some(&first)),
-        Err(RuntimeRegistryError::Admission(_))
+        Err(RuntimeRegistryError::Admission { .. })
     ));
     nodes[0] = Node::chain_from_nodes("via", &[&nodes[1], &nodes[2]]).unwrap();
     assert_ne!(nodes[0].id, original_chain.id);
@@ -198,7 +198,7 @@ fn unresolved_hops_fail_admission() {
     nodes[0] = Node::chain("via", vec!["front".into(), "land".into()]);
     assert!(matches!(
         OutboundRuntimeRegistry::build(&nodes),
-        Err(RuntimeRegistryError::Admission(_))
+        Err(RuntimeRegistryError::Admission { .. })
     ));
 }
 

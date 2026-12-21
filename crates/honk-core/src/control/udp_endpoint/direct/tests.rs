@@ -11,16 +11,37 @@ pub(in crate::control) mod meter;
 
 #[test]
 fn a_tight_queue_funds_fewer_complete_receive_buffers() {
-    for (kib, expected) in [(600, Some(8)), (400, Some(4)), (100, Some(1)), (64, None)] {
+    for (kib, expected) in [
+        (1100, Some(16)),
+        (600, Some(8)),
+        (400, Some(4)),
+        (100, Some(1)),
+        (64, None),
+    ] {
         let budget = MemoryBudget::new(kib << 10);
-        let grant = Buffers::reserve(&budget, None, 32).map(BatchGrant::allocate);
+        let root = MemoryBudget::new(2 << 20);
+        let grant = Buffers::reserve(&root, Some(&budget), 32).map(BatchGrant::allocate);
         assert_eq!(grant.as_ref().map(|(buffers, _)| buffers.len()), expected);
         if let Some((buffers, _)) = &grant {
             assert!(budget.used() > buffers.len() * budget::RECEIVE_BYTES);
         }
+        assert_eq!(root.used(), budget.used());
         drop(grant);
+        assert_eq!(root.used(), 0);
         assert_eq!(budget.used(), 0);
     }
+}
+
+#[test]
+fn four_queues_fit_full_receive_vectors_under_six_mib() {
+    let root = MemoryBudget::new(24 << 20);
+    let cap = MemoryBudget::new(root.limit() / 4);
+    let queues: [_; 4] =
+        std::array::from_fn(|_| Buffers::reserve(&root, Some(&cap), 256).unwrap().allocate());
+    assert!(queues.iter().all(|(cells, _)| cells.len() == 16));
+    assert_eq!(root.used(), cap.used());
+    drop(queues);
+    assert_eq!((root.used(), cap.used()), (0, 0));
 }
 
 #[tokio::test]
@@ -520,7 +541,9 @@ pub(in crate::control) async fn run_exchange(
     }
     peer.send_to(b"real", addr).await.unwrap();
     if uso {
-        peer.send_to(b"more", addr).await.unwrap();
+        for i in 1..=13u32 {
+            peer.send_to(&i.to_be_bytes(), addr).await.unwrap();
+        }
         peer.send_to(b"!", addr).await.unwrap();
     }
     if queues == 0 {
@@ -620,8 +643,19 @@ pub(in crate::control) async fn run_exchange(
         device.drivers[device.index]
             .write_tun(Instant::now(), TxClass::Bulk, |hdr, _, tx| {
                 if uso {
-                    assert_eq!(&hdr[28..], b"realmore!");
-                    let gso = tx.gso.expect("three Direct replies share one funded frame");
+                    let mut expected = b"real".to_vec();
+                    for i in 1..=13u32 {
+                        expected.extend(i.to_be_bytes());
+                    }
+                    expected.push(b'!');
+                    assert_eq!(
+                        &hdr[28..],
+                        expected,
+                        "one frame for the entire accepted prefix"
+                    );
+                    let gso = tx
+                        .gso
+                        .expect("fifteen Direct replies share one funded frame");
                     assert_eq!(
                         (gso.kind, gso.size, gso.hdr_len),
                         (honk_netstack::GsoKind::UdpL4, 4, 28)
@@ -643,7 +677,13 @@ pub(in crate::control) async fn run_exchange(
     }
     assert_eq!(
         endpoint.byte_counters().1.load(Ordering::Relaxed),
-        if queues == 0 || uso { 9 } else { 4 }
+        if queues == 0 {
+            9
+        } else if uso {
+            57
+        } else {
+            4
+        }
     );
     endpoint.expire_for_test();
     assert_eq!(
@@ -756,7 +796,7 @@ pub(in crate::control) async fn run_exchange(
                 if queues == 0 {
                     (0, 0)
                 } else if uso {
-                    (58, 9)
+                    (58, 57)
                 } else {
                     (58, 4)
                 },
@@ -840,7 +880,7 @@ async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
 }
 
 #[tokio::test]
-async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
+async fn tun_direct_uso_coalesces_fifteen_replies_after_one_foreign_drop() {
     for queues in [1, 4] {
         exchange(queues, true, None).await;
     }

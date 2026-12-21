@@ -144,7 +144,7 @@ impl SourcePreparation {
                                     run_source_receiver(Arc::clone(pool), Arc::clone(&owner));
                                 drop(
                                     tasks
-                                        .spawn(receiver, super::super::budget::RECEIVE_BYTES)
+                                        .spawn(receiver, super::super::budget::SLOT_BYTES)
                                         .map_err(|_| {
                                             honk_outbound::proxy::PacketRejection::Capacity
                                         })?,

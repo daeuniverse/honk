@@ -90,6 +90,26 @@ pub struct MockTelemetryFaults {
     pub aux_occupancy: bool,
 }
 
+#[cfg(test)]
+pub type MockActivateDirectHook =
+    Box<dyn FnMut(&TuplesKey, u32) -> Option<anyhow::Result<UdpDecisionCommitResult>> + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub struct MockNfqueueHooks {
+    pub on_batch_item_after: Option<Box<dyn FnMut(usize) + Send>>,
+    pub after_commit_batch: Option<Box<dyn FnMut() + Send>>,
+    pub on_activate_direct: Option<MockActivateDirectHook>,
+    pub on_retire_batch: Option<Box<dyn FnMut() + Send>>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for MockNfqueueHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockNfqueueHooks").finish_non_exhaustive()
+    }
+}
+
 /// In-memory transactional routing backend used by control-plane tests.
 #[derive(Debug, Default)]
 pub struct MockEbpfBackend {
@@ -133,6 +153,12 @@ pub struct MockEbpfBackend {
     pub commit_batch_sizes: std::sync::Arc<parking_lot::Mutex<Vec<usize>>>,
     #[cfg(test)]
     pub commit_trace: std::sync::Arc<parking_lot::Mutex<Vec<(u32, UdpDecisionTransition)>>>,
+    #[cfg(test)]
+    pub tc_mut_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub retire_batch_sizes: std::sync::Arc<parking_lot::Mutex<Vec<usize>>>,
+    #[cfg(test)]
+    pub nfqueue_hooks: parking_lot::Mutex<MockNfqueueHooks>,
     #[cfg(test)]
     pub retire_fault_after: Option<usize>,
     /// BPF statistics overflow counters

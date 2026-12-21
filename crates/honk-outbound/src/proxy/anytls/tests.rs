@@ -1,6 +1,6 @@
 use super::overflow::{OverflowAction, SESSION_OVERFLOW_HARD_CAP};
 use super::padding::write_padded;
-use super::writer::{WRITER_BATCH_MAX_BYTES, WRITER_BATCH_MAX_FRAMES, write_batch};
+use super::writer::write_batch;
 use super::*;
 use crate::session::ManagedSession as _;
 mod overflow_runtime;
@@ -191,12 +191,8 @@ async fn test_writer_batch_encoding_matches_sequential_frames() {
         ])
         .is_ok()
     );
-    let mut batch = vec![q.pop().await.unwrap()];
-    q.drain_available(
-        &mut batch,
-        WRITER_BATCH_MAX_FRAMES - 1,
-        WRITER_BATCH_MAX_BYTES,
-    );
+    let mut batch = Vec::new();
+    q.pop_batch(&mut batch, true).await.unwrap();
     assert_eq!(batch.len(), 4);
     let mut buf = bytes::BytesMut::new();
     for cmd in &batch {
@@ -222,6 +218,8 @@ async fn test_writer_batch_encoding_matches_sequential_frames() {
 struct RecordWriter {
     bytes: Vec<u8>,
     writes: Vec<usize>,
+    frames: Vec<std::ops::Range<*const u8>>,
+    copied: usize,
 }
 
 impl AsyncWrite for RecordWriter {
@@ -231,6 +229,13 @@ impl AsyncWrite for RecordWriter {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let n = buf.len().min(16 * 1024);
+        if !self
+            .frames
+            .iter()
+            .any(|range| range.contains(&buf.as_ptr()))
+        {
+            self.copied += n;
+        }
         self.bytes.extend_from_slice(&buf[..n]);
         self.writes.push(n);
         std::task::Poll::Ready(Ok(n))
@@ -286,7 +291,7 @@ async fn writer_batch_keeps_contiguous_record_boundaries() {
         cmd.encode_into(&mut contiguous);
     }
     let mut writer = RecordWriter::default();
-    write_batch(&mut writer, &batch, &mut bytes::BytesMut::new())
+    write_batch(&mut writer, &mut batch, &mut bytes::BytesMut::new())
         .await
         .unwrap();
 
@@ -311,15 +316,15 @@ async fn test_writer_batch_caps() {
     }
 
     let mut batch = Vec::new();
-    q.drain_available(&mut batch, 2, usize::MAX);
+    WriterQueue::drain_available(&mut q.queue.lock(), &mut batch, 2, usize::MAX);
     assert_eq!(batch.len(), 2);
 
     let mut batch = Vec::new();
-    q.drain_available(&mut batch, usize::MAX, 300);
+    WriterQueue::drain_available(&mut q.queue.lock(), &mut batch, usize::MAX, 300);
     assert_eq!(batch.len(), 2);
 
     let mut batch = Vec::new();
-    q.drain_available(&mut batch, usize::MAX, usize::MAX);
+    WriterQueue::drain_available(&mut q.queue.lock(), &mut batch, usize::MAX, usize::MAX);
     assert_eq!(batch.len(), 1);
     assert!(q.queue.lock().is_empty());
 }
@@ -426,4 +431,574 @@ async fn expect_handshake(server: &mut tokio::io::DuplexStream) {
     assert_eq!(cmd, CMD_SETTINGS);
     assert_eq!(sid, 0);
     assert_eq!(data, TEST_SETTINGS);
+}
+
+#[tokio::test]
+async fn maximum_psh_batch_writes_directly_from_frame_storage() {
+    let (session, _server) = establish_test_session("gather").await;
+    let (mut batch, expected) = maximum_frames(&session, 4).await;
+    let mut gather = RecordWriter::default();
+    for cmd in &batch {
+        let FrameCommand::Data { frame, .. } = cmd else {
+            panic!("expected PSH")
+        };
+        gather.frames.push(frame.storage.as_ptr_range());
+    }
+    write_batch(&mut gather, &mut batch, &mut bytes::BytesMut::new())
+        .await
+        .unwrap();
+    assert_eq!(gather.bytes, expected);
+    assert!(gather.copied <= 128);
+    session.close();
+}
+
+#[tokio::test]
+async fn maximum_frame_recycles_only_after_release_and_cancel_queues_nothing() {
+    let (session, mut server) = establish_test_session("cancel").await;
+    expect_handshake(&mut server).await;
+    let mut stream = session
+        .open_stream_direct(b"target".to_vec(), session.try_reserve().unwrap())
+        .await
+        .unwrap();
+    for cmd in [CMD_SYN, CMD_PSH] {
+        assert_eq!(read_frame(&mut server).await.unwrap().0, cmd);
+    }
+    let bytes = &session.writer_q.data_bytes;
+    let hog = bytes
+        .clone()
+        .acquire_many_owned(WRITER_DATA_BYTES_CAP as u32)
+        .await
+        .unwrap();
+    let payload = vec![7; 65535];
+    assert!(futures_util::poll!(std::pin::pin!(stream.write(&payload))).is_pending());
+    stream.flush().await.unwrap();
+    assert!(session.writer_q.queue.lock().is_empty());
+    drop(hog);
+    let next = vec![9; 65535];
+    assert_eq!(stream.write(&next).await.unwrap(), next.len());
+    assert_eq!(
+        bytes.available_permits(),
+        WRITER_DATA_BYTES_CAP - next.len()
+    );
+    let (cmd, sid, wire) = read_frame(&mut server).await.unwrap();
+    assert_eq!((cmd, sid, wire), (CMD_PSH, stream.sid, next));
+    session.close();
+    FRAMES.with_borrow_mut(Vec::clear);
+    let first = data_frame(1, &payload);
+    let ptr = first.as_ptr();
+    assert!(FRAMES.with_borrow(Vec::is_empty));
+    drop(first);
+    let second = data_frame(2, &payload);
+    assert_eq!(ptr, second.as_ptr());
+    assert_eq!(&second[1..5], &2u32.to_be_bytes());
+}
+
+async fn maximum_frames(session: &AnyTlsSession, count: u32) -> (Vec<FrameCommand>, Vec<u8>) {
+    let mut batch = Vec::new();
+    let mut expected = Vec::new();
+    for sid in 1..=count {
+        let payload = vec![sid as u8; u16::MAX as usize];
+        write_frame(&mut expected, CMD_PSH, sid, &payload)
+            .await
+            .unwrap();
+        batch.push(FrameCommand::Data {
+            sid,
+            frame: data_frame(sid, &payload),
+            _permit: session.try_data_permit(payload.len()).unwrap(),
+            completion: None,
+        });
+    }
+    (batch, expected)
+}
+
+pub(crate) async fn write_max_batch(writer: &mut (impl AsyncWrite + Unpin), count: u32) -> Vec<u8> {
+    let (session, _server) = establish_test_session("tls-batch").await;
+    let (mut batch, expected) = maximum_frames(&session, count).await;
+    write_batch(writer, &mut batch, &mut bytes::BytesMut::new())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    session.close();
+    expected
+}
+
+#[tokio::test]
+async fn demux_gives_live_readers_time_to_drain_before_overflow() {
+    check_demux_turns(0).await;
+    // Count explicit yields independently of Tokio's cooperative budget.
+    tokio::task::unconstrained(check_demux_turns(16)).await;
+}
+
+async fn manual_demux() -> (Arc<AnyTlsSession>, tokio::io::DuplexStream, AnyTlsStream) {
+    let (session, peer) = establish_test_session("manual").await;
+    session.demux.lock().unwrap().take().unwrap().abort();
+    let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
+    session
+        .streams
+        .lock()
+        .unwrap()
+        .insert(1, StreamSink::Tcp(tx));
+    let stream = AnyTlsStream::new(session.clone(), 1, rx, session.try_reserve().unwrap());
+    (session, peer, stream)
+}
+
+fn ready_batch(stream: &mut AnyTlsStream, limit: usize) -> Frame<'_> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let std::task::Poll::Ready(Ok(Some(frame))) = stream.poll_frame_batch(&mut cx, limit) else {
+        panic!("expected a ready PSH batch");
+    };
+    frame
+}
+
+async fn check_demux_turns(backlog: usize) {
+    let (session, _peer, mut stream) = manual_demux().await;
+    const LEN: usize = 4096;
+    let mut wire = vec![];
+    for i in 0..256 {
+        write_frame(&mut wire, CMD_PSH, 1, &[i as u8; LEN])
+            .await
+            .unwrap();
+    }
+    let (mut tx, rx) = tokio::io::duplex(wire.len());
+    tx.write_all(&wire).await.unwrap();
+    let mut demux = std::pin::pin!(session_demux(session.clone(), Box::new(rx)));
+    let mut max_overflow = 0;
+    let mut peak = 0;
+    let mut consumed = 0;
+    let mut buf = vec![0; 64 << 10];
+    let mut turns = 0;
+    // Keep the requested backlog until the final burst has arrived.
+    for _ in 0..512 {
+        assert!(futures_util::poll!(&mut demux).is_pending());
+        max_overflow = max_overflow.max(session.overflow.lock().usage().frames);
+        let queued = stream.receive.lock().rx.len();
+        peak = peak.max(queued);
+        turns += 1;
+        let drain = if consumed + queued == 256 {
+            queued
+        } else {
+            queued.saturating_sub(backlog)
+        };
+        if drain == 0 {
+            continue;
+        }
+        let buf = &mut buf[..(drain * LEN).min(64 << 10)];
+        if let std::task::Poll::Ready(result) =
+            futures_util::poll!(std::pin::pin!(stream.read(buf)))
+        {
+            let n = result.unwrap();
+            for frame in buf[..n].chunks(LEN) {
+                assert_eq!(frame, &[consumed as u8; LEN]);
+                consumed += 1;
+            }
+        }
+        if consumed == 256 {
+            break;
+        }
+    }
+    assert!(turns <= 40);
+    assert_eq!(consumed, 256);
+    assert_eq!(max_overflow, 0);
+    assert!(peak < STREAM_QUEUE_CAP);
+    assert_eq!(
+        session.inbound_payload_budget.available_permits(),
+        INBOUND_PAYLOAD_BUDGET
+    );
+    session.close();
+}
+
+#[test]
+fn frame_cache_replaces_obsolete_sizes() {
+    FRAMES.with_borrow_mut(Vec::clear);
+    for len in [4096, 8192] {
+        for _ in 0..4 {
+            recycle_frame(bytes::BytesMut::with_capacity(len));
+        }
+    }
+    FRAMES.with_borrow(|pool| {
+        assert_eq!(pool.len(), 4);
+        assert!(
+            pool.iter()
+                .all(|b| matches!(b, CachedFrame::Buffer(buf) if buf.capacity() == 8192))
+        );
+    });
+}
+
+#[tokio::test]
+async fn writer_wakes_only_when_the_queue_becomes_nonempty() {
+    let q = WriterQueue::new();
+    let push = |sid| {
+        assert!(
+            q.push_batch([FrameCommand::Control {
+                cmd: CMD_WASTE,
+                sid,
+                payload: bytes::Bytes::new()
+            }])
+            .is_ok()
+        )
+    };
+    push(1);
+    assert!(futures_util::poll!(std::pin::pin!(q.notify.notified())).is_ready());
+    push(2);
+    assert!(futures_util::poll!(std::pin::pin!(q.notify.notified())).is_pending());
+    let mut batch = Vec::new();
+    q.pop_batch(&mut batch, true).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    batch.clear();
+    let mut waiting = std::pin::pin!(q.pop_batch(&mut batch, true));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    push(3);
+    assert!(futures_util::poll!(&mut waiting).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_frame_keeps_credit_until_fin_error_or_stall() {
+    let (session, _server) = establish_test_session("frame-loan").await;
+    for sid in 1..=3 {
+        let (tx, rx) = mpsc::channel(4);
+        let mut stream =
+            AnyTlsStream::new(session.clone(), sid, rx, session.try_reserve().unwrap());
+        let state = stream.receive.clone();
+        let inbound = session.tcp_inbound.lock()[&sid].clone();
+        let bytes = bytes::Bytes::from_static(b"frame payload");
+        let credit = Arc::new(tokio::sync::Semaphore::new(bytes.len()));
+        let permit = credit
+            .clone()
+            .try_acquire_many_owned(bytes.len() as u32)
+            .unwrap();
+        tx.try_send(StreamEvent::Data(InboundPayload::for_tcp(
+            bytes.clone(),
+            permit,
+            inbound.clone(),
+        )))
+        .unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for n in [0, 3] {
+            let std::task::Poll::Ready(Ok(Some(frame))) = stream.poll_frame(&mut cx) else {
+                panic!("missing loan")
+            };
+            assert!(state.try_lock().is_some());
+            assert_eq!(frame.bytes().as_ptr(), bytes.as_ptr());
+            assert_eq!(frame.bytes(), &bytes[..]);
+            assert_eq!(credit.available_permits(), 0);
+            frame.consume(n);
+        }
+        assert_eq!(credit.available_permits(), 0);
+        if sid == 3 {
+            tokio::time::advance(OVERFLOW_STALL_GRACE).await;
+            assert!(inbound.reap_if_stalled(Instant::now(), || ()).is_some());
+            assert!(matches!(
+                stream.poll_frame(&mut cx),
+                std::task::Poll::Ready(Err(_))
+            ));
+        } else {
+            if sid == 1 {
+                tx.try_send(StreamEvent::Fin).unwrap();
+            } else {
+                tx.try_send(StreamEvent::Error(crate::SharedError::new(
+                    anyhow::anyhow!("failed"),
+                )))
+                .unwrap();
+            }
+            let std::task::Poll::Ready(Ok(Some(frame))) = stream.poll_frame(&mut cx) else {
+                panic!("lost suffix")
+            };
+            assert_eq!(frame.bytes().as_ptr(), bytes[3..].as_ptr());
+            frame.consume(bytes.len() - 3);
+            if sid == 1 {
+                assert!(matches!(
+                    stream.poll_frame(&mut cx),
+                    std::task::Poll::Ready(Ok(None))
+                ));
+            } else {
+                assert!(
+                    matches!(stream.poll_frame(&mut cx), std::task::Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset)
+                );
+            }
+        }
+        assert_eq!(credit.available_permits(), bytes.len());
+        assert!(inbound.stalled_since().is_none());
+        assert!(stream._permit.is_none());
+    }
+    session.close();
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_batch_write_releases_only_complete_frames() {
+    const N: usize = 16 << 10;
+    let (session, _peer) = establish_test_session("batch").await;
+    let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
+    let mut stream = AnyTlsStream::new(session.clone(), 1, rx, session.try_reserve().unwrap());
+    let inbound = session.tcp_inbound.lock()[&1].clone();
+    let budget = &session.inbound_payload_budget;
+    let initial = budget.available_permits();
+    let mut pointers = Vec::new();
+    for i in 0..4 {
+        let bytes = bytes::Bytes::from(vec![i; N]);
+        pointers.push(bytes.as_ptr());
+        let permit = budget.acquire(&session, 1, N).await.unwrap().0.unwrap();
+        tx.try_send(StreamEvent::Data(InboundPayload::for_tcp(
+            bytes,
+            permit,
+            inbound.clone(),
+        )))
+        .unwrap();
+    }
+    tx.try_send(StreamEvent::Fin).unwrap();
+    for n in [0, N + 1] {
+        let mut frame = ready_batch(&mut stream, 65536);
+        assert_eq!(frame.batch_len(), 4 * N, "ready frames not grouped");
+        let mut count = 0;
+        for (i, part) in frame.write_batch(N).enumerate() {
+            let honk_netstack::TcpChunk::Borrowed(data) = part else {
+                panic!("flat allocation was repacked")
+            };
+            assert_eq!(data.as_ptr(), pointers[i]);
+            assert_eq!(data.len(), N);
+            assert!(data.iter().all(|&v| v == i as u8));
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        assert_eq!(budget.available_permits(), initial - 4 * N);
+        frame.consume(n);
+    }
+    assert_eq!(budget.available_permits(), initial - 3 * N);
+    let mut frame = ready_batch(&mut stream, 65536);
+    assert_eq!(frame.batch_len(), 3 * N - 1);
+    assert!(
+        matches!(frame.write_batch(N).next(), Some(honk_netstack::TcpChunk::Borrowed(data)) if data.as_ptr() == pointers[1].wrapping_add(1))
+    );
+    frame.consume(3 * N - 1);
+    assert_eq!(budget.available_permits(), initial);
+    assert!(stream._permit.is_some());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        stream.poll_frame_batch(&mut cx, 65536),
+        std::task::Poll::Ready(Ok(None))
+    ));
+    assert!(stream._permit.is_none());
+    session.close();
+}
+
+#[tokio::test]
+async fn demux_reads_bulk_bodies_into_exchangeable_storage() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+    struct Source {
+        bytes: std::io::Cursor<Vec<u8>>,
+        bodies: Arc<Mutex<Vec<usize>>>,
+    }
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if buf.remaining() >= 16384 - FRAME_HEADER_LEN * STREAM_QUEUE_CAP {
+                self.bodies
+                    .lock()
+                    .unwrap()
+                    .push(buf.initialize_unfilled().as_ptr() as usize);
+            }
+            if self.bytes.position() as usize == self.bytes.get_ref().len() {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.bytes).poll_read(cx, buf)
+        }
+    }
+    let (session, _peer, mut stream) = manual_demux().await;
+    stream.set_tx_chunk_size(16384);
+    let mut bytes = Vec::new();
+    for i in 0..4 {
+        write_frame(&mut bytes, CMD_PSH, 1, &vec![i; 16384])
+            .await
+            .unwrap();
+    }
+    let bodies = Arc::new(Mutex::new(vec![]));
+    let input = Source {
+        bytes: std::io::Cursor::new(bytes),
+        bodies: bodies.clone(),
+    };
+    let mut demux = std::pin::pin!(session_demux(session.clone(), Box::new(input)));
+    assert!(futures_util::poll!(demux.as_mut()).is_pending());
+    let mut frame = ready_batch(&mut stream, 65536);
+    let mut count = 0;
+    for (i, part) in frame.write_batch(16384).enumerate() {
+        let honk_netstack::TcpChunk::Exchange(data, len) = part else {
+            panic!("missed exchange")
+        };
+        if i != 0 {
+            let reads = bodies.lock().unwrap();
+            assert!(
+                reads.iter().any(|&p| p.wrapping_sub(data.as_ptr() as usize)
+                    < FRAME_HEADER_LEN * STREAM_QUEUE_CAP),
+                "bulk body copied out of mux window"
+            );
+        }
+        assert_eq!(len, 16384);
+        assert!(data.iter().all(|&b| b == i as u8));
+        count += 1;
+    }
+    assert_eq!(count, 4);
+    frame.consume(65536);
+    session.close();
+}
+
+#[tokio::test]
+async fn striped_psh_keeps_credit_across_chunk_boundaries() {
+    use honk_netstack::TcpChunk;
+    for chunk in [4096, 16384] {
+        let (session, _peer, mut stream) = manual_demux().await;
+        stream.set_tx_chunk_size(chunk);
+        let budget = &session.inbound_payload_budget;
+        let initial = budget.available_permits();
+        let mut input = Vec::new();
+        let bulk = 32 << 10;
+        let odd = 4096 + 73;
+        let data: Vec<_> = (0..bulk).map(|i| (i / chunk + 1) as u8).collect();
+        write_frame(&mut input, CMD_PSH, 1, &data).await.unwrap();
+        write_frame(&mut input, CMD_PSH, 1, &vec![88; odd])
+            .await
+            .unwrap();
+        write_frame(&mut input, CMD_FIN, 1, &[]).await.unwrap();
+        let (mut peer, reader) = tokio::io::duplex(input.len());
+        peer.write_all(&input).await.unwrap();
+        FRAMES.with_borrow_mut(Vec::clear);
+        let slack = bytes::BytesMut::with_capacity(odd + 256);
+        let address = slack.as_ptr();
+        recycle_frame(slack);
+        let mut demux = std::pin::pin!(session_demux(session.clone(), Box::new(reader)));
+        assert!(futures_util::poll!(demux.as_mut()).is_pending());
+        let mut frame = ready_batch(&mut stream, 65536);
+        assert_eq!(frame.batch_len(), bulk + odd);
+        let mut second = std::ptr::null();
+        let mut offered = 0;
+        for part in frame.write_batch(chunk) {
+            match part {
+                TcpChunk::Exchange(buf, n) => {
+                    assert_eq!(n, chunk);
+                    assert_eq!(**buf, data[offered..offered + n]);
+                    if offered == 0 {
+                        *buf = vec![0; chunk].into_boxed_slice();
+                    }
+                    if offered == chunk {
+                        second = buf.as_ptr();
+                    }
+                    offered += n;
+                }
+                TcpChunk::Borrowed(s) => {
+                    assert_eq!(offered, bulk, "32 KiB PSH not exchangeable");
+                    assert_eq!(s.as_ptr(), address, "slack buffer moved");
+                    offered += s.len();
+                }
+            }
+        }
+        assert_eq!(offered, bulk + odd);
+        frame.consume(chunk + 11);
+        assert_eq!(budget.available_permits(), initial - bulk - odd);
+        for accepted in [0, bulk - chunk - 11] {
+            let mut frame = ready_batch(&mut stream, 65536);
+            let mut parts = frame.write_batch(chunk);
+            let Some(TcpChunk::Borrowed(s)) = parts.next() else {
+                panic!("partial chunk repacked")
+            };
+            assert_eq!(s.as_ptr(), second.wrapping_add(11));
+            assert_eq!(s, &data[chunk + 11..2 * chunk]);
+            assert!(
+                matches!(parts.last(), Some(TcpChunk::Borrowed(s)) if s.as_ptr() == address && s.len() == odd && s.iter().all(|&b| b == 88))
+            );
+            frame.consume(accepted);
+        }
+        assert_eq!(
+            FRAMES.with_borrow(Vec::len),
+            bulk / chunk,
+            "warm chunk backing discarded"
+        );
+        assert_eq!(budget.available_permits(), initial - odd);
+        let mut out = vec![0; odd];
+        stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(out, vec![88; odd]);
+        assert_eq!(budget.available_permits(), initial);
+        assert_eq!(stream.read(&mut out).await.unwrap(), 0);
+        assert!(stream._permit.is_none());
+        let recycled = frame_buffer(odd);
+        assert_eq!(
+            (recycled.as_ptr(), recycled.capacity()),
+            (address, odd + 256)
+        );
+        session.close();
+    }
+}
+
+#[tokio::test]
+async fn control_headers_share_a_refill_after_a_bulk_body() {
+    let (session, _peer, mut stream) = manual_demux().await;
+    let chunk = 16384;
+    stream.set_tx_chunk_size(chunk);
+    let mut wire = Vec::new();
+    write_frame(&mut wire, CMD_PSH, 1, &vec![11; chunk])
+        .await
+        .unwrap();
+    for _ in 0..8 {
+        write_frame(&mut wire, CMD_WASTE, 0, &[]).await.unwrap();
+    }
+    write_frame(&mut wire, CMD_FIN, 1, &[]).await.unwrap();
+    let (mut peer, reader) = tokio::io::duplex(wire.len());
+    peer.write_all(&wire).await.unwrap();
+    let (reader, stats) = crate::test_support::stream_frame::observed_read(reader);
+    let mut demux = std::pin::pin!(session_demux(session.clone(), Box::new(reader)));
+    assert!(futures_util::poll!(demux.as_mut()).is_pending());
+    let polls = stats.polls.load(Ordering::Relaxed);
+    assert!(
+        polls <= 4,
+        "expected header window, body tail, command window and Pending; got {polls} reads"
+    );
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, vec![11; chunk]);
+    session.close();
+}
+
+#[tokio::test]
+async fn early_psh_exchanges_only_an_untouched_exact_buffer() {
+    use honk_netstack::TcpChunk;
+    let (session, _peer) = establish_test_session("early").await;
+    let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
+    let mut stream = AnyTlsStream::new(session.clone(), 1, rx, session.try_reserve().unwrap());
+    let state = session.tcp_inbound.lock()[&1].clone();
+    let budget = &session.inbound_payload_budget;
+    let initial = budget.available_permits();
+    let chunk = 16384;
+    for (extra, start) in [(0, 0), (256, 0), (0, 1)] {
+        let mut data = bytes::BytesMut::with_capacity(chunk + extra);
+        data.resize(chunk, 73);
+        let ptr = data.as_ptr().wrapping_add(start);
+        let permit = budget.acquire(&session, 1, chunk).await.unwrap().0.unwrap();
+        tx.try_send(StreamEvent::Data(InboundPayload::for_tcp(
+            inbound::Body::Buffer(data),
+            permit,
+            state.clone(),
+        )))
+        .unwrap();
+        if start != 0 {
+            assert_eq!(stream.read_u8().await.unwrap(), 73);
+        }
+        for n in [0, chunk - start] {
+            let mut frame = ready_batch(&mut stream, chunk);
+            match frame.write_batch(chunk).next().unwrap() {
+                TcpChunk::Exchange(buf, len) => {
+                    assert_eq!((extra, start, len), (0, 0, chunk));
+                    assert_eq!(buf.as_ptr(), ptr);
+                }
+                TcpChunk::Borrowed(buf) => {
+                    assert!(extra + start > 0);
+                    assert_eq!(buf.as_ptr(), ptr);
+                }
+            }
+            frame.consume(n);
+        }
+        assert_eq!(budget.available_permits(), initial);
+    }
+    session.close();
 }

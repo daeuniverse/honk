@@ -409,6 +409,23 @@ pub(super) fn flow_limits(bytes: usize, realms: usize) -> (usize, usize) {
     (slots, waiters)
 }
 
+// Bound a single TUN flow by both the shared capture allowance and its
+// worker partition. Keep four full duplex flows below half a worker even
+// when all four hash to the same queue. These are ceilings, not grants.
+#[cfg(packet_datapath)]
+fn size_tun_tcp(cfg: &mut Config, capture: usize) {
+    // Allow the two-chunk floor, descriptor slots and an initial 64 KiB
+    // receive window per slot, with some shared room left over.
+    if capture >= CAPTURE_MEMORY && cfg.max_flows as usize <= cfg.memory_limit / (96 << 10) {
+        cfg.tcp_chunk = Some(16 << 10);
+    }
+    let chunk = cfg.chunk();
+    let receive = (capture / 128).min(cfg.memory_limit / 16);
+    let aligned = |bytes: usize| (bytes / chunk).max(1) * chunk;
+    cfg.tcp_rcv_buf_max = cfg.tcp_rcv_buf_max.min(aligned(receive));
+    cfg.tcp_snd_buf_max = cfg.tcp_snd_buf_max.min(aligned(receive * 3 / 4));
+}
+
 #[cfg(packet_datapath)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn capture_partition(
@@ -504,6 +521,9 @@ pub(super) fn capture_partition(
         cfg.mtu = u16::try_from(mtu)?;
         cfg.max_flows = partition(slots, worker) as u32;
         cfg.memory_limit = partition(budget.limit() / 2 / realms, worker);
+        if !physical && caps.tso4 && caps.tso6 {
+            size_tun_tcp(&mut cfg, budget.limit());
+        }
         let (owner_scope, owner) = PacketScope::new_partition(
             cfg,
             Arc::clone(budget),
@@ -528,4 +548,70 @@ pub(super) fn capture_partition(
         owners.push(owner);
     }
     Ok((scopes, owners))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tun_tcp_ceilings_follow_capture_and_worker_budget() {
+    for queues in [1, 4] {
+        for (mib, rcv_kib) in [
+            (64u64, 512),
+            (128, 1024),
+            (256, 2048),
+            (512, 4096),
+            (2048, 8192),
+            (4096, 8192),
+        ] {
+            let capture = mib * (1u64 << 20);
+            let Ok(capture) = usize::try_from(capture) else {
+                continue;
+            };
+            let mut cfg = Config::new(rand::random());
+            cfg.mode = Mode::Transparent {
+                exclude: Default::default(),
+            };
+            cfg.memory_limit = capture / 2 / queues;
+            size_tun_tcp(&mut cfg, capture);
+            let (rx, tx) = (cfg.tcp_rcv_buf_max, cfg.tcp_snd_buf_max);
+            assert_eq!(
+                (rx, tx),
+                (rcv_kib << 10, rcv_kib * 768),
+                "per-flow TUN ceilings for {mib} MiB and {queues} queues"
+            );
+            assert!(
+                rx >= cfg.chunk() && tx >= cfg.chunk() && 4 * (rx + tx) <= cfg.memory_limit / 2
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tun_chunk_promotion_preserves_shard_admission() {
+    for mib in [64, 128, 256, 384, 1024] {
+        for queues in 1..=8 {
+            let bytes = mib << 20;
+            let budget = MemoryBudget::new(bytes);
+            let (realm, owners) = capture_tun_realm(1500, queues, TxCaps::ALL, &budget).unwrap();
+            let (slots, _) = flow_limits(bytes, 1);
+            let mut floors = 0;
+            for (i, scope) in realm.owners().iter().enumerate() {
+                let inner = scope.0.protocol().unwrap();
+                let stack = inner.stack.as_ref().unwrap();
+                let floor = stack.passive_floor_bytes();
+                let promoted = bytes >= CAPTURE_MEMORY;
+                assert_eq!(floor >= 32 << 10, promoted, "{mib} MiB, {queues} queues");
+                let n = slots / queues + usize::from(i < slots % queues);
+                assert!(n * floor <= bytes / 2 / queues);
+                assert!(stack.overhead_reserved() >= 1 << 20);
+                floors += n * floor;
+            }
+            assert!(
+                budget.reserve(floors).is_some(),
+                "{mib} MiB, {queues} queues"
+            );
+            drop((realm, owners));
+            assert_eq!(budget.used(), 0);
+        }
+    }
 }

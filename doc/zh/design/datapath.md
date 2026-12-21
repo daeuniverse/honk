@@ -93,8 +93,8 @@ Endpoint/WireGuard 信任规则不变。借用 UDP 在下一次 read 前经 fund
 关机时 `TUN handoff stopped` 按目标队列和整机汇总本地处理及成功跨队列投递的 TCP、UDP、分片、重组完成和其他输入。`inbox_full` 和 `pool_empty` 分别统计收件队列满和共享池空，`max_inbox_depth` 和 `max_pool_in_use` 记录峰值占用。
 
 TX 为 CPU frame 单独计费 65,535 字节容量，不放大逻辑 MTU、MSS/PMTU 或普通
-UDP MTU。所有输出均带 10 字节 vnet 头，包括普通 ACK/UDP/control；一次 writev
-提交该头与不可变 lease 字节，由内核分段 TSO 并完成 partial checksum。
+UDP MTU。所有输出均带 10 字节 vnet 头，包括普通 ACK/UDP/control；一次 `writev`
+提交头和报文。应用流可并发读写时，驱动在系统调用前释放作用域锁。内核负责 TSO 分段和补全校验和。
 
 Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall 尝试/包、1 MiB
 或 1 ms。TX 轮转 scope/class 组并保留 pending lease，共用有界 syscall/byte/time
@@ -103,7 +103,7 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 
 | TUN write 结果 | 所有权 |
 | --- | --- |
-| 完整 vnet+IP record 长度 | 内核接受这一个 record，锁外释放 lease；不等于远端交付或 TCP ACK。 |
+| 完整 vnet+IP record 长度 | 内核已接受该记录。驱动在下次取包或本轮结束时释放暂存报文的租约。这不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
@@ -215,7 +215,7 @@ Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整�
 
 IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` 或 `CLOSE` 时重新判定策略。回复流量、引用报文和进行中的连接保留原归属。
 
-仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
+仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。nftables 通知套接字报 `ENOBUFS` 后，网关仍会完整检查 zone；若转储中断，或规则集变更导致找不到引用的集合，nftables 盘点最多进行 3 轮（含首次）。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
 
 网关的 4,096 项事实表以导出代号和规范化目的地址为键（24 字节）。目的地址哈希选择 64 个分片之一，代号数组的值区共 4,096 字节。权限变弱时只撤销受影响的分片；表满时可轮转所有活动分片并回收旧行。 辅助绑定关闭时取消尚未完成的查询。已准入工作排空后，旧绑定不能更新所有者、写网关表或回包；其他入口已经学到的事实不受影响。
 

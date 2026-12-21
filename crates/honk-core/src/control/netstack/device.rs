@@ -2,6 +2,11 @@ use super::*;
 use honk_netstack::IovTransmit;
 
 pub(crate) use crate::control::resource_budget::CAPTURE_MEMORY;
+#[cfg(test)]
+thread_local! {
+    pub(super) static WRITER_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) const CAPTURE_CONTROL_FRAMES: usize = 32;
 
 pub fn capture_scope_with_output(
@@ -40,6 +45,8 @@ pub(crate) enum TunOutput {
 
 pub(super) struct DeviceBindings {
     pub(super) configured_slots: usize,
+    pub(super) tun_work: AtomicBool,
+    pub(super) published: AtomicBool,
     pub(super) direct_relay_runtime: OnceLock<DirectRelayOwner>,
     udp_queue: Mutex<std::sync::Weak<crate::control::udp_endpoint::direct::Queue>>,
 }
@@ -48,6 +55,8 @@ impl DeviceBindings {
     pub(super) fn new(configured_slots: usize) -> Self {
         Self {
             configured_slots,
+            tun_work: AtomicBool::new(false),
+            published: AtomicBool::new(false),
             direct_relay_runtime: OnceLock::new(),
             udp_queue: Mutex::default(),
         }
@@ -125,6 +134,90 @@ impl Inner {
     }
 }
 
+// Only the driver consumes this FIFO. While the sink runs, producers can append
+// and abort can discard the rest, but the outstanding lease pins its own slot.
+struct TunFrame {
+    queued: Queued,
+    at: usize,
+    bytes: Option<Box<[u8]>>,
+    payload: Option<Box<honk_netstack::TcpPayload>>,
+    accepted: bool,
+}
+
+impl TunFrame {
+    fn finish(self, inner: &mut Inner) -> bool {
+        let release = self.accepted || inner.custody.aborted;
+        if let Some(payload) = self.payload {
+            inner.tun_payload = Some(payload);
+            if release {
+                inner.release_tun_payload();
+            }
+        }
+        if self.accepted && self.queued.tun_staged {
+            inner.unpublished_tun -= 1;
+        }
+        if release {
+            inner.release_output(self.queued.into(), self.bytes);
+            return true;
+        }
+
+        let index = inner.index(self.queued.lease);
+        inner.frames[index] = self.bytes;
+        inner.exported_cpu[usize::from(self.queued.class == TxClass::Bulk)] -= 1;
+        // Undo pop_at, including any older packets of the other class.
+        let core = &mut inner.protocol;
+        let len = core.queue.len();
+        core.head = (core.head + len - 1) % len;
+        for i in 0..self.at {
+            core.queue[(core.head + i) % len] = core.queue[(core.head + i + 1) % len].take();
+        }
+        core.queue[(core.head + self.at) % len] = Some(self.queued);
+        core.queued += 1;
+        false
+    }
+}
+
+// Settle the previous lease under the next pull's lock, or on drop at turn exit.
+pub(crate) struct TunWriter<'a> {
+    driver: &'a mut PacketDriver,
+    frame: Option<TunFrame>,
+}
+
+impl Drop for TunWriter<'_> {
+    fn drop(&mut self) {
+        if self.frame.is_some() {
+            drop(self.lock());
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn release_tun_payload(&mut self) {
+        // The device snapshot can outlive the entire stack on abort.
+        if let Some(stack) = &mut self.protocol.stack {
+            if let Some(payload) = &mut self.tun_payload {
+                stack.release_tcp_payload(payload);
+            }
+        } else {
+            self.tun_payload.take();
+        }
+    }
+
+    fn prepare_pins(&mut self) -> io::Result<()> {
+        if self.tun_payload.is_none() {
+            let len = self.frame_size;
+            self.tun_payload = Some(
+                self.stack
+                    .as_mut()
+                    .ok_or_else(closed)?
+                    .tcp_output_pins(len)
+                    .ok_or_else(capacity)?,
+            );
+        }
+        Ok(())
+    }
+}
+
 impl PacketDriver {
     pub(crate) fn owner_scope(&self) -> &PacketScope {
         &self.scope
@@ -150,6 +243,9 @@ impl PacketDriver {
         let more = self.begin(now, Some(cx), |inner| {
             for _ in 0..BATCH {
                 let Some(queued) = inner.pop(None) else { break };
+                if queued.tun_staged && queued.class == TxClass::Bulk {
+                    inner.release_tun_payload();
+                }
                 inner.release(queued.into());
             }
             inner.queued != 0
@@ -158,16 +254,54 @@ impl PacketDriver {
         more
     }
 
-    /// Write a single standalone TUN record with the exclusive scope lock held. The sink
-    /// can only do synchronous device I/O and reports success after accepting the whole record.
+    pub(crate) fn prepare_tun_output(&mut self) -> io::Result<()> {
+        if !self.serial_tun {
+            self.scope.0.protocol().ok_or_else(closed)?.prepare_pins()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tun_writer(&mut self) -> TunWriter<'_> {
+        TunWriter {
+            driver: self,
+            frame: None,
+        }
+    }
+}
+
+impl TunWriter<'_> {
+    fn lock(&mut self) -> MutexGuard<'_, ScopeState> {
+        #[cfg(test)]
+        WRITER_LOCKS.update(|n| n + 1);
+        let shared = &self.driver.scope.0;
+        let mut state = shared.inner.lock();
+        if let Some(frame) = self.frame.take() {
+            let inner = state.active_mut().expect("exclusive TUN driver");
+            if frame.accepted && frame.queued.tun_staged {
+                shared.device.published.store(false, Ordering::Release);
+            }
+            if frame.finish(inner) && inner.credit_waiters != 0 && !inner.custody.closing {
+                Self::notify_credit(&mut state);
+            }
+        }
+        state
+    }
+
+    fn notify_credit(state: &mut MutexGuard<'_, ScopeState>) {
+        let mut wakes = Ok(());
+        Shared::wake_terminal_waiters(state, WaitFor::Credit, &mut wakes);
+        resume_wake_panic(wakes);
+    }
+
     pub(crate) fn write_tun(
         &mut self,
         now: Instant,
         class: TxClass,
         mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
     ) -> io::Result<TunOutput> {
-        let mut state = self.scope.0.inner.lock();
-        let Some(inner) = state.active_mut() else {
+        let serial = self.driver.serial_tun;
+        let mut scope = self.lock();
+        let Some(inner) = scope.active_mut() else {
             return Ok(TunOutput::Closed);
         };
         if inner.custody.rights != Rights::Driven
@@ -177,87 +311,189 @@ impl PacketDriver {
         {
             return Ok(TunOutput::Closed);
         }
-        debug_assert!(self.scope.0.auxiliary.is_none());
+        // A concurrent stream must be able to acquire the scope during writev.
+        let staged = !serial && inner.shared_apps != 0;
+        if staged && class == TxClass::Bulk && inner.tun_payload.is_none() {
+            inner.prepare_pins()?;
+        }
         let class_index = usize::from(class == TxClass::Bulk);
         if inner.exported_cpu[class_index] != 0 {
             return Ok(inner.tun_idle(class_index));
         }
-        if let Some(at) = inner.queue_offset(Some(class)) {
-            let queued =
-                inner.queue[(inner.head + at) % inner.queue.len()].expect("selected queued output");
-            let packet = inner.frames[inner.index(queued.lease)]
-                .as_ref()
-                .expect("queued frame owns storage");
-            emit(&packet[..queued.tx.len], &[], queued.tx)?;
+        let (queued, at, split) = if let Some(at) = inner.queue_offset(Some(class)) {
             let queued = inner.pop_at(at);
-            inner.release(queued.into());
-            inner.wake_credit_waiters();
-            return Ok(TunOutput::Packet(queued.tx.len));
-        }
-
-        let Some(lease) = inner.reserve_output(class)? else {
-            return Ok(inner.tun_idle(class_index));
-        };
-        let mut reservation = OutputReservation {
-            inner,
-            lease: Some(lease),
-        };
-        let state = &mut *reservation.inner;
-        let max_len = state.protocol.frame_size;
-        let caps = state.protocol.cpu_tx_caps;
-        let control = class == TxClass::Control;
-        let mut emit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
-            if tx.len == 0 || tx.len > max_len {
-                return Err(invalid("invalid scatter output extent"));
+            (queued, at, queued.tx.len)
+        } else {
+            let Some(lease) = inner.reserve_output(class)? else {
+                return Ok(inner.tun_idle(class_index));
+            };
+            let mut reservation = OutputReservation {
+                inner,
+                lease: Some(lease),
+            };
+            let state = &mut *reservation.inner;
+            let mut tcp = None;
+            let index = state.index(lease);
+            let frames = &mut state.protocol.frames;
+            let mut split = 0;
+            let max_len = state.protocol.frame_size;
+            let caps = state.protocol.cpu_tx_caps;
+            let control = class == TxClass::Control;
+            let mut submit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
+                if tx.len == 0 || tx.len > max_len {
+                    return Err(invalid("invalid scatter output extent"));
+                }
+                if !staged {
+                    return emit(header, parts, tx);
+                }
+                let frame = frames[index].as_mut().expect("reserved output storage");
+                split = header.len();
+                frame[..split].copy_from_slice(header);
+                // Stack-generated TCP headers have no IP options or extension headers.
+                let start = if header[0] >> 4 == 4 { 20 } else { 40 };
+                if let Some(id) = tx.flow
+                    && !parts.is_empty()
+                    && header[if start == 20 { 9 } else { 6 }] == honk_netstack::wire::PROTO_TCP
+                {
+                    let seq = u32::from_be_bytes(header[start + 4..start + 8].try_into().unwrap());
+                    tcp = Some((id, seq));
+                } else {
+                    let mut offset = split;
+                    for part in parts {
+                        frame[offset..offset + part.len()].copy_from_slice(part);
+                        offset += part.len();
+                    }
+                    assert_eq!(offset, tx.len);
+                }
+                Ok(())
+            };
+            let stack = state.protocol.stack.as_mut().expect("live driven stack");
+            let mut tx = IovTransmit::Idle;
+            let mut service_at = now;
+            for _ in 0..3 {
+                tx = stack.poll_transmit_iov(
+                    service_at,
+                    max_len,
+                    caps,
+                    control,
+                    None,
+                    &mut submit,
+                )?;
+                if !matches!(tx, IovTransmit::NeedsIcmp) {
+                    break;
+                }
+                let resources = state
+                    .custody
+                    .resources
+                    .as_ref()
+                    .expect("shared ICMP limiter");
+                // Retain scope-first lock ordering through the shared limiter transaction.
+                let mut icmp = resources.icmp.lock();
+                service_at = Instant::now().max(icmp.1);
+                icmp.1 = service_at;
+                tx = stack.poll_transmit_iov(
+                    service_at,
+                    max_len,
+                    caps,
+                    control,
+                    Some(&mut icmp.0),
+                    &mut submit,
+                )?;
+                if !matches!(tx, IovTransmit::Idle) {
+                    break;
+                }
             }
-            emit(header, parts, tx)
-        };
-        let stack = state.protocol.stack.as_mut().expect("live driven stack");
-        let mut tx = IovTransmit::Idle;
-        let mut service_at = now;
-        for _ in 0..3 {
-            tx = stack.poll_transmit_iov(service_at, max_len, caps, control, None, &mut emit)?;
-            if !matches!(tx, IovTransmit::NeedsIcmp) {
-                break;
+            match tx {
+                IovTransmit::Packet(tx) => {
+                    if let Some((id, seq)) = tcp
+                        && !stack.pin_tcp_payload(
+                            id,
+                            seq,
+                            tx.len - split,
+                            state.tun_payload.as_mut().ok_or_else(capacity)?,
+                        )
+                    {
+                        return Err(invalid("invalid TCP scatter range"));
+                    }
+                    let slot = tx.flow.and_then(|id| state.slot_index(id));
+                    let queued = state
+                        .submit_output(lease, tx, class, slot)
+                        .expect("complete reserved TUN output");
+                    reservation.lease = None;
+                    if !staged {
+                        reservation.inner.release(queued.into());
+                        let notify = reservation.inner.credit_waiters != 0
+                            && !reservation.inner.custody.closing;
+                        drop(reservation);
+                        if notify {
+                            Self::notify_credit(&mut scope);
+                        }
+                        return Ok(TunOutput::Packet(tx.len));
+                    }
+                    // The protocol has handed off to the lease, not to the kernel.
+                    // No older packet of this class exists. Retry ahead of new producers.
+                    reservation.inner.unpublished_tun += 1;
+                    (
+                        Queued {
+                            tun_staged: true,
+                            ..queued
+                        },
+                        reservation.inner.queued,
+                        split,
+                    )
+                }
+                IovTransmit::Progress => return Ok(TunOutput::Progress),
+                IovTransmit::Idle | IovTransmit::Deferred => return Ok(state.tun_idle(class_index)),
+                IovTransmit::BufferTooSmall => {
+                    return Err(invalid("TUN output exceeds funded frame extent"));
+                }
+                IovTransmit::NeedsIcmp => unreachable!("ICMP limiter supplied"),
             }
-            let resources = state
-                .custody
-                .resources
-                .as_ref()
-                .expect("shared ICMP limiter");
-            // Retain scope-first lock ordering through the shared limiter transaction.
-            let mut icmp = resources.icmp.lock();
-            service_at = Instant::now().max(icmp.1);
-            icmp.1 = service_at;
-            tx = stack.poll_transmit_iov(
-                service_at,
-                max_len,
-                caps,
-                control,
-                Some(&mut icmp.0),
-                &mut emit,
+        };
+        let index = inner.index(queued.lease);
+        inner.exported_cpu[class_index] += 1;
+        let payload = if queued.tun_staged && class == TxClass::Bulk {
+            inner.tun_payload.take()
+        } else {
+            None
+        };
+        let frame = TunFrame {
+            queued,
+            at,
+            bytes: inner.frames[index].take(),
+            payload,
+            accepted: false,
+        };
+        drop(scope);
+        let frame = self.frame.insert(frame);
+        let packet = frame.bytes.as_deref().expect("TUN lease owns storage");
+        if let Some(pin) = &frame.payload
+            && pin.payload_len() != 0
+        {
+            let mut parts = [&[][..]; honk_netstack::TCP_PAYLOAD_PARTS];
+            emit(
+                &packet[..queued.tx.len - pin.payload_len()],
+                pin.parts(&mut parts),
+                queued.tx,
             )?;
-            if !matches!(tx, IovTransmit::Idle) {
-                break;
-            }
+        } else {
+            let (header, payload) = packet[..queued.tx.len].split_at(split);
+            let parts = [payload];
+            emit(
+                header,
+                &parts[..usize::from(!payload.is_empty())],
+                queued.tx,
+            )?;
         }
-        match tx {
-            IovTransmit::Packet(tx) => {
-                // The protocol owner stayed live under this lock through the write. Record
-                // its exact identity and return the credit before any stream/source reap.
-                let slot = tx.flow.and_then(|id| state.slot_index(id));
-                let queued = state
-                    .submit_output(lease, tx, class, slot)
-                    .expect("complete reserved TUN output");
-                reservation.lease = None;
-                reservation.inner.release(queued.into());
-                reservation.inner.wake_credit_waiters();
-                Ok(TunOutput::Packet(tx.len))
-            }
-            IovTransmit::Progress => Ok(TunOutput::Progress),
-            IovTransmit::Idle | IovTransmit::Deferred => Ok(state.tun_idle(class_index)),
-            IovTransmit::BufferTooSmall => Err(invalid("TUN output exceeds funded frame extent")),
-            IovTransmit::NeedsIcmp => unreachable!("ICMP limiter supplied"),
+        frame.accepted = true;
+        if queued.tun_staged {
+            self.driver
+                .scope
+                .0
+                .device
+                .published
+                .store(true, Ordering::Release);
         }
+        Ok(TunOutput::Packet(queued.tx.len))
     }
 }

@@ -34,7 +34,7 @@ pub(super) const SCRATCH_BYTES: usize = if TX_SCRATCH > RX_SCRATCH {
 // both live on either syscall; the shared credit owner fits in the same reservation.
 pub(super) const BATCH_OVERHEAD: usize = MAX_SEND
     * (size_of::<libc::mmsghdr>() + size_of::<libc::iovec>() + size_of::<&[u8]>())
-    + MAX_RECEIVE * size_of::<SockAddrStorage>();
+    + MAX_RECEIVE * (size_of::<SockAddrStorage>() + size_of::<Control<FULL_CONTROL>>());
 const _: () = assert!(
     BATCH_OVERHEAD
         >= SCRATCH_BYTES + size_of::<honk_netstack::MemoryReservation>() + 2 * size_of::<usize>()

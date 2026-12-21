@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Instant,
 };
 use tokio::io::unix::AsyncFd;
@@ -49,6 +49,7 @@ struct Record {
 struct Inbox {
     records: Mutex<VecDeque<Record>>,
     ready: AtomicWaker,
+    armed: AtomicBool,
     capacity_drops: AtomicU64,
     local: [AtomicU64; KINDS],
     cross: [AtomicU64; KINDS],
@@ -103,9 +104,17 @@ impl Handoffs {
             });
             inbox.cross[kind as usize].fetch_add(1, Ordering::Relaxed);
             record_peak(&inbox.max_inbox_depth, records.len());
+            // Take before unlocking: a delayed sender must not consume the
+            // next registration after the owner has already drained this record.
+            let notify = if wake {
+                inbox.armed.store(false, Ordering::Release);
+                inbox.ready.take()
+            } else {
+                None
+            };
             drop(records);
-            if wake {
-                inbox.ready.wake();
+            if let Some(waker) = notify {
+                waker.wake();
             }
             return;
         } else {
@@ -212,7 +221,16 @@ pub(super) struct QueueIo {
     index: usize,
     rx: Vec<u8>,
     first_group: usize,
+    inbox_waker: Option<Waker>,
     handoffs: Arc<Handoffs>,
+}
+
+impl Drop for QueueIo {
+    fn drop(&mut self) {
+        let inbox = &self.handoffs.inboxes[self.index];
+        inbox.armed.store(false, Ordering::Release);
+        inbox.ready.take();
+    }
 }
 
 impl QueueIo {
@@ -247,6 +265,7 @@ impl QueueIo {
             inboxes.push(Inbox {
                 records: Mutex::new(records),
                 ready: AtomicWaker::new(),
+                armed: AtomicBool::new(false),
                 capacity_drops: Default::default(),
                 local: Default::default(),
                 cross: Default::default(),
@@ -272,6 +291,7 @@ impl QueueIo {
                 index,
                 rx,
                 first_group: 0,
+                inbox_waker: None,
                 handoffs: Arc::clone(&handoffs),
             });
         }
@@ -302,20 +322,18 @@ impl QueueIo {
         }
         // Independently bound each source, so a continuously full inbox or readable FD
         // cannot consume the other's turn or delay this shard's output indefinitely.
-        let inbox_more = turn.drain(cx)?;
+        let inbox_more = turn.drain(cx, &mut self.inbox_waker)?;
         let read_more = turn.read(io, cx, &mut self.rx, now, self.uso)?;
         if !turn.open() {
             return Ok(false);
         }
-        let tx_now = Instant::now();
-        let direct_more = driver.service_tun_direct(cx, tx_now)?;
-        driver.begin_turn(tx_now);
+        let direct_more = driver.service_tun_direct(cx, Instant::now())?;
         let write_more = poll_outputs::<true, _>(
             io,
             std::slice::from_mut(driver),
             &mut self.first_group,
             cx,
-            tx_now,
+            Instant::now(),
             || turn.open(),
         )?;
         Ok(inbox_more || read_more || direct_more || write_more)
@@ -486,8 +504,15 @@ impl ReceiveTurn<'_> {
         }
     }
 
-    fn drain(&self, cx: &mut Context<'_>) -> io::Result<bool> {
+    fn drain(&self, cx: &mut Context<'_>, cached: &mut Option<Waker>) -> io::Result<bool> {
         let inbox = &self.handoffs.inboxes[self.index];
+        // One receiver. While armed, the next empty -> nonempty transition owes
+        // this exact task a wake. A miss rechecks the FIFO under the sender lock.
+        if inbox.armed.load(Ordering::Acquire)
+            && cached.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            return Ok(false);
+        }
         let started = Instant::now();
         let mut bytes = 0;
         for attempt in 0..BATCH {
@@ -502,6 +527,9 @@ impl ReceiveTurn<'_> {
                 let Some(record) = records.pop_front() else {
                     // register under the same lock as empty -> nonempty publication
                     inbox.ready.register(cx.waker());
+                    inbox.armed.store(true, Ordering::Release);
+                    drop(records);
+                    *cached = Some(cx.waker().clone());
                     return Ok(false);
                 };
                 record

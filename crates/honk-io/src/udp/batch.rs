@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
-pub const MAX_RECEIVE: usize = 8;
+pub const MAX_RECEIVE: usize = 16;
 
 /// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
 pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);

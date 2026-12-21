@@ -1,7 +1,7 @@
 use super::super::direct::{Buffers, Drive, READ, Socket, Start, Turn, WRITE};
 use super::*;
 use crate::control::netstack::direct_reply::DirectReplySink;
-use honk_io::udp::{Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
+use honk_io::udp::{Buffer, MAX_SEND as TURN};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -44,8 +44,8 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
 }
 
 impl DirectUdpFlow {
-    pub(in crate::control::udp_endpoint) fn memory_bytes() -> usize {
-        size_of::<Self>() + TURN * size_of::<QueuedDatagram>() + BUFFERS * size_of::<Buffer>()
+    pub(in crate::control::udp_endpoint) fn memory_bytes(rx_buffers: usize) -> usize {
+        size_of::<Self>() + TURN * size_of::<QueuedDatagram>() + rx_buffers * size_of::<Buffer>()
     }
 
     pub(in crate::control::udp_endpoint) fn new(

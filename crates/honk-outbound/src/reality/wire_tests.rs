@@ -742,11 +742,14 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
                         tls.flush().await.unwrap();
                     };
                     let client = async {
+                        let (read, write) = tokio::io::split(client);
+                        let (read, stats) = crate::test_support::stream_frame::observed_read(read);
+                        let client = tokio::io::join(read, write);
                         let result = if !targeted && hybrid {
                             super::reality_connect(client, &config, chrome).await
                         } else {
                             reality_connect_with_key_shares(
-                                client,
+                                crate::tls::RecordReads::Buffered.wrap(client),
                                 &config,
                                 chrome,
                                 hybrid,
@@ -755,6 +758,12 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
                             .await
                         };
                         let mut tls = result.unwrap();
+                        assert!(
+                            stats
+                                .largest_offer
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                > 16 * 1024
+                        );
                         assert_eq!(tls.ssl().selected_alpn_protocol(), selected);
                         tls.write_all(CLIENT_DATA).await.unwrap();
                         let mut received = vec![0; SERVER_DATA.len()];

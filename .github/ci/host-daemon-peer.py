@@ -689,7 +689,11 @@ def udp_trial(fixture, source, target, action, *, sock=None, mark=0, fragment=Fa
     payload = os.urandom(2000 if fragment else 53)
     with contextlib.ExitStack() as owned:
         if sock is None:
-            sock = wg.socket_at(owned, 'dut', (source, 0), socket.SOCK_DGRAM)
+            # SNAT keeps the source port on UPLINK. Keep those tuples out of later ephemeral binds.
+            port = 0
+            if source == LOCAL[0]:
+                port = 19001 if fragment else 19000
+            sock = wg.socket_at(owned, 'dut', (source, port), socket.SOCK_DGRAM)
         if mark:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
             assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == mark
@@ -2141,6 +2145,9 @@ def rawip_host_egress(fixture):
                 wg.ip('dut', 'link', 'set', name, 'up')
                 link = wg.links()[name]
                 assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 519 and link['linkinfo']['info_kind'] == 'tun'
+                if rows:
+                    # The replacement TCX link can be attached before its gate opens.
+                    fixture.binding(0, after=offset)
                 frames = {}
                 for lane, (src, dst) in enumerate(zip(sources, TARGET, strict=True)):
                     wg.add_address('dut', name, f'{src}/{128 if lane else 32}')

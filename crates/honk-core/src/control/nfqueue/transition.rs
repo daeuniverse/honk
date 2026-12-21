@@ -22,86 +22,87 @@ impl PendingUdpVerdicts {
         .await
     }
 
-    pub(super) async fn finish_armed_direct(
+    pub(super) fn activate_armed_direct(
         &self,
-        cell: &Arc<FlowCell>,
-        identity: PendingUdpIdentity,
+        tc: &mut dyn EbpfBackend,
+        cell: &FlowCell,
         direct_rule_mark: u32,
-    ) -> Result<(), PendingUdpDecisionError> {
+    ) -> commit::Completion {
         let final_mark = direct_rule_mark | CLASSIFIED_MARK;
-        loop {
-            if matches!(&*cell.state.lock(), CellState::Pending { started_at, .. } if started_at.elapsed() >= HARD_HOLD_TIMEOUT)
-            {
-                self.fail_armed(cell, identity);
-                return Err(PendingUdpDecisionError::ArmedInProgress);
-            }
-            let batch = {
-                let mut state = cell.state.lock();
-                match &mut *state {
-                    CellState::Pending {
-                        armed: true,
-                        verdicts,
-                        ..
-                    } => std::mem::take(verdicts),
-                    _ => {
-                        return Err(self.fatal_error(
-                            "direct verdict",
-                            "armed correlator changed phase before activation".into(),
-                        ));
-                    }
-                }
-            };
-            for verdict in batch {
-                self.accept_one_fatal(verdict, final_mark)?;
-            }
-            let mut backend = self.armed_backend_before_deadline(cell, identity).await?;
+        let initial = {
             let mut state = cell.state.lock();
-            let CellState::Pending {
-                armed: true,
-                started_at,
-                verdicts,
-                ..
-            } = &mut *state
-            else {
-                return Err(self.fatal_error(
-                    "activate direct",
-                    "armed correlator changed phase before backend activation".into(),
-                ));
-            };
-            if started_at.elapsed() >= HARD_HOLD_TIMEOUT {
-                drop(state);
-                drop(backend);
-                self.fail_armed(cell, identity);
-                return Err(PendingUdpDecisionError::ArmedInProgress);
+            match &mut *state {
+                CellState::Pending {
+                    armed: true,
+                    verdicts,
+                    ..
+                } => std::mem::take(verdicts),
+                _ => {
+                    return commit::Completion::Refused(self.fatal_error(
+                        "direct verdict",
+                        "armed correlator changed phase before activation".into(),
+                    ));
+                }
             }
-            if !verdicts.is_empty() {
-                drop(state);
-                drop(backend);
+        };
+        let mut initial = initial.into_iter();
+        while let Some(verdict) = initial.next() {
+            if let Err(error) = self.accept_one_fatal(verdict, final_mark) {
+                let mut remaining: VecDeque<_> = initial.collect();
+                if let Some(late) = Self::mark_armed_dead(cell) {
+                    remaining.extend(late);
+                }
+                return commit::Completion::FailedArmed(error, remaining);
+            }
+        }
+        let mut state = cell.state.lock();
+        let CellState::Pending {
+            armed: true,
+            verdicts,
+            ..
+        } = &mut *state
+        else {
+            return commit::Completion::Refused(self.fatal_error(
+                "activate direct",
+                "armed correlator changed phase before backend activation".into(),
+            ));
+        };
+        let error = loop {
+            if let Some(verdict) = verdicts.pop_front() {
+                if let Err(error) = self.accept_one_fatal(verdict, final_mark) {
+                    break error;
+                }
                 continue;
             }
-            let result = blocking_section(|| {
-                backend.tc_mut()?.commit_udp_decision(
-                    &identity.tuples(),
-                    identity.owner.token,
-                    UdpDecisionTransition::ActivateDirect(direct_rule_mark),
-                )
-            })
-            .map_err(|error| self.fatal_error("activate direct", format!("{error:#}")))?;
-            if result != UdpDecisionCommitResult::Applied {
-                self.record_commit_mismatch(result);
-                return Err(self.fatal_error(
-                    "activate direct",
-                    format!("backend rejected armed transition: {result:?}"),
-                ));
+            match tc.commit_udp_decision(
+                &cell.identity.tuples(),
+                cell.identity.owner.token,
+                UdpDecisionTransition::ActivateDirect(direct_rule_mark),
+            ) {
+                Ok(UdpDecisionCommitResult::Applied) => {
+                    *state = CellState::ActiveDirect {
+                        expires_at: Instant::now() + TERMINAL_GRACE,
+                        final_mark,
+                    };
+                    drop(state);
+                    cell.changed.notify_waiters();
+                    return commit::Completion::DirectActivated;
+                }
+                Ok(result) => {
+                    self.record_commit_mismatch(result);
+                    break self.fatal_error(
+                        "activate direct",
+                        format!("backend rejected armed transition: {result:?}"),
+                    );
+                }
+                Err(error) => break self.fatal_error("activate direct", format!("{error:#}")),
             }
-            *state = CellState::ActiveDirect {
-                expires_at: Instant::now() + TERMINAL_GRACE,
-                final_mark,
-            };
-            break;
-        }
+        };
+        let remaining = std::mem::take(verdicts);
+        *state = CellState::dead();
+        drop(state);
         cell.changed.notify_waiters();
-        Ok(())
+        commit::Completion::FailedArmed(error, remaining)
     }
 
     pub(in crate::control) async fn activate_proxy(
@@ -143,7 +144,8 @@ impl PendingUdpVerdicts {
         match self.cancel_unarmed(identity).await {
             Err(PendingUdpDecisionError::ArmedInProgress) => {
                 let cell = self.matching_cell(identity)?;
-                self.wait_armed(&cell, identity).await
+                self.wait_armed(&cell).await;
+                Ok(())
             }
             result => result,
         }
@@ -154,136 +156,84 @@ impl PendingUdpVerdicts {
         identity: PendingUdpIdentity,
     ) -> Result<(), PendingUdpDecisionError> {
         let cell = self.matching_cell(identity)?;
-        let armed = {
-            let state = cell.state.lock();
-            match &*state {
-                CellState::Pending { armed, .. } => *armed,
-                _ => return Ok(()),
-            }
-        };
-        if armed {
-            return Err(PendingUdpDecisionError::ArmedInProgress);
-        }
-        let (verdicts, mismatch) = {
-            let mut backend = self.backend_before_deadline(&cell).await?;
-            let armed = matches!(&*cell.state.lock(), CellState::Pending { armed: true, .. });
-            if armed {
-                drop(backend);
+        let deadline = match &*cell.state.lock() {
+            CellState::Pending { armed: true, .. } => {
                 return Err(PendingUdpDecisionError::ArmedInProgress);
             }
-            let mut state = cell.state.lock();
-            let CellState::Pending {
-                started_at,
-                armed: false,
-                verdicts,
-                ..
-            } = &mut *state
-            else {
-                return Ok(());
-            };
-            if started_at.elapsed() >= HARD_HOLD_TIMEOUT {
-                drop(state);
-                drop(backend);
-                return Err(self.expire_unarmed_pending(&cell, identity));
-            }
-            let mismatch = self.retire_pending(backend.as_mut(), CleanupRequest::Flow(identity))?;
-            if let Some(refusal) = mismatch {
-                self.record_commit_mismatch(refusal);
-            }
-            let verdicts = std::mem::take(verdicts);
-            *state = CellState::Dead {
-                expires_at: Instant::now() + TERMINAL_GRACE,
-            };
-            (verdicts, mismatch)
+            CellState::Pending { started_at, .. } => *started_at + HARD_HOLD_TIMEOUT,
+            _ => return Ok(()),
         };
-        cell.changed.notify_waiters();
-        self.drop_many(verdicts, DropOutcome::Cancel);
-        self.endpoints.retire_staged_identity(
-            identity.scope,
-            identity.client(),
-            identity.destination(),
-            identity.owner.token,
-            identity.endpoint_generation,
-        );
-        match mismatch {
-            Some(UdpDecisionCommitResult::TokenMismatch) => {
-                Err(PendingUdpDecisionError::StaleIdentity)
-            }
-            Some(UdpDecisionCommitResult::StateMismatch) => {
-                let fatal = PendingUdpFatal::new(
-                    "abort pending flow",
-                    "backend left Pending while retaining a non-pending token state",
-                );
-                self.signal_fatal(fatal.clone());
-                Err(fatal.into())
-            }
-            None => Ok(()),
-            Some(
-                UdpDecisionCommitResult::Applied
-                | UdpDecisionCommitResult::Missing
-                | UdpDecisionCommitResult::Superseded,
-            ) => unreachable!("successful abort results are not mismatches"),
-        }
-    }
-
-    pub(super) async fn wait_armed(
-        &self,
-        cell: &Arc<FlowCell>,
-        identity: PendingUdpIdentity,
-    ) -> Result<(), PendingUdpDecisionError> {
-        loop {
-            let changed = cell.changed.notified();
-            let deadline = {
-                let state = cell.state.lock();
-                let CellState::Pending {
-                    armed: true,
-                    started_at,
-                    ..
-                } = &*state
-                else {
-                    return Ok(());
-                };
-                *started_at + HARD_HOLD_TIMEOUT
-            };
-            if tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), changed)
-                .await
-                .is_err()
+        let _cleanup;
+        let (verdicts, outcome) = {
+            let mut backend = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.ebpf.write(),
+            )
+            .await
             {
-                self.fail_armed(cell, identity);
-                return Err(PendingUdpDecisionError::ArmedInProgress);
-            }
-        }
+                Ok(backend) => backend,
+                Err(_) => return Err(self.expire_unarmed_pending(&cell)),
+            };
+            _cleanup = self.enter_cleanup();
+            let verdicts = {
+                let mut state = cell.state.lock();
+                match &mut *state {
+                    CellState::Pending { armed: true, .. } => {
+                        return Err(PendingUdpDecisionError::ArmedInProgress);
+                    }
+                    CellState::Pending { started_at, .. }
+                        if started_at.elapsed() >= HARD_HOLD_TIMEOUT =>
+                    {
+                        drop(state);
+                        drop(backend);
+                        return Err(self.expire_unarmed_pending(&cell));
+                    }
+                    CellState::Pending { verdicts, .. } => {
+                        let verdicts = std::mem::take(verdicts);
+                        *state = CellState::dead();
+                        verdicts
+                    }
+                    _ => return Ok(()),
+                }
+            };
+            cell.changed.notify_waiters();
+            let req = CleanupRequest::Flow(identity).retire_request();
+            (
+                verdicts,
+                self.retire_pending_batch(backend.as_mut(), &[req]),
+            )
+        };
+        self.retire_staged_flow(identity, verdicts);
+        self.classify_retire_outcome(outcome?[0], true)
     }
 
-    pub(super) fn fail_armed(&self, cell: &Arc<FlowCell>, identity: PendingUdpIdentity) {
-        let verdicts = {
-            let mut state = cell.state.lock();
-            let CellState::Pending {
-                armed: true,
-                verdicts,
-                ..
-            } = &mut *state
-            else {
-                return;
-            };
-            let verdicts = std::mem::take(verdicts);
-            *state = CellState::Dead {
-                expires_at: Instant::now() + TERMINAL_GRACE,
-            };
-            verdicts
+    pub(super) async fn wait_armed(&self, cell: &FlowCell) {
+        cell::wait_notify(&cell.changed, || {
+            !matches!(&*cell.state.lock(), CellState::Pending { armed: true, .. })
+        })
+        .await;
+    }
+
+    pub(super) fn mark_armed_dead(cell: &FlowCell) -> Option<VecDeque<HeldVerdict>> {
+        let mut state = cell.state.lock();
+        let CellState::Pending {
+            armed: true,
+            verdicts,
+            ..
+        } = &mut *state
+        else {
+            return None;
         };
+        let verdicts = std::mem::take(verdicts);
+        *state = CellState::dead();
+        drop(state);
         cell.changed.notify_waiters();
-        self.drop_many(verdicts, DropOutcome::Cancel);
-        self.endpoints.retire_staged_identity(
-            identity.scope,
-            identity.client(),
-            identity.destination(),
-            identity.owner.token,
-            identity.endpoint_generation,
-        );
-        self.signal_fatal(PendingUdpFatal::new(
-            "armed flow cancellation",
-            "DirectArmed flow lost its initializer before activation",
-        ));
+        Some(verdicts)
+    }
+
+    pub(super) fn abort_armed_cell(&self, cell: &FlowCell) {
+        if let Some(verdicts) = Self::mark_armed_dead(cell) {
+            self.retire_staged_flow(cell.identity, verdicts);
+        }
     }
 }

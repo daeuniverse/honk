@@ -65,10 +65,11 @@ struct Selection {
 }
 
 impl Selection {
-    fn new(t: &Tcb) -> Self {
+    fn new(t: &Tcb, request: &Request) -> Self {
         Self {
             pacer: None,
-            pacing_deadline: t.pacing_deadline,
+            // Even an overdue data wakeup must survive a control-only pull.
+            pacing_deadline: t.pacing_deadline.filter(|_| !request.payload_allowed),
             retrans_cursor: t.sent.retrans_cursor,
             cwnd_limited: t.cwnd_limited,
             tlp_due: t.tlp_due,
@@ -100,7 +101,7 @@ impl Selection {
         }
     }
 
-    /// `tso_max` can raise the burst to one full TSO packet, within the two millisecond cap.
+    /// Allow up to four TSO packets per refill, still subject to the two millisecond cap.
     fn pace_ok(
         &mut self,
         t: &Tcb,
@@ -110,13 +111,16 @@ impl Selection {
         tso_max: usize,
         rate: Option<u64>,
     ) -> bool {
-        self.pacing_deadline = rate.and_then(|rate| {
-            let burst = (tso_max as u64).max(super::pacing::BURST_SEGMENTS);
+        let deadline = rate.and_then(|rate| {
+            let burst = (4 * tso_max as u64).max(super::pacing::BURST_SEGMENTS);
             self.pacer
                 .get_or_insert(t.pacer)
-                .check(now, bytes.min(mss), rate, mss, burst)
+                .check(now, bytes, rate, mss, burst)
         });
-        self.pacing_deadline.is_none()
+        if let Some(at) = deadline {
+            self.pacing_deadline = Some(self.pacing_deadline.map_or(at, |old| old.min(at)));
+        }
+        deadline.is_none()
     }
 
     /// Start a segment against the congestion budget as for plain TCP. Pacing also bounds the
@@ -456,7 +460,7 @@ impl Tcb {
         let now = request.now;
         let syn = matches!(self.state, TcpState::SynSent | TcpState::SynReceived);
         let mut options = self.options(now, syn);
-        let mut selection = Selection::new(self);
+        let mut selection = Selection::new(self, &request);
         let kind = if self.rst_pending {
             Some(Kind::Reset)
         } else if syn && self.syn_due {
@@ -738,7 +742,7 @@ impl Tcb {
                     || sel.room::<IOV>(self.sent.ensure_room(pool, 1))?)
             {
                 let rate = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain());
-                if sel.pace_ok(self, now, data as u32, mss, tso_max, rate) {
+                if sel.pace_ok(self, now, (data as u32).min(mss), mss, tso_max, rate) {
                     let (mut data, mut segs) = (data, 1);
                     // A run of lost whole segments goes out as one TSO packet.
                     if tso_max >= 2 && !fin && data == cap && data as u32 == len {
@@ -776,7 +780,22 @@ impl Tcb {
                 && sel.room::<IOV>(self.sent.ensure_room(pool, 2))?
             {
                 let rate = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain());
-                if sel.pace_ok(self, now, data as u32, mss, tso_max, rate) {
+                // Don't wait for two segments unless both fit in a full bucket.
+                // The first packet, a closing stream and short windows must progress.
+                let coalesce = tso_max >= 2
+                    && sel.pacing_deadline.is_none()
+                    && self.sent.outstanding != 0
+                    && !self.fin_requested
+                    && unsent > cap
+                    && rwnd > cap
+                    && budget > cap
+                    && rate.is_some_and(|r| Pacer::time_cap(r) >= 2 * cap as u64);
+                let need = if coalesce {
+                    2 * cap
+                } else {
+                    data.min(mss as usize)
+                };
+                if sel.pace_ok(self, now, need as u32, mss, tso_max, rate) {
                     let (mut data, mut fin, mut segs) = (data, fin, 1);
                     if tso_max >= 2 && data == cap && unsent > data && rwnd > data {
                         let n = sel

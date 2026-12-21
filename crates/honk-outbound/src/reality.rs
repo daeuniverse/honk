@@ -30,7 +30,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use honk_config::node::Node;
 use sha2::{Sha256, Sha512};
 
-use crate::tls::TlsStream;
+use crate::tls::{RecordReads, TlsStream};
 
 const HKDF_INFO: &[u8] = b"REALITY";
 const SESSION_ID_OFFSET: usize = 39;
@@ -100,11 +100,18 @@ pub async fn reality_connect<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    reality_connect_with_key_shares(stream, config, chrome, true, None).await
+    reality_connect_with_key_shares(
+        RecordReads::Buffered.wrap(stream),
+        config,
+        chrome,
+        true,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn reality_connect_with_key_shares<S>(
-    stream: S,
+    stream: crate::tls::RecordReader<S>,
     config: &RealityConfig,
     chrome: bool,
     hybrid: bool,

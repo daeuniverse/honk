@@ -9,6 +9,7 @@ use std::{
     thread::ThreadId,
 };
 
+const MIN_SLABS: usize = 8;
 pub(super) const TOKEN: u64 = UDP_INDEX_BIT | (1 << 30);
 
 // The worker token has seven realm bits. Separate registry entries also support two
@@ -43,7 +44,7 @@ impl Owner {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(io::ErrorKind::OutOfMemory)?;
-            let mut buffers = slots.next_power_of_two().clamp(BUFFERS, 64);
+            let mut buffers = slots.next_power_of_two().clamp(MIN_SLABS, 64);
             let fixed = size_of::<Native>()
                 + size_of::<Option<Box<Native>>>()
                 + slots * size_of::<Entry>()
@@ -61,7 +62,7 @@ impl Owner {
                 match attempt {
                     Ok(owner) => break owner,
                     Err(error)
-                        if error.kind() == io::ErrorKind::OutOfMemory && buffers > BUFFERS =>
+                        if error.kind() == io::ErrorKind::OutOfMemory && buffers > MIN_SLABS =>
                     {
                         buffers /= 2
                     }

@@ -116,8 +116,8 @@ pub(super) enum NfqueueRuntimeFatal {
     Listener(#[source] honk_nfqueue::FatalError),
     #[error("NFQUEUE listener fatal channel closed")]
     ListenerChannelClosed,
-    #[error("{0}")]
-    Pending(#[source] nfqueue::PendingUdpFatal),
+    #[error(transparent)]
+    Pending(nfqueue::PendingUdpFatal),
     #[error("NFQUEUE pending fatal channel closed")]
     PendingChannelClosed,
     #[error("UDP decision token backstop failed: {0}")]

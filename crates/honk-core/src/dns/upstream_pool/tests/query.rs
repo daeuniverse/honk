@@ -492,33 +492,89 @@ async fn udp_warm_pool_answers_after_bootstrap_stops() {
     upstream_task.await.unwrap();
 }
 
+async fn bind_dual_udp() -> (UdpSocket, std::net::UdpSocket) {
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_error = None;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let alternate = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let address = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            alternate.local_addr().unwrap().port(),
+        );
+        match UdpSocket::bind(address).await {
+            Ok(server) => return (server, alternate),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                last_error = Some(error);
+            }
+            Err(error) => panic!("bind IPv4 upstream: {error}"),
+        }
+    }
+
+    panic!(
+        "could not bind matching IPv4/IPv6 UDP listeners after {MAX_ATTEMPTS} attempts: {}",
+        last_error.unwrap()
+    );
+}
+
+#[tokio::test]
+async fn warm_route_failure_tries_other_family_then_rebuilds_first_family() {
+    let (v4, v6) = bind_dual_udp().await;
+    v6.set_nonblocking(true).unwrap();
+    let v6 = UdpSocket::from_std(v6).unwrap();
+    let (bootstrap, task) = spawn_dual_stack_bootstrap(2).await;
+    let upstream = make_upstream(
+        "dual",
+        &format!("dual.test:{}", v4.local_addr().unwrap().port()),
+        DnsProtocol::Udp,
+    );
+    let pool = UpstreamPool::new_with_proxy_and_bootstrap(
+        &[upstream],
+        None,
+        Vec::new(),
+        Vec::new(),
+        honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{bootstrap}")),
+        DnsStrategy::PreferIpv4,
+    )
+    .unwrap();
+    let entry = &pool.entries["dual"];
+    let mut old = Vec::new();
+    for (id, server) in [(1, &v4), (2, &v6), (3, &v4)] {
+        let address = server.local_addr().unwrap();
+        let serve = async {
+            let mut wire = [0; 512];
+            let (_, from) = server.recv_from(&mut wire).await.unwrap();
+            let response = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+            server.send_to(&response, from).await.unwrap();
+        };
+        let wire = mock_dns_query(id);
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(pool.query("dual", &wire), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.unwrap(), mock_dns_response(id));
+        assert_eq!(entry.udp.lock().current_address(), Some(address));
+        let shard = pool
+            .select_udp_pool(entry, address, &[], false)
+            .await
+            .unwrap();
+        if id != 3 {
+            shard.fail_next_send(std::io::Error::from_raw_os_error(libc::ENETUNREACH));
+            old.push(shard);
+        } else {
+            assert!(!Arc::ptr_eq(&old[0], &shard));
+        }
+    }
+    assert!(old.iter().all(|shard| shard.reusable_pending().is_none()));
+    drop(old);
+    task.await.unwrap();
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn udp_closed_current_rebuilds_without_alternate_attempt() {
-    let (server, alternate) = async {
-        const MAX_ATTEMPTS: usize = 8;
-        let mut last_error = None;
-
-        for _ in 0..MAX_ATTEMPTS {
-            let alternate = std::net::UdpSocket::bind("[::1]:0").unwrap();
-            let address = SocketAddr::new(
-                Ipv4Addr::LOCALHOST.into(),
-                alternate.local_addr().unwrap().port(),
-            );
-            match UdpSocket::bind(address).await {
-                Ok(server) => return (server, alternate),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    last_error = Some(error);
-                }
-                Err(error) => panic!("bind IPv4 upstream: {error}"),
-            }
-        }
-
-        panic!(
-            "could not bind matching IPv4/IPv6 UDP listeners after {MAX_ATTEMPTS} attempts: {}",
-            last_error.unwrap()
-        );
-    }
-    .await;
+    let (server, alternate) = bind_dual_udp().await;
     alternate.set_nonblocking(true).unwrap();
     let address = server.local_addr().unwrap();
     let (bootstrap_address, bootstrap_task) = spawn_dual_stack_bootstrap(4).await;

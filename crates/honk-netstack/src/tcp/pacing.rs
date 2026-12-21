@@ -1,6 +1,6 @@
 //! Token-bucket pacer in the style of quinn's `pacing.rs`, with an integer rate.
 //!
-//! Sending is smoothed at `gain * cwnd / srtt`. The bucket holds a burst: 10 segments, but never
+//! Sending is smoothed at `gain * cwnd / srtt`. The bucket holds a burst: normally 10 segments, but never
 //! more than 2 ms worth of traffic at the current rate, and never less than one segment so that a
 //! full bucket always admits a packet (the time cap wins over the segment target, as in quinn).
 
@@ -32,9 +32,14 @@ impl Pacer {
         Some(bytes_per_s.clamp(1, u128::from(u64::MAX)) as u64)
     }
 
+    pub(super) fn time_cap(rate: u64) -> u64 {
+        (u128::from(rate) * BURST_TIME.as_nanos() / 1_000_000_000) as u64
+    }
+
     fn capacity(rate: u64, mss: u32, burst: u64) -> u64 {
-        let by_time = (u128::from(rate) * BURST_TIME.as_nanos() / 1_000_000_000) as u64;
-        (burst * u64::from(mss)).min(by_time).max(u64::from(mss))
+        (burst * u64::from(mss))
+            .min(Self::time_cap(rate))
+            .max(u64::from(mss))
     }
 
     /// Tokens in the bucket as of the last `check`.

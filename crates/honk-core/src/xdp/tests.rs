@@ -927,6 +927,35 @@ fn standby_failure_preserves_link_evidence() {
 }
 
 #[test]
+fn gateway_zone_revalidation_failure_preserves_context_and_notrack() {
+    let budget = MemoryBudget::new(8 << 20);
+    let diagnostics = Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap();
+    coordinator::gateway_zone_revalidation(Ok(()), false, &diagnostics).unwrap();
+    assert!(!diagnostics.notrack_observed());
+    let message = "nonzero or unproven nft CT zone";
+    let failure = io::Error::new(io::ErrorKind::InvalidData, message);
+    let error = coordinator::gateway_zone_revalidation(Err(failure), true, &diagnostics)
+        .expect_err("zone failure must propagate");
+    let mut lost = false;
+    let mut abandon = false;
+    let error = MaintenanceError::from(error).apply(&mut lost, || abandon = true);
+    assert!(
+        !lost && !abandon,
+        "zone failure must remain Fatal rather than TopologyLost"
+    );
+    assert_eq!(
+        error.downcast_ref::<&str>().copied(),
+        Some(coordinator::GATEWAY_ZONE_REVALIDATION)
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().to_string(),
+        message
+    );
+    let status = serde_json::json!(crate::stats::read::XdpWire(diagnostics, false));
+    assert_eq!(status["notrack_observed"], true);
+}
+
+#[test]
 fn host_only_has_no_packet_owners_and_preserves_wire() {
     let make = |budget: &Arc<MemoryBudget>| {
         config::physical_owners(&[], 1, METADATA_LEN, budget, Arc::new(false.into()))

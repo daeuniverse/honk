@@ -235,6 +235,6 @@ fn native_cold_runtime_preserves_admission_and_generation_carrier_ceiling() {
     stale.port = 8443;
     assert!(matches!(
         generation.try_ephemeral_guarded(&stale),
-        Err(crate::runtime::RuntimeRegistryError::Admission(_))
+        Err(crate::runtime::RuntimeRegistryError::Admission { .. })
     ));
 }

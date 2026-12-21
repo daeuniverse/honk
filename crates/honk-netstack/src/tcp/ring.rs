@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::budget::MemoryBudget;
 
@@ -33,9 +34,18 @@ pub fn clamp_chunk(chunk: usize) -> usize {
     chunk.clamp(MIN_CHUNK, MAX_CHUNK)
 }
 
-/// Free chunks kept for reuse at most, so a bulk flow does not return a chunk to the allocator and
-/// take one back for every 16 KiB. An idle pool keeps one (see `free`).
+/// Transparent pools cap spares by bytes and briefly retain them across drains.
 const FREE_CACHE: usize = 256;
+const CACHE_GRACE: Duration = Duration::from_millis(100);
+
+fn cache_limit(chunk: usize, transparent: bool) -> usize {
+    if transparent {
+        FREE_CACHE.min(FREE_CACHE * TRANSPARENT_CHUNK / chunk)
+    } else {
+        FREE_CACHE
+    }
+}
+
 /// Chunk-list slots an emptied ring keeps, so a flow draining a few chunks per batch does not
 /// reallocate its list each time; a ring that once held a whole window gives the rest back.
 const KEEP_SLOTS: usize = 4;
@@ -92,12 +102,75 @@ fn refund_ring<T>(pool: &mut Pool, reserved: &mut u32, needed: usize, shared_chu
     pool.release_storage(shared_chunks * pool.chunk, indices);
 }
 
-/// `Box<[u8]>` of the pool's chunk size.
-pub type Chunk = Box<[u8]>;
+type Chunk = Box<[u8]>;
+
+// One pre-funded bank per independent device snapshot, not one Arc per
+// pool chunk. Its charge follows the last owner, even across Stack drop.
+struct Bank {
+    chunks: [Chunk; MAX_PARTS],
+    _memory: crate::MemoryReservation,
+}
+
+/// Immutable payload lifetime independent of ACK, flow or Stack retirement.
+pub struct TcpPayload {
+    bank: Arc<Bank>,
+    pub(crate) owner: Option<crate::FlowId>,
+    first: usize,
+    pub(crate) len: usize,
+    limit: usize,
+}
+
+impl TcpPayload {
+    pub(crate) fn new(budget: &Arc<MemoryBudget>, chunk: usize, max_len: usize) -> Option<Self> {
+        let limit = max_len.min(65535);
+        // Both unaligned edges can survive a cumulative ACK or abort.
+        let count = (limit + chunk - 1).div_ceil(chunk);
+        let bytes = size_of::<Self>() + size_of::<Bank>() + 2 * size_of::<usize>() + count * chunk;
+        let memory = budget.reserve(bytes)?;
+        Some(Self {
+            bank: Arc::new(Bank {
+                chunks: std::array::from_fn(|i| {
+                    if i < count {
+                        vec![0; chunk].into_boxed_slice()
+                    } else {
+                        Box::default()
+                    }
+                }),
+                _memory: memory,
+            }),
+            owner: None,
+            first: 0,
+            len: 0,
+            limit,
+        })
+    }
+
+    pub fn payload_len(&self) -> usize {
+        self.len
+    }
+
+    pub fn parts<'a, 'b>(&'a self, out: &'b mut [&'a [u8]; MAX_PARTS]) -> &'b [&'a [u8]] {
+        let mut offset = self.first;
+        let mut left = self.len;
+        let mut count = 0;
+        while left != 0 {
+            let part = &self.bank.chunks[count][offset..];
+            let n = left.min(part.len());
+            out[count] = &part[..n];
+            count += 1;
+            left -= n;
+            offset = 0;
+        }
+        &out[..count]
+    }
+}
 
 pub struct Pool {
     chunk: usize,
     free: Vec<Chunk>,
+    cache_limit: usize,
+    cache_clock: Option<Instant>,
+    idle_until: Option<Instant>,
     shared_limit: usize,
     shared_used: usize,
     local_release_epoch: u64,
@@ -122,6 +195,9 @@ impl Pool {
         Pool {
             chunk: CHUNK,
             free: Vec::new(),
+            cache_limit: FREE_CACHE,
+            cache_clock: None,
+            idle_until: None,
             shared_limit: shared_limit_bytes,
             shared_used: 0,
             local_release_epoch: 0,
@@ -153,11 +229,11 @@ impl Pool {
         }
     }
 
-    pub fn overhead_bound(memory_limit: usize, chunk: usize) -> Option<usize> {
+    pub fn overhead_bound(memory_limit: usize, chunk: usize, transparent: bool) -> Option<usize> {
         if memory_limit > isize::MAX as usize || chunk == 0 {
             return None;
         }
-        let cache_chunks = FREE_CACHE.min(memory_limit / chunk);
+        let cache_chunks = cache_limit(chunk, transparent).min(memory_limit / chunk);
         let cache_bytes = cache_chunks.checked_mul(chunk)?;
         crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(cache_bytes)
     }
@@ -166,6 +242,29 @@ impl Pool {
     pub fn with_chunk(mut self, chunk: usize) -> Pool {
         self.chunk = chunk;
         self
+    }
+
+    pub fn with_cache(mut self, transparent: bool, now: Instant) -> Self {
+        self.cache_limit = cache_limit(self.chunk, transparent);
+        self.cache_clock = transparent.then_some(now);
+        self
+    }
+
+    // Stamp operations that can return chunks, including rollback in SendSpare::drop.
+    pub fn at(&mut self, now: Instant) -> &mut Self {
+        if let Some(clock) = &mut self.cache_clock {
+            *clock = now;
+        }
+        self
+    }
+
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_until
+    }
+
+    pub fn trim_idle(&mut self) {
+        self.free.truncate(1);
+        self.idle_until = None;
     }
 
     pub fn chunk(&self) -> usize {
@@ -285,6 +384,14 @@ impl Pool {
     /// With a budget, this pool owes exactly its floors and shared reservations.
     #[cfg(feature = "fuzz-checks")]
     pub fn check_held(&self, floors: usize) {
+        assert!(self.free.len() <= self.cache_limit);
+        assert!(self.free.capacity() <= FREE_CACHE);
+        assert!(self.allocated_bytes() <= self.total_limit);
+        assert_eq!(
+            self.idle_until.is_some(),
+            self.live == 0 && self.free.len() > 1
+        );
+        assert!(floors != 0 || self.free.len() <= 1);
         if self.budget.is_some() {
             assert_eq!(
                 self.held,
@@ -299,8 +406,15 @@ impl Pool {
 
     pub fn metadata_grow(&mut self, bytes: usize) {
         self.metadata += bytes;
+        self.reclaim_spares();
+    }
+
+    fn reclaim_spares(&mut self) {
         while self.allocated_bytes() > self.total_limit && !self.free.is_empty() {
             self.free.pop();
+        }
+        if self.free.len() <= 1 {
+            self.idle_until = None;
         }
         debug_assert!(self.allocated_bytes() <= self.total_limit);
     }
@@ -310,6 +424,7 @@ impl Pool {
     }
 
     pub fn alloc(&mut self) -> Chunk {
+        self.idle_until = None;
         self.live += 1;
         self.free
             .pop()
@@ -318,14 +433,19 @@ impl Pool {
 
     pub fn free(&mut self, chunk: Chunk) {
         self.live -= 1;
-        // While anything is in use, bursts (a write of 64 packets, then its ACK) refill from the
-        // cache. A pool with nothing in use keeps one spare, the chunk a request/response flow
-        // takes back on its next segment, and returns the rest to the allocator.
-        let cap = if self.live == 0 { 1 } else { FREE_CACHE };
-        if self.free.len() < cap {
+        if self.live == 0 && self.cache_clock.is_none() && !self.free.is_empty() {
+            self.trim_idle();
+            return;
+        }
+        if self.free.len() < self.cache_limit {
             self.free.push(chunk);
         }
-        self.free.truncate(cap);
+        if self.allocated_bytes() > self.total_limit {
+            self.reclaim_spares();
+        }
+        if self.live == 0 && self.free.len() > 1 {
+            self.idle_until = self.cache_clock.map(|now| now + CACHE_GRACE);
+        }
     }
 }
 
@@ -340,7 +460,11 @@ impl Drop for Pool {
 #[derive(Default)]
 pub struct SendRing {
     chunks: VecDeque<Chunk>,
-    head: usize,
+    // Each borrowed slot owns an equal-sized spare. ACK can move start below zero.
+    loan: Option<Arc<Bank>>,
+    start: i32,
+    loan_count: u8,
+    head: u16,
     len: u32,
     index_reserved: u32,
 }
@@ -351,7 +475,15 @@ pub(super) struct SendCursor {
     offset: usize,
 }
 
+// Keep the snapshot cursor inside the original inline ring footprint.
+// Only the remainder is stored; advance in usize before reducing it.
+const _: () = assert!(MAX_CHUNK - 1 <= u16::MAX as usize && MAX_PARTS <= u8::MAX as usize);
+
 impl SendRing {
+    fn loan_end(&self) -> i32 {
+        self.start + i32::from(self.loan_count)
+    }
+
     pub fn len(&self) -> usize {
         self.len as usize
     }
@@ -361,7 +493,7 @@ impl SendRing {
         if self.chunks.is_empty() {
             chunk
         } else {
-            self.chunks.len() * chunk - self.head - self.len as usize
+            self.chunks.len() * chunk - usize::from(self.head) - self.len as usize
         }
     }
 
@@ -383,12 +515,84 @@ impl SendRing {
                 .is_none_or(|budget| payload + indices <= budget.available())
     }
 
+    fn writable_tail(&mut self, offset: usize) {
+        if offset != 0
+            && let Some(bank) = &self.loan
+            && self.loan_end() as usize == self.chunks.len()
+        {
+            self.loan_count -= 1;
+            let old = &bank.chunks[usize::from(self.loan_count)];
+            let from = if self.chunks.len() == 1 {
+                usize::from(self.head)
+            } else {
+                0
+            };
+            self.chunks.back_mut().unwrap()[from..offset].copy_from_slice(&old[from..offset]);
+            // The last loan can start after the head, or ACK can move it before zero.
+            if self.loan_count == 0 || self.loan_end() <= 0 {
+                self.loan = None;
+            }
+        }
+    }
+
+    pub(crate) fn pin(&mut self, off: usize, len: usize, out: &mut TcpPayload) -> bool {
+        if len == 0 || len > out.limit || len > self.len().saturating_sub(off) {
+            return false;
+        }
+        let cursor = self.cursor(off);
+        let Some(bank) = Arc::get_mut(&mut out.bank) else {
+            return false;
+        };
+        if cursor.chunk != bank.chunks[0].len() {
+            return false;
+        }
+        // A separate embedding can retain multiple snapshots of the same
+        // flow. Detach only then. TUN settles its sole bank before each pull.
+        if let Some(previous) = self.loan.take() {
+            for i in self.start.max(0)..self.loan_end() {
+                self.chunks[i as usize]
+                    .copy_from_slice(&previous.chunks[(i - self.start) as usize]);
+            }
+        }
+        out.first = cursor.offset;
+        out.len = len;
+        let count = (cursor.offset + len).div_ceil(cursor.chunk);
+        self.start = cursor.index as i32;
+        self.loan_count = count as u8;
+        for (slot, part) in bank.chunks[..count]
+            .iter_mut()
+            .zip(self.chunks.range_mut(cursor.index..))
+        {
+            std::mem::swap(slot, part);
+        }
+        self.loan = Some(out.bank.clone());
+        true
+    }
+
+    pub(crate) fn unpin(&mut self, out: &mut TcpPayload) {
+        if self
+            .loan
+            .as_ref()
+            .is_some_and(|bank| Arc::ptr_eq(bank, &out.bank))
+        {
+            self.loan = None;
+            let bank = Arc::get_mut(&mut out.bank).expect("exclusive output bank");
+            for i in self.start.max(0)..self.loan_end() {
+                std::mem::swap(
+                    &mut self.chunks[i as usize],
+                    &mut bank.chunks[(i - self.start) as usize],
+                );
+            }
+        }
+    }
+
     pub fn write(&mut self, pool: &mut Pool, data: &[u8]) -> usize {
         let chunk = pool.chunk();
         if data.is_empty() {
             return 0;
         }
-        let end = self.head + self.len();
+        let end = usize::from(self.head) + self.len();
+        self.writable_tail(end % chunk);
         self.grow_to(pool, (end + data.len()).div_ceil(chunk));
         let mut offset = end % chunk;
         let mut done = 0;
@@ -400,6 +604,20 @@ impl SendRing {
         }
         self.len += done as u32;
         done
+    }
+
+    // Fund the replacement before moving either allocation.
+    pub(super) fn exchange(&mut self, pool: &mut Pool, bytes: &mut Box<[u8]>, n: usize) -> bool {
+        let end = usize::from(self.head) + self.len();
+        if bytes.len() != pool.chunk()
+            || !end.is_multiple_of(pool.chunk())
+            || !self.try_grow(pool, self.chunks.len() + 1)
+        {
+            return false;
+        }
+        std::mem::swap(self.chunks.back_mut().unwrap(), bytes);
+        self.len += n as u32;
+        true
     }
 
     fn grow_to(&mut self, pool: &mut Pool, needed: usize) {
@@ -435,10 +653,11 @@ impl SendRing {
         fill: impl FnOnce(&mut [IoSliceMut<'_>]) -> io::Result<usize>,
     ) -> Option<io::Result<usize>> {
         let chunk_len = pool.chunk();
-        let end = self.head + self.len();
+        let end = usize::from(self.head) + self.len();
         let (first, mut offset) = (end / chunk_len, end % chunk_len);
         let limit = limit.min(PARTS * chunk_len - offset);
         let last = first + (offset + limit).div_ceil(chunk_len);
+        self.writable_tail(offset);
         let spare = SendSpare {
             old_capacity: self.chunks.capacity(),
             ring: self,
@@ -481,7 +700,7 @@ impl SendRing {
     }
 
     pub(super) fn cursor(&self, off: usize) -> SendCursor {
-        let pos = self.head + off;
+        let pos = usize::from(self.head) + off;
         let chunk = self.chunks.front().map_or(1, |c| c.len());
         let (index, offset) = if chunk.is_power_of_two() {
             (pos >> chunk.trailing_zeros(), pos & (chunk - 1))
@@ -504,7 +723,15 @@ impl SendRing {
         let mut count = 0;
         while left != 0 {
             let n = left.min(cursor.chunk - cursor.offset);
-            parts[count] = &self.chunks[cursor.index][cursor.offset..cursor.offset + n];
+            let index = cursor.index as i32;
+            let chunk = if let Some(bank) = &self.loan
+                && (self.start..self.loan_end()).contains(&index)
+            {
+                &bank.chunks[(index - self.start) as usize]
+            } else {
+                &self.chunks[cursor.index]
+            };
+            parts[count] = &chunk[cursor.offset..cursor.offset + n];
             count += 1;
             cursor.offset += n;
             if cursor.offset == cursor.chunk {
@@ -518,25 +745,32 @@ impl SendRing {
 
     pub fn consume(&mut self, pool: &mut Pool, n: usize) {
         debug_assert!(n <= self.len as usize);
-        self.head += n;
+        let head = usize::from(self.head) + n;
         self.len -= n as u32;
         if self.len == 0 {
             self.clear(pool);
             return;
         }
         let chunk = pool.chunk();
-        let freed = self.head / chunk;
+        let freed = head / chunk;
+        self.head = (head % chunk) as u16;
         if freed != 0 {
+            if self.loan.is_some() {
+                self.start -= freed as i32;
+                if self.loan_end() <= 0 {
+                    self.loan = None;
+                }
+            }
             for part in self.chunks.drain(..freed) {
                 pool.free(part);
             }
-            self.head %= chunk;
             // A nonempty remainder still owns the floor chunk.
             pool.release(freed);
         }
     }
 
     pub fn clear(&mut self, pool: &mut Pool) {
+        self.loan = None;
         let shared = self.chunks.len().saturating_sub(1);
         for part in self.chunks.drain(..) {
             pool.free(part);
@@ -554,6 +788,10 @@ impl SendRing {
 
     #[cfg(feature = "fuzz-checks")]
     pub fn check_indices(&self) {
+        if self.loan.is_some() {
+            assert!(self.loan_end() > 0 && self.loan_end() as usize <= self.chunks.len());
+            assert!((1..=MAX_PARTS).contains(&usize::from(self.loan_count)));
+        }
         if self.index_reserved != 0 {
             assert!(self.chunks.capacity() <= self.index_reserved as usize);
         }
@@ -585,7 +823,7 @@ impl SendSpare<'_> {
 impl Drop for SendSpare<'_> {
     fn drop(&mut self) {
         let ring = &mut *self.ring;
-        let keep = (ring.head + ring.len()).div_ceil(self.pool.chunk());
+        let keep = (usize::from(ring.head) + ring.len()).div_ceil(self.pool.chunk());
         if ring.chunks.len() == keep {
             return;
         }
@@ -611,8 +849,10 @@ impl Drop for SendSpare<'_> {
 /// shared-pool charge follows the advertised right edge instead (window commitment).
 pub struct RecvRing {
     chunks: VecDeque<Option<Chunk>>,
-    head: usize,
-    charged: usize,
+    // Both are bounded by the 32-bit sequence span (intra-chunk offset
+    // and whole chunks beyond the floor, respectively).
+    head: u32,
+    charged: u32,
     pub rd_seq: u32,
     index_reserved: u32,
 }
@@ -629,12 +869,13 @@ impl RecvRing {
     }
 
     fn want_charge(&self, chunk: usize, right: u32) -> usize {
-        let span = self.head + right.wrapping_sub(self.rd_seq) as usize;
+        let span = self.head as usize + right.wrapping_sub(self.rd_seq) as usize;
         span.div_ceil(chunk).saturating_sub(1)
     }
 
     pub fn limit_right(&self, pool: &Pool, want: u32) -> u32 {
-        let capacity = (self.charged + 1 + pool.shared_free()) * pool.chunk() - self.head;
+        let capacity =
+            (self.charged() + 1 + pool.shared_free()) * pool.chunk() - self.head as usize;
         self.rd_seq.wrapping_add(
             want.wrapping_sub(self.rd_seq)
                 .min(capacity.min(u32::MAX as usize) as u32),
@@ -644,7 +885,7 @@ impl RecvRing {
     /// Reserve shared chunks so the window may extend to `right`.
     pub fn grow(&mut self, pool: &mut Pool, right: u32) -> bool {
         let want = self.want_charge(pool.chunk(), right);
-        let extra = want.saturating_sub(self.charged);
+        let extra = want.saturating_sub(self.charged());
         if !pool.reserve(extra) {
             return false;
         }
@@ -652,15 +893,15 @@ impl RecvRing {
             pool.release(extra);
             return false;
         }
-        self.charged += extra;
+        self.charged += extra as u32;
         true
     }
 
     pub fn shrink(&mut self, pool: &mut Pool, right: u32) {
         let want = self.want_charge(pool.chunk(), right);
-        if want < self.charged {
-            pool.release(self.charged - want);
-            self.charged = want;
+        if want < self.charged() {
+            pool.release(self.charged() - want);
+            self.charged = want as u32;
         }
         refund_ring::<Option<Chunk>>(
             pool,
@@ -673,7 +914,7 @@ impl RecvRing {
     /// `seq` must be inside the committed window.
     pub fn write_at(&mut self, pool: &mut Pool, seq: u32, data: &[u8]) {
         let chunk_len = pool.chunk();
-        let mut pos = self.head + seq.wrapping_sub(self.rd_seq) as usize;
+        let mut pos = self.head as usize + seq.wrapping_sub(self.rd_seq) as usize;
         let mut rest = data;
         while !rest.is_empty() {
             let (ci, co) = (pos / chunk_len, pos % chunk_len);
@@ -691,7 +932,7 @@ impl RecvRing {
 
     pub fn peek(&self, mut avail: usize) -> ([IoSlice<'_>; STREAM_PARTS], usize) {
         let mut parts = [IoSlice::new(&[]); STREAM_PARTS];
-        let mut start = self.head;
+        let mut start = self.head as usize;
         let mut count = 0;
         for (part, chunk) in parts.iter_mut().zip(&self.chunks) {
             if avail == 0 {
@@ -732,11 +973,12 @@ impl RecvRing {
             let Some(Some(chunk)) = self.chunks.front() else {
                 break;
             };
-            let n = (chunk.len() - self.head).min(want - done);
-            copy(done, &chunk[self.head..self.head + n]);
+            let start = self.head as usize;
+            let n = (chunk.len() - start).min(want - done);
+            copy(done, &chunk[start..start + n]);
             done += n;
-            self.head += n;
-            if self.head == chunk.len() {
+            self.head += n as u32;
+            if self.head as usize == chunk.len() {
                 if let Some(Some(c)) = self.chunks.pop_front() {
                     pool.free(c);
                 }
@@ -757,7 +999,7 @@ impl RecvRing {
 
     pub fn release_all(&mut self, pool: &mut Pool) {
         self.free_chunks(pool);
-        pool.release(self.charged);
+        pool.release(self.charged());
         self.charged = 0;
         refund_ring::<Option<Chunk>>(pool, &mut self.index_reserved, self.chunks.capacity(), 0);
     }
@@ -776,12 +1018,12 @@ impl RecvRing {
     pub fn check_indices(&self) {
         if self.index_reserved != 0 {
             assert!(self.chunks.capacity() <= self.index_reserved as usize);
-            assert!(self.charged < self.index_reserved as usize);
+            assert!(self.charged < self.index_reserved);
         }
     }
 
     pub fn charged(&self) -> usize {
-        self.charged
+        self.charged as usize
     }
 }
 
@@ -795,6 +1037,81 @@ mod tests {
         (0..n)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
             .collect()
+    }
+
+    #[test]
+    fn snapshot_does_not_inflate_the_idle_index_floor() {
+        let plain = size_of::<Box<[u8]>>();
+        assert_eq!(index_floor_bytes(), 4 * 2 * plain);
+        assert_eq!(size_of::<Chunk>(), plain);
+        assert_eq!(size_of::<Option<Chunk>>(), plain);
+    }
+
+    #[test]
+    fn appending_to_the_last_pinned_chunk_releases_the_bank() {
+        let chunk = MIN_CHUNK;
+        let budget = MemoryBudget::new(5 * chunk);
+        let mut pool = Pool::new(4).with_chunk(chunk);
+        for (offset, ack) in [(0, 0), (0, 2 * chunk + 3), (chunk, 0)] {
+            let mut ring = SendRing::default();
+            let data = pattern(offset + ack + 100, 11);
+            let mut snapshot = TcpPayload::new(&budget, chunk, data.len()).unwrap();
+            assert_eq!(ring.write(&mut pool, &data), data.len());
+            assert!(ring.pin(offset, data.len() - offset, &mut snapshot));
+            ring.consume(&mut pool, ack);
+            assert_eq!(ring.write(&mut pool, b"!"), 1);
+            assert_eq!(
+                snapshot.parts(&mut [&[]; MAX_PARTS]).concat(),
+                data[offset..]
+            );
+            drop(snapshot);
+            assert_eq!(budget.used(), 0, "orphaned bank after ACK of {ack} bytes");
+            assert_eq!(
+                ring.slices_into(0, ring.len(), &mut [&[][..]; MAX_PARTS])
+                    .concat(),
+                [&data[ack..], b"!"].concat()
+            );
+            ring.clear(&mut pool);
+        }
+    }
+
+    #[test]
+    fn snapshot_bank_survives_cross_chunk_ack_spare_and_retirement() {
+        let chunk = MIN_CHUNK + 7;
+        let budget = MemoryBudget::new(16 * chunk);
+        let mut pool = Pool::new(12).with_chunk(chunk);
+        let mut ring = SendRing::default();
+        let mut a = TcpPayload::new(&budget, chunk, 2 * chunk).unwrap();
+        let mut b = TcpPayload::new(&budget, chunk, 2 * chunk).unwrap();
+        let data = pattern(3 * chunk - 3, 14);
+        assert_eq!(ring.write(&mut pool, &data), data.len());
+        let read = |p: &TcpPayload| p.parts(&mut [&[][..]; MAX_PARTS]).concat();
+        assert!(ring.pin(chunk - 4, 2 * chunk, &mut a));
+        ring.consume(&mut pool, chunk + 3);
+        let wrote = ring
+            .with_spare::<2>(&mut pool, chunk, |parts| {
+                parts[0].fill(82);
+                Ok(3)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrote, 3);
+        let mut remaining = data[chunk + 3..].to_vec();
+        remaining.extend([82; 3]);
+        assert_eq!(
+            ring.slices_into(0, ring.len(), &mut [&[][..]; MAX_PARTS])
+                .concat(),
+            remaining
+        );
+        assert!(ring.pin(0, ring.len(), &mut b));
+        ring.unpin(&mut a);
+        ring.clear(&mut pool);
+        drop((pool, ring));
+        assert_eq!(read(&a), data[chunk - 4..3 * chunk - 4]);
+        assert_eq!(read(&b), remaining);
+        assert!(budget.used() >= 6 * chunk);
+        drop((a, b));
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
@@ -955,16 +1272,42 @@ mod tests {
     }
 
     #[test]
+    fn transparent_free_cache_is_byte_bounded_even_with_large_chunks() {
+        let now = Instant::now();
+        for chunk in [TRANSPARENT_CHUNK, CHUNK, 17000, MAX_CHUNK] {
+            let limit = 2 << 20;
+            let mut pool = Pool::with_limits(limit, limit)
+                .with_chunk(chunk)
+                .with_cache(true, now);
+            let chunks: Vec<_> = (0..limit / chunk).map(|_| pool.alloc()).collect();
+            for c in chunks {
+                pool.free(c);
+            }
+            let bound = Pool::overhead_bound(limit, chunk, true).unwrap();
+            assert_eq!(pool.free.len(), (1 << 20) / chunk);
+            assert!(pool.free.capacity() * size_of::<Chunk>() + pool.allocated_bytes() <= bound);
+            assert_eq!(
+                bound,
+                pool.allocated_bytes() + 3 * FREE_CACHE * size_of::<Chunk>()
+            );
+            pool.metadata_grow(limit - chunk);
+            assert_eq!(pool.allocated_bytes(), limit);
+            assert_eq!(pool.free.len(), 1);
+            assert!(pool.idle_deadline().is_none());
+        }
+    }
+
+    #[test]
     fn accounted_pool_funds_free_cache_storage() {
         let cache_peak = 3 * FREE_CACHE * size_of::<Chunk>();
-        let bound = |limit| Pool::overhead_bound(limit, TRANSPARENT_CHUNK);
+        let bound = |limit| Pool::overhead_bound(limit, TRANSPARENT_CHUNK, true);
         for limit in [8 << 20, 48 << 20] {
             assert_eq!(bound(limit), Some((1 << 20) + cache_peak));
         }
         assert_eq!(bound(512 << 10), Some((512 << 10) + cache_peak));
         assert_eq!(bound(10 << 10), Some((8 << 10) + cache_peak));
         assert_eq!(bound(usize::MAX), None);
-        assert_eq!(Pool::overhead_bound(0, 0), None);
+        assert_eq!(Pool::overhead_bound(0, 0, true), None);
     }
 
     #[test]

@@ -308,7 +308,7 @@ async fn a_failed_shard_is_replaced_without_replacing_healthy_siblings() {
             .iter()
             .enumerate()
             .filter(|(other, _)| *other != index)
-            .map(|(_, shard)| Some(Arc::clone(shard)))
+            .map(|(_, shard)| Some(Arc::downgrade(shard)))
             .collect();
         let selected = pool
             .select_udp_pool(entry, address, &excluded, false)
@@ -317,6 +317,17 @@ async fn a_failed_shard_is_replaced_without_replacing_healthy_siblings() {
         assert_eq!(peer_for(&selected, &mut peers).await, *source);
     }
     assert_eq!(budget.available_sockets(), 0);
+    let extra = &shards[1];
+    extra.fail_next_send(std::io::Error::from_raw_os_error(libc::ENODEV));
+    extra.exchange(&mock_dns_query(1), None).await.unwrap_err();
+    assert_eq!(pool.reap_udp_shards(std::time::Instant::now()), 1);
+    assert_eq!(pool.retiring_transports.lock().udp_pools.len(), 1);
+    let primary = pool
+        .select_udp_pool(entry, address, &[], false)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&primary, &shards[0]));
+    drop(primary);
     drop(shards);
     pool.close().await;
     assert_eq!(budget.available_sockets(), 4);

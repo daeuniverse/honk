@@ -908,3 +908,52 @@ fn acks_do_not_count_as_activity_for_the_idle_restart() {
         stats(&stack, &peer).cwnd
     );
 }
+
+fn control_at_pacing_deadline(iov: bool, ack_all: bool) {
+    use honk_netstack::{IovTransmit, TxCaps};
+
+    let (mut stack, now, peer) = connect(false, false, false);
+    let mut out = [0; 2048];
+    // Initialize the independent control queue before bulk drains ordinary readiness.
+    assert!(stack.poll_control_transmit(now, &mut out).is_none());
+    let data = pattern(5_000);
+    assert_eq!(stack.tcp_write(peer.id, &data), Ok(data.len()));
+    let sent = pull_all(&mut stack, now);
+    assert_eq!(sent.len(), 4);
+    let next = sent.last().unwrap().end();
+    if ack_all {
+        peer.ack(&mut stack, now, next, &[]);
+        assert!(pull(&mut stack, now).is_none());
+    }
+    let due = stack.poll_timeout().expect("paced last segment");
+    assert!(due > now && due - now < MS);
+    if iov {
+        let control = |stack: &mut Stack| {
+            stack
+                .poll_transmit_iov::<()>(due, out.len(), TxCaps::NONE, true, None, |_, _, _| {
+                    panic!("unexpected control packet")
+                })
+                .unwrap()
+        };
+        // Retirement of the one control entry is the only progress possible.
+        assert!(matches!(control(&mut stack), IovTransmit::Progress));
+        assert_eq!(stack.poll_timeout(), Some(due));
+        assert!(matches!(control(&mut stack), IovTransmit::Idle));
+    } else {
+        assert!(stack.poll_control_transmit(due, &mut out).is_none());
+    }
+    assert_eq!(stack.poll_timeout(), Some(due));
+    stack.handle_timeout(due);
+    let last = pull(&mut stack, due).expect("pacing wakeup resumes bulk output");
+    assert_eq!(last.h.seq, next);
+    assert_eq!(last.data, &data[4_000..]);
+}
+
+#[test]
+fn control_pulls_preserve_overdue_data_wakeup() {
+    for iov in [false, true] {
+        for ack_all in [true, false] {
+            control_at_pacing_deadline(iov, ack_all);
+        }
+    }
+}

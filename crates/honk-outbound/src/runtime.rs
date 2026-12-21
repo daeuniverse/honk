@@ -516,8 +516,9 @@ impl NodeRuntime {
 
     /// Validate a node before any one-shot runtime state is cloned or built.
     pub(crate) fn validate_for_ephemeral(node: &Node) -> Result<(), RuntimeRegistryError> {
-        honk_config::node::validate_node_collection(std::slice::from_ref(node))
-            .map_err(RuntimeRegistryError::Admission)
+        let nodes = std::slice::from_ref(node);
+        honk_config::node::validate_node_collection(nodes)
+            .map_err(|error| RuntimeRegistryError::admission(nodes, error))
     }
 
     pub(crate) fn validate_for_probe(&self) -> Result<(), RuntimeRegistryError> {
@@ -776,12 +777,34 @@ impl Drop for EphemeralRuntimeGuard {
 /// (the current generation stays live).
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeRegistryError {
-    #[error("registry node admission failed")]
-    Admission(#[source] honk_config::error::DetailedConfigError),
-    #[error("node TLS configuration rejected")]
-    Tls(#[source] Option<std::io::Error>),
+    #[error("node '{node}' rejected at registry admission")]
+    Admission {
+        node: String,
+        #[source]
+        error: honk_config::error::DetailedConfigError,
+    },
+    #[error("node '{node}' failed TLS preflight")]
+    Tls {
+        node: String,
+        #[source]
+        error: crate::tls::TlsPreflightError,
+    },
     #[error("proxy chain does not match the admitted runtime binding")]
     ChainBinding,
+}
+
+impl RuntimeRegistryError {
+    /// Name the node a collection diagnostic points at; the diagnostic itself
+    /// carries only the setting path and a fixed message, never the value.
+    fn admission(nodes: &[Node], error: honk_config::error::DetailedConfigError) -> Self {
+        let node = error
+            .diagnostic
+            .entry_index
+            .and_then(|ordinal| nodes.get(ordinal.checked_sub(1)?))
+            .map(|node| node.name.clone())
+            .unwrap_or_default();
+        Self::Admission { node, error }
+    }
 }
 
 /// The single owner of per-node session runtimes for one config
@@ -1061,7 +1084,7 @@ impl OutboundRuntimeRegistry {
         previous: Option<&Self>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         honk_config::node::validate_node_collection(nodes)
-            .map_err(RuntimeRegistryError::Admission)?;
+            .map_err(|error| RuntimeRegistryError::admission(nodes, error))?;
         let mut map = HashMap::with_capacity(nodes.len());
         let mut reused = HashSet::new();
         for node in nodes.iter().filter(|node| node.chain_hops().is_none()) {
@@ -1069,12 +1092,10 @@ impl OutboundRuntimeRegistry {
             // generation. The heavyweight SSL_CTX/root store stays lazy.
             if node.uses_tls() {
                 crate::tls::validate_connector_config(node).map_err(|error| {
-                    // Preserve typed I/O failures without retaining paths or raw TLS values.
-                    RuntimeRegistryError::Tls(error.chain().find_map(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .map(|error| std::io::Error::from(error.kind()))
-                    }))
+                    RuntimeRegistryError::Tls {
+                        node: node.name.clone(),
+                        error,
+                    }
                 })?;
             }
             let reused_runtime = previous.and_then(|previous| {
