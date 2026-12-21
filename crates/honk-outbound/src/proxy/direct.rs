@@ -12,6 +12,42 @@ use super::{
     UdpSocketTransport,
 };
 
+/// Host-visible purpose of a new physical socket, independent of routing marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SocketPurpose {
+    #[default]
+    ProxyOrControl,
+    RuleDirect,
+    AppDirect,
+}
+
+#[cfg(feature = "socket-protect")]
+tokio::task_local! { static PURPOSE: SocketPurpose; }
+
+impl SocketPurpose {
+    /// Scope the actual dial or bind (including direct DNS), not the routing task.
+    /// Spawned tasks must carry and scope their own purpose explicitly.
+    #[cfg(feature = "socket-protect")]
+    pub async fn scope<F: Future>(self, operation: F) -> F::Output {
+        PURPOSE.scope(self, operation).await
+    }
+
+    #[cfg(feature = "socket-protect")]
+    pub(crate) fn current() -> Self {
+        PURPOSE.try_with(|purpose| *purpose).unwrap_or_default()
+    }
+
+    #[inline]
+    fn direct<F: Future>(operation: F) -> impl Future<Output = F::Output> {
+        #[cfg(feature = "socket-protect")]
+        let operation = PURPOSE
+            .try_with(|purpose| *purpose)
+            .unwrap_or(Self::RuleDirect)
+            .scope(operation);
+        operation
+    }
+}
+
 /// A direct rule's nonzero policy-routing mark; an unmarked direct flow uses the global mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DirectMark(std::num::NonZeroU32);
@@ -131,9 +167,12 @@ async fn bind_udp(
         std::net::Ipv6Addr::UNSPECIFIED.into()
     };
     let mark = mark.map_or_else(crate::util::bypass_mark, DirectMark::socket_mark);
-    let (fd, admission) =
-        crate::util::marked_udp_socket_with_mark(SocketAddr::new(ip, 0), Some(target.ip()), mark)
-            .await?;
+    let (fd, admission) = SocketPurpose::direct(crate::util::marked_udp_socket_with_mark(
+        SocketAddr::new(ip, 0),
+        Some(target.ip()),
+        mark,
+    ))
+    .await?;
     Ok((fd, mark, admission))
 }
 
@@ -167,10 +206,8 @@ impl DirectHandler {
     ) -> anyhow::Result<ProxyStream> {
         debug!("Direct dial to {}", target);
         let mark = mark.map_or_else(crate::util::bypass_mark, DirectMark::socket_mark);
-        let stream = crate::runtime::admit_physical_dial(crate::util::connect_marked_addr(
-            target,
-            Some(mark),
-            connect_timeout,
+        let stream = crate::runtime::admit_physical_dial(SocketPurpose::direct(
+            crate::util::connect_marked_addr(target, Some(mark), connect_timeout),
         ))
         .await?;
         {

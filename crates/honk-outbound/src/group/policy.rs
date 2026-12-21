@@ -513,13 +513,8 @@ impl GroupManager {
                     group.check_url.as_deref(),
                     best.sample(trace.as_deref_mut()),
                 );
-                // Hysteresis baseline is the incumbent's *current* measured
-                // latency, not the latency recorded when it was selected
-                // (sing-box `Select()` / mihomo `fast()` parity): with the
-                // stale baseline a degraded incumbent could never be
-                // displaced. An incumbent with no current measurement gets
-                // no hysteresis; neither does one carrying failure strikes
-                // — a just-failed incumbent is replaced immediately.
+                // Compare current measurements, not the latency cached at selection.
+                // A tie (including two unmeasured leaves) is not failover evidence.
                 let current_latency = self.node_latency(
                     candidates[pos].node,
                     network,
@@ -527,14 +522,11 @@ impl GroupManager {
                     group.check_url.as_deref(),
                     candidates[pos].sample(trace.as_deref_mut()),
                 );
-                if current_latency != Duration::MAX
-                    && !self.failure_demoted(
-                        candidates[pos].node,
-                        network,
-                        ipver,
-                        group.check_url.as_deref(),
-                    )
-                    && best_latency.saturating_add(tolerance) >= current_latency
+                let demoted = |c: &Candidate<'_>| {
+                    self.failure_demoted(c.node, network, ipver, group.check_url.as_deref())
+                };
+                if best_latency.saturating_add(tolerance) >= current_latency
+                    && (!demoted(&candidates[pos]) || demoted(&best))
                 {
                     if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
                         d.reason = "tolerance_held";

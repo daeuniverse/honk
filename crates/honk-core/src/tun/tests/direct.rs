@@ -364,6 +364,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                     &writer,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -403,6 +404,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                     Ok(write_output_turn::<true>(
                         drivers,
                         &mut first,
+                        None,
                         now,
                         || true,
                         |header, parts, tx| {
@@ -488,6 +490,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                         &writer,
                         drivers,
                         &mut first,
+                        None,
                         cx,
                         now,
                         || true,
@@ -527,6 +530,7 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
         write_output_turn::<true>(
             std::slice::from_mut(&mut driver),
             &mut first,
+            None,
             now,
             || true,
             |header, parts, tx| {
@@ -558,6 +562,7 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
                             &writer,
                             drivers,
                             &mut first,
+                            None,
                             cx,
                             now,
                             || true,
@@ -637,6 +642,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
                     &setup,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -666,6 +672,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
                     &writer,
                     drivers,
                     &mut first,
+                    None,
                     cx,
                     now,
                     || true,
@@ -749,6 +756,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
                 write_output_turn::<true>(
                     &mut drivers,
                     &mut first_group,
+                    None,
                     now,
                     || true,
                     |header, _, _| {
@@ -767,6 +775,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
         let error = write_output_turn::<true>(
             &mut drivers,
             &mut first_group,
+            None,
             now,
             || true,
             |_, _, tx| {
@@ -791,4 +800,207 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
     })
     .await
     .unwrap();
+}
+
+async fn pressure_on_driver<const VNET: bool>() {
+    // No TSO: one write supplies several distinct scatter records even with vnet framing.
+    let (scope, scope_owner, budget) = scope_with_caps(TxCaps::NONE);
+    let (endpoints, owner, mut drivers) =
+        start_driven_scopes(vec![(scope.clone(), scope_owner)]).await;
+    let server = SERVER.parse().unwrap();
+    let client = CLIENT.parse().unwrap();
+    let now = Instant::now() + Duration::from_secs(10);
+    let mut first = 0;
+    let sender = scope.datagram_sender(server);
+    for token in 0..4 {
+        sender.send_to(&[token], client).await.unwrap();
+    }
+    let before = crate::stats::tun_write_pressure_drops();
+    {
+        let mut next = std::pin::pin!(sender.send_to(&[4], client));
+        assert!(futures::poll!(&mut next).is_pending());
+        let mut calls = 0;
+        let error = write_output_turn::<VNET>(
+            &mut drivers,
+            &mut first,
+            None,
+            now,
+            || true,
+            |packet, parts, _| {
+                assert!(parts.is_empty());
+                assert_eq!(packet.last(), Some(&calls));
+                calls += 1;
+                Err(io::Error::from_raw_os_error(if calls == 1 {
+                    libc::ENOBUFS
+                } else {
+                    libc::EAGAIN
+                }))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 2);
+        assert_eq!(crate::stats::tun_write_pressure_drops(), before + 1);
+        // The drop returned the only available credit, while EAGAIN retained token 1.
+        assert_eq!(next.await.unwrap(), 1);
+    }
+    drop(sender);
+    let mut token = 1;
+    write_output_turn::<VNET>(
+        &mut drivers,
+        &mut first,
+        None,
+        now,
+        || true,
+        |packet, _, _| {
+            assert_eq!(packet.last(), Some(&token));
+            token += 1;
+            if token == 2 {
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(token, 5);
+    assert_eq!(crate::stats::tun_write_pressure_drops(), before + 2);
+
+    assert_eq!(
+        scope.receive(&segment(client, server, 19, 0, wire::tcp::SYN), now),
+        Rx::Consumed
+    );
+    let mut flow = scope.poll_accept().unwrap().1;
+    let mut seq = None;
+    write_output_turn::<VNET>(
+        &mut drivers,
+        &mut first,
+        None,
+        now,
+        || true,
+        |header, _, _| {
+            let synack = wire::tcp::parse(&header[20..]).unwrap().0;
+            seq = Some(synack.seq.wrapping_add(1));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let seq = seq.unwrap();
+    assert_eq!(
+        scope.receive(&segment(client, server, 20, seq, wire::tcp::ACK), now),
+        Rx::Consumed
+    );
+    flow.write_all(&[0x5a; 4096]).await.unwrap();
+    let mut errors = [libc::ENOBUFS, libc::ENOMEM].into_iter();
+    let mut offset = 0;
+    let mut delivered = 0;
+    write_output_turn::<VNET>(
+        &mut drivers,
+        &mut first,
+        None,
+        now,
+        || true,
+        |header, parts, tx| {
+            assert!(!parts.is_empty());
+            assert_eq!(
+                wire::tcp::parse(&header[20..]).unwrap().0.seq,
+                seq.wrapping_add(offset)
+            );
+            offset += (tx.len - header.len()) as u32;
+            if let Some(errno) = errors.next() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            delivered += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(delivered > 0);
+    assert_eq!(crate::stats::tun_write_pressure_drops(), before + 4);
+    drop(flow);
+    stop_driven(endpoints, owner, drivers.pop().unwrap(), scope, budget).await;
+}
+
+#[tokio::test]
+async fn tun_write_pressure_consumes_queued_scatter_and_pending_records() {
+    let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        pressure_on_driver::<false>().await;
+        pressure_on_driver::<true>().await;
+        let (scope, owner, budget) = scope();
+        let mut pending = std::array::from_fn(|_| None);
+        let mut attempts = 0;
+        let mut bytes = 0;
+        let before = crate::stats::tun_write_pressure_drops();
+        let now = Instant::now() + Duration::from_secs(10);
+        for errno in [libc::ENOBUFS, libc::ENOMEM] {
+            pending[0] = Some(output(&scope).await);
+            let result = flush_pending(&mut pending, &mut attempts, &mut bytes, now, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap();
+            assert_eq!(result, (false, true));
+            assert!(pending[0].is_none());
+            assert_eq!(bytes, 0);
+            assert_eq!(
+                crate::stats::tun_write_pressure_drops(),
+                before + attempts as u64
+            );
+        }
+        pending[0] = Some(output(&scope).await);
+        let length = VNET_BYTES + pending[0].as_ref().unwrap().packet().len();
+        flush_pending(&mut pending, &mut attempts, &mut bytes, now, |_, _| {
+            Ok(length)
+        })
+        .unwrap();
+        assert_eq!((attempts, bytes), (3, length));
+        assert!(pending[0].is_none());
+        assert_eq!(crate::stats::tun_write_pressure_drops(), before + 2);
+        scope.shutdown(true);
+        owner.run().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .expect("a rejected write must release credit and advance");
+}
+
+#[tokio::test]
+async fn non_pressure_write_errors_are_terminal() {
+    for errno in [libc::EBADF, libc::EIO, libc::ENODEV] {
+        let (endpoints, owner, driver, scope, budget) = driven_endpoints().await;
+        let mut drivers = [driver];
+        scope
+            .datagram_sender(SERVER.parse().unwrap())
+            .send_to(b"fail", CLIENT.parse().unwrap())
+            .await
+            .unwrap();
+        let error = write_output_turn::<false>(
+            &mut drivers,
+            &mut 0,
+            None,
+            Instant::now(),
+            || true,
+            |_, _, _| Err(io::Error::from_raw_os_error(errno)),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(errno));
+        let [driver] = drivers;
+        stop_driven(endpoints, owner, driver, scope, budget).await;
+
+        let (scope, owner, budget) = super::scope();
+        let mut pending = std::array::from_fn(|_| None);
+        pending[0] = Some(output(&scope).await);
+        let error = flush_pending(&mut pending, &mut 0, &mut 0, Instant::now(), |_, _| {
+            Err(io::Error::from_raw_os_error(errno))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(errno));
+        assert!(pending[0].is_some());
+        drop(pending);
+        scope.shutdown(true);
+        owner.run().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
 }

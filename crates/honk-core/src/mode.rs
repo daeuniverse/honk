@@ -715,30 +715,55 @@ impl DatapathFlagsPublication<'_> {
     /// No await or flags/backend acquisition; uses the already-owned publication backend.
     /// Failure leaves the previous mode/source intact. After routing-root commit the
     /// caller must commit degraded and keep admission closed, not report rejection.
-    pub(crate) fn reset_for_activation(
+    pub(crate) fn rebind_for_activation(
         &mut self,
         backend: &mut dyn crate::ebpf::PolicyBackend,
-    ) -> anyhow::Result<()> {
-        if !self.inner.mode_state.read().is_native() {
-            return Ok(());
+        config: &honk_config::Config,
+        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    ) -> anyhow::Result<bool> {
+        let current = self.inner.mode_state.read().clone();
+        if !current.is_native() {
+            return Ok(false);
         }
         anyhow::ensure!(
             self.inner.state.initialized,
             "datapath flags are not initialized"
         );
-        let mut mode = ModeState::native();
-        mode.revision = self
-            .inner
-            .mode_state
-            .read()
-            .revision
-            .checked_add(1)
-            .context("runtime mode revision exhausted")?;
+        let mut mode = current.clone();
+        if let Selection::Target(Some(pin)) = &mut mode.selection {
+            // Refresh by identity, never by the old name or numeric group slot.
+            let resolved = match pin {
+                ModeTarget::Node { id, name } => config
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .map(|n| name.clone_from(&n.name)),
+                ModeTarget::Group { id, name } => catalog
+                    .and_then(|c| c.group_name(id))
+                    .map(|n| n.clone_into(name)),
+            };
+            if resolved.is_none() {
+                if mode.is_global() {
+                    mode = ModeState::native();
+                } else {
+                    mode.selection = Selection::Target(None);
+                }
+            }
+        }
+        let changed = mode != current;
+        if changed {
+            mode.revision = current
+                .revision
+                .checked_add(1)
+                .context("runtime mode revision exhausted")?;
+        }
         backend
             .set_datapath_flags(self.inner.state.compose(&mode))
-            .context("failed to reset runtime mode")?;
-        *self.inner.mode_state.write() = mode;
-        Ok(())
+            .context("failed to publish runtime mode")?;
+        if changed {
+            *self.inner.mode_state.write() = mode;
+        }
+        Ok(changed)
     }
 }
 

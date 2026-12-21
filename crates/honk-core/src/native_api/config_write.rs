@@ -19,6 +19,8 @@ pub(crate) enum WriteError {
     Conflict,
     #[error("configuration source already exists")]
     Exists,
+    #[error("requested source directory does not exist")]
+    MissingDirectory,
     #[error("configuration source is unavailable")]
     Unavailable,
     #[error("configuration source exceeds the size limit")]
@@ -151,6 +153,54 @@ impl SourceFile {
         self.stage_into(Some(expected_hash), content, Some(target))
     }
 
+    pub(super) fn create_including(
+        self,
+        target: Target,
+        content: &[u8],
+        edited_parent: Option<&str>,
+        mut recheck: impl FnMut() -> Result<(), WriteError>,
+    ) -> Result<(), WriteError> {
+        let mode = self.metadata.mode();
+        let Some(edited) = edited_parent else {
+            target.create_new(content, mode, || {
+                self.recheck()?;
+                recheck()?;
+                self.recheck()
+            })?;
+            return Ok(());
+        };
+        let parent = self.stage_into(None, edited.as_bytes(), None)?;
+        let temporary = target
+            .create_new(content, mode, || {
+                parent.recheck()?;
+                recheck()?;
+                parent.recheck()
+            })
+            .map_err(|error| match error {
+                WriteError::ChangedButNotDurable => WriteError::PartialReplacement,
+                other => other,
+            })?;
+
+        // The child name is visible. From here on, no failure means "nothing was written".
+        let finish = || {
+            let child = target.pin_installed(
+                &temporary,
+                crate::configuration::digest(content),
+                &parent.source,
+            )?;
+            let installed = parent.replace(|| {
+                recheck()?;
+                child.recheck()
+            })?;
+            if !installed.durability_confirmed {
+                return Err(WriteError::ChangedButNotDurable);
+            }
+            installed.file.recheck()?;
+            child.recheck()
+        };
+        finish().map_err(|_| WriteError::PartialReplacement)
+    }
+
     /// `expected_hash`, when given, must match the pinned bytes.
     fn stage_into(
         self,
@@ -245,22 +295,85 @@ pub(crate) struct StagedFile {
     target: Option<Target>,
 }
 
-struct Target {
+pub(super) struct Target {
     directory: PinnedDir,
     parent_path: PathBuf,
     filename: OsString,
 }
 
 impl Target {
+    pub(super) fn open_child(path: &Path) -> Result<Self, WriteError> {
+        Self::open_with(path, |err| {
+            if err == Errno::ENOENT {
+                WriteError::MissingDirectory
+            } else {
+                path_error(err)
+            }
+        })
+    }
+
     fn open(path: &Path) -> Result<Self, WriteError> {
+        Self::open_with(path, path_error)
+    }
+
+    fn open_with(
+        path: &Path,
+        directory_error: impl FnOnce(Errno) -> WriteError,
+    ) -> Result<Self, WriteError> {
         let path = std::path::absolute(path).map_err(|_| WriteError::Unavailable)?;
         let parent_path = path.parent().ok_or(WriteError::UnsafePath)?.to_owned();
         let filename = path.file_name().ok_or(WriteError::UnsafePath)?.to_owned();
-        let directory = PinnedDir::open_walk(&parent_path).map_err(path_error)?;
+        let directory = PinnedDir::open_walk(&parent_path).map_err(directory_error)?;
         Ok(Self {
             directory,
             parent_path,
             filename,
+        })
+    }
+
+    fn create_new(
+        &self,
+        content: &[u8],
+        mode: u32,
+        before_rename: impl FnOnce() -> Result<(), WriteError>,
+    ) -> Result<TemporaryFile, WriteError> {
+        let mut temporary = TemporaryFile::write(&self.directory, content, mode)?;
+        recheck_directory(&self.directory, &self.parent_path)?;
+        before_rename()?;
+        recheck_directory(&self.directory, &self.parent_path)?;
+        self.install(&mut temporary).map_err(|error| match error {
+            WriteError::Conflict => WriteError::Exists,
+            other => other,
+        })?;
+        self.directory
+            .sync_all()
+            .map_err(|_| WriteError::ChangedButNotDurable)?;
+        Ok(temporary)
+    }
+
+    fn pin_installed(
+        self,
+        temporary: &TemporaryFile,
+        hash: String,
+        source: &SourceFile,
+    ) -> Result<SourceFile, WriteError> {
+        let file = temporary
+            .file
+            .try_clone()
+            .map_err(|_| WriteError::ChangedButNotDurable)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| WriteError::ChangedButNotDurable)?;
+        Ok(SourceFile {
+            directory: self.directory,
+            parent_path: self.parent_path,
+            filename: self.filename,
+            file,
+            metadata,
+            hash,
+            max_bytes: source.max_bytes,
+            #[cfg(test)]
+            sync_fault: source.sync_fault,
         })
     }
 
@@ -286,22 +399,9 @@ pub(crate) fn create_new(
     mode: u32,
     before_rename: impl FnOnce() -> Result<(), WriteError>,
 ) -> Result<(), WriteError> {
-    let target = Target::open(path)?;
-    let mut temporary = TemporaryFile::write(&target.directory, content, mode)?;
-    recheck_directory(&target.directory, &target.parent_path)?;
-    before_rename()?;
-    recheck_directory(&target.directory, &target.parent_path)?;
-    // The no-replace rename is the only conflict `install` reports.
-    target
-        .install(&mut temporary)
-        .map_err(|error| match error {
-            WriteError::Conflict => WriteError::Exists,
-            error => error,
-        })?;
-    if target.directory.sync_all().is_err() {
-        return Err(WriteError::ChangedButNotDurable);
-    }
-    Ok(())
+    Target::open(path)?
+        .create_new(content, mode, before_rename)
+        .map(drop)
 }
 
 pub(crate) struct InstalledFile {
@@ -362,30 +462,12 @@ impl StagedFile {
         };
         recheck_directory(&target.directory, &target.parent_path)?;
         target.install(&mut self.temporary)?;
-        let file = self
-            .temporary
-            .file
-            .try_clone()
-            .map_err(|_| WriteError::ChangedButNotDurable)?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| WriteError::ChangedButNotDurable)?;
         let durability_confirmed = target.directory.sync_all().is_ok();
         #[cfg(test)]
         let durability_confirmed =
             durability_confirmed && self.source.sync_fault != Some(SyncFault::Directory);
         Ok(InstalledFile {
-            file: SourceFile {
-                directory: target.directory,
-                parent_path: target.parent_path,
-                filename: target.filename,
-                file,
-                metadata,
-                hash: self.hash,
-                max_bytes: self.source.max_bytes,
-                #[cfg(test)]
-                sync_fault: self.source.sync_fault,
-            },
+            file: target.pin_installed(&self.temporary, self.hash, &self.source)?,
             durability_confirmed,
         })
     }

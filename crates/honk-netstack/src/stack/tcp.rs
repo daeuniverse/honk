@@ -26,6 +26,11 @@ impl Stack {
         let offset = flow::ts_offset(&self.cfg.secret, local_ip, remote.ip());
         let stamp =
             offset.wrapping_add(now.saturating_duration_since(self.epoch).as_millis() as u32);
+        let evict_fallback = if !self.table.can_insert(None) {
+            self.table.oldest_evictable_timewait()
+        } else {
+            None
+        };
         let mut choice = None;
         for _ in 0..32768 {
             let tuple = FourTuple {
@@ -47,12 +52,15 @@ impl Stack {
                 } else if self.table.can_insert(None) {
                     choice = Some((tuple, iss, None));
                     break;
+                } else if evict_fallback.is_some() && self.table.can_insert(evict_fallback) {
+                    choice = Some((tuple, iss, evict_fallback));
+                    break;
                 }
             }
             port = flow::next_port(port);
         }
         let (tuple, iss, replacing) = choice.ok_or_else(|| {
-            if self.table.can_insert(None) {
+            if self.table.can_insert(evict_fallback) {
                 ConnectError::AddrInUse
             } else {
                 ConnectError::FlowLimit
@@ -281,7 +289,7 @@ impl Stack {
     /// Releases the handle immediately. Unread data aborts with RST, as on Linux.
     pub fn tcp_close(&mut self, id: FlowId) {
         if let Some(Flow::Tcp(t)) = self.table.get_mut(id) {
-            t.close(self.now);
+            t.close(self.now, self.cfg.fin_wait2_timeout);
             self.tx_wakeup = true;
             self.sync(id.idx, self.now);
         }

@@ -52,7 +52,7 @@ fn pragmas_read_back_on_a_fresh_and_a_reopened_file() {
         ("page_size", "Integer(4096)"),
         ("auto_vacuum", "Integer(2)"),
         ("application_id", "Integer(1752133227)"),
-        ("user_version", "Integer(4)"),
+        ("user_version", "Integer(5)"),
     ]
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
@@ -580,7 +580,8 @@ pub(crate) fn previous_databases()
         let connection = Connection::open(db_path(directory.path())).unwrap();
         connection
             .execute_batch(
-                "ALTER TABLE revision DROP COLUMN name;
+                "ALTER TABLE revision DROP COLUMN restored_from;
+            ALTER TABLE revision DROP COLUMN name;
             DROP TABLE traffic_usage_hourly; DROP TABLE subscription_settings;",
             )
             .unwrap();
@@ -625,7 +626,7 @@ fn older_databases_upgrade() {
         state
             .strict()
             .execute_batch(
-                "INSERT INTO traffic_usage_hourly VALUES (0, 7, 9);
+                "INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes) VALUES (0, 7, 9);
             INSERT INTO subscription_settings VALUES (1, '{}');",
             )
             .unwrap();
@@ -649,4 +650,79 @@ fn older_databases_upgrade() {
             .unwrap();
         assert_eq!(status, 0);
     }
+}
+
+#[test]
+fn v4_usage_and_revision_survive_read_only_export_and_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(StateDb::open(dir.path()).unwrap());
+    let old = Connection::open(db_path(dir.path())).unwrap();
+    old.execute_batch(
+        "ALTER TABLE revision DROP COLUMN restored_from;
+        ALTER TABLE traffic_usage_hourly DROP COLUMN connection_count;
+        PRAGMA user_version=4;
+        INSERT INTO traffic_usage_hourly VALUES(3600,7,9);",
+    )
+    .unwrap();
+    let content = "routing { fallback: direct }\n";
+    let files = serde_json::json!([{"name":"main.dae","parent":null,"content":content,
+        "sha256":crate::configuration::digest(content.as_bytes())}])
+    .to_string();
+    old.execute(
+        "INSERT INTO revision (created_at,principal,origin,root,sources,content_sha256,bytes)
+        VALUES(42,'operator','import',?1,?2,?3,?4)",
+        rusqlite::params![
+            dir.path().to_str().unwrap(),
+            files,
+            crate::configuration::digest(files.as_bytes()),
+            content.len() as i64
+        ],
+    )
+    .unwrap();
+    old.execute("INSERT INTO head VALUES(1,1)", []).unwrap();
+    drop(old);
+    #[cfg(feature = "native-api")]
+    {
+        assert!(
+            crate::native_api::store::db::export(dir.path(), false)
+                .unwrap()
+                .contains(content.trim())
+        );
+        let old =
+            Connection::open_with_flags(db_path(dir.path()), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(pragma(&old, "user_version"), Ok(4));
+    }
+    let state = StateDb::open(dir.path()).unwrap();
+    let db = state.strict();
+    assert_eq!(pragma(&db, "user_version"), Ok(5));
+    let row: (i64,i64,i64) = db.query_row("SELECT upload_bytes,download_bytes,connection_count FROM traffic_usage_hourly WHERE bucket_start=3600", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row, (7, 9, 0));
+    let revision: (String, Option<i64>) = db
+        .query_row(
+            "SELECT sources,restored_from FROM revision JOIN head ON active=number",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(revision, (files, None));
+}
+
+#[test]
+fn fresh_schema_releases_pruned_restoration_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateDb::open(dir.path()).unwrap();
+    let db = state.strict();
+    db.execute_batch("INSERT INTO revision (created_at,principal,origin,root,sources,content_sha256,bytes,restored_from) VALUES
+        (1,'operator','import','/','[]','a',0,NULL), (2,'operator','write','/','[]','b',0,NULL), (3,'operator','activate','/','[]','a',0,1);
+        UPDATE revision SET parent=2 WHERE number=3;
+        DELETE FROM revision WHERE number=1;").unwrap();
+    let links: (i64, Option<i64>) = db
+        .query_row(
+            "SELECT parent,restored_from FROM revision WHERE number=3",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(links, (2, None));
 }

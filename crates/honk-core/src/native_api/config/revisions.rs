@@ -142,7 +142,7 @@ pub(super) fn metadata(
 ) -> Value {
     let created_at = SystemTime::UNIX_EPOCH
         + std::time::Duration::from_secs(u64::try_from(row.created_at).unwrap_or(0));
-    json!({"revision":row.number, "parent":row.parent, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
+    json!({"revision":row.number, "parent":row.parent, "restored_from":row.restored_from, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
         "created_at":timestamp(created_at), "principal":row.principal, "origin":row.origin,
         "content_sha256":row.content_sha256, "bytes":row.bytes,
         "sources":row.sources.iter().map(|(path,sha256)| json!({"path":secrets.mask_borrowed(path),"sha256":sha256})).collect::<Vec<_>>()})
@@ -320,7 +320,7 @@ pub(in crate::native_api) async fn activate(
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
     let service = &state.observation.configuration;
-    let store = service.revision_store()?;
+    service.revision_store()?;
     if let Some(reason) = service.write_refusal() {
         return Err(denied().with_reason(reason));
     }
@@ -331,41 +331,25 @@ pub(in crate::native_api) async fn activate(
         .and_then(|number| number.parse::<i64>().ok())
         .ok_or_else(not_found)?;
     let key = request_header(&request, "idempotency-key")?.map(str::to_owned);
+    let condition = IfMatch::from_request(&request)?;
     if request.body().size_hint().upper() != Some(0) {
         json_type(&request)?;
     }
     let bytes = body::buffered(request.into_body()).await;
     body::no_inputs(&bytes, invalid)?;
-    // A replay answers even after retention pruned the revision.
-    let reservation = service.operations.reserve(
-        state.principal(),
+    admit(
+        state,
         "POST",
         &path,
         key.as_deref(),
         &bytes,
-        crate::native_api::operations::OperationKind::Reload,
-    )?;
-    let admission = reservation.admission();
-    if reservation.fresh {
-        let exists = tokio::task::spawn_blocking(move || store.revision_exists(number))
-            .await
-            .map_err(|_| unavailable())?;
-        let error = match exists {
-            Ok(true) => None,
-            Ok(false) => Some(not_found()),
-            Err(_) => Some(storage_error()),
-        };
-        match error {
-            None => service.enqueue(Work::ActivateRevision {
-                number,
-                reservation,
-            })?,
-            Some(error) => {
-                service.operations.reject(&reservation.id, error);
-            }
-        }
-    }
-    Ok(admission.await?.into_response())
+        |reservation| Work::ActivateRevision {
+            number,
+            condition,
+            reservation,
+        },
+    )
+    .await
 }
 
 fn precondition_required() -> ApiError {

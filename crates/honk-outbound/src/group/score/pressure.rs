@@ -16,7 +16,11 @@ pub(in crate::group) struct TransportQualitySource {
 
 impl GroupManager {
     /// Bind concrete runtime owners before publishing this manager's authority.
-    pub fn bind_transport_quality(&self, runtimes: &OutboundRuntimeRegistry) {
+    pub fn bind_transport_quality(
+        &self,
+        runtimes: &OutboundRuntimeRegistry,
+        wake: Option<Arc<tokio::sync::Notify>>,
+    ) {
         let sources = runtimes
             .values()
             .filter_map(|runtime| {
@@ -33,6 +37,9 @@ impl GroupManager {
                 }
                 let quality = runtime.transport_quality();
                 quality.enable();
+                if let Some(wake) = &wake {
+                    quality.bind_wake(Arc::clone(wake));
+                }
                 Some(TransportQualitySource {
                     node_id: runtime.node.id,
                     groups,
@@ -57,6 +64,14 @@ impl GroupManager {
         *self.transport_quality.write() = sources;
     }
 
+    /// Whether any bound carrier has reported a transport-quality sample not yet observed.
+    pub fn has_pending_quality_samples(&self) -> bool {
+        self.transport_quality
+            .read()
+            .iter()
+            .any(|source| source.quality.upgrade().is_some_and(|q| q.has_pending()))
+    }
+
     /// Consume advisory carrier episodes without crediting or failing a flow.
     pub fn observe_transport_quality(&self) {
         let now = Instant::now();
@@ -65,6 +80,7 @@ impl GroupManager {
             let Some(quality) = source.quality.upgrade() else {
                 continue;
             };
+            let _ = quality.take_pending();
             let observations = quality.snapshot();
             if observations.iter().all(Option::is_none) {
                 continue;

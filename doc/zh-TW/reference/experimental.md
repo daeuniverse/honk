@@ -197,7 +197,7 @@ Host 和 Origin 的檢查獨立於認證：
 
 ### Geodata 來源
 
-設定檔案裡的 geodata 來源由管理員決定，修改要重新啟動，來源寫入無法改變它。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和 content encoding。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。
+設定檔案裡的 geodata 來源由管理員決定，修改要重新啟動，來源寫入無法改變它。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和不支援的內容編碼。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。
 
 用 `assets.geodata.route` 或已儲存的路由，可以讓下載走路由規則，或改為經過某個代理群組；路由承載不了請求時不會退回直連。每次更新都用當時適用的設定來源、已儲存來源或內建來源。[主檔案項目與 geodata 契約](./api.md#主檔案項目與-geodata-管理)說明了網路期限、依已驗證位元組啟用和部分耐久替換，不承諾復原。
 
@@ -295,7 +295,7 @@ experimental {
 
 原生 API 沒啟用時，`default_mode` 接受 `Rule`、`Global` 和 `Direct`，不區分大小寫。`cache_file.enabled: true` 且快取裡有有效的 Clash 模式時，以快取為準；快取值或設定值無效時退回 `Rule`。
 
-啟用原生 API 後，兩個 API 共用同一個臨時模式 owner，既不恢復也不持久化模式，啟動時用 `Rule`。已接受的明確啟用（哪怕只是 no-op）都會在後端重置成功後恢復 `Rule`；provider 重新整理或網路重新整理則保留目前模式。如果提交後重置失敗，honk 保留原模式、關閉 admission，並傳回 `CommittedDegraded`。`Global` 模式繫結穩定的節點或群組身分；重新整理把目標移除後，honk 會拒絕新的流量。見[執行時模式](./api.md#連線關閉模式與資料面生命週期)。
+啟用原生 API 後，兩個 API 共用同一個臨時模式，啟動時使用 `Rule`。明確啟用設定會保留模式，只有當選取的 `Global` 目標 ID 不再存在時才回復至 `Rule`。重新整理 provider 或網路會保留模式，目標消失時拒絕新流量。見[執行時模式](./api.md#連線關閉模式與資料面生命週期)。
 
 ## `cache_file`
 

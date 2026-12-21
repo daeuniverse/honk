@@ -19,6 +19,8 @@ pub enum LocalRefusal {
     InboundBudget,
     #[error("local protocol capability refused")]
     Capability,
+    #[error("outbound socket protection refused")]
+    SocketProtection,
     #[error("{0}")]
     Packet(#[from] PacketRejection),
 }
@@ -91,6 +93,9 @@ pub fn local_refusal(error: &(dyn Error + 'static)) -> Option<LocalRefusal> {
     }
     if let Some(refusal) = find_cause::<LocalRefusal>(error) {
         return Some(*refusal);
+    }
+    if find_cause::<crate::util::ProtectionError>(error).is_some() {
+        return Some(LocalRefusal::SocketProtection);
     }
     if find_cause::<MissingProtocolHandler>(error).is_some()
         || find_cause::<TunnelUnsupported>(error).is_some()
@@ -191,5 +196,41 @@ impl FaultOrigin {
                 ..
             } => HealthEffect::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_protection_error_is_local_refusal() {
+        let bare = io::Error::new(
+            io::ErrorKind::Interrupted,
+            crate::util::ProtectionError {
+                source: io::Error::new(io::ErrorKind::Interrupted, "network changed"),
+                ipv6_disabled: false,
+            },
+        );
+        let wrapped = anyhow::Error::new(io::Error::other(bare)).context("outer transport");
+        assert_eq!(
+            local_refusal(wrapped.as_ref()),
+            Some(LocalRefusal::SocketProtection)
+        );
+        let origin = FaultOrigin::from_error(&wrapped, FaultPhase::PreSetup);
+        assert_eq!(
+            origin,
+            FaultOrigin::LocalRefusal {
+                kind: LocalRefusal::SocketProtection,
+            }
+        );
+        assert_eq!(origin.to_score_outcome(), ScoreOutcome::Rejected);
+        assert_eq!(origin.bare_health_effect(), HealthEffect::None);
+        assert_eq!(
+            crate::proxy::dial_failure_scope(wrapped.as_ref()),
+            DialFailureScope::LocalRejection
+        );
+        #[cfg(feature = "socket-protect")]
+        assert!(crate::util::has_socket_protection_error(&wrapped));
     }
 }

@@ -714,7 +714,13 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
         .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
-    let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
+    let router = Router::from_config_sharing(
+        &config.routing,
+        &sources,
+        &mut shared,
+        crate::DatapathProfile::Daemon,
+    )
+    .unwrap();
     let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
@@ -823,7 +829,13 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
         .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
-    let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
+    let router = Router::from_config_sharing(
+        &config.routing,
+        &sources,
+        &mut shared,
+        crate::DatapathProfile::Daemon,
+    )
+    .unwrap();
     let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
@@ -1140,7 +1152,7 @@ fn test_combined_conditions_and_semantics() {
 #[test]
 fn geosite_matchers_intern_on_exact_expansions() {
     use GeositeDomain::{Domain, Full, Keyword};
-    let mut registry = DomainRegistry::default();
+    let mut registry = DomainRegistry::new(crate::DatapathProfile::Daemon);
     let mut intern = |domains: Vec<GeositeDomain>| {
         registry
             .intern(DomainSet::new(&[], &[], &[], &[], &domains, Vec::new()).unwrap())
@@ -1566,4 +1578,15 @@ fn bare_ip_in_dip_sip_parses_as_host_route() {
     assert_eq!(hit("10.9.9.9", "192.168.222.2"), "direct");
     assert_eq!(hit("10.9.9.8", "192.168.222.2"), "proxy");
     assert_eq!(hit("10.9.9.9", "192.168.222.3"), "proxy");
+}
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn domain_rules(count: usize) -> String {
+    use std::fmt::Write;
+    let mut text = String::from("routing {\n");
+    for n in 1..=count {
+        writeln!(text, " domain(full:predicate{n}.test) -> direct").unwrap();
+    }
+    text.push_str(" fallback: direct\n}\n");
+    text
 }

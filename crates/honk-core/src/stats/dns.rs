@@ -23,12 +23,8 @@ macro_rules! define_dns_stats {
         }
 
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-        #[cfg_attr(
-            all(not(test), not(feature = "dns-bench"), not(feature = "clash-api")),
-            expect(dead_code, reason = "DNS statistics are exposed only with the Clash API")
-        )]
-        pub(crate) struct DnsStatsSnapshot {
-            $(pub(crate) $field: u64,)+
+        pub struct DnsStatsSnapshot {
+            $(pub $field: u64,)+
         }
 
         impl DnsStats {
@@ -45,9 +41,8 @@ macro_rules! define_dns_stats {
             }
         }
 
-        #[cfg(test)]
         impl DnsStatsSnapshot {
-            pub(crate) const fn delta(self, earlier: Self) -> Self {
+            pub const fn delta(self, earlier: Self) -> Self {
                 Self { $($field: self.$field.saturating_sub(earlier.$field),)+ }
             }
         }
@@ -106,14 +101,7 @@ pub(crate) fn record_dns_event(event: DnsStatEvent) {
     DNS_STATS.record(event);
 }
 
-#[cfg_attr(
-    all(not(test), not(feature = "dns-bench"), not(feature = "clash-api")),
-    expect(
-        dead_code,
-        reason = "DNS statistics are exposed only with the Clash API"
-    )
-)]
-pub(crate) fn dns_snapshot() -> DnsStatsSnapshot {
+pub fn dns_snapshot() -> DnsStatsSnapshot {
     DNS_STATS.snapshot()
 }
 

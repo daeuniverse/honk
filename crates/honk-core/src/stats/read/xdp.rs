@@ -21,7 +21,7 @@ impl DnsProjectionState {
     }
 }
 
-pub(crate) struct XdpWire(pub(crate) Arc<Diagnostics>, pub(crate) bool);
+pub struct XdpWire(pub(crate) Arc<Diagnostics>, pub(crate) bool);
 
 struct Queues<'a> {
     diagnostics: &'a Diagnostics,
@@ -36,7 +36,7 @@ impl Serialize for Queues<'_> {
         s.collect_seq((0..self.count).map_while(|i| {
             let q = self.diagnostics.state.lock().queues[i];
             let bytes =
-                crate::api::encoded_len(&q, usize::MAX).expect("numeric queue observation") + 1;
+                crate::json::encoded_len(&q, usize::MAX).expect("numeric queue observation") + 1;
             if bytes > remaining {
                 self.truncated.set(true);
                 return None;
@@ -107,7 +107,7 @@ impl Serialize for XdpWire {
         // remaining fixed keys (including the full DNS dictionary) fit in 4 KiB.
         fields! { out; handoff_edges: handoff_edges, worker_edges: workers }
         let reserve = if *full {
-            4096 + crate::api::encoded_len(&(&handoffs, &handoff_edges, &workers), usize::MAX)
+            4096 + crate::json::encoded_len(&(&handoffs, &handoff_edges, &workers), usize::MAX)
                 .expect("numeric worker observations")
         } else {
             0

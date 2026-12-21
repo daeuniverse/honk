@@ -534,7 +534,7 @@ impl Tcb {
         Ok(())
     }
 
-    pub fn close(&mut self, now: Instant) {
+    pub fn close(&mut self, now: Instant, fin_wait2_timeout: Duration) {
         self.app_open = false;
         if self.available() != 0 || !self.ooo.is_empty() {
             self.abort();
@@ -544,7 +544,7 @@ impl Tcb {
         } else if self.state == TcpState::SynReceived {
             self.abort();
         } else if self.state == TcpState::FinWait2 {
-            self.close_deadline = Some(now + TIME_WAIT);
+            self.close_deadline = Some(now + fin_wait2_timeout);
         } else {
             let _ = self.shutdown();
         }

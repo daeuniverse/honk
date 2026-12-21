@@ -144,7 +144,7 @@ pub(super) async fn handle_command(
         ControlCommand::Embedded(command) => command.refuse(),
         ControlCommand::NetworkChanged => {
             if !closing {
-                plane.alive_set.notify_network_change();
+                plane.notify_network_change_consumers(true);
             }
         }
         ControlCommand::Shutdown => return CommandAction::Shutdown,

@@ -31,12 +31,15 @@ fn reusable_tombstone(stack: &mut Stack, exhausted: bool, now: Instant) -> FlowI
         snd_nxt: iss.wrapping_sub(1),
         rcv_nxt: 200,
         max_snd_wnd: u16::MAX.into(),
-        ts_recent: Some(1),
+        ts_recent_val: 1,
         ts_offset: offset,
         ts_last: stamp.wrapping_sub(1),
         window: 1,
+        has_ts_recent: true,
         expiry: now + Duration::from_secs(60),
         ack_due: true,
+        prev: flow::NO_SLOT,
+        next: flow::NO_SLOT,
     }));
     if exhausted {
         stack.table.slots[id.idx as usize].generation = 0;
@@ -89,6 +92,97 @@ fn exhausted_replacement_requires_another_funded_slot() {
         drop(stack);
         assert_eq!(budget.used(), 0);
     }
+}
+
+#[cfg(feature = "fuzz-checks")]
+#[test]
+fn timewait_ack_due_timeout_refresh_keeps_intrusive_list_monotonic() {
+    let (mut stack, budget) = bounded(3);
+    let t0 = stack.epoch + Duration::from_secs(1);
+    let tw0 = reusable_tombstone(&mut stack, false, t0);
+    stack.timers.refresh(&mut stack.table, tw0.idx);
+    let t1 = t0 + Duration::from_secs(5);
+    let local_ip = stack.cfg.local_v4.unwrap().into();
+    let tuple1 = FourTuple {
+        local: SocketAddr::new(local_ip, 50_001),
+        remote: "198.51.100.2:443".parse().unwrap(),
+    };
+    let tw1 = stack.table.insert(Flow::TimeWait(TimeWait {
+        tuple: tuple1,
+        handle_generation: 1,
+        snd_nxt: 100,
+        rcv_nxt: 200,
+        max_snd_wnd: u16::MAX.into(),
+        ts_recent_val: 0,
+        ts_offset: 0,
+        ts_last: 0,
+        window: 1,
+        has_ts_recent: false,
+        expiry: t1 + Duration::from_secs(60),
+        ack_due: false,
+        prev: flow::NO_SLOT,
+        next: flow::NO_SLOT,
+    }));
+    stack.timers.refresh(&mut stack.table, tw1.idx);
+    stack.check();
+    // At t0 + 60s, tw0 has ack_due == true, so handle_timeout refreshes tw0.expiry to t0 + 120s
+    // and MUST move tw0 behind tw1 in the intrusive TIME_WAIT list.
+    let refresh_at = t0 + Duration::from_secs(60);
+    stack.handle_timeout(refresh_at);
+    stack.check();
+    assert_eq!(stack.table.oldest_evictable_timewait(), Some(tw1.idx));
+    // A subsequent TIME_WAIT created with an earlier timestamp must floor its expiry to tw_tail.
+    let tuple2 = FourTuple {
+        local: SocketAddr::new(local_ip, 50_002),
+        remote: "198.51.100.3:443".parse().unwrap(),
+    };
+    let tw2 = stack.table.insert(Flow::TimeWait(TimeWait {
+        tuple: tuple2,
+        handle_generation: 1,
+        snd_nxt: 100,
+        rcv_nxt: 200,
+        max_snd_wnd: u16::MAX.into(),
+        ts_recent_val: 0,
+        ts_offset: 0,
+        ts_last: 0,
+        window: 1,
+        has_ts_recent: false,
+        expiry: t0 + Duration::from_secs(60),
+        ack_due: false,
+        prev: flow::NO_SLOT,
+        next: flow::NO_SLOT,
+    }));
+    stack.timers.refresh(&mut stack.table, tw2.idx);
+    stack.check();
+    drop(stack);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn pending_syn_with_earlier_ingress_survives_timeout_at_ingress() {
+    let t0 = Instant::now();
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let mut cfg = Config::new([75; 32]);
+    cfg.mode = Mode::Transparent {
+        exclude: crate::ExcludeSet::default(),
+    };
+    cfg.memory_limit = 512 * 1024;
+    cfg.max_flows = 4;
+    cfg.shared_budget = Some(Arc::clone(&budget));
+    let mut server = Stack::new_accounted(cfg, t0, 4).unwrap();
+    let (_, _, packet) = syn(t0);
+    server.handle_timeout(t0 + crate::MAX_DEFERRED + Duration::from_secs(1));
+    let (rx, report) =
+        server.receive_reported(&packet, ReceiveOptions::new(t0, RxMeta::VERIFY), |_, _| {
+            true
+        });
+    assert_eq!(rx, Rx::Consumed);
+    assert!(matches!(report.outcome, ReceiveOutcome::TcpNew(_)));
+    server.handle_timeout(t0);
+    assert_eq!(server.stats().half_open, 1);
+    assert!(server.poll_accept().is_some());
+    drop(server);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]

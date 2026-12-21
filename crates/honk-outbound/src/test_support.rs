@@ -22,6 +22,35 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> =
     &stats_alloc::INSTRUMENTED_SYSTEM;
 
+pub(crate) fn counting_waker() -> (Arc<std::sync::atomic::AtomicUsize>, std::task::Waker) {
+    struct CountingWaker(Arc<std::sync::atomic::AtomicUsize>);
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&count))));
+    (count, waker)
+}
+
+#[cfg(feature = "socket-protect")]
+pub(crate) struct EpochAdvanceResolver(pub std::net::IpAddr);
+
+#[cfg(feature = "socket-protect")]
+impl crate::bootstrap::NodeHostResolver for EpochAdvanceResolver {
+    fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
+        let ip = self.0;
+        Some(Box::pin(async move {
+            crate::util::advance_network_epoch();
+            Ok(vec![ip])
+        }))
+    }
+}
+
 pub(crate) fn node(name: &str, host: &str, port: u16, outbound: OutboundConfig) -> Node {
     let mut node = Node {
         name: name.into(),

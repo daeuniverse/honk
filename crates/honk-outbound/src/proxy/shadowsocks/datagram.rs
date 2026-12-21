@@ -1,7 +1,7 @@
 use super::*;
 use crate::proxy::{AtomicDatagrams, MAX_NATIVE_DATAGRAMS as CAP};
 use std::cell::RefCell;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
@@ -11,7 +11,7 @@ thread_local! {
 }
 
 impl SsUdpTransport {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn send_segmented(&self, slab: &[u8], stride: u16, gso: &mut bool) -> io::Result<usize> {
         let io = honk_io::udp::BackendKind::Epoll;
         let peer = self.server_addr.into();
@@ -50,7 +50,11 @@ impl SsUdpTransport {
                     buf.clear();
                     let mut spans = [(0, 0); CAP];
                     let mut len = 0;
-                    let width = if cfg!(target_os = "linux") { CAP } else { 1 };
+                    let width = if cfg!(any(target_os = "linux", target_os = "android")) {
+                        CAP
+                    } else {
+                        1
+                    };
                     let mut batch = match &self.crypto {
                         SsUdpCrypto::V2022(s) => Some(s.tx_batch()),
                         SsUdpCrypto::Legacy(_) => None,
@@ -73,7 +77,7 @@ impl SsUdpTransport {
                         }
                     }
                     drop(batch);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     if len > 1
                         && !self.gso_refused.load(Ordering::Relaxed)
                         && spans[len - 1].1 <= 65_507
@@ -94,6 +98,9 @@ impl SsUdpTransport {
                     wire::send(&self.socket, len, |i| {
                         let (start, end) = spans[i];
                         [&buf[start..end]]
+                    })
+                    .map_err(|e| {
+                        crate::socket_error::PhysicalSocketError::annotate(self.server_addr.ip(), e)
                     })
                 })
             })

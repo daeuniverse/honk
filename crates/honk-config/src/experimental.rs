@@ -367,4 +367,22 @@ pub struct ExperimentalConfig {
     /// Removed from the active schema; accepted only as a migration input.
     #[serde(rename = "udp_nfqueue", default, skip_serializing)]
     pub(crate) legacy_udp_nfqueue: Option<LegacyUdpNfqueueConfig>,
+    #[serde(skip)]
+    pub(crate) nfqueue_input: NfqueueInput,
 }
+
+/// The capture profile may be supplied after parsing. Like a source coordinate,
+/// this provenance is not a change to the effective configuration on reload.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NfqueueInput {
+    pub(crate) omitted: bool,
+    pub(crate) legacy_enabled: bool,
+    pub(crate) bare_tun: bool,
+}
+
+impl PartialEq for NfqueueInput {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for NfqueueInput {}

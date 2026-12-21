@@ -18,7 +18,9 @@ use crate::control::{ControlCommand, LogFiles, StartupDowngrades};
 use crate::subscription::SubscriptionSupervisorHandle;
 use honk_config::parser::LoadedConfig;
 use tokio::sync::watch;
-use validation::{config_error, not_included};
+use validation::not_included;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(super) use validation::validate_sources_blocking;
 
 pub(crate) struct ConfigCoordinator {
     service: Arc<ConfigService>,
@@ -111,6 +113,17 @@ impl ConfigService {
 }
 
 impl ConfigCoordinator {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn cancel_geodata_downloads(&self) {
+        let previous = std::mem::replace(
+            &mut *self.service.geodata_cancel.lock(),
+            watch::channel(false).0,
+        );
+        previous.send_replace(true);
+        // Only an active transport holds a receiver; queued work and local publication do not.
+        previous.closed().await;
+    }
+
     pub(crate) async fn shutdown(self) {
         self.service.sender.lock().take();
         let _ = self.stop.send(true);
@@ -142,8 +155,12 @@ impl Worker {
             return;
         }
         match work {
-            Work::GeoUpdate { plan, reservation } => {
-                self.perform_geodata(*plan, reservation).await;
+            Work::GeoUpdate {
+                plan,
+                cancel,
+                reservation,
+            } => {
+                self.perform_geodata(*plan, cancel, reservation).await;
             }
             Work::Manage {
                 mutation,
@@ -216,10 +233,11 @@ impl Worker {
                         Precondition::Source(if_match),
                         None,
                         &reservation.principal,
+                        |_| Ok(()),
                     )
                     .await
                 {
-                    Ok((candidate, sources, diagnostics, committed)) => {
+                    Ok(((candidate, sources, diagnostics, committed), ())) => {
                         self.replace_operation(
                             &id,
                             ActivationRequest {
@@ -242,11 +260,12 @@ impl Worker {
             Work::Create {
                 path,
                 content,
+                include_in,
                 reservation,
             } => {
                 let id = reservation.id.clone();
                 let prepared = self
-                    .prepare_create(path, content, &reservation.principal)
+                    .prepare_create(path, content, include_in, &reservation.principal)
                     .await;
                 self.tree_operation(&id, prepared).await;
             }
@@ -257,18 +276,37 @@ impl Worker {
             }
             Work::ActivateRevision {
                 number,
+                condition,
                 reservation,
             } => {
                 let id = reservation.id.clone();
-                let (head, blocked) = match &self.store {
-                    SourceStore::Db(database) => (
-                        database.cached_head().map(|(head, _)| head),
-                        database.blocked(),
-                    ),
-                    SourceStore::File(_) => (None, false),
+                let SourceStore::Db(db) = self.store.clone() else {
+                    unreachable!("revision activation requires a database")
                 };
-                let current = head == Some(number);
-                if current && !blocked {
+                let state = tokio::task::spawn_blocking(move || {
+                    let head = db.head().map_err(|_| unavailable())?;
+                    if let Some(condition) = condition {
+                        condition.check_head(head)?;
+                    }
+                    if !db.revision_exists(number).map_err(|_| unavailable())? {
+                        return Err(not_found());
+                    }
+                    let head = head.ok_or_else(unavailable)?;
+                    let noop = head == number
+                        && !db.blocked()
+                        && db.cached_head().is_some_and(|(cached, _)| cached == head);
+                    Ok((head, noop))
+                })
+                .await
+                .unwrap_or(Err(unavailable()));
+                let (head, noop) = match state {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.service.operations.reject(&id, error);
+                        return;
+                    }
+                };
+                if noop {
                     self.service.operations.accept(&id);
                     self.service.operations.running(&id);
                     let generation = self.active.load().generation;
@@ -283,10 +321,8 @@ impl Worker {
                         },
                     );
                 } else {
-                    let origin =
-                        (!current).then_some(crate::native_api::store::db::Origin::Activate);
                     let prepared = self
-                        .prepare_revision(number, &reservation.principal, origin)
+                        .prepare_revision(number, head, &reservation.principal)
                         .await;
                     self.tree_operation(&id, prepared).await;
                 }
@@ -470,11 +506,7 @@ impl Worker {
             config.ensure_builtin_nodes();
             Ok((
                 config,
-                Some(SourceUpdate {
-                    sources: loaded.sources,
-                    dependencies,
-                    geo_sources: None,
-                }),
+                Some(SourceUpdate::new(loaded.sources, dependencies, None)),
                 diagnostics,
             ))
         })
@@ -509,7 +541,12 @@ impl Worker {
         if accepted.revision != patch.revision {
             return Err(changed());
         }
-        let index = accepted.group_source(&patch.name).ok_or_else(not_found)?;
+        let index = accepted
+            .index
+            .groups
+            .get(&patch.name)
+            .ok_or_else(not_found)?
+            .source_index;
         if let Some(reason) = self.service.source_refusal(&accepted, index) {
             return Err(super::super::groups::read_only().with_reason(reason));
         }
@@ -555,7 +592,7 @@ impl Worker {
             } else {
                 None
             };
-            let mut documents = original.clone();
+            let mut documents = original.to_vec();
             let mut overlay = HashMap::new();
             let mut pins = Vec::new();
             let mut edited_bytes = 0;
@@ -661,7 +698,11 @@ impl Worker {
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((&accepted, &target.path, &target.content)),
+                Some(validation::SourceWrite {
+                    accepted: &accepted,
+                    target: (&target.path, &target.content),
+                    include_in: false,
+                }),
                 Some(source_id),
                 Some(&accepted.ids),
             )?;
@@ -672,7 +713,7 @@ impl Worker {
                 return Err(groups::rename_error());
             }
             if let Some(members) = &changes.members {
-                members.check(&validated.config, final_name)?;
+                members.expected.check(&validated.config, final_name)?;
             }
             let recheck = || {
                 #[cfg(test)]
@@ -708,14 +749,15 @@ impl Worker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_replace(
+    async fn prepare_replace<T: Send + 'static>(
         &self,
         source_id: &str,
         content: String,
         condition: Precondition,
         new_provider: Option<String>,
         principal: &str,
-    ) -> Result<Prepared, ApiError> {
+        project: impl FnOnce(&Config) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<(Prepared, T), ApiError> {
         if content.len() > MAX_SOURCE_BYTES {
             return Err(too_large());
         }
@@ -744,7 +786,7 @@ impl Worker {
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             let store = check.store.clone();
-            let moved = || condition.refused(&store, &target);
+            let moved = || condition.refused(&store, &target, changed);
             let refused = |error| match error {
                 WriteError::Conflict => moved(),
                 error => store_write_error(&store, error),
@@ -802,10 +844,15 @@ impl Worker {
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((&accepted, &target, &content)),
+                Some(validation::SourceWrite {
+                    accepted: &accepted,
+                    target: (&target, &content),
+                    include_in: false,
+                }),
                 Some(&source_id),
                 Some(&accepted.ids),
             )?;
+            let projection = project(&validated.config)?;
             let recheck = Box::new(|| {
                 #[cfg(test)]
                 if let Some(hook) = before_replace {
@@ -822,7 +869,7 @@ impl Worker {
             let committed = pin
                 .commit(&content, &validated.sources, &principal, recheck)
                 .map_err(refused)?;
-            Ok(prepared(validated, diagnostics, committed))
+            Ok((prepared(validated, diagnostics, committed), projection))
         })
         .await
         .map_err(|_| unavailable())?
@@ -832,6 +879,7 @@ impl Worker {
         &self,
         label: String,
         content: String,
+        include_in: Option<(String, IfMatch)>,
         principal: &str,
     ) -> Result<Prepared, ApiError> {
         if content.len() > MAX_SOURCE_BYTES {
@@ -844,65 +892,163 @@ impl Worker {
             .read()
             .clone()
             .ok_or_else(unsupported)?;
+        let condition = if let Some((source_id, expected)) = include_in {
+            let index = accepted
+                .update
+                .sources
+                .iter()
+                .position(|s| accepted.ids[&s.path] == source_id)
+                .ok_or_else(not_found)?;
+            if index != 0 {
+                return Err(management::unsupported_value(
+                    "Only the entry source can include a new source",
+                    json!({"field":"include_in.source_id"}),
+                ));
+            }
+            if let Some(reason) = self.service.source_refusal(&accepted, index) {
+                return Err(denied().with_reason(reason));
+            }
+            Some(Precondition::Source(expected))
+        } else {
+            None
+        };
         let check = self.candidate_check().await?;
         let principal = principal.to_owned();
         #[cfg(test)]
-        let before_replace = self.service.before_replace.lock().take();
+        let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             let store = &check.store;
             let accepted = &accepted;
-            let target = store.resolve(&label)?;
+            let entry = &accepted.update.sources[0];
+            let concurrent = || changed().with_details(json!({"reason":"concurrent_change"}));
+            let refused = |error| match error {
+                WriteError::Conflict => condition
+                    .as_ref()
+                    .map_or_else(concurrent, |c| c.refused(store, &entry.path, concurrent)),
+                WriteError::UnsafePath => invalid().with_reason(WriteRefusal::UnsafePath),
+                WriteError::SecretSource if condition.is_none() => {
+                    invalid().with_reason(WriteRefusal::ListenerSecretSource)
+                }
+                WriteError::SecretContent if condition.is_none() => {
+                    invalid().with_reason(WriteRefusal::ListenerSecretInContent)
+                }
+                error => store_write_error(store, error),
+            };
+            let (target, parent_pin) = if let Some(condition) = &condition {
+                let pin = store.pin(&entry.path).map_err(refused)?;
+                let hash = pin.sha256();
+                if !condition.holds(&hash) {
+                    return Err(stale());
+                }
+                // Walk the literal spelling, not a canonicalized directory alias.
+                let target = entry.path.parent().ok_or_else(invalid)?.join(&label);
+                let parent = pin.including(&target).map_err(refused)?;
+                (target, Some((parent, hash)))
+            } else {
+                (store.resolve(&label)?, None)
+            };
             if accepted.ids.contains_key(&target)
                 || (matches!(store, SourceStore::File(_)) && target.symlink_metadata().is_ok())
             {
                 return Err(exists());
             }
-            let main = accepted.ids[&accepted.update.sources[0].path].as_str();
+            let main = accepted.ids[&entry.path].as_str();
             // The new source has no accepted ID until it loads; this one names it in diagnostics.
             let mut ids = accepted.ids.clone();
             ids.insert(target.clone(), uuid::Uuid::new_v4().to_string());
-            let overlay = HashMap::from([(target.clone(), Arc::<str>::from(content.as_str()))]);
+            let content: Arc<str> = content.into();
+            let mut overlay = HashMap::from([(target.clone(), Arc::clone(&content))]);
+            let load = |overlay: &_, diagnostics: &mut Vec<_>| {
+                store.load(overlay, diagnostics).map_err(|error| {
+                    config_error(
+                        error,
+                        diagnostics,
+                        &accepted.update.sources,
+                        Some(main),
+                        Some(&ids),
+                    )
+                })
+            };
             let mut diagnostics = Vec::new();
-            let loaded = store.load(&overlay, &mut diagnostics).map_err(|error| {
-                config_error(
-                    error,
-                    &diagnostics,
-                    &accepted.update.sources,
-                    Some(main),
-                    Some(&ids),
-                )
-            })?;
+            let mut loaded = load(&overlay, &mut diagnostics)?;
+            if let Some((_, pinned_hash)) = &parent_pin {
+                let parent = &loaded.sources[0];
+                if crate::configuration::digest(parent.content.as_bytes()) != *pinned_hash {
+                    return Err(refused(WriteError::Conflict));
+                }
+                if !loaded.sources.iter().any(|source| source.path == target) {
+                    let edited =
+                        honk_config::parser::source_edit::append_include_source(parent, &label)
+                            .map_err(|_| {
+                                management::unsupported_value(
+                                    "Cannot append a literal include to the entry",
+                                    json!({"field":"include_in"}),
+                                )
+                            })?;
+                    if edited.len() > MAX_SOURCE_BYTES {
+                        return Err(too_large());
+                    }
+                    overlay.insert(entry.path.clone(), Arc::from(edited));
+                    diagnostics.clear();
+                    loaded = load(&overlay, &mut diagnostics)?;
+                }
+            }
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((accepted, &target, &content)),
+                Some(validation::SourceWrite {
+                    accepted,
+                    target: (&target, &content),
+                    include_in: parent_pin.is_some(),
+                }),
                 Some(main),
                 Some(&ids),
             )?;
-            if !validated.sources.iter().any(|source| source.path == target) {
-                return Err(not_included(main));
+            let child = validated
+                .sources
+                .iter()
+                .find(|source| source.path == target)
+                .ok_or_else(|| not_included(main))?;
+            if parent_pin.is_some() && child.parent != Some(0) {
+                return Err(management::unsupported_value(
+                    "The entry source must directly include the new source",
+                    json!({"field":"include_in"}),
+                ));
             }
-            let recheck = Box::new(|| {
+            if child.content != content
+                || overlay
+                    .get(&entry.path)
+                    .is_some_and(|edited| *edited != validated.sources[0].content)
+            {
+                return Err(concurrent());
+            }
+            let recheck = || {
                 #[cfg(test)]
-                if let Some(hook) = before_replace {
-                    hook();
+                {
+                    let hook = service.before_replace.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                 }
                 check.recheck(&overlay, &validated)
-            });
-            let committed = store
-                .create(&target, &content, &validated.sources, &principal, recheck)
-                .map_err(|error| match error {
-                    WriteError::Conflict => changed(),
-                    // The parent became a symlink after resolution: still a path outside the root.
-                    WriteError::UnsafePath => invalid().with_reason(WriteRefusal::UnsafePath),
-                    WriteError::SecretSource => {
-                        invalid().with_reason(WriteRefusal::ListenerSecretSource)
-                    }
-                    WriteError::SecretContent => {
-                        invalid().with_reason(WriteRefusal::ListenerSecretInContent)
-                    }
-                    error => store_write_error(store, error),
-                })?;
+            };
+            let committed = match parent_pin {
+                Some((parent, _)) => parent.create(
+                    child,
+                    overlay.get(&entry.path).map(AsRef::as_ref),
+                    &validated.sources,
+                    &principal,
+                    recheck,
+                ),
+                None => store.create(
+                    &target,
+                    &content,
+                    &validated.sources,
+                    &principal,
+                    Box::new(recheck),
+                ),
+            }
+            .map_err(refused)?;
             Ok(prepared(validated, diagnostics, committed))
         })
         .await
@@ -915,11 +1061,7 @@ fn prepared(
     diagnostics: Vec<DetailedDiagnostic>,
     committed: Committed,
 ) -> Prepared {
-    let update = SourceUpdate {
-        sources: validated.sources,
-        dependencies: validated.dependencies,
-        geo_sources: None,
-    };
+    let update = SourceUpdate::new(validated.sources, validated.dependencies, None);
     (validated.config, update, diagnostics, committed)
 }
 
@@ -952,7 +1094,12 @@ impl Precondition {
     /// The refusal once the state this write was validated against moved: the client's
     /// condition is evaluated again against the current state, and a change it still matches
     /// is a conflict rather than a failed precondition.
-    fn refused(&self, store: &SourceStore, target: &Path) -> ApiError {
+    fn refused(
+        &self,
+        store: &SourceStore,
+        target: &Path,
+        conflict: impl FnOnce() -> ApiError,
+    ) -> ApiError {
         let still = match self {
             Self::Source(if_match) => store
                 .pin(target)
@@ -961,7 +1108,7 @@ impl Precondition {
             // No client condition: any concurrent change is a conflict.
             Self::Internal { .. } => true,
         };
-        if still { changed() } else { stale() }
+        if still { conflict() } else { stale() }
     }
 }
 
@@ -993,7 +1140,7 @@ fn write_error(error: WriteError) -> ApiError {
         WriteError::UnsafePath => refused_write(WriteRefusal::UnsafePath),
         WriteError::SecretSource => refused_write(WriteRefusal::ListenerSecretSource),
         WriteError::SecretContent => refused_write(WriteRefusal::ListenerSecretInContent),
-        WriteError::InvalidUtf8 => invalid(),
+        WriteError::InvalidUtf8 | WriteError::MissingDirectory => invalid(),
         WriteError::Unavailable => unavailable().with_details(json!({"stage":"write"})),
         WriteError::PartialReplacement => unavailable().with_details(json!({"stage":"partial_replace","written":true,"committed":false})).without_retry_after(),
         WriteError::ChangedButNotDurable => {

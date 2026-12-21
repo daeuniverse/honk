@@ -113,7 +113,7 @@ impl GroupManager {
 }
 impl ScoreRoute {
     pub fn is_current(&self) -> bool {
-        self.path.owner.0.load(Ordering::Acquire)
+        self.path.owner.active.load(Ordering::Acquire)
     }
     pub fn context(&self) -> &ScoreSelectionContext {
         &self.context
@@ -450,9 +450,14 @@ impl ScoreFlow {
         if outcome == ScoreOutcome::Shutdown {
             self.retain_leases();
         }
+        let mut wake_recovery = false;
         for scope in self.scopes.drain(..) {
             let mut s = scope.shard.lock();
             if scope.current(&s) {
+                let udp_was_closed = s.network == SelectionNetwork::Udp
+                    && s.members
+                        .get(&scope.node)
+                        .is_some_and(model::Member::closed);
                 s.settle(
                     &scope,
                     &self.route.context,
@@ -460,10 +465,15 @@ impl ScoreFlow {
                     self.started,
                     now,
                 );
+                wake_recovery |=
+                    udp_was_closed && s.members.get(&scope.node).is_some_and(|m| !m.closed());
             } else if scope.calibration.is_some() {
                 // A stale admission still owns its trial, never the new member's health.
                 scope.settle_trial(&mut s, model::TrialOutcome::Cancelled);
             }
+        }
+        if wake_recovery {
+            self.route.path.owner.notify_health_changed();
         }
     }
 }

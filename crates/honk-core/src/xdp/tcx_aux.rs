@@ -465,12 +465,14 @@ impl PreparedAux {
         let timer = None;
         tokio::pin!(timer);
         poll_fn(|cx| {
-            let more = owner.driver.service_closing(cx, Instant::now());
+            let now = Instant::now();
+            let more = owner.driver.service_closing(cx, now);
             if owner.driver.is_returned() {
                 return Poll::Ready(());
             }
             if more
-                || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready()
+                || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), now, cx)
+                    .is_ready()
             {
                 cx.waker().wake_by_ref();
             }
@@ -503,9 +505,10 @@ impl PreparedAux {
             _ = shutdown.wait() => return Ok(()),
             result = activate => result.with_context(|| format!("{kind} activation cancelled"))?,
             _ = poll_fn(|cx| {
-                let more = owner.driver.service(cx, Instant::now());
+                let now = Instant::now();
+                let more = owner.driver.service(cx, now);
                 if owner.endpoints.is_closing() { return Poll::Ready(()); }
-                if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), now, cx).is_ready() { cx.waker().wake_by_ref(); }
                 Poll::Pending
             }) => return Ok(()),
         }
@@ -579,7 +582,7 @@ impl PreparedAux {
                             Err(e) => return Poll::Ready(Event::Lost(e.into())),
                         }
                     }
-                    if tun::pump::poll_deadline(check.as_mut(), due, cx).is_ready() {
+                    if tun::pump::poll_deadline(check.as_mut(), due, Instant::now(), cx).is_ready() {
                         return Poll::Ready(Event::Check);
                     }
                     let more = if matches!(state, State::Active | State::Refreshing) {
@@ -598,7 +601,7 @@ impl PreparedAux {
                             Err(error) => return Poll::Ready(Event::Lost(error)),
                         }
                     } else { owner.driver.service(cx, Instant::now()) };
-                    if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                    if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), Instant::now(), cx).is_ready() { cx.waker().wake_by_ref(); }
                     Poll::Pending
                 }) => event,
             };

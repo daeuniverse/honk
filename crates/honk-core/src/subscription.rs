@@ -40,6 +40,7 @@ pub(crate) use supervisor::{
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
+pub(crate) const REDIRECT_DOWNGRADE: &str = "redirect_downgrade";
 
 /// How long a whole subscription fetch, its redirects included, may take.
 const SUBSCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -445,20 +446,27 @@ fn has_private_literal_host(url: &url::Url) -> bool {
     }
 }
 
-fn subscription_redirect_error(previous: &url::Url, next: &url::Url) -> Option<&'static str> {
-    if previous.scheme() == "https" && next.scheme() != "https" {
-        Some("subscription redirected from https to plaintext")
-    } else if has_private_literal_host(next) && !has_private_literal_host(previous) {
-        Some("subscription redirected to a private address")
-    } else {
-        None
+fn check_subscription_redirect(
+    origin: &url::Url,
+    previous: &url::Url,
+    next: &url::Url,
+    subscription: &Subscription,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(next.scheme(), "http" | "https"),
+        "unsupported subscription redirect scheme"
+    );
+    if previous.scheme() == "https" && next.scheme() == "http" {
+        return Err(route::DownloadFailed::new(subscription, REDIRECT_DOWNGRADE, None).into());
     }
+    anyhow::ensure!(
+        !has_private_literal_host(next) || has_private_literal_host(origin),
+        "subscription redirected to a private address"
+    );
+    Ok(())
 }
 
-/// Carries the request headers over a followed redirect, on the direct and
-/// the routed fetch alike. Leaving the previous origin drops credentials and
-/// a configured Host; the previous URL becomes the Referer unless the hop
-/// goes from https to http.
+/// Only admitted redirects inherit headers; credentials and Host must not cross origins.
 fn follow_subscription_redirect(
     previous: &url::Url,
     next: &url::Url,
@@ -481,14 +489,12 @@ fn follow_subscription_redirect(
             headers.remove(name);
         }
     }
-    if previous.scheme() != "https" || next.scheme() == "https" {
-        let mut referer = previous.clone();
-        let _ = referer.set_username("");
-        let _ = referer.set_password(None);
-        referer.set_fragment(None);
-        if let Ok(value) = header::HeaderValue::from_str(referer.as_str()) {
-            headers.insert(header::REFERER, value);
-        }
+    let mut referer = previous.clone();
+    let _ = referer.set_username("");
+    let _ = referer.set_password(None);
+    referer.set_fragment(None);
+    if let Ok(value) = header::HeaderValue::from_str(referer.as_str()) {
+        headers.insert(header::REFERER, value);
     }
 }
 
@@ -558,9 +564,7 @@ fn subscription_request_headers(sub: &Subscription) -> anyhow::Result<http::Head
     Ok(headers)
 }
 
-/// Fetches the subscription over `hop`, direct or routed alike. Redirects
-/// are followed here, not by the client, so each hop is checked against the
-/// original origin and cross-origin hops drop credentials.
+/// One deadline covers the entire redirect chain, whether direct or routed.
 async fn fetch_following(
     sub: &Subscription,
     mut hop: route::Hop<'_>,
@@ -586,9 +590,7 @@ async fn fetch_following(
             // Redirect userinfo must not restore credentials after an origin change.
             let _ = next.set_username("");
             let _ = next.set_password(None);
-            if let Some(reason) = subscription_redirect_error(&origin, &next) {
-                anyhow::bail!(reason);
-            }
+            check_subscription_redirect(&origin, &url, &next, sub)?;
             follow_subscription_redirect(&url, &next, &mut headers);
             url = next;
             continue;
@@ -605,6 +607,15 @@ async fn fetch_following(
         return Ok((reply.body.to_vec(), userinfo));
     }
     unreachable!("redirect bound checked before following");
+}
+
+async fn fetch_stopped(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match stop {
+        Some(stop) => {
+            let _ = stop.wait_for(|stopped| *stopped).await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 enum SubscriptionHttp {
@@ -673,7 +684,7 @@ impl SubscriptionManager {
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Vec<Node>> {
         let start = diagnostics.len();
-        let (parsed, content, _) = self.fetch_content(sub, diagnostics).await?;
+        let (parsed, content, _) = self.fetch_content(sub, diagnostics, None).await?;
         Self::persist_content(sub, store, content, diagnostics, start).await;
         Ok(parsed.nodes)
     }
@@ -682,11 +693,16 @@ impl SubscriptionManager {
         &self,
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
+        mut stop: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> anyhow::Result<(ParsedSubscription, String, SubscriptionUserinfo)> {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
-                SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
-                SubscriptionHttp::Owned(network) => network.fetch(sub).await?,
+                SubscriptionHttp::Shared(client) => tokio::select! {
+                    biased;
+                    _ = fetch_stopped(&mut stop) => anyhow::bail!("subscription fetch cancelled"),
+                    reply = fetch_body(client, sub) => reply?,
+                },
+                SubscriptionHttp::Owned(network) => network.fetch(sub, stop).await?,
             }
         } else {
             let routing = self.routing.get().ok_or_else(|| {
@@ -696,7 +712,11 @@ impl SubscriptionManager {
                 routing,
                 original: None,
             };
-            fetch_following(sub, hop).await?
+            tokio::select! {
+                biased;
+                _ = fetch_stopped(&mut stop) => anyhow::bail!("subscription fetch cancelled"),
+                reply = fetch_following(sub, hop) => reply?,
+            }
         };
         let content = finish_attempt(
             String::from_utf8(body).map_err(|_| {

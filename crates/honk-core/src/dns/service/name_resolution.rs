@@ -41,8 +41,8 @@ struct FamilyResponses<T = Vec<u8>> {
 
 impl<T> FamilyResponses<T> {
     fn fail_on_packet_rejection(self) -> anyhow::Result<Self> {
-        let keep = |r| match r {
-            Some(Err(e)) if honk_outbound::proxy::is_packet_rejection(&e) => Err(e),
+        let keep = |r: Option<anyhow::Result<T>>| match r {
+            Some(Err(e)) if honk_outbound::fault::is_local_refusal(e.as_ref()) => Err(e),
             other => Ok(other),
         };
         Ok(Self {
@@ -103,6 +103,14 @@ impl DnsService {
     ) -> anyhow::Result<ResolvedAddr> {
         let domain = normalize_domain(domain)?;
         if let Ok(ip) = domain.parse::<IpAddr>() {
+            if ip.is_ipv6()
+                && bootstrap::outbound_strategy(DnsStrategy::Both) == DnsStrategy::Ipv4Only
+            {
+                return Err(anyhow::Error::new(
+                    honk_outbound::fault::LocalRefusal::SocketProtection,
+                )
+                .context("IPv6 outbound addresses disabled for this tunnel"));
+            }
             return Ok(literal(ip));
         }
         let lease = self
@@ -124,6 +132,21 @@ impl DnsService {
                 ?source,
                 "DNS lookup"
             );
+            #[cfg(feature = "socket-protect")]
+            if source.is_none()
+                && let Some(lookup) = bootstrap::network_lookup(&domain, resources.strategy, None)
+            {
+                let (ipv4, ipv6) = operation
+                    .run(lookup)
+                    .await??
+                    .into_iter()
+                    .partition(IpAddr::is_ipv4);
+                return Ok(ResolvedAddr {
+                    ipv4,
+                    ipv6,
+                    min_ttl: 0,
+                });
+            }
             let eligible = verify
                 .filter(|(expected, _)| verification_allowed(*expected))
                 .map(|(_, used)| used);
@@ -198,6 +221,11 @@ impl DnsService {
             .map(|l| l.runtime())
             .or(paused.as_deref());
         let resources = runtime.map_or_else(|| self.resources(), |r| r.resources().clone());
+        #[cfg(feature = "socket-protect")]
+        if let Some(lookup) = bootstrap::network_lookup(&domain, resources.strategy, None) {
+            let _lease = lease?;
+            return Ok(Some(self.operation().run(lookup).await??));
+        }
         let Some(claim) = self
             .observer
             .sync(runtime, || node_host_claim(&resources, &domain))
@@ -243,6 +271,8 @@ impl DnsService {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
+        let result =
+            result.and_then(|ips| ips.map(|ips| outbound_addresses(&domain, ips)).transpose());
         if result.is_err() && !failure_counted {
             self.node_host_failed(runtime, &domain);
         }
@@ -304,12 +334,20 @@ async fn resolve_alias(
     apply_strategy(&resources.strategy, domain, addresses)
 }
 
+fn outbound_addresses(domain: &str, ips: Vec<IpAddr>) -> anyhow::Result<Vec<IpAddr>> {
+    if bootstrap::outbound_strategy(DnsStrategy::Both) == DnsStrategy::Ipv4Only {
+        apply_strategy(&DnsStrategy::Ipv4Only, domain, ips)
+    } else {
+        Ok(ips)
+    }
+}
+
 pub(super) fn apply_strategy(
     strategy: &DnsStrategy,
     domain: &str,
     mut addresses: Vec<IpAddr>,
 ) -> anyhow::Result<Vec<IpAddr>> {
-    match strategy {
+    match bootstrap::outbound_strategy(*strategy) {
         DnsStrategy::Ipv4Only => addresses.retain(IpAddr::is_ipv4),
         DnsStrategy::Ipv6Only => addresses.retain(IpAddr::is_ipv6),
         DnsStrategy::PreferIpv4 => addresses.sort_by_key(IpAddr::is_ipv6),
@@ -394,6 +432,7 @@ async fn exchange_families(
                     None,
                     CacheAccess::Normal,
                     source.is_none(),
+                    false,
                     verification,
                     history.then_some(&mut route),
                 )
@@ -420,7 +459,7 @@ async fn exchange_families(
             result.map(|outcome| outcome.rendered).map_err(Into::into)
         })
     };
-    let (ipv4, ipv6) = match resources.strategy {
+    let (ipv4, ipv6) = match bootstrap::outbound_strategy(resources.strategy) {
         DnsStrategy::Ipv4Only => (Some(family(1).await), None),
         DnsStrategy::Ipv6Only => (None, Some(family(28).await)),
         _ => {
@@ -474,4 +513,95 @@ fn resolved_from_responses(responses: FamilyResponses) -> ResolvedAddr {
         ipv6,
         min_ttl: minimum.unwrap_or(60),
     }
+}
+
+#[cfg(all(test, feature = "socket-protect"))]
+#[tokio::test]
+async fn network_resolution_precedes_subtag_and_pinned_node_lookups() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_NETWORK_DNS_CHILD",
+        "dns::service::name_resolution::network_resolution_precedes_subtag_and_pinned_node_lookups",
+    ) {
+        return;
+    }
+    use honk_outbound::util::ProtectPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Answers(AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Answers {
+        async fn answer(&self, _: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let query = honk_dns::query::QueryContext::parse(wire)?;
+            let mut response = honk_dns::response::make_empty_response(wire, &query);
+            if query.qtype().unwrap().get() == 1 {
+                response
+                    .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 90]);
+                response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            }
+            Ok(response)
+        }
+    }
+    let dns=honk_config::parser::parse_dae_config("dns {\n upstream { tagged: 'udp://127.0.0.1:53' -> direct }\n routing {\n request {\n subtag(Airport) -> tagged\n }\n }\n}").unwrap().dns;
+    let count = Arc::new(Answers(AtomicUsize::new(0)));
+    let mut resources = crate::dns::fixtures::scripted(dns, count.clone());
+    let host = "proxy.invalid";
+    let claims = crate::dns::node_host::compile(
+        [(host.to_owned(), Some(vec!["Airport".into()]))].into(),
+        &resources.pipeline,
+    );
+    Arc::get_mut(&mut resources).unwrap().node_hosts = claims;
+    let service = DnsService::standalone(resources);
+    assert!(service.claims_node_host(host));
+    bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(&service)));
+    let pinned = service.pin_name_resolution(None).unwrap();
+    for ok in [true, false] {
+        ProtectPolicy::set_engine_resolver(Some(Arc::new(move |name| {
+            assert_eq!(name, "proxy.invalid");
+            if ok {
+                Ok(vec!["127.0.0.1".parse().unwrap()])
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        })));
+        for result in [
+            bootstrap::resolve(host).await.map_err(Into::into),
+            service.resolve_node_host(host).await.map(Option::unwrap),
+            pinned.resolve_node_server(host, true).await,
+            pinned.resolve_node_server(host, false).await,
+            service.resolve_name(host).await.map(|r| r.ipv4),
+        ] {
+            if ok {
+                assert_eq!(result.unwrap(), ["127.0.0.1".parse::<IpAddr>().unwrap()]);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+    }
+    ProtectPolicy::set_engine_resolver(None);
+    assert_eq!(
+        bootstrap::resolve(host).await.unwrap(),
+        ["192.0.2.90".parse::<IpAddr>().unwrap()]
+    );
+    assert_ne!(count.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn family_responses_propagates_socket_protection_refusal() {
+    use honk_outbound::fault::{LocalRefusal, local_refusal};
+    let refused = FamilyResponses::<Vec<u8>> {
+        ipv4: Some(Err(anyhow::Error::new(LocalRefusal::SocketProtection))),
+        ipv6: None,
+    };
+    let err = refused.fail_on_packet_rejection().err().unwrap();
+    assert_eq!(
+        local_refusal(err.as_ref()),
+        Some(LocalRefusal::SocketProtection)
+    );
+    let ordinary = FamilyResponses::<Vec<u8>> {
+        ipv4: Some(Err(anyhow::anyhow!("timeout"))),
+        ipv6: None,
+    };
+    assert!(ordinary.fail_on_packet_rejection().is_ok());
 }

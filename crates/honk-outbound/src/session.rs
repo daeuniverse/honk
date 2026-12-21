@@ -455,6 +455,7 @@ pub struct SessionPool<S: ManagedSession + 'static> {
     state: Arc<AtomicUsize>,
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     capacity_notify: Arc<Notify>,
+    work_notify: Arc<Notify>,
     dial_admission: RwLock<Option<crate::runtime::CapturedDialAdmission>>,
     task_scope: crate::runtime::TaskScope,
 }
@@ -477,6 +478,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             state: Arc::new(AtomicUsize::new(PoolState::Running as usize)),
             shutdown_tx: Arc::new(shutdown_tx),
             capacity_notify: Arc::new(Notify::new()),
+            work_notify: Arc::new(Notify::new()),
             dial_admission: RwLock::new(None),
             task_scope: crate::runtime::TaskScope::capture(),
         }
@@ -729,6 +731,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     let task_pool = Arc::clone(&self.pool);
                     let task_state = Arc::clone(&self.state);
                     let capacity_notify = Arc::clone(&self.capacity_notify);
+                    let work_notify = Arc::clone(&self.work_notify);
                     let config = self.config.clone();
                     let mut task_shutdown_rx = self.shutdown_tx.subscribe();
                     let dial_scope = self
@@ -787,7 +790,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                         DialSignal::Done
                                     }
                                     Ok(Err(e)) => {
-                                        let backoff = if crate::proxy::is_packet_rejection(&e) {
+                                        let backoff = if crate::fault::is_local_refusal(e.as_ref()) {
                                             None
                                         } else {
                                             Some(Self::record_dial_failure(&mut pool, &config))
@@ -825,8 +828,12 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                 }
                             }
                         };
+                        let published = matches!(signal, DialSignal::Done);
                         let _ = done.send(signal);
                         capacity_notify.notify_waiters();
+                        if published {
+                            work_notify.notify_one();
+                        }
                     }));
                     if spawned.is_none() {
                         // A refused task is dropped unpolled, so its DialGuard
@@ -864,7 +871,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 DialSignal::Failed(e) => {
                     let error = anyhow::Error::new(e);
                     if self.config.spread_sessions
-                        && !crate::proxy::is_packet_rejection(&error)
+                        && !crate::fault::is_local_refusal(error.as_ref())
                         && self.has_usable_session()
                     {
                         continue;
@@ -952,6 +959,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         session.bind_capacity_notify(Arc::clone(&self.capacity_notify));
         self.pool.lock().sessions.push(Arc::clone(session));
         self.capacity_notify.notify_waiters();
+        self.work_notify.notify_one();
     }
 
     /// Current metrics snapshot.

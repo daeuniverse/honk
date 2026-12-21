@@ -142,6 +142,18 @@ async fn updates_verified_bytes_and_keeps_loaded_metadata_after_disk_edits() {
     let terminal = fixture.terminal(&operation).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
     assert_eq!(terminal["kind"], "geodata_update");
+    let rules = fixture.get("/api/v1/rules").await;
+    let cfg = fixture.get(CONFIG).await;
+    let origin = &rules["fallback"]["source"];
+    assert!(origin["span"].is_object());
+    assert!(
+        cfg["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == origin["source_id"]
+                && s["content_sha256"] == origin["content_sha256"])
+    );
     assert_eq!(
         terminal["result"]["assets"][0]["source_redacted"],
         old["assets"][0]["source_redacted"]

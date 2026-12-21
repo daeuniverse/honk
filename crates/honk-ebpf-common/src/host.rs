@@ -1,5 +1,6 @@
 //! Socket-owned gateway identity and native-endian TUN source facts.
 
+#[cfg(feature = "ebpf-types")]
 use crate::conn::FlowMapValue;
 
 /// First complete normalized process identity observed on this socket.
@@ -114,12 +115,14 @@ pub struct HostSocketPayload {
 }
 
 /// Writer serialization lives outside the filter-readable payload map.
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HostSocketLock {
     pub lock: aya_ebpf_bindings::bindings::bpf_spin_lock,
     pub padding: u32,
 }
+#[cfg(feature = "ebpf-types")]
 pub type HostSequence = FlowMapValue<u64>;
 
 // Every shared payload has explicit fields covering its complete C layout.
@@ -143,10 +146,13 @@ const _: () = assert!(core::mem::size_of::<HostSocketPayload>() == 520);
 const _: () = assert!(core::mem::align_of::<HostSocketPayload>() == 8);
 const _: () = assert!(core::mem::offset_of!(HostSocketPayload, version) == 0);
 const _: () = assert!(core::mem::offset_of!(HostSocketPayload, value) == 8);
-const _: () = assert!(core::mem::size_of::<HostSocketLock>() == 8);
-const _: () = assert!(core::mem::offset_of!(HostSocketLock, lock) == 0);
-const _: () = assert!(core::mem::offset_of!(HostSocketLock, padding) == 4);
-const _: () = assert!(core::mem::size_of::<HostSequence>() == 16);
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    assert!(core::mem::size_of::<HostSocketLock>() == 8);
+    assert!(core::mem::offset_of!(HostSocketLock, lock) == 0);
+    assert!(core::mem::offset_of!(HostSocketLock, padding) == 4);
+    assert!(core::mem::size_of::<HostSequence>() == 16);
+};
 #[cfg(test)]
 mod tests {
     use super::*;

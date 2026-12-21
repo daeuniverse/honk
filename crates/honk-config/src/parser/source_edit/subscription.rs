@@ -22,6 +22,7 @@ pub struct SubscriptionOptions<'a> {
     pub update_interval: Option<u64>,
     pub user_agent: Option<&'a str>,
     pub cache: Option<bool>,
+    pub route: Option<&'a str>,
 }
 
 /// Append an unfetched HTTP(S) subscription, rejecting duplicate source names.
@@ -49,6 +50,9 @@ pub fn append_subscription_source(
     if let Some(cache) = options.cache {
         fields.push(format!("cache: {cache}"));
     }
+    if let Some(route) = options.route {
+        fields.push(format!("route: {}", quote_dae_scalar(route)?));
+    }
     let (entry, config) = managed_entry("subscription", name, &quote(url)?, &fields)?;
     let [subscription] = config.subscriptions.as_slice() else {
         return Err(SourceEditError::default());
@@ -60,8 +64,14 @@ pub fn append_subscription_source(
         || subscription.update_interval
             != options.update_interval.unwrap_or(defaults.update_interval)
         || subscription.cache != options.cache.unwrap_or(defaults.cache)
+        || subscription.download_detour != options.route.unwrap_or_default()
     {
         return Err(SourceEditError::default());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(SourceEditError::with_reason(Some(
+            "subscription URL must use http:// or https://",
+        )));
     }
     let document = managed_document(source)?;
     let sections = document
@@ -122,9 +132,10 @@ fn subscription_range(
         &sections,
         assets,
         &mut diagnostics,
-        |existing, span| {
-            if matches(existing) {
-                if let Some(span) = span {
+        |existing, spans| {
+            if matches(&existing) {
+                if spans.removable {
+                    let span = spans.declaration;
                     ambiguous |= target.replace(span.start..span.end).is_some();
                 } else {
                     ambiguous = true;
@@ -145,6 +156,7 @@ pub struct SubscriptionEdit<'a> {
     pub user_agent: Option<Option<&'a str>>,
     pub update_interval: Option<u64>,
     pub cache: Option<bool>,
+    pub route: Option<Option<&'a str>>,
 }
 
 fn entry_at<'d, 'a>(segment: Segment<'d, 'a>, start: usize) -> Option<Segment<'d, 'a>> {
@@ -220,6 +232,9 @@ pub fn edit_subscription_source(
     if let Some(cache) = patch.cache {
         target.cache = cache;
     }
+    if let Some(route) = patch.route {
+        target.download_detour = route.unwrap_or(&assets.route).to_owned();
+    }
 
     let content = &source.content;
     let newline = line_ending(content);
@@ -235,7 +250,10 @@ pub fn edit_subscription_source(
     let header = Text::segment(&entry);
     let mut ua = patch.user_agent;
     let mut additions = String::new();
-    let only_name = ua.is_none() && patch.update_interval.is_none() && patch.cache.is_none();
+    let only_name = ua.is_none()
+        && patch.update_interval.is_none()
+        && patch.cache.is_none()
+        && patch.route.is_none();
     let keep_header = header.kv().is_some_and(|(key, value)| {
         key.unquote().raw() == old.name
             && (only_name
@@ -274,6 +292,14 @@ pub fn edit_subscription_source(
             patch.update_interval.map(|s| Some(format!("{s}s"))),
         ),
         ("cache", patch.cache.map(|cache| Some(cache.to_string()))),
+        (
+            "route",
+            patch
+                .route
+                .map(|route| route.map(quote_dae_scalar).transpose())
+                .transpose()?,
+        ),
+        ("download_detour", patch.route.map(|_| None)),
     ] {
         let Some(replacement) = change else { continue };
         let mut fields = Vec::new();

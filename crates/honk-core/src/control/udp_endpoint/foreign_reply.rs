@@ -18,6 +18,7 @@ pub(super) struct ForeignReplySockets {
     /// Foreign sockets never exceed seven per endpoint of capacity.
     limit: usize,
     cache: Mutex<LruCache<ReplyKey, CachedReply>>,
+    pub(super) janitor_work: Notify,
 }
 
 impl ForeignReplySockets {
@@ -29,6 +30,7 @@ impl ForeignReplySockets {
             )),
             limit: capacity_limit.saturating_mul(MAX_REPLY_SOCKETS_PER_ENDPOINT - 1),
             cache: Mutex::new(LruCache::unbounded()),
+            janitor_work: Notify::new(),
         }
     }
 
@@ -120,6 +122,7 @@ impl ForeignReplySockets {
                         .then(|| cache.pop_lru())
                         .flatten();
                     cache.push(key, (Arc::clone(&socket), now));
+                    self.janitor_work.notify_one();
                     overflow
                 };
                 (socket, overflow)
@@ -145,6 +148,10 @@ impl ForeignReplySockets {
             );
         }
         evicted.is_some()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.cache.lock().is_empty()
     }
 
     /// Closes sockets no peer has used for `idle`.

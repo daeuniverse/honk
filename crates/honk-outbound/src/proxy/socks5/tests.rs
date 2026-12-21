@@ -923,3 +923,43 @@ async fn network_policy_refuses_physical_udp_relay() {
     }));
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn socks5_udp_rejects_stale_epoch_during_associate() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::socks5::tests::socks5_udp_rejects_stale_epoch_during_associate",
+    ) {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        stream.write_all(&[0x05, 0x00]).await.unwrap();
+        let mut req = [0u8; 10];
+        stream.read_exact(&mut req).await.unwrap();
+        // Advance the network epoch mid-UDP-ASSOCIATE before returning a literal relay address.
+        crate::util::advance_network_epoch();
+        let reply = socks5_udp_associate_reply("127.0.0.1:4141".parse().unwrap());
+        stream.write_all(&reply).await.unwrap();
+    });
+    let Err(err) = Socks5Handler::new()
+        .dial_udp_transport(
+            &socks5_test_node(proxy_addr),
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+    else {
+        panic!("stale epoch during SOCKS5 UDP associate must fail");
+    };
+    peer.await.unwrap();
+    assert_eq!(
+        crate::fault::local_refusal(err.as_ref()),
+        Some(crate::fault::LocalRefusal::SocketProtection)
+    );
+}

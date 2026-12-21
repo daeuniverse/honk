@@ -10,12 +10,14 @@ use crate::observe::{Events, Observation, Owner, catalog::Catalog, flows::FlowSt
 pub(crate) struct NativeObservation {
     pub(crate) core: Arc<Observation>,
     pub(crate) events: Arc<EventHub>,
+    pub(crate) socket_errors: Arc<super::events::SocketErrorEmitter>,
     pub(crate) node_pages: NodePages,
     pub(crate) telemetry: super::telemetry::Telemetry,
     pub(crate) configuration: Arc<super::config::ConfigService>,
     pub(crate) operations: Arc<super::operations::OperationStore>,
     pub(crate) dns: Arc<super::dns::DnsApi>,
     pub(crate) probes: Arc<super::probes::ProbeService>,
+    pub(crate) exit_ip: super::exit_ip::ExitIpService,
     pub(crate) logs: Arc<super::logs::LogStore>,
     pub(crate) trace_rate: super::security::RequestRate,
     pub(crate) settings: super::settings::Settings,
@@ -53,11 +55,25 @@ impl NativeObservation {
         profile: super::AdmissionProfile,
     ) -> Arc<Self> {
         let config = Arc::clone(&control.published().load().config);
-        Arc::new(Self::with_degradations(
+        let native = Arc::new(Self::with_degradations(
             &config,
             control.degradations_handle(),
             profile,
-        ))
+        ));
+        let emitter = Arc::clone(&native.socket_errors);
+        control
+            .published()
+            .load()
+            .runtime_registry
+            .wireguard_socket_errors()
+            .install(move |fact| emitter.report(fact));
+        let sink: Arc<dyn crate::stats::SocketErrorSink> = Arc::clone(&native.socket_errors) as _;
+        control
+            .stats_handle()
+            .socket_errors
+            .set(Arc::downgrade(&sink))
+            .expect("native observation attached once");
+        native
     }
 
     /// `degradations` may already hold startup entries; every later change
@@ -112,15 +128,16 @@ impl NativeObservation {
         ));
         let owner = Self {
             core,
+            socket_errors: Arc::new(super::events::SocketErrorEmitter::new(Arc::clone(&events))),
             events,
             node_pages: NodePages::default(),
             telemetry: super::telemetry::Telemetry::new(
                 config.experimental.native_api.record_traffic,
-                config.experimental.native_api.record_memory,
             ),
             configuration,
             operations,
             dns,
+            exit_ip: super::exit_ip::ExitIpService::new(),
             probes,
             logs,
             trace_rate: super::security::RequestRate::new(),
@@ -149,6 +166,7 @@ impl Owner for NativeObservation {
 
     fn pause_probes(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async {
+            self.exit_ip.shutdown().await;
             match self.probes.pause().await {
                 Ok(()) | Err(super::probes::ProbeLifecycleError::Unavailable) => Ok(()),
                 Err(error) => Err(error.into()),

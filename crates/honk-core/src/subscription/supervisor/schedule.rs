@@ -14,6 +14,7 @@ pub(super) struct Provider {
     pub(super) authorized: AuthorizedSubscription,
     pub(super) schedule: ProviderSchedule,
     pub(super) failures: u32,
+    pub(super) needs_first_fetch: bool,
 }
 
 impl Provider {
@@ -22,9 +23,21 @@ impl Provider {
             authorized,
             schedule: ProviderSchedule::RefreshEligible(None),
             failures: 0,
+            needs_first_fetch: true,
         };
         provider.reset_deadline(Instant::now());
         provider
+    }
+
+    pub(super) fn due_on_resume(&mut self, now: Instant) -> bool {
+        match self.schedule {
+            ProviderSchedule::Deferred => false,
+            ProviderSchedule::RefreshEligible(Some(due)) if due <= now => {
+                self.reset_deadline(now);
+                true
+            }
+            ProviderSchedule::RefreshEligible(_) => self.needs_first_fetch,
+        }
     }
 
     pub(super) fn reset_deadline(&mut self, now: Instant) {
@@ -57,6 +70,10 @@ impl Provider {
         if matches!(self.schedule, ProviderSchedule::Deferred) {
             return;
         }
+        if error == Some("supervisor_stopped") {
+            return;
+        }
+        self.needs_first_fetch = false;
         let retry = matches!(error, Some("fetch_failed" | "route_unavailable"));
         if retry || self.failures != 0 {
             self.failures = if retry {

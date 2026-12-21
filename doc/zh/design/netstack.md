@@ -1,6 +1,6 @@
 # 用户态网络栈与 WireGuard 隧道
 
-`embedded` 构建支持调用方移交的单队列裸 IP TUN。调用方提供捕获预算，单个栈获得其中一半。Linux 守护进程则为所有 XDP/TUN scope 推导一份根捕获预算；有效内存未知时回退 `CAPTURE_MEMORY`（384 MiB），大内存主机会放大至最高 4 GiB。裸帧不含 virtio 头，始终校验和，不启用分段卸载。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
+`embedded` 构建支持调用方移交的单队列裸 IP TUN。调用方提供捕获预算（通过 `PacketScope::bare_tun` 适配 24–32 MiB 预算档位），单个栈获得其中一半并启用 15 秒 `FIN_WAIT_2` 孤儿超时；所有计账栈（`Stack::new_accounted`，涵盖 XDP、独立 TUN 与裸 TUN）在槽位压力下均会按 O(1) 淘汰最旧的未耗尽 `TIME_WAIT` 墓碑。Linux 守护进程则为所有 XDP/TUN scope 推导一份根捕获预算；有效内存未知时回退 `CAPTURE_MEMORY`（384 MiB），大内存主机会放大至最高 4 GiB。裸帧不含 virtio 头，始终校验和，不启用分段卸载。发往已配置虚拟 TUN DNS IP 的 `AppDirect` UDP/53 与 TCP/53 查询直接转发到物理后备 DNS（非 53 端口流量在本地拒绝）。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
 
 嵌入式启动忽略守护进程监听器的密码和 UI 设置。裸 TUN 读取线程意外退出时，引擎报告 `failed` 并撤销套接字保护。停止隧道仍会等待该线程退出并返回其错误。
 
@@ -88,7 +88,7 @@ Endpoint 模式只支持主动打开：`tcp_connect` 用 RFC 6056 算法 3 选�
 
 ### 关闭与生命周期
 
-- `tcp_shutdown` 只关闭写半边。`tcp_close` 立即释放应用句柄，由协议继续完成（排队数据之后发 FIN）；**带未读数据关闭，或处于 `SYN_RECEIVED` 时关闭，会发 RST**，与 Linux 一致。处于 `FIN_WAIT_2` 的孤儿流有 60 秒超时。
+- `tcp_shutdown` 只关闭写半边。`tcp_close` 立即释放应用句柄，由协议继续完成（排队数据之后发 FIN）；**带未读数据关闭，或处于 `SYN_RECEIVED` 时关闭，会发 RST**，与 Linux 一致。处于 `FIN_WAIT_2` 的孤儿流使用 `Config::fin_wait2_timeout`（默认 60 秒；嵌入式裸 TUN 在 `PacketScope::bare_tun` 中设为 15 秒）。
 - TIME_WAIT 与应用句柄分离。流保留 slab 槽（环、就绪位），直到应用读完所有数据并关闭句柄、最后一个 ACK 已发出；之后才压缩为不占 chunk 的小表项 `{tuple, snd_nxt, rcv_nxt, ts_recent, expiry, ack_due}`，持续 60 秒。收到合法的重传 FIN 时回 ACK 并重启计时；旧的重复数据段只回 ACK（[关闭语义](#关闭语义)）。到同一四元组的新连接只有在 RFC 6191 的时间戳与序号比较证明对端能区分两个化身时才可复用该表项，否则继续搜索端口（最多 32768 个候选，之后 `AddrInUse`）。哪一方保留 TIME_WAIT，以及透明模式的 SYN 如何重开四元组，见[关闭语义](#关闭语义)。
 - 终止错误：`Reset`、`TimedOut`（6 次 SYN 重传、15 次连续 RTO 退避、连续 15 次无 ACK 应答的零窗口探测、孤儿超时，或对启用了 keepalive 的透明模式已接受流，keepalive 探测无应答）和 `Unreachable`。TCP keepalive 默认关闭，只有 `AcceptOpts::keepalive` 设置后才启用（[Keepalive](#keepalive)）。
 
@@ -127,7 +127,7 @@ ACK 取得进展时，同时撤销旧 PTO deadline 与已到期但尚未物化�
 
 ### 计账构造与保留报文
 
-`Stack::new_accounted(cfg, now, max_slots)` 要求 `cfg.shared_budget`，并在构造前预留保守的容量上界。缺预算、算术溢出和容量不足分别返回 `ConstructionError`。`max_slots` 包括活动、空闲、TIME_WAIT 和代际耗尽的槽位；新接纳失败不能删除旧墓碑。`set_accepting(false)` 只关闭新的被动接纳，包括重组后出现的 SYN；既有流和协议输出继续推进。
+`Stack::new_accounted(cfg, now, max_slots)` 要求 `cfg.shared_budget`，并在构造前预留保守的容量上界。缺预算、算术溢出和容量不足分别返回 `ConstructionError`。`max_slots` 限制活动、空闲、TIME_WAIT 和代际耗尽的槽位总数；当 slab 已满（`!can_insert`）时，新接纳会通过侵入式双向链表在 O(1) 时间内淘汰最旧的未耗尽 TIME_WAIT 墓碑，而不会突破 `max_slots`。`set_accepting(false)` 只关闭新的被动接纳，包括重组后出现的 SYN；既有流和协议输出继续推进。
 
 `overhead_reserved()` 表示预留容量，不是实测驻留字节或 RSS。它覆盖元数据、集合扩容/rehash 峰值及保留缓存/临时容量；动态载荷、ring 索引和 RACK 承诺使用同一预算。计账 scope 需要同时容纳该预留量和已接纳载荷承诺；普通 `Stack::new` 与 WireGuard 默认值不变。
 
@@ -207,11 +207,11 @@ Capture 退役以 `PacketEndpoints::retains` 为准，包括控制器 DNS 查询
 
 plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts 保留独立的执行域，不另设 DNS 表。
 
-`control::netstack` 的捕获构造函数与 `ControlPlane::capture_budget` 使 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。单队列 TUN 与嵌入式裸 TUN 使用 `capture_scope_with_output`，多队列 TUN 使用 `capture_tun_realm`，XDP 使用 `capture_realm_for_workers`。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动时按 `(effective / 8).clamp(384 MiB, 4 GiB)` 计算根预算，并受 `min(effective, max(64 MiB, effective / 2))` 约束，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。
+`control::netstack` 的捕获构造函数与 `ControlPlane::capture_budget` 使 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。单队列 TUN 使用 `capture_scope_with_output`，嵌入式裸 TUN 使用 `PacketScope::bare_tun`（`max_slots = live * 7 / 2`，`mtu > 4096` 时 `bulk_frames = 16` 否则 `64`，`fin_wait2_timeout = 15 s`），多队列 TUN 使用 `capture_tun_realm`，XDP 使用 `capture_realm_for_workers`。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动时按 `(effective / 8).clamp(384 MiB, 4 GiB)` 计算根预算，并受 `min(effective, max(64 MiB, effective / 2))` 约束，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。
 
-准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 初始使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
+准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。`ScopeFrameLayout` 将控制帧上限固定为 `MAX_CONTROL_FRAME = 1500` 字节，因此 CPU backing 在分配前按每 scope `control_frames * frame_size.min(1500) + bulk_frames * frame_size` 字节计费（默认 `frame_size` 为 `mtu.max(1280)`）：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 初始使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节 bulk 输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
 
-Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
+Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值（`map_shards(<=256) = 2`，其余为 `8`）和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB）；裸模式下 `ReceiveSlots` 在连续 2 次满载积压读取后最多扩至 4 槽，空闲 10 秒后缩回 1 槽。闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
 XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢出且不超过 4096 字节时，TX 可用单帧（Ethernet 加最多两层 VLAN 标签）。这不保证 RX 也是单帧；仍须校验分散聚集（SG）能力和实际绑定。
 
@@ -246,7 +246,7 @@ honk 先绑定 Port，再尝试扩窗，不会为此降低 RX 档位。单个 ow
 
 独立 TUN 的工作线程默认使用 4 KiB 的 `tcp_chunk`。仅当 IPv4 和 IPv6 均启用 TSO、捕获预算至少为 384 MiB，且该线程的 TCP 池按配置的流数均摊后每流至少有 96 KiB 时，才改用 16 KiB。
 
-单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
+单队列 TUN 预留 32 个 control 帧（每帧 1,500 字节）与 128 个 bulk 帧（每帧 65,535 字节），使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 CPU 帧存储计费 `32 * 1,500 + 128 * 65,535 = 8,436,480` 字节。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 
@@ -435,6 +435,7 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 | `fragment_limits` | `FragmentLimits::default()` | 透明：重组限制。 |
 | `shared_budget` | `None` | 所有模式；透明模式的重组也计入其中。 |
 | `tcp_chunk` | `None` | 两种模式：默认 Endpoint 16 KiB / 透明 4 KiB；显式值 4..=64 KiB；`Config::chunk()` 返回实际大小。 |
+| `fin_wait2_timeout` | `Duration::from_secs(60)` | 从 `FIN_WAIT_2` 关闭后的孤儿超时（`PacketScope::bare_tun` 设为 15 秒）。 |
 
 `StackStats` 包含 `drops`（按 `DropReason`，现含 `HalfOpen` 和 `Capacity`）、`half_open`（SYN 到握手结束之间的流数）、`timewait_entries`、`control_dropped`、`rx_packets`、`tx_packets`、`flows`、`memory_committed` 和 `memory_allocated`。RX/TX 包计数统计传入/输出的包，一个 super-packet 算一个，而不是它代表的线上段数。重组和 ICMP 的计数器是内部的，不导出。
 

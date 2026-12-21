@@ -521,6 +521,13 @@ pub(super) async fn deliver_source_reply_batch(
     }
     match target {
         SourceReplyTarget::Flow { endpoint, source } => {
+            let Ok(_delivery) = pool
+                .bare_idle
+                .map(|_| endpoint.begin_delivery())
+                .transpose()
+            else {
+                return SourceReplyDisposition::Drop;
+            };
             notices.enter(&endpoint);
             endpoint.native.reply_received();
             if source.is_ipv4() != owner.scope.client.is_ipv4() {

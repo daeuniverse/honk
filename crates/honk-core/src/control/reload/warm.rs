@@ -83,6 +83,8 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         if *stop.borrow() || resources.generation.is_shutdown() {
             return;
         }
+        #[cfg(test)]
+        crate::test_support::autonomous_turn();
         let (connect_timeout, candidates) = {
             let current = published.load();
             let config = &current.config;

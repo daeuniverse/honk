@@ -69,7 +69,7 @@ pub async fn relay_proxy(
         }
         Err(proxy) => proxy,
     };
-    relay_plain_proxy(client, proxy, client_addr, target_addr, progress).await
+    relay_plain_proxy(client, proxy, client_addr, target_addr, progress, None).await
 }
 
 /// Check whether a connection error is ignorable (normal connection closure).
@@ -263,6 +263,11 @@ const RELAY_BUF_SIZE: usize = u16::MAX as usize;
 // bulk flow, which uses the full frame size until an idle check window passes.
 const RELAY_BUF_MIN: usize = 8 * 1024;
 pub(crate) const COPY_BUFFER_MEMORY: usize = 2 * (RELAY_BUF_SIZE + RELAY_BUF_MIN);
+/// Base bare-TUN copy credit: both 8 KiB elastic directions plus 8 KiB headroom
+/// for both Sleep timers, TlsBatch base slots (2 × 4 KiB), and anytls_tun's <= 4 KiB loan Vec.
+pub(crate) const COPY_BUFFER_BASE: usize = 3 * RELAY_BUF_MIN;
+/// Incremental credit to upgrade one bare-TUN elastic copy direction from 8 KiB to RELAY_BUF_SIZE (65,535 B).
+const COPY_BUFFER_UPGRADE: usize = RELAY_BUF_SIZE - RELAY_BUF_MIN;
 // Both directions are polled by one task. Only one can hold an old and new buffer
 // during replacement, leaving the other small-buffer allowance for both boxed timers.
 const _: () = assert!(2 * size_of::<tokio::time::Sleep>() <= RELAY_BUF_MIN);
@@ -274,17 +279,6 @@ const RELAY_BUF_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_sec
 struct IdleShrink {
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
     armed_read: u64,
-}
-
-fn poll_idle_shrink(
-    idle_shrink: &mut Option<IdleShrink>,
-    buffer: &mut Box<[u8]>,
-    read_total: u64,
-    cx: &mut std::task::Context<'_>,
-) {
-    if buffer.len() > RELAY_BUF_MIN && idle_elapsed(idle_shrink, read_total, cx) {
-        *buffer = vec![0; RELAY_BUF_MIN].into_boxed_slice();
-    }
 }
 
 fn idle_elapsed(
@@ -419,7 +413,7 @@ where
     S1: AsyncRead + AsyncWrite + Send + Unpin,
     S2: AsyncRead + AsyncWrite + Send + Unpin,
 {
-    splice::relay_auto(client, proxy, client_addr, target_addr, None).await
+    splice::relay_auto(client, proxy, client_addr, target_addr, None, None).await
 }
 
 fn anytls_stream(
@@ -434,9 +428,18 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: RelayProgress,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     if let Some(buffered) = proxy.buffered_duplex_mut() {
-        relay_buffered(client, buffered, client_addr, target_addr, &progress).await
+        relay_buffered(
+            client,
+            buffered,
+            client_addr,
+            target_addr,
+            &progress,
+            budget,
+        )
+        .await
     } else if let Some(stream) = anytls_stream(&mut proxy) {
         relay_with(
             client,
@@ -444,6 +447,7 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
             client_addr,
             target_addr,
             &progress,
+            budget,
             transfer::anytls,
         )
         .await
@@ -454,18 +458,20 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
             client_addr,
             target_addr,
             Some(progress),
+            budget,
         )
         .await
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) async fn relay_tun_proxy(
     client: &mut crate::control::netstack::FlowIo,
     mut proxy: honk_outbound::ProxyStream,
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: RelayProgress,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     if let Some(stream) = anytls_stream(&mut proxy) {
         let chunk = client
@@ -478,23 +484,25 @@ pub(crate) async fn relay_tun_proxy(
             client_addr,
             target_addr,
             &progress,
+            budget,
             |way, cx, rd, wr| transfer::anytls_tun(way, cx, rd, wr, chunk),
         )
         .await;
     }
     if !proxy.reads_tls_records() {
-        return relay_plain_proxy(client, proxy, client_addr, target_addr, progress).await;
+        return relay_plain_proxy(client, proxy, client_addr, target_addr, progress, budget).await;
     }
     let chunk = client
         .tx_chunk_size()
         .map_err(|e| RelayError::new(e, true).into_anyhow())?;
-    let mut buffer = transfer::TlsBatch::new(chunk);
+    let mut buffer = transfer::TlsBatch::new(chunk, budget);
     relay_with(
         client,
         proxy.io_mut(),
         client_addr,
         target_addr,
         &progress,
+        budget,
         |way, cx, rd, wr| buffer.exchange(way, cx, rd, wr),
     )
     .await
@@ -506,6 +514,7 @@ async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: &RelayProgress,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     relay_with(
         client,
@@ -513,6 +522,7 @@ async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
         client_addr,
         target_addr,
         progress,
+        budget,
         transfer::buffered,
     )
     .await
@@ -524,6 +534,7 @@ async fn relay_with<C, P>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: &RelayProgress,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
     download: impl FnMut(
         &mut transfer::Way<'_>,
         &mut Context<'_>,
@@ -536,7 +547,7 @@ where
     P: AsyncWrite + Send + Unpin + ?Sized,
 {
     let start = tokio::time::Instant::now();
-    let result = transfer::duplex(&mut client, proxy, None, Some(progress), download).await;
+    let result = transfer::duplex(&mut client, proxy, None, Some(progress), budget, download).await;
     let _ = client.shutdown().now_or_never();
     let _ = proxy.shutdown().now_or_never();
     relay_outcome(result, start, client_addr, target_addr)
@@ -1148,7 +1159,7 @@ mod tests {
             let (mut app_rx, client_wr) = tokio::io::duplex(64);
             let (mut proxy, mut peer) = tokio::io::duplex(16 * 1024);
             let mut client = tokio::io::join(rd, client_wr);
-            let p = copy_phase(&mut client, &mut proxy, Some(&park), None);
+            let p = copy_phase(&mut client, &mut proxy, Some(&park), None, None);
             tokio::pin!(p);
 
             assert_eq!(feed.send(p.as_mut(), RELAY_BUF_MIN).await, RELAY_BUF_MIN);
@@ -1172,7 +1183,7 @@ mod tests {
             let (_app_rx, client_wr) = tokio::io::duplex(64);
             let (mut proxy, mut peer) = tokio::io::duplex(16 * 1024);
             let mut client = tokio::io::join(rd, client_wr);
-            let p = copy_phase(&mut client, &mut proxy, None, None);
+            let p = copy_phase(&mut client, &mut proxy, None, None, None);
             tokio::pin!(p);
 
             assert_eq!(feed.send(p.as_mut(), RELAY_BUF_MIN).await, RELAY_BUF_MIN);
@@ -1320,6 +1331,7 @@ mod tests {
                             })),
                             on_transfer: None,
                         }),
+                        None,
                     ),
                     async move {
                         let mut reply = [0; 4];
@@ -1419,6 +1431,7 @@ mod tests {
                 "127.0.0.1:1".parse().unwrap(),
                 "127.0.0.1:2".parse().unwrap(),
                 Some(progress),
+                None,
             ));
             if let Some(peer) = peer.as_mut() {
                 let mut received = [0; 6];

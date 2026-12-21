@@ -419,8 +419,7 @@ struct AdmissionPause {
 }
 
 impl UpstreamPool {
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn contains_upstream(&self, name: &str) -> bool {
+    pub fn contains_upstream(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
 

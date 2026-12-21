@@ -44,6 +44,8 @@ pub(super) struct ProviderCreate {
     pub(super) update_interval: Option<u64>,
     pub(super) user_agent: Option<String>,
     pub(super) cache: Option<bool>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) route: Option<String>,
 }
 
 impl ProviderCreate {
@@ -52,6 +54,7 @@ impl ProviderCreate {
             update_interval: self.update_interval,
             user_agent: self.user_agent.as_deref(),
             cache: self.cache,
+            route: self.route.as_deref(),
         }
     }
 }
@@ -67,10 +70,30 @@ pub(super) struct ProviderPatch {
     pub(super) update_interval: Option<u64>,
     #[serde(default, deserialize_with = "super::body::present")]
     pub(super) cache: Option<bool>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) route: Option<Option<String>>,
 }
 
 fn provider_field_error(message: &'static str, field: &str) -> ApiError {
     invalid_value(message, json!({"resource":"/providers", "field":field}))
+}
+
+pub(super) fn validate_provider_route(
+    route: Option<&str>,
+    config: &honk_config::Config,
+) -> Result<(), ApiError> {
+    if route.is_some_and(|route| {
+        route.trim().is_empty()
+            || route.chars().count() > 64
+            || route.chars().any(char::is_control)
+            || !config.valid_download_detour(route)
+    }) {
+        return Err(provider_field_error(
+            "Route must be direct, routing or a configured group of at most 64 characters without control characters",
+            "route",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_provider_options(
@@ -135,6 +158,7 @@ fn validate_provider_options(
 
 pub(super) enum Action {
     CreateNode,
+    CreateGroup,
     CreateProvider,
     EditProvider(String),
     DeleteNode(String),
@@ -144,6 +168,7 @@ pub(super) enum Action {
 pub(super) enum Mutation {
     CreateNode { name: String, source: NodeSource },
     CreateProvider(ProviderCreate),
+    CreateGroup(Box<super::groups::GroupCreate>),
     EditProvider { id: String, patch: ProviderPatch },
     DeleteNode(String),
     DeleteProvider(String),
@@ -315,6 +340,11 @@ pub(super) async fn mutate(
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
+    if matches!(action, Action::CreateGroup)
+        && let Some(WriteRefusal::WritesDisabled) = state.observation.configuration.write_refusal()
+    {
+        return Err(config::denied().with_reason(WriteRefusal::WritesDisabled));
+    }
     state.observation.configuration.manage_admission()?;
     let deleting = matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
     parse_query(request.uri(), &[], id)?;
@@ -343,6 +373,18 @@ pub(super) async fn mutate(
                     state.observation.providers.caches(),
                 )?;
                 Mutation::EditProvider { id, patch }
+            }
+            Action::CreateGroup => {
+                let group: super::groups::GroupCreate = super::body::decode(&body, invalid)?;
+                if state
+                    .observation
+                    .configuration
+                    .current_secrets()
+                    .contains(&group.name)
+                {
+                    return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
+                }
+                Mutation::CreateGroup(Box::new(group))
             }
             Action::CreateNode => {
                 let input: NodeCreate = super::body::decode(&body, invalid)?;

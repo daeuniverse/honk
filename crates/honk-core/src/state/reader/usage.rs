@@ -1,4 +1,4 @@
-use crate::state::cache::{CacheDb, CacheDbError, UsageHours};
+use crate::state::cache::{CacheDb, CacheDbError, UsageHours, UsageTotals};
 use std::sync::{Arc, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ impl CacheDb {
     ) -> Result<UsageHours, CacheDbError> {
         let conn = self.conn.lock().map_err(|_| CacheDbError::Closed)?;
         let mut statement = conn.prepare(
-            "SELECT bucket_start, upload_bytes, download_bytes FROM traffic_usage_hourly
+            "SELECT bucket_start, upload_bytes, download_bytes, connection_count FROM traffic_usage_hourly
             WHERE bucket_start BETWEEN ?1 AND ?2 ORDER BY bucket_start",
         )?;
         let rows = statement.query_map([cutoff, through], |row| {
@@ -45,7 +45,14 @@ impl CacheDb {
                 u64::try_from(value)
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
             };
-            Ok((row.get(0)?, (count(1)?, count(2)?)))
+            Ok((
+                row.get(0)?,
+                UsageTotals {
+                    upload_bytes: count(1)?,
+                    download_bytes: count(2)?,
+                    connections: count(3)?,
+                },
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -59,9 +66,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let db = CacheDb::in_dir(directory.path());
         let blocked = db.lock_for_test();
+        let t = |u, d, c| UsageTotals {
+            upload_bytes: u,
+            download_bytes: d,
+            connections: c,
+        };
         let mut receipt = db
             .queue_usage(
-                Arc::new([(0, (1, 2)), (3600, (3, 4))].into()),
+                Arc::new([(0, t(1, 2, 3)), (3600, t(3, 4, 5))].into()),
                 0,
                 UsageFlushMode::NonBlocking,
             )
@@ -74,7 +86,7 @@ mod tests {
         drop(blocked);
         receipt.await.unwrap().unwrap();
         db.queue_usage(
-            Arc::new([(3600, (5, 6))].into()),
+            Arc::new([(3600, t(5, 6, 7))].into()),
             3600,
             UsageFlushMode::Blocking,
         )
@@ -86,7 +98,7 @@ mod tests {
         let reopened = CacheDb::in_dir(directory.path());
         assert_eq!(
             reopened.usage_hours(0, 3600).unwrap(),
-            [(3600, (8, 10))].into()
+            [(3600, t(8, 10, 12))].into()
         );
     }
 }

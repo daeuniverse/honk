@@ -33,6 +33,7 @@ pub(crate) struct DownloadFailed {
     subscription: String,
     stage: &'static str,
     via: Option<Via>,
+    socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
     status: Option<http::StatusCode>,
     /// The io error behind a direct failure. Only its own text is kept: the
     /// error types around a request name its URL, which carries the token.
@@ -40,11 +41,12 @@ pub(crate) struct DownloadFailed {
 }
 
 impl DownloadFailed {
-    fn new(subscription: &Subscription, stage: &'static str, via: Option<Via>) -> Self {
+    pub(super) fn new(subscription: &Subscription, stage: &'static str, via: Option<Via>) -> Self {
         Self {
             subscription: subscription.name.clone(),
             stage,
             via,
+            socket_error: None,
             status: None,
             cause: None,
         }
@@ -76,6 +78,7 @@ impl std::fmt::Display for DownloadFailed {
             via,
             status,
             cause,
+            ..
         } = self;
         match *stage {
             "asset_too_large" => {
@@ -117,7 +120,9 @@ impl std::error::Error for DownloadFailed {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FetchFailure {
     pub(crate) stage: &'static str,
+    pub(crate) http_status: Option<u16>,
     pub(crate) via: Option<Via>,
+    pub(crate) socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
 }
 
 /// The stage a failed fetch stopped at: a download stage, or `parse_failed`
@@ -128,14 +133,18 @@ pub(crate) fn failure_stage(error: &anyhow::Error) -> Option<FetchFailure> {
     if let Some(failed) = error.downcast_ref::<DownloadFailed>() {
         return Some(FetchFailure {
             stage: failed.stage,
+            http_status: failed.status.map(|status| status.as_u16()),
             via: failed.via.clone(),
+            socket_error: failed.socket_error,
         });
     }
     error
         .downcast_ref::<honk_config::error::DetailedConfigError>()
         .map(|_| FetchFailure {
             stage: "parse_failed",
+            http_status: None,
             via: None,
+            socket_error: None,
         })
 }
 
@@ -182,13 +191,18 @@ impl Hop<'_> {
                             marked_http::read(response, wants_body, deadline.into(), max_bytes)
                                 .await
                                 .map(|reply| (reply, None))
-                                .map_err(|error| {
-                                    DownloadFailed::new(subscription, error.stage, None)
+                                .map_err(|error| DownloadFailed {
+                                    socket_error: error.socket_error(),
+                                    ..DownloadFailed::new(subscription, error.stage, None)
                                 })
                         }
                         Err(error) => match direct_stage(&error) {
                             Some((stage, cause)) => Err(DownloadFailed {
                                 cause,
+                                socket_error:
+                                    honk_outbound::socket_error::PhysicalSocketError::extract(
+                                        error.as_ref(),
+                                    ),
                                 ..DownloadFailed::new(subscription, stage, None)
                             }),
                             None => return Err(error),
@@ -217,9 +231,10 @@ impl Hop<'_> {
                     .await;
                 match fetched {
                     Ok((reply, _, via)) => Ok((reply, via)),
-                    Err(Failed::Stage(stage, via)) => {
-                        Err(DownloadFailed::new(subscription, stage, via))
-                    }
+                    Err(Failed::Stage(error, via)) => Err(DownloadFailed {
+                        socket_error: error.socket_error(),
+                        ..DownloadFailed::new(subscription, error.stage, via)
+                    }),
                     Err(Failed::Route(error)) => {
                         return Err(match error.downcast_ref::<NoUsableNode>() {
                             Some(unusable) => anyhow::Error::new(RouteUnavailable {

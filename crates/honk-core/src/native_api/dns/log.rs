@@ -110,7 +110,7 @@ fn page(
             },
             elapsed_ms: super::elapsed_ms(entry.elapsed),
         };
-        let charge = crate::api::encoded_len(&meta, usize::MAX)
+        let charge = crate::json::encoded_len(&meta, usize::MAX)
             .map_err(|_| unavailable(id))?
             .saturating_add(size_of::<Row<'_>>() + 16);
         let first = rows.is_empty();
@@ -150,7 +150,7 @@ fn page(
     secrets.mask_value(&mut page);
     // A single record is served whole; see `records::page_row`.
     let limit = if multiple { MAX_JSON_BYTES } else { usize::MAX };
-    let bytes = crate::api::encoded_len(&page, limit).map_err(|_| unavailable(id))?;
+    let bytes = crate::json::encoded_len(&page, limit).map_err(|_| unavailable(id))?;
     let mut body = Vec::with_capacity(bytes);
     serde_json::to_writer(&mut body, &page).map_err(|_| unavailable(id))?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())

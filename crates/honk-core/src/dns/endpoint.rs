@@ -142,8 +142,8 @@ impl DnsEndpoint {
                 anyhow::Error::new(error).context(format!("bootstrap resolve '{}'", self.host))
             }
         })?;
-        if records.min_ttl.is_none() {
-            // Hosts-file order is independent of the upstream dial strategy.
+        if records.sort_by_strategy {
+            // Hosts-file and host-network order is independent of the upstream dial strategy.
             let prefer_v6 = self.strategy == DnsStrategy::PreferIpv6;
             records.ips.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
         }

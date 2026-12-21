@@ -1,3 +1,4 @@
+use crate::socket_error::{PhysicalSocketError, RaceError};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -91,6 +92,7 @@ pub(super) async fn race_resolved_addrs<T, E, F, Fut>(
     dial: F,
 ) -> Option<Result<T, E>>
 where
+    E: RaceError,
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
@@ -104,6 +106,7 @@ pub(super) async fn race_resolved_addrs_with_stagger<T, E, F, Fut>(
     mut dial: F,
 ) -> Option<Result<T, E>>
 where
+    E: RaceError,
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
@@ -115,6 +118,7 @@ where
     let launch_delay = tokio::time::sleep_until(last_launch + stagger);
     tokio::pin!(launch_delay);
     let mut last_error = None;
+    let mut best: Option<(PhysicalSocketError, usize)> = None;
 
     loop {
         let has_queued = queued.len() != 0;
@@ -127,6 +131,11 @@ where
                     Ok(value) => return Some(Ok(value)),
                     Err(error) if terminal(&error) => return Some(Err(error)),
                     Err(error) => {
+                        if let Some(fact) = error.fact()
+                            && best.is_none_or(|(old, i)| (fact.os_error, index) < (old.os_error, i))
+                        {
+                            best = Some((fact, index));
+                        }
                         if last_error.as_ref().is_none_or(|(last_index, _)| index > *last_index) {
                             last_error = Some((index, error));
                         }
@@ -152,7 +161,12 @@ where
         }
     }
 
-    last_error.map(|(_, error)| Err(error))
+    last_error.map(|(_, error)| {
+        Err(match best {
+            Some((fact, _)) if error.fact().is_none() => error.with_fact(fact),
+            _ => error,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -188,6 +202,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn all_failed_adds_the_best_fact_to_the_original_control_error_only() {
+        use std::io;
+        let addrs = [v4(1), v6(1), v4(2), v6(2), v4(3)];
+        for (end, expected) in [(libc::ECONNREFUSED, v6(1)), (libc::EHOSTUNREACH, v4(3))] {
+            let err = race_resolved_addrs(
+                &addrs,
+                |_| false,
+                |addr| async move {
+                    let errno = if addr == addrs[4] {
+                        end
+                    } else if addr == addrs[0] {
+                        libc::ENETUNREACH
+                    } else {
+                        libc::EACCES
+                    };
+                    Err::<(), _>(PhysicalSocketError::annotate(
+                        addr.ip(),
+                        io::Error::from_raw_os_error(errno),
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err.kind(), io::Error::from_raw_os_error(end).kind());
+            assert_eq!(
+                err.to_string(),
+                io::Error::from_raw_os_error(end).to_string()
+            );
+            assert_eq!(err.fact().unwrap().dialed_ip, expected.ip());
+        }
+        let run = |terminal| async move {
+            race_resolved_addrs(
+                &addrs,
+                move |_| terminal,
+                |addr| async move {
+                    if addr == addrs[0] {
+                        Err(PhysicalSocketError::annotate(
+                            addr.ip(),
+                            io::Error::from_raw_os_error(libc::EACCES),
+                        ))
+                    } else {
+                        Ok(addr)
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(run(false).await.unwrap(), v6(1));
+        assert_eq!(
+            run(true).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn fallback_starts_after_stagger_and_cancels_loser() {
         struct Guard(Arc<AtomicUsize>);
         impl Drop for Guard {
@@ -207,7 +278,7 @@ mod tests {
                     async move {
                         let _guard = guard;
                         if addr.is_ipv4() {
-                            std::future::pending::<Result<SocketAddr, usize>>().await
+                            std::future::pending::<std::io::Result<SocketAddr>>().await
                         } else {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             Ok(addr)
@@ -216,7 +287,7 @@ mod tests {
                 }
             })
             .await;
-        assert_eq!(winner, Some(Ok(v6(1))));
+        assert_eq!(winner.unwrap().unwrap(), v6(1));
         assert_eq!(started.elapsed(), Duration::from_millis(270));
         assert_eq!(canceled.load(Ordering::SeqCst), 2);
     }
@@ -233,12 +304,12 @@ mod tests {
                     starts.fetch_add(1, Ordering::SeqCst);
                     async move {
                         tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok::<_, usize>(addr)
+                        Ok::<_, std::io::Error>(addr)
                     }
                 }
             })
             .await;
-        assert_eq!(result, Some(Ok(v4(1))));
+        assert_eq!(result.unwrap().unwrap(), v4(1));
         assert_eq!(started.elapsed(), Duration::from_millis(20));
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
@@ -262,12 +333,12 @@ mod tests {
                             1
                         };
                         tokio::time::sleep(Duration::from_millis(delay)).await;
-                        Err::<(), _>(addr)
+                        Err::<(), _>(std::io::Error::other(addr.to_string()))
                     }
                 }
             })
             .await;
-        assert_eq!(result, Some(Err(v6(1))));
+        assert_eq!(result.unwrap().unwrap_err().to_string(), v6(1).to_string());
         assert_eq!(
             *launches.lock(),
             vec![
@@ -301,12 +372,12 @@ mod tests {
                     async move {
                         let _guard = guard;
                         tokio::time::sleep(Duration::from_millis(20)).await;
-                        Err::<(), _>(addr)
+                        Err::<(), _>(std::io::Error::other(addr.to_string()))
                     }
                 }
             })
             .await;
-        assert_eq!(result, Some(Err(v6(2))));
+        assert_eq!(result.unwrap().unwrap_err().to_string(), v6(2).to_string());
         assert_eq!(peak.load(Ordering::SeqCst), MAX_IN_FLIGHT);
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }

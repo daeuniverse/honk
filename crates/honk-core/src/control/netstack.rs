@@ -278,6 +278,13 @@ struct Shared {
     _metadata: MemoryReservation,
 }
 
+// Only TcpNew installs this stamp. A retransmission and a queued application
+// must both spend the original SYN's time, on the original network.
+enum BareSyn {
+    Pending(Instant, honk_outbound::util::NetworkEpoch),
+    Held(Instant, honk_outbound::util::NetworkEpoch),
+}
+
 struct FlowSlot {
     id: FlowId,
     client: SocketAddr,
@@ -294,6 +301,7 @@ struct FlowSlot {
     tx: Option<Waker>,
     retire: Option<(u64, Waker)>,
     callback: Option<RetirementCallback>,
+    syn: Option<BareSyn>,
     accepted: bool,
     rx_admitted: bool,
     routing: Option<super::packet_endpoint::EndpointAdmission>,
@@ -320,6 +328,7 @@ impl FlowSlot {
             tx: None,
             retire: None,
             callback: None,
+            syn: None,
             accepted: false,
             rx_admitted: false,
             routing: None,
@@ -465,6 +474,7 @@ struct Inner {
     local_peers: Option<local::LocalPeers>,
     output_waker: Option<Waker>,
     endpoint_prepared: bool,
+    bare_stats: Option<Arc<crate::stats::StatsManager>>,
 }
 
 impl std::ops::Deref for Inner {
@@ -492,6 +502,7 @@ struct ProtocolCore {
     queued: usize,
     exported_cpu: [usize; 2],
     frame_size: usize,
+    control_frame_size: usize,
     cpu_tx_caps: TxCaps,
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
@@ -505,6 +516,9 @@ struct ProtocolCore {
     // Stack TX counts handoff to the lease. Scope stats count publication.
     #[cfg(packet_datapath)]
     unpublished_tun: u64,
+    // Packets consumed locally as TUN write-pressure drops rather than delivered to the kernel.
+    #[cfg(packet_datapath)]
+    dropped_tun: u64,
     reap_pending: bool,
     pending_routing: usize,
     waiters: Box<[Option<Registration>]>,
@@ -520,8 +534,11 @@ struct ProtocolCore {
     _storage: MemoryReservation,
 }
 
+const MAX_CONTROL_FRAME: usize = 1500;
+
 struct ScopeFrameLayout {
     config: FrameConfig,
+    control_frame_size: usize,
     max_slots: usize,
     aliases: usize,
     #[cfg(target_os = "linux")]
@@ -563,8 +580,11 @@ impl ScopeFrameLayout {
         };
         // Validate the ledger before reserving or allocating its backing.
         FrameLedger::<Option<FlowId>>::metadata_bytes(config).map_err(io::Error::other)?;
-        let storage_bytes = frame_size
-            .checked_mul(frames)
+        let control_frame_size = frame_size.min(MAX_CONTROL_FRAME);
+        let storage_bytes = limits
+            .control_frames
+            .checked_mul(control_frame_size)
+            .and_then(|c| c.checked_add(limits.bulk_frames.checked_mul(frame_size)?))
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("frame storage overflow"))?;
         let metadata_bytes = aliases
@@ -582,6 +602,7 @@ impl ScopeFrameLayout {
             .ok_or_else(|| invalid("runtime metadata overflow"))?;
         Ok(Self {
             config,
+            control_frame_size,
             max_slots: limits.max_slots,
             aliases,
             #[cfg(target_os = "linux")]
@@ -593,14 +614,20 @@ impl ScopeFrameLayout {
 
     fn allocate(&self, retained_frames: usize) -> ScopeFrames {
         let frame_count = self.config.tx_capacity;
+        let control_frames = self.config.control_frames;
+        let control_frame_size = self.control_frame_size;
         let frame_size = self.config.frame_size;
         ScopeFrames {
             frames: (0..retained_frames)
                 .map(|_| None)
-                .chain(
-                    (retained_frames..frame_count)
-                        .map(|_| Some(vec![0; frame_size].into_boxed_slice())),
-                )
+                .chain((retained_frames..frame_count).map(|i| {
+                    let len = if i < control_frames {
+                        control_frame_size
+                    } else {
+                        frame_size
+                    };
+                    Some(vec![0; len].into_boxed_slice())
+                }))
                 .collect(),
             output_peers: (0..frame_count).map(|_| None).collect(),
             #[cfg(target_os = "linux")]
@@ -666,6 +693,67 @@ impl Drop for OutputReservation<'_> {
 }
 
 impl PacketScope {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn udp_refuse(
+        &self,
+        scope: ScopeId,
+        binding: u64,
+        network: honk_outbound::util::NetworkEpoch,
+        original: &[u8],
+        how: honk_netstack::UdpRefuse,
+        current: impl FnOnce() -> bool,
+    ) {
+        self.0.with(|inner| {
+            if inner.bare_stats.is_none()
+                || self.scope() != scope
+                || self.binding() != binding
+                || binding & 1 != 0
+                || inner.custody.closing
+                || inner.custody.aborted
+                || inner.custody.finished
+                || inner.custody.rights != Rights::Driven
+                || inner
+                    .custody
+                    .capture_admission
+                    .as_ref()
+                    .is_some_and(|gate| !gate.load(Ordering::Acquire))
+                || !inner.protocol.stack.as_ref().is_some_and(Stack::accepting)
+            {
+                return;
+            }
+            let _ = network.with_current(|| {
+                if !current() {
+                    return;
+                }
+                let Ok(Some(lease)) = inner.reserve_output(TxClass::Control) else {
+                    return;
+                };
+                let mut reservation = OutputReservation {
+                    inner,
+                    lease: Some(lease),
+                };
+                let index = reservation.inner.index(lease);
+                let core = &mut reservation.inner.protocol;
+                let Some(stack) = core.stack.as_mut() else {
+                    return;
+                };
+                let out = core.frames[index].as_mut().expect("reserved control frame");
+                let Ok(Some(len)) = stack.udp_refuse(Instant::now(), how, original, out) else {
+                    return;
+                };
+                let tx = Transmit {
+                    len,
+                    gso: None,
+                    csum: honk_netstack::TxCsum::Full,
+                    flow: None,
+                    source: None,
+                };
+                reservation.lease = None;
+                reservation.inner.publish(lease, tx, TxClass::Control, None);
+            });
+        });
+    }
+
     /// The returned owner must be run and joined by the embedding endpoint/task owner.
     /// No task is spawned and no network/capture authority is granted here.
     pub fn new(
@@ -754,6 +842,8 @@ impl PacketScope {
             .ok_or_else(capacity)?;
         let ledger = FrameLedger::new(layout.config, &budget).map_err(io::Error::other)?;
         cfg.shared_budget = Some(Arc::clone(&budget));
+        #[cfg(packet_datapath)]
+        let device = device::DeviceBindings::new(limits.max_slots, cfg.max_flows);
         let mut stack = match &resources {
             Some(shared) => Stack::new_accounted_shard(
                 cfg,
@@ -780,7 +870,7 @@ impl PacketScope {
             worker,
             workers,
             #[cfg(packet_datapath)]
-            device: device::DeviceBindings::new(limits.max_slots),
+            device,
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
@@ -809,6 +899,7 @@ impl PacketScope {
                     queued: 0,
                     exported_cpu: [0; 2],
                     frame_size,
+                    control_frame_size: layout.control_frame_size,
                     cpu_tx_caps: caps,
                     next_tx: TxClass::Control,
                     slots: frames.slots,
@@ -820,6 +911,8 @@ impl PacketScope {
                     shared_apps: 0,
                     #[cfg(packet_datapath)]
                     unpublished_tun: 0,
+                    #[cfg(packet_datapath)]
+                    dropped_tun: 0,
                     reap_pending: false,
                     pending_routing: 0,
                     waiters: (0..limits.max_waiters).map(|_| None).collect(),
@@ -841,6 +934,7 @@ impl PacketScope {
                 local_peers: None,
                 output_waker: None,
                 endpoint_prepared: false,
+                bare_stats: None,
             })),
             owner_wake: Notify::new(),
             #[cfg(target_os = "linux")]
@@ -853,7 +947,10 @@ impl PacketScope {
         Ok((scope.clone(), PacketOwner { scope }))
     }
 
-    pub(in crate::control) fn prepare_endpoint(&self) -> io::Result<usize> {
+    pub(in crate::control) fn prepare_endpoint(
+        &self,
+        bare_stats: Option<Arc<crate::stats::StatsManager>>,
+    ) -> io::Result<usize> {
         self.0
             .with(|inner| {
                 let stack = inner.protocol.stack.as_mut().ok_or_else(closed)?;
@@ -866,6 +963,7 @@ impl PacketScope {
                 }
                 stack.set_accepting(false);
                 inner.endpoint_prepared = true;
+                inner.bare_stats = bare_stats;
                 Ok(inner.protocol.slots.len())
             })
             .unwrap_or_else(|| Err(closed()))
@@ -958,7 +1056,7 @@ impl PacketScope {
                         .receive_process(inner, packet, RxMeta::VERIFY, now, |_| true)
                         .0;
                 }
-                if inner.custody.resources.is_some() {
+                if inner.custody.resources.is_some() || inner.bare_stats.is_some() {
                     return inner
                         .receive_checked(packet, RxMeta::VERIFY, now, now, None, |_| true)
                         .0;
@@ -1125,7 +1223,7 @@ impl PacketScope {
                 .is_some_and(Stack::has_pending_accept)
     }
 
-    /// Accepts with an immediate SYN-ACK. This is not kernel accepted-child evidence.
+    /// Bare TUN transfers a still-pending SYN; other scopes immediately queue SYN-ACK.
     pub fn poll_accept(&self) -> Option<(SynInfo, FlowIo)> {
         self.0
             .with(|inner| {
@@ -1133,7 +1231,10 @@ impl PacketScope {
                     return None;
                 }
                 let vacant = inner.protocol.slots.iter().position(Option::is_none);
-                if vacant.is_none() && inner.protocol.pending_routing == 0 {
+                if vacant.is_none()
+                    && inner.protocol.pending_routing == 0
+                    && inner.bare_stats.is_none()
+                {
                     return None;
                 }
                 let stack = inner.protocol.stack.as_mut()?;
@@ -1144,6 +1245,11 @@ impl PacketScope {
                     .get(&syn.id)
                     .and_then(|&i| inner.protocol.slots[i].as_mut());
                 if vacant.is_none() && pending.is_none() {
+                    if let Some(stats) = &inner.bare_stats
+                        && stack.accepting()
+                    {
+                        stats.record_pre_accept_drop();
+                    }
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
                 }
@@ -1153,7 +1259,7 @@ impl PacketScope {
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
                 }
-                if !ProtocolCore::accept(stack, syn.id) {
+                if inner.bare_stats.is_none() && !ProtocolCore::accept(stack, syn.id) {
                     stack.tcp_abort(syn.id);
                     return None;
                 }
@@ -1334,7 +1440,9 @@ impl PacketScope {
         let stats = core.stack.as_ref()?.stats();
         #[cfg(packet_datapath)]
         let stats = StackStats {
-            tx_packets: stats.tx_packets - core.unpublished_tun
+            tx_packets: stats
+                .tx_packets
+                .saturating_sub(core.unpublished_tun + core.dropped_tun)
                 + u64::from(self.0.device.published.load(Ordering::Acquire)),
             ..stats
         };
@@ -1560,10 +1668,15 @@ impl ProtocolCore {
     }
 
     fn accept(stack: &mut Stack, id: FlowId) -> bool {
+        Self::accept_when(stack, id, honk_netstack::AcceptWhen::Now)
+    }
+
+    fn accept_when(stack: &mut Stack, id: FlowId, when: honk_netstack::AcceptWhen) -> bool {
         stack
             .tcp_accept(
                 id,
                 AcceptOpts {
+                    when,
                     keepalive: Some(honk_netstack::Keepalive {
                         idle: sockets::CLIENT_KEEPALIVE_IDLE,
                         interval: sockets::CLIENT_KEEPALIVE_INTERVAL,
@@ -2468,7 +2581,7 @@ impl PacketDriver {
 
     /// Rearm after the last emission or disposal, preserving any unserviced mutation.
     pub(crate) fn finish_turn(&mut self, cx: &mut Context<'_>, now: Instant) {
-        self.finish_scan(cx, now, false, false);
+        self.finish_scan(cx, now, false, false, false);
     }
 
     // Only callers that synchronously consume the continuation may skip the wake.
@@ -2479,8 +2592,9 @@ impl PacketDriver {
         cx: &mut Context<'_>,
         now: Instant,
         continuing: bool,
+        outputs_deferred: bool,
     ) -> bool {
-        self.finish_scan(cx, now, true, continuing)
+        self.finish_scan(cx, now, true, continuing, outputs_deferred)
     }
 
     fn finish_scan(
@@ -2489,6 +2603,7 @@ impl PacketDriver {
         now: Instant,
         inline: bool,
         continuing: bool,
+        outputs_deferred: bool,
     ) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.local {
@@ -2544,10 +2659,12 @@ impl PacketDriver {
         .flatten()
         .min();
         // A mutation after either class's last empty pull (or its budget cutoff) needs
-        // one more poll. Later producers see the registration under the same mutex.
+        // one more poll unless output emission is currently backed off on write pressure.
+        // Later producers see the registration under the same mutex.
         let rescan = inner
             .turn_needs_scan
             .take()
+            .filter(|_| !outputs_deferred)
             .is_some_and(|classes| classes.contains(&true));
         #[cfg(packet_datapath)]
         let rescan = rescan

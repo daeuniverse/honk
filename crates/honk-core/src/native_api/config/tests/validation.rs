@@ -120,6 +120,29 @@ async fn validation_is_offline_readonly_and_distinguishes_syntax_from_full_admis
     fixture.shutdown().await;
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test]
+async fn domain_limit_http_diagnostic_locates_the_first_excess_rule() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let text = crate::routing::tests::domain_rules(300);
+    let body = ok(fixture.validate("full", &text).send().await.unwrap()).await;
+    assert_eq!(body["valid"], false);
+    let error = body["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["level"] == "error")
+        .unwrap();
+    assert_eq!(error["source_id"], "candidate");
+    assert!(
+        error["message"].as_str().unwrap().contains("256"),
+        "{error}"
+    );
+    assert_eq!(error["line"], 258);
+    assert_eq!(error["span"]["start_line"], 258);
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn full_validation_applies_include_overrides_before_semantic_admission() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, sources| {

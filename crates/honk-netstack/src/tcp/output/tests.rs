@@ -683,7 +683,10 @@ fn paced_loss(dupacks: bool) {
             options: Options::default(),
         };
         for _ in 0..3 {
-            assert!(t.input(rig.now, &ack, &[], 0, &mut rig.pool).accepted);
+            assert!(
+                t.input(rig.now, &ack, &[], 0, &mut rig.pool, crate::tcp::TIME_WAIT)
+                    .accepted
+            );
         }
     } else {
         t.sent.mark_first_lost();

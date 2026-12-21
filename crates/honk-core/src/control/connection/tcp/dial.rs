@@ -2,6 +2,7 @@ use super::*;
 use crate::control::race::race_staggered;
 use honk_outbound::alive::{RouteHealthRevision, RouteHealthStamp};
 use honk_outbound::proxy::TcpOutbound as _;
+use honk_outbound::util::DirectConnectFailure;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouteTraffic {
@@ -9,6 +10,11 @@ pub(super) struct RouteTraffic {
     pub(super) family: IpVersion,
     pub(super) latency: Option<Duration>,
     pub(super) confirmed: bool,
+}
+
+pub(super) enum DialFailure {
+    Deadline,
+    Direct(DirectConnectFailure),
 }
 
 pub(super) struct TcpDialWinner {
@@ -39,7 +45,7 @@ impl ControlPlaneHandle {
     /// pool (≤2 per race, off the critical path). Failures are reported via
     /// traffic-based thresholds to avoid killing a node from a single
     /// transient failure. Returns the winning stream and row index;
-    /// `Ok(None)` means every candidate failed. Local refusal remains
+    /// or the sole numeric Direct connect failure, if known. Local refusal remains
     /// terminal as `Err`; close accounting stays with the caller.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn race_candidates(
@@ -58,14 +64,14 @@ impl ControlPlaneHandle {
         route_revision: RouteHealthRevision,
         cold_urltest: bool,
         native: &ConnectionObservation,
-    ) -> anyhow::Result<Option<TcpDialWinner>> {
+    ) -> anyhow::Result<(Option<TcpDialWinner>, Option<DialFailure>)> {
         anyhow::ensure!(
             !runtime_generation.is_shutdown(),
             "outbound runtime generation is shut down"
         );
         if tokio::time::Instant::now() >= dial_deadline {
             native.tcp_deadline();
-            return Ok(None);
+            return Ok((None, Some(DialFailure::Deadline)));
         }
         if let [row] = candidates {
             native.selected(&row.selection_chain, &row.target);
@@ -131,6 +137,10 @@ impl ControlPlaneHandle {
                         direct_mark,
                         &scope,
                     );
+                    #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+                    let dial = crate::control::packet_endpoint::tests::tcp_budget::bare::connect(
+                        target, dial,
+                    );
                     let dial = match &native_observer {
                         Some(observer) => futures::future::Either::Left(observer.scope(dial)),
                         None => futures::future::Either::Right(dial),
@@ -150,6 +160,10 @@ impl ControlPlaneHandle {
                             )))
                         })
                 };
+                if let Err(e) = &result {
+                    crate::logging::audit_dial_failure("tcp", e);
+                    self.stats.report_socket_error(e.as_ref());
+                }
                 let elapsed = start.elapsed();
                 let reporter = business;
                 match &result {
@@ -187,6 +201,9 @@ impl ControlPlaneHandle {
                 (result, elapsed, reporter, native, stamp)
             })
         };
+        let mut direct_failure = None;
+        let mut deadline_exceeded = false;
+        let destination = target;
         let mut last_err: Option<(String, String)> = None;
         let mut first_err: Option<(String, String)> = None;
         let mut timeout_count: usize = 0;
@@ -241,6 +258,13 @@ impl ControlPlaneHandle {
                         {
                             return Err(e);
                         }
+                        if candidates.len() == 1
+                            && target_domain.is_none()
+                            && node.id == honk_config::config::DIRECT_NODE_ID
+                            && target.route().is_none()
+                        {
+                            direct_failure = DirectConnectFailure::extract(destination, &e);
+                        }
                         if let Some(stamp) = stamp {
                             group_manager.report_route_failure(
                                 outbound_name,
@@ -273,6 +297,7 @@ impl ControlPlaneHandle {
             },
             |expired| {
                 if expired {
+                    deadline_exceeded = true;
                     native.tcp_deadline();
                     if let Some(started) = &started_reporters {
                         if runtime_generation.is_shutdown() {
@@ -293,7 +318,7 @@ impl ControlPlaneHandle {
         )
         .await;
 
-        Ok(match winner? {
+        let winner = match winner? {
             Some((index, (stream, reporter, native, stamp, latency))) => {
                 for (_, row) in candidates
                     .iter()
@@ -365,7 +390,13 @@ impl ControlPlaneHandle {
                 }
                 None
             }
-        })
+        };
+        let failure = if deadline_exceeded {
+            Some(DialFailure::Deadline)
+        } else {
+            direct_failure.map(DialFailure::Direct)
+        };
+        Ok((winner, failure))
     }
 }
 

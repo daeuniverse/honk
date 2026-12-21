@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_api::groups::MemberExpectation;
 use crate::native_api::management::{Completion, Mutation, NodeSource};
 use honk_config::parser::source_edit::{
     SubscriptionEdit, append_chain_node_source, append_node_source, append_subscription_source,
@@ -18,6 +19,10 @@ struct PlannedEdit {
 }
 
 enum PlannedOutcome {
+    CreateGroup {
+        name: String,
+        members: MemberExpectation,
+    },
     CreateNode {
         name: String,
     },
@@ -32,6 +37,7 @@ enum PlannedOutcome {
 }
 
 enum PreparedOutcome {
+    CreateGroup(String),
     CreateNode(Option<uuid::Uuid>),
     CreateProvider(Option<uuid::Uuid>),
     EditProvider {
@@ -45,12 +51,19 @@ impl PlannedOutcome {
     fn new_provider(&self) -> Option<String> {
         match self {
             Self::CreateProvider { name } => Some(name.clone()),
-            Self::CreateNode { .. } | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode { .. }
+            | Self::CreateGroup { .. }
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 
-    fn resolve(self, candidate: &Config) -> PreparedOutcome {
-        match self {
+    fn resolve(self, candidate: &Config) -> Result<PreparedOutcome, ApiError> {
+        Ok(match self {
+            Self::CreateGroup { name, members } => {
+                members.check(candidate, &name)?;
+                PreparedOutcome::CreateGroup(name)
+            }
             Self::CreateNode { name } => PreparedOutcome::CreateNode(
                 candidate
                     .nodes
@@ -73,7 +86,7 @@ impl PlannedOutcome {
                 had_replaced_nodes,
             },
             Self::Delete => PreparedOutcome::Delete,
-        }
+        })
     }
 }
 
@@ -81,7 +94,10 @@ impl PreparedOutcome {
     fn deferred_provider(&self) -> Option<uuid::Uuid> {
         match *self {
             Self::CreateProvider(id) => id,
-            Self::CreateNode(_) | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode(_)
+            | Self::CreateGroup(_)
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 }
@@ -89,10 +105,17 @@ impl PreparedOutcome {
 fn plan_manage(
     active: &Config,
     main: &SourceSnapshot,
-    catalog: &crate::observe::catalog::Catalog,
+    identity: &crate::observe::catalog::CatalogIdentity,
     mutation: Mutation,
 ) -> Result<Plan, ApiError> {
     let edit = match mutation {
+        Mutation::CreateGroup(group) => {
+            let (content, name, members) = group.append(main, active, identity)?;
+            PlannedEdit {
+                content,
+                outcome: PlannedOutcome::CreateGroup { name, members },
+            }
+        }
         Mutation::CreateNode { name, source } => {
             if active.nodes.iter().any(|node| node.name == name) {
                 return Err(management::conflict());
@@ -115,6 +138,7 @@ fn plan_manage(
             }
         }
         Mutation::CreateProvider(input) => {
+            management::validate_provider_route(input.route.as_deref(), active)?;
             if active
                 .subscriptions
                 .iter()
@@ -122,16 +146,20 @@ fn plan_manage(
             {
                 return Err(management::conflict());
             }
-            let content =
-                append_subscription_source(main, &input.name, &input.url, &input.options())
-                    .map_err(|error| {
-                        management::unsupported_value(
-                            error.reason.unwrap_or(
-                                "The main source cannot hold this provider name, URL or user agent",
-                            ),
-                            json!({"resource":"/providers","fields":["name","url","user_agent"]}),
-                        )
-                    })?;
+            let content = append_subscription_source(
+                main,
+                &input.name,
+                &input.url,
+                &input.options(),
+            )
+            .map_err(|error| {
+                management::unsupported_value(
+                    error
+                        .reason
+                        .unwrap_or("The main source cannot hold this provider declaration"),
+                    json!({"resource":"/providers","fields":["name","url","user_agent","route"]}),
+                )
+            })?;
             PlannedEdit {
                 content,
                 outcome: PlannedOutcome::CreateProvider { name: input.name },
@@ -159,7 +187,6 @@ fn plan_manage(
             }
             .map_err(|_| management::unsupported())?
             .ok_or_else(management::unsupported)?;
-            let identity = catalog.snapshot();
             let groups: Vec<_> = active
                 .groups
                 .iter()
@@ -200,6 +227,10 @@ fn plan_manage(
             }
         }
         Mutation::EditProvider { id, patch } => {
+            management::validate_provider_route(
+                patch.route.as_ref().and_then(Option::as_deref),
+                active,
+            )?;
             let Some(subscription) = editable_subscription(active, &id)? else {
                 return Err(crate::native_api::providers::not_found());
             };
@@ -216,13 +247,14 @@ fn plan_manage(
                 user_agent: patch.user_agent.as_ref().map(Option::as_deref),
                 update_interval: patch.update_interval,
                 cache: patch.cache,
+                route: patch.route.as_ref().map(Option::as_deref),
             };
             let (content, target) =
                 edit_subscription_source(main, subscription, &active.assets, &options)
                     .map_err(|_| {
                         management::unsupported_value(
                             "Provider declaration cannot be updated with these values",
-                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache"]}),
+                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache","route"]}),
                         )
                     })?
                     .ok_or_else(management::unsupported)?;
@@ -300,7 +332,8 @@ impl Worker {
     ) -> Result<Completion, ApiError> {
         let active = self.active.load().config.clone();
         let accepted = self.service.manage_admission()?;
-        let edit = match plan_manage(&active, &accepted.update.sources[0], catalog, mutation)? {
+        let identity = catalog.snapshot();
+        let edit = match plan_manage(&active, &accepted.update.sources[0], &identity, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
             Plan::Apply(edit) => edit,
         };
@@ -318,7 +351,7 @@ impl Worker {
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
         let main = &accepted.update.sources[0];
-        let (candidate, sources, diagnostics, committed) = self
+        let ((candidate, sources, diagnostics, committed), prepared) = self
             .prepare_replace(
                 &accepted.ids[&main.path],
                 edit.content,
@@ -328,9 +361,9 @@ impl Worker {
                 },
                 edit.outcome.new_provider(),
                 self.service.principal(),
+                move |candidate| edit.outcome.resolve(candidate),
             )
             .await?;
-        let prepared = edit.outcome.resolve(&candidate);
         let deferred = prepared.deferred_provider();
         self.begin_record(&committed);
         let completion = self
@@ -380,6 +413,32 @@ impl Worker {
     ) -> Result<Completion, ApiError> {
         match outcome {
             PreparedOutcome::Delete => Ok(Completion::Deleted(1)),
+            PreparedOutcome::CreateGroup(name) => {
+                let current = self.active.load();
+                let identity = catalog.snapshot();
+                let id = identity
+                    .groups
+                    .get(&name)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(unavailable_resource)?;
+                let group = current
+                    .group_manager
+                    .group(&name)
+                    .ok_or_else(unavailable_resource)?;
+                let (value, _) = crate::native_api::catalog::group_document_value(
+                    &self.service,
+                    &current.group_manager,
+                    group,
+                    &identity,
+                    alive_set,
+                    crate::native_api::catalog::GroupView::Detail,
+                );
+                Ok(Completion::Created {
+                    collection: "groups",
+                    id,
+                    value,
+                })
+            }
             PreparedOutcome::CreateNode(id) => {
                 // Capture under the publication barrier before the queue can delete this resource.
                 let current = self.active.load();
@@ -393,6 +452,7 @@ impl Worker {
                     alive_set,
                     id,
                     &secrets,
+                    false,
                 )
                 .ok_or_else(unavailable_resource)?;
                 Ok(Completion::Created {

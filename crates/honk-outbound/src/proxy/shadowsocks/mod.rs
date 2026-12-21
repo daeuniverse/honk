@@ -27,7 +27,7 @@
 
 mod aead2022;
 mod datagram;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod gro;
 mod stream;
 
@@ -524,32 +524,51 @@ impl ShadowsocksHandler {
 
         // Resolve the server address up front: the session socket is
         // connected, which also pins the reply peer.
+        let epoch = crate::util::current_network_epoch();
         let lookup = format!("{}:{}", node.host(), node.port);
-        let server_addr = tokio::time::timeout(connect_timeout, async {
-            let resolution = crate::bootstrap::resolve(node.host());
-            let (resolution, selection) =
-                crate::runtime::flow_observation::observe_resolution(resolution).await;
-            let ip = resolution?.into_iter().next().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "no address for host")
-            })?;
-            if let Some(selection) = selection {
-                selection.selected_ip(ip);
-            }
-            Ok::<_, std::io::Error>(SocketAddr::new(ip, node.port))
-        })
+        let (ips, selection) = tokio::time::timeout(
+            connect_timeout,
+            crate::runtime::flow_observation::observe_resolution(crate::bootstrap::resolve(
+                node.host(),
+            )),
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("Shadowsocks UDP: resolve {} timed out", lookup))??;
+        .map_err(|_| anyhow::anyhow!("Shadowsocks UDP: resolve {} timed out", lookup))?;
+        let ips = ips?;
+        epoch.check()?;
 
         // Server-facing socket (bypass-marked so eBPF does not re-route it).
-        let bind_addr: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("hardcoded IPv4 bind address")
-        } else {
-            "[::]:0".parse().expect("hardcoded IPv6 bind address")
+        let mut last = None;
+        let (outbound, server_addr) = 'connect: {
+            for ip in ips {
+                let addr = SocketAddr::new(ip, node.port);
+                let sock = match crate::util::udp_bind_tokio_for_peer(addr, epoch).await {
+                    Ok(sock) => sock,
+                    Err(e) if crate::fault::is_local_refusal(&e) => return Err(e.into()),
+                    Err(e) => {
+                        last = Some(e);
+                        continue;
+                    }
+                };
+                match sock.connect(addr).await {
+                    Ok(()) => {
+                        epoch.check()?;
+                        if let Some(s) = selection {
+                            s.selected_ip(ip);
+                        }
+                        break 'connect (sock, addr);
+                    }
+                    Err(e) => {
+                        epoch.check()?;
+                        last = Some(crate::socket_error::PhysicalSocketError::annotate(ip, e));
+                    }
+                }
+            }
+            epoch.check()?;
+            return Err(last
+                .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))
+                .into());
         };
-        let outbound = tokio::net::UdpSocket::from_std(
-            crate::util::udp_bind_for_peer(bind_addr, server_addr).await?,
-        )?;
-        outbound.connect(server_addr).await?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
@@ -558,9 +577,9 @@ impl ShadowsocksHandler {
             server_addr, target
         );
         Ok(SsUdpTransport {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gro: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gso_refused: Default::default(),
             socket: outbound,
             crypto,
@@ -581,9 +600,9 @@ impl ShadowsocksHandler {
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
 struct SsUdpTransport {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_refused: std::sync::atomic::AtomicBool,
     socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
@@ -695,20 +714,20 @@ impl PacketTransport for SsUdpTransport {
         65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn continue_receive_burst(&self) -> bool {
         self.gro.take_full() || self.receive_backlog()
     }
 
     fn receive_backlog(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.gro.pending() {
             return true;
         }
         wire::backlog(&self.socket)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn receive_batch_width(
         &self,
         funded: usize,
@@ -723,6 +742,11 @@ impl PacketTransport for SsUdpTransport {
         } else {
             funded
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn release_receive_batch(&self) -> bool {
+        self.gro.release()
     }
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -743,9 +767,9 @@ impl PacketTransport for SsUdpTransport {
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.gro.record_batch(false);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.gro.active()
             || (matches!(&slots, PacketSlots::Batch(b) if b.len() > 1)
                 && self.gro.enable(&self.socket))
@@ -760,7 +784,7 @@ impl PacketTransport for SsUdpTransport {
                 wire::poll_readable(&self.socket, cx, &|_| Ok(()), || {
                     let mut decode = self.decoder();
                     wire::receive(&self.socket, slots, |packet| Ok(decode(packet))).map(|n| {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         self.gro.record_batch(n == slots.len());
                         (n, None)
                     })

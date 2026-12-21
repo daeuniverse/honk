@@ -2,7 +2,9 @@
 pub(crate) mod management;
 
 use super::*;
-use honk_matcher::geo::{GeoDiagnostic, parse_geoip_full, parse_geosite_full};
+use honk_matcher::geo::{
+    GeoDiagnostic, parse_geoip_full, parse_geosite_full, validate_geoip, validate_geosite,
+};
 pub use honk_matcher::geo::{GeoipCategory, GeositeCategory, GeositeEntry, GeositeKind};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -79,11 +81,7 @@ impl GeoSourceSet {
     ) -> GeoSnapshot {
         GeoSnapshot {
             fingerprint,
-            assets: if cfg!(any(test, feature = "native-api")) {
-                self.snapshots(&requirements).into()
-            } else {
-                Arc::default()
-            },
+            assets: self.snapshots(&requirements).into(),
             requirements,
         }
     }
@@ -319,21 +317,26 @@ impl GeoSourceSet {
     }
 }
 
+// Geo codes, local paths and parser errors belong to the formatter, not the event.
+macro_rules! geo_warning {
+    ($reason:literal, $($detail:tt)+) => {
+        tracing::warn!(parent: &tracing::warn_span!("geo", $($detail)+),
+            reason = $reason, message = "Geo asset warning")
+    };
+}
+
 fn capture_source(required: bool, name: &str) -> GeoSource {
     if !required {
         return GeoSource::Unused;
     }
     let Some(path) = find_dat(name) else {
-        tracing::warn!(
-            asset = name,
-            "required geo asset not found; dependent geo matchers are unavailable"
-        );
+        geo_warning!("asset_missing", asset = name);
         return GeoSource::Missing;
     };
     match capture_file(&path) {
         Ok(source) => source,
         Err(error) => {
-            tracing::warn!("failed to read {}: {}", path.display(), error);
+            geo_warning!("read_failed", path = %path.display(), cause = %error);
             GeoSource::Missing
         }
     }
@@ -371,7 +374,7 @@ fn probe_source_digest(required: bool, find: fn() -> Option<std::path::PathBuf>)
     match digest_file(&path) {
         Ok(digest) => GeoSource::digest(digest),
         Err(error) => {
-            tracing::warn!("failed to read {}: {}", path.display(), error);
+            geo_warning!("read_failed", path = %path.display(), cause = %error);
             GeoSource::Missing
         }
     }
@@ -417,37 +420,23 @@ fn update_source_fingerprint(hash: &mut Sha256, domain: &[u8], source: &GeoSourc
 
 fn report_geo(diagnostic: GeoDiagnostic<'_>) {
     match diagnostic {
-        GeoDiagnostic::BadGeosite(error) => {
-            tracing::warn!("failed to parse retained geosite.dat: {}", error)
-        }
-        GeoDiagnostic::BadGeoip(error) => {
-            tracing::warn!("failed to parse retained geoip.dat: {}", error)
-        }
+        GeoDiagnostic::BadGeosite(error) => geo_warning!("invalid_geosite", cause = %error),
+        GeoDiagnostic::BadGeoip(error) => geo_warning!("invalid_geoip", cause = %error),
         GeoDiagnostic::SkippedGeosite(code, error) => {
-            tracing::warn!("skipping invalid geosite entry in '{}': {}", code, error)
+            geo_warning!("invalid_entry", code, cause = %error)
         }
-        GeoDiagnostic::DuplicateGeosite(code, dropped) => tracing::warn!(
-            code,
-            dropped,
-            "duplicate geosite code in asset; only the last block is used"
-        ),
-        GeoDiagnostic::DuplicateGeoip(code, dropped) => tracing::warn!(
-            code,
-            dropped,
-            "duplicate geoip code in asset; only the last block is used"
-        ),
-        GeoDiagnostic::EmptyGeosite(code) => tracing::warn!(
-            code,
-            "geosite code expanded to zero matchers; rule will never match"
-        ),
+        GeoDiagnostic::DuplicateGeosite(code, dropped) => {
+            geo_warning!("duplicate_geosite", code, dropped)
+        }
+        GeoDiagnostic::DuplicateGeoip(code, dropped) => {
+            geo_warning!("duplicate_geoip", code, dropped)
+        }
+        GeoDiagnostic::EmptyGeosite(code) => geo_warning!("empty_geosite", code),
         GeoDiagnostic::MissingGeosite(code) => tracing::debug!(
             code,
             "geosite.dat unavailable; geosite conditions match nothing"
         ),
-        GeoDiagnostic::EmptyGeoip(code) => tracing::warn!(
-            code,
-            "geoip code expanded to zero networks; rule will never match"
-        ),
+        GeoDiagnostic::EmptyGeoip(code) => geo_warning!("empty_geoip", code),
         GeoDiagnostic::MissingGeoip(code) => tracing::debug!(
             "geoip.dat unavailable; geoip condition '{}' matches nothing",
             code
@@ -503,6 +492,29 @@ fn find_dat_from(name: &str, data_dir: &std::path::Path) -> Option<std::path::Pa
 /// [`find_geosite_dat`].
 pub fn find_geoip_dat() -> Option<std::path::PathBuf> {
     find_dat("geoip.dat")
+}
+
+/// Validate a `geosite.dat` or `geoip.dat` file directly by path without
+/// touching global data-dir state or constructing a `Router`.
+pub fn validate_geo_file(path: &std::path::Path, is_geosite: bool) -> Result<(), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("geo asset is empty".into());
+    }
+    let count = if is_geosite {
+        validate_geosite(&bytes)
+    } else {
+        validate_geoip(&bytes)
+    }
+    .map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Err(format!(
+            "{} asset contains no categories",
+            if is_geosite { "geosite" } else { "geoip" }
+        ));
+    }
+    Ok(())
 }
 
 /// Full-content scan of a geosite.dat file.
@@ -729,11 +741,16 @@ mod scan_tests {
             assert!(assets.geoip_nets(&["zz".into()]).is_empty());
         });
         let output = std::fs::read_to_string(output.path()).unwrap();
-        assert!(output.contains("geoip code expanded to zero networks"));
-        assert!(
-            !output.contains("code=cn"),
-            "a matching code must stay quiet"
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "matching code cn must stay quiet: {output}"
         );
+        assert!(warnings[0].contains("empty_geoip") && warnings[0].contains("zz"));
     }
 
     #[test]
@@ -762,7 +779,8 @@ mod scan_tests {
         });
         let output = std::fs::read_to_string(output.path()).unwrap();
         assert!(output.contains("WARN"));
-        assert!(output.contains(name));
+        assert!(output.contains("asset_missing"));
+        assert!(output.contains(name), "{output}");
     }
 
     fn push_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -951,11 +969,20 @@ mod scan_tests {
         });
 
         let output = std::fs::read_to_string(output.path()).unwrap();
-        assert!(output.contains("duplicate geosite code in asset"));
-        assert!(output.contains("duplicate geoip code in asset"));
+        for reason in ["duplicate_geosite", "duplicate_geoip"] {
+            let mut matches = output.lines().filter(|line| line.contains(reason));
+            let warning = matches.next().expect(reason);
+            assert!(
+                warning.contains("code=")
+                    && warning.contains("\"dup\"")
+                    && warning.contains("dropped=1"),
+                "{warning}"
+            );
+            assert!(matches.next().is_none());
+        }
         assert!(
             !output.contains("once"),
-            "a code that appears once must stay quiet: {output}"
+            "a unique code must stay quiet: {output}"
         );
 
         let domains = assets.geosite_entries("dup");
@@ -1139,5 +1166,51 @@ mod scan_tests {
             .0,
             honk_dns::outcome::OutcomeStatus::Rejected
         );
+    }
+
+    #[test]
+    fn validate_geo_file_checks_bytes_without_mutating_global_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let site_path = dir.path().join("geosite.dat");
+        let ip_path = dir.path().join("geoip.dat");
+        std::fs::write(
+            &site_path,
+            geosite_dat(&[(
+                "VALID",
+                vec![
+                    domain_msg(2, "example.com", &[]),
+                    domain_msg(1, r"^api\.\d+\.test$", &[]),
+                ],
+            )]),
+        )
+        .unwrap();
+        std::fs::write(&ip_path, geoip_dat(&[("CN", vec![(&[1, 2, 3, 0], 24)])])).unwrap();
+        assert!(validate_geo_file(&site_path, true).is_ok());
+        assert!(validate_geo_file(&ip_path, false).is_ok());
+
+        // Missing file
+        assert!(validate_geo_file(&dir.path().join("missing.dat"), true).is_err());
+
+        // Empty file
+        let empty = dir.path().join("empty.dat");
+        std::fs::write(&empty, []).unwrap();
+        assert!(validate_geo_file(&empty, true).is_err());
+        assert!(validate_geo_file(&empty, false).is_err());
+
+        // Invalid protobuf
+        let garbage = dir.path().join("garbage.dat");
+        std::fs::write(&garbage, [0xff, 0xff, 0xff, 0xff]).unwrap();
+        assert!(validate_geo_file(&garbage, true).is_err());
+        assert!(validate_geo_file(&garbage, false).is_err());
+
+        // Invalid regex in geosite
+        let bad_regex = dir.path().join("bad_regex.dat");
+        std::fs::write(
+            &bad_regex,
+            geosite_dat(&[("BAD", vec![domain_msg(1, "[unclosed(", &[])])]),
+        )
+        .unwrap();
+        let err = validate_geo_file(&bad_regex, true).unwrap_err();
+        assert!(err.contains("regex"), "unexpected error: {err}");
     }
 }

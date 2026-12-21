@@ -146,6 +146,12 @@ fn raw_fields<'d, 'a>(
     Ok((raw, hosts))
 }
 
+pub(super) enum IndexedDns<'a> {
+    Bind(super::lexer::Span),
+    Upstream(&'a crate::dns::DnsUpstream, super::lexer::Span, bool),
+    Section(bool, super::lexer::Span),
+}
+
 pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
@@ -157,6 +163,15 @@ pub(super) fn parse_section_indexed<'d, 'a>(
     section: &[Segment<'d, 'a>],
     diagnostics: &mut ParserDiagnostics<'_>,
     index: &mut Index<'_, 'd, 'a>,
+) -> Result<DnsConfig, super::ParseFailure> {
+    parse_section_observed(section, diagnostics, index, |_| {})
+}
+
+pub(super) fn parse_section_observed<'d, 'a>(
+    section: &[Segment<'d, 'a>],
+    diagnostics: &mut ParserDiagnostics<'_>,
+    index: &mut Index<'_, 'd, 'a>,
+    mut visit: impl FnMut(IndexedDns<'_>),
 ) -> Result<DnsConfig, super::ParseFailure> {
     let mut lines = Vec::new();
     let mut dns_subs = Vec::new();
@@ -189,6 +204,7 @@ pub(super) fn parse_section_indexed<'d, 'a>(
                 "expected IP:port or a udp://, tcp:// or tcp+udp:// host:port",
             )
         })?;
+        visit(IndexedDns::Bind(bind.span));
     }
     if let Some(hosts_file) = settings.get("hosts_file") {
         return Err(dns_error(
@@ -325,14 +341,21 @@ pub(super) fn parse_section_indexed<'d, 'a>(
                     saw_upstream = true;
                 }
                 let base = cfg.upstream.len();
-                let upstreams = parse_dns_upstreams(&sub, reader.diagnostics, |i, t| {
-                    reader.sources.record(
-                        crate::dns::pipeline::Place("upstream", Some(base + i)),
-                        t.source,
-                        t.span,
-                        t.source.reference(),
-                    );
-                })?;
+                let upstreams = parse_dns_upstreams(
+                    &sub,
+                    reader.diagnostics,
+                    |i, t| {
+                        reader.sources.record(
+                            crate::dns::pipeline::Place("upstream", Some(base + i)),
+                            t.source,
+                            t.span,
+                            t.source.reference(),
+                        );
+                    },
+                    |upstream, span, folded| {
+                        visit(IndexedDns::Upstream(upstream, span, folded));
+                    },
+                )?;
                 cfg.upstream.extend(upstreams);
             }
             "routing" => {
@@ -375,6 +398,10 @@ pub(super) fn parse_section_indexed<'d, 'a>(
                     );
                 }
                 for block in blocks {
+                    visit(IndexedDns::Section(
+                        block.header() == "response",
+                        block.span(),
+                    ));
                     parse_dns_routing(
                         &block,
                         &mut cfg.routing,
@@ -420,6 +447,7 @@ fn parse_dns_upstreams<'d, 'a>(
     section: &Segment<'d, 'a>,
     diagnostics: &mut ParserDiagnostics<'_>,
     mut record: impl FnMut(usize, Text<'d, 'a>),
+    mut observe: impl FnMut(&crate::dns::DnsUpstream, super::lexer::Span, bool),
 ) -> Result<Vec<crate::dns::DnsUpstream>, DetailedConfigError> {
     let mut upstreams = Vec::new();
     for (index, line) in
@@ -489,43 +517,36 @@ fn parse_dns_upstreams<'d, 'a>(
         } else {
             (rest.unquote().raw(), None)
         };
-        let (protocol, address) = parse_upstream_uri(uri);
+        let (protocol, address, folded) = parse_upstream_uri(uri);
         let (address, explicit_sni) = extract_tls_server_name(address);
         let tls_server_name = explicit_sni.or_else(|| sni_from_upstream_address(&address));
-        upstreams.push(crate::dns::DnsUpstream {
+        let upstream = crate::dns::DnsUpstream {
             name: name.unquote().raw().to_owned(),
             address,
             protocol,
             tls_server_name,
             outbound,
-        });
+        };
+        observe(&upstream, line.span, folded);
+        upstreams.push(upstream);
     }
     Ok(upstreams)
 }
 
-fn parse_upstream_uri(uri: &str) -> (crate::types::DnsProtocol, String) {
+fn parse_upstream_uri(uri: &str) -> (crate::types::DnsProtocol, String, bool) {
+    use crate::types::DnsProtocol::*;
     let uri = uri.trim();
-    if let Some(rest) = uri.strip_prefix("tcp+udp://") {
-        (crate::types::DnsProtocol::Udp, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("udp+tcp://") {
-        (crate::types::DnsProtocol::Udp, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("h3://") {
-        (crate::types::DnsProtocol::H3, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("http3://") {
-        (crate::types::DnsProtocol::H3, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("quic://") {
-        (crate::types::DnsProtocol::Quic, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("https://") {
-        (crate::types::DnsProtocol::Https, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("tls://") {
-        (crate::types::DnsProtocol::Tls, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("tcp://") {
-        (crate::types::DnsProtocol::Tcp, rest.to_string())
-    } else if let Some(rest) = uri.strip_prefix("udp://") {
-        (crate::types::DnsProtocol::Udp, rest.to_string())
-    } else {
-        (crate::types::DnsProtocol::Udp, uri.to_string())
-    }
+    let (protocol, address, folded) = match uri.split_once("://") {
+        Some(("tcp+udp" | "udp+tcp", address)) => (Udp, address, true),
+        Some(("h3" | "http3", address)) => (H3, address, false),
+        Some(("quic", address)) => (Quic, address, false),
+        Some(("https", address)) => (Https, address, false),
+        Some(("tls", address)) => (Tls, address, false),
+        Some(("tcp", address)) => (Tcp, address, false),
+        Some(("udp", address)) => (Udp, address, false),
+        _ => (Udp, uri, false),
+    };
+    (protocol, address.to_owned(), folded)
 }
 
 /// Derive a TLS SNI hostname from a stripped upstream address.

@@ -7,8 +7,10 @@ pub(crate) mod config;
 mod config_write;
 mod connections;
 mod datapath;
+mod diagnostic_dial;
 pub(crate) mod dns;
 pub(crate) mod events;
+pub(crate) mod exit_ip;
 pub(crate) mod flows;
 pub(crate) mod geodata;
 mod groups;
@@ -17,6 +19,7 @@ mod hashed_asset;
 pub(crate) mod logs;
 mod management;
 mod mode;
+pub(crate) mod nodes_preview;
 pub(crate) mod observation;
 pub(crate) mod offline;
 pub(crate) mod operations;
@@ -47,7 +50,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, Uri};
@@ -106,6 +109,8 @@ impl Drop for ConnectionTrackingGuard {
     }
 }
 
+type TrafficBaseline = (Instant, Option<(u64, u64)>);
+
 /// Process-owned handles; constructing a router never starts observers or I/O.
 pub struct NativeState {
     settings: NativeApiConfig,
@@ -120,11 +125,13 @@ pub struct NativeState {
     instance_id: String,
     started_at: SystemTime,
     started: Instant,
-    published: crate::control::PublishedGenerationHandle,
+    pub(crate) published: crate::control::PublishedGenerationHandle,
     stats: Arc<StatsManager>,
+    dns_baseline: crate::stats::dns::DnsStatsSnapshot,
+    dns_counter_since: SystemTime,
     tracker: Arc<ConnectionTracker>,
     pub(crate) observation: Arc<observation::NativeObservation>,
-    alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
+    pub(crate) alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
     dns: crate::dns::DnsService,
     backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
@@ -135,7 +142,9 @@ pub struct NativeState {
     healthy: Arc<AtomicBool>,
     #[cfg(test)]
     after_generation: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    traffic_baseline: parking_lot::Mutex<Option<TrafficBaseline>>,
     sample: parking_lot::RwLock<Option<TrafficSummary>>,
+    cpu_baseline: parking_lot::Mutex<Option<(Instant, Duration)>>,
     cpu_percent: parking_lot::RwLock<Option<f64>>,
 }
 
@@ -249,6 +258,7 @@ impl NativeState {
             usage::Usage::new(
                 db,
                 stats.traffic_totals(),
+                stats.connection_totals(),
                 chrono::Utc::now().timestamp(),
                 Instant::now(),
             )
@@ -276,13 +286,17 @@ impl NativeState {
             started_at,
             started,
             published,
+            dns_counter_since: SystemTime::now(),
+            dns_baseline: crate::stats::dns::dns_snapshot(),
             stats,
             tracker: control.connection_tracker(),
             phase,
             #[cfg(test)]
             after_generation: parking_lot::Mutex::new(None),
             healthy: control.datapath_health_handle(),
+            traffic_baseline: Default::default(),
             sample: parking_lot::RwLock::new(None),
+            cpu_baseline: parking_lot::Mutex::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
     }
@@ -297,13 +311,104 @@ impl NativeState {
         ConnectionTrackingGuard::new(&self.tracker)
     }
 
-    /// Sample visible traffic for an embedded runtime that drives its own timer.
+    /// Update the visible counters, process-local history and process CPU without sampling storage.
+    /// An embedder without the HTTP listener has no sampler tick, so this is its only CPU sample.
+    pub fn sample_traffic_now(&self) {
+        self.sample_visible_traffic();
+    }
+
+    fn sample_visible_traffic(&self) -> TrafficBaseline {
+        let sample = self.capture_traffic();
+        self.sample_cpu(sample.0);
+        sample
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn sample_embedded_traffic_now(&self) {
+        let (at, bytes) = self.sample_visible_traffic();
+        if let Some(usage) = &self.usage {
+            usage
+                .record_unflushed(
+                    bytes,
+                    self.stats.connection_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await;
+        }
+    }
+
+    /// Process CPU since the previous sample; unknown until two samples exist.
+    fn sample_cpu(&self, now: Instant) {
+        let cpu = server::process_cpu_time().map(|time| (now, time));
+        let mut previous = self.cpu_baseline.lock();
+        *self.cpu_percent.write() = previous
+            .zip(cpu)
+            .and_then(|(old, new)| server::cpu_percent(old, new));
+        *previous = cpu;
+    }
+
+    fn capture_traffic(&self) -> TrafficBaseline {
+        let mut previous = self.traffic_baseline.lock();
+        self.observation.settings.maintain(&self.observation);
+        self.observation
+            .core
+            .flows
+            .maintain(std::time::Instant::now());
+        let now = tokio::time::Instant::now().into_std();
+        let at = SystemTime::now();
+        let totals = self.stats.traffic_totals();
+        let rates = previous.replace((now, totals)).and_then(|(instant, old)| {
+            let elapsed = now.checked_duration_since(instant)?;
+            let rate = |bytes: u64| {
+                u64::try_from((u128::from(bytes) * 1_000_000_000).checked_div(elapsed.as_nanos())?)
+                    .ok()
+            };
+            let (old_up, old_down) = old?;
+            let (up, down) = totals?;
+            Some(TrafficRates {
+                window_seconds: elapsed.as_secs_f64(),
+                upload_bytes_per_second: Some(rate(up.checked_sub(old_up)?)?),
+                download_bytes_per_second: Some(rate(down.checked_sub(old_down)?)?),
+            })
+        });
+        let (mut tcp, mut udp) = (0, 0);
+        self.tracker.visit(|entry| match entry.network {
+            "tcp" => tcp += 1,
+            "udp" => udp += 1,
+            _ => {}
+        });
+        let sample = TrafficSummary {
+            scope: "visible",
+            observed_by: "userspace",
+            counter_since: Some(timestamp(self.stats.counter_since())),
+            sampled_at: Some(timestamp(at)),
+            connections: TrafficConnections {
+                tcp: Some(tcp),
+                udp: Some(udp),
+                total: Some(tcp + udp),
+            },
+            bytes: TrafficBytes {
+                upload: totals.map(|v| v.0.to_string()),
+                download: totals.map(|v| v.1.to_string()),
+            },
+            rates,
+        };
+        self.observation
+            .telemetry
+            .record_traffic_sample(&sample, at, now);
+        *self.sample.write() = Some(sample);
+        (now, totals)
+    }
+
+    /// Account durable hourly usage independently of the visible traffic sampling cadence.
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
         if let Some(usage) = &self.usage {
             let at = Instant::now();
             usage
                 .sample(
                     self.stats.traffic_totals(),
+                    self.stats.connection_totals(),
                     chrono::Utc::now().timestamp(),
                     at,
                 )
@@ -319,6 +424,7 @@ impl NativeState {
             usage
                 .flush(
                     self.stats.traffic_totals(),
+                    self.stats.connection_totals(),
                     chrono::Utc::now().timestamp(),
                     at,
                 )
@@ -439,6 +545,12 @@ async fn observation_request(
     } else {
         settings::Demand::NONE
     };
+    if get
+        && state.observation.configuration.profile.in_process()
+        && matches!(path, "/api/v1/runtime/settings" | "/api/v1/dns/log")
+    {
+        state.observation.settings.maintain(&state.observation);
+    }
     let poll = get && demand != settings::Demand::NONE;
     let response = next.run(request).await;
     if poll && response.status().is_success() {
@@ -808,7 +920,10 @@ mod tests {
     }
 
     pub(super) async fn state() -> Arc<NativeState> {
-        let mut config = Config::default();
+        configured_state(Config::default()).await
+    }
+
+    pub(super) async fn configured_state(mut config: Config) -> Arc<NativeState> {
         config.global.nfqueue_enable = false;
         config.experimental.native_api.enabled = true;
         config.experimental.native_api.allow_anonymous_loopback = true;
@@ -1070,6 +1185,16 @@ mod tests {
         assert!(state.cpu_percent.read().is_some());
         stop.send(true).unwrap();
         sampler.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_sampling_measures_cpu_after_two_samples() {
+        let state = state().await;
+        state.sample_traffic_now();
+        assert!(state.cpu_percent.read().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        state.sample_traffic_now();
+        assert!(state.cpu_percent.read().is_some());
     }
 
     #[tokio::test]

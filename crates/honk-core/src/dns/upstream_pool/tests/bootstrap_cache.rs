@@ -280,3 +280,74 @@ async fn live_udp_preference_cannot_cross_all_or_expiry() {
     }
     pool.close().await;
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_resolver_caches_and_honors_prefer_ipv6_strategy() {
+    use honk_outbound::util::ProtectPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "dns::upstream_pool::tests::bootstrap_cache::network_resolver_caches_and_honors_prefer_ipv6_strategy",
+    ) {
+        return;
+    }
+    let v4 = IpAddr::from([192, 0, 2, 10]);
+    let v6: IpAddr = "2001:db8::10".parse().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    ProtectPolicy::set_engine_resolver(Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![v4, v6])
+    })));
+    let pool = UpstreamPool::new_with_proxy_and_bootstrap(
+        &[make_upstream("a", "resolver.example:53", DnsProtocol::Udp)],
+        None,
+        vec![],
+        vec![],
+        None,
+        DnsStrategy::PreferIpv6,
+    )
+    .unwrap();
+    for _ in 0..10 {
+        let addr = pool.bootstrap_peer_addr("a").await.unwrap();
+        assert_eq!(
+            addr,
+            SocketAddr::new(v6, 53),
+            "PreferIpv6 must sort NetworkResolver answer v6-first"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "NetworkResolver answer must populate AddrCache across sequential resolves"
+    );
+    pool.invalidate();
+    assert_eq!(
+        pool.bootstrap_peer_addr("a").await.unwrap(),
+        SocketAddr::new(v6, 53)
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "invalidate() must clear cached NetworkResolver answer immediately"
+    );
+    let v4_pool = UpstreamPool::new_with_proxy_and_bootstrap(
+        &[make_upstream("a", "resolver.example:53", DnsProtocol::Udp)],
+        None,
+        vec![],
+        vec![],
+        None,
+        DnsStrategy::PreferIpv4,
+    )
+    .unwrap();
+    ProtectPolicy::set_engine_resolver(Some(Arc::new(move |_| Ok(vec![v6, v4]))));
+    assert_eq!(
+        v4_pool.bootstrap_peer_addr("a").await.unwrap(),
+        SocketAddr::new(v4, 53)
+    );
+    ProtectPolicy::set_engine_resolver(None);
+    pool.close().await;
+    v4_pool.close().await;
+}

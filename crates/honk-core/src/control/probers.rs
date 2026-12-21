@@ -2,9 +2,10 @@ use super::*;
 use honk_outbound::alive::{
     HealthMeasurement, HealthObservation, ProbeMeasurement, UdpProbeDomains,
 };
-use honk_outbound::fault::is_local_refusal;
+use honk_outbound::fault::{LocalRefusal, is_local_refusal, local_refusal};
 use honk_outbound::group::ScoreTarget;
 use honk_outbound::proxy::PacketOutbound as _;
+use honk_outbound::util::{NetworkEpoch, current_network_epoch};
 
 pub(super) mod http;
 
@@ -28,7 +29,7 @@ async fn close_ephemeral(
 }
 
 /// Default DNS target for UDP health checks when `udp_check_dns` is unset
-/// or unresolvable (dae semantics: plain `8.8.8.8:53`).
+/// or unresolvable without host authority (dae semantics: plain `8.8.8.8:53`).
 pub(super) const DEFAULT_UDP_CHECK_DNS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
     std::net::Ipv4Addr::new(8, 8, 8, 8),
     53,
@@ -42,12 +43,63 @@ pub(super) struct QuicScoreTarget {
     config: Arc<honk_outbound::quic::QuicClientConfig>,
 }
 
+/// Single-flight within a network. Swapping the cell lets a new network
+/// proceed without waiting for an old host lookup, even if it is blocked.
+struct ProbeTargetCache<T> {
+    cell: parking_lot::Mutex<(Option<NetworkEpoch>, Arc<tokio::sync::OnceCell<T>>)>,
+}
+
+impl<T: Clone> ProbeTargetCache<T> {
+    fn new(domain: bool, value: Option<T>) -> Self {
+        Self {
+            cell: parking_lot::Mutex::new((
+                domain.then(current_network_epoch),
+                Arc::new(tokio::sync::OnceCell::new_with(value)),
+            )),
+        }
+    }
+
+    fn cached(&self) -> Option<T> {
+        let (epoch, cell) = &*self.cell.lock();
+        if epoch.is_some_and(|e| !e.is_current()) {
+            return None;
+        }
+        cell.get().cloned()
+    }
+
+    async fn resolve<F: Future<Output = anyhow::Result<T>>>(
+        &self,
+        init: impl FnOnce() -> F,
+    ) -> anyhow::Result<T> {
+        let (epoch, cell) = {
+            let mut slot = self.cell.lock();
+            if slot.0.is_some_and(|e| !e.is_current()) {
+                *slot = (Some(current_network_epoch()), Arc::default());
+            }
+            slot.clone()
+        };
+        let result = cell
+            .get_or_try_init(|| async {
+                let value = init().await?;
+                if let Some(epoch) = epoch {
+                    epoch.check()?;
+                }
+                Ok::<_, anyhow::Error>(value)
+            })
+            .await?;
+        if let Some(epoch) = epoch {
+            epoch.check()?;
+        }
+        Ok(result.clone())
+    }
+}
+
 pub(super) struct QuicScoreProbeTarget {
     url: String,
     port: Option<u16>,
     resolver: Option<crate::outbound::ResolveHook>,
     /// `Err` holds the reason QUIC probes are disabled.
-    resolved: tokio::sync::OnceCell<Result<QuicScoreTarget, &'static str>>,
+    resolved: ProbeTargetCache<Result<Arc<QuicScoreTarget>, &'static str>>,
     /// Whether the applied configuration has a Score group; the target is
     /// built at startup, so a reload only changes this. Held while
     /// publishing, so a probe cannot republish what a reload just cleared.
@@ -62,15 +114,17 @@ impl QuicScoreProbeTarget {
         degradations: Arc<crate::degradations::Degradations>,
         needed: bool,
     ) -> Self {
-        let port = honk_config::check::decode_health_http_target(&url)
+        let parsed = honk_config::check::decode_health_http_target(&url)
             .ok()
-            .filter(|_| url.trim().starts_with("https://"))
-            .map(|target| target.port());
+            .filter(|_| url.trim().starts_with("https://"));
+        let port = parsed.as_ref().map(|target| target.port());
+        let domain =
+            parsed.is_some_and(|target| target.host().parse::<std::net::IpAddr>().is_err());
         let target = Self {
             url,
             port,
             resolver,
-            resolved: tokio::sync::OnceCell::new(),
+            resolved: ProbeTargetCache::new(domain, None),
             needed: parking_lot::Mutex::new(needed),
             degradations,
         };
@@ -82,15 +136,18 @@ impl QuicScoreProbeTarget {
         *self.needed.lock()
     }
 
-    pub(super) async fn resolve(&self) -> anyhow::Result<Option<&QuicScoreTarget>> {
+    pub(super) async fn resolve(&self) -> anyhow::Result<Option<Arc<QuicScoreTarget>>> {
         let target = self
             .resolved
-            .get_or_try_init(|| resolve_quic_score_target(&self.url, self.resolver.clone()))
+            .resolve(|| async {
+                resolve_quic_score_target(&self.url, self.resolver.clone())
+                    .await
+                    .map(|result| result.map(Arc::new))
+            })
             .await?;
-        if target.is_err() {
-            self.report();
-        }
-        Ok(target.as_ref().ok())
+        // Recovery on a new network must clear the preceding degradation.
+        self.report();
+        Ok(target.ok())
     }
 
     pub(super) fn set_needed(&self, needed: bool) {
@@ -111,9 +168,7 @@ impl QuicScoreProbeTarget {
         let disabled = if self.port.is_none() {
             Some("unsupported_url")
         } else {
-            self.resolved
-                .get()
-                .and_then(|target| target.as_ref().err().copied())
+            self.resolved.cached().and_then(Result::err)
         };
         match disabled.filter(|_| needed) {
             Some(reason) => self
@@ -154,7 +209,7 @@ fn quic_probe_disabled(reason: &'static str) -> crate::degradations::Issue {
 pub(super) struct UdpDnsProbeTarget {
     raws: Vec<String>,
     resolver: Option<crate::outbound::ResolveHook>,
-    resolved: tokio::sync::OnceCell<(SocketAddr, ScoreTarget)>,
+    resolved: ProbeTargetCache<(SocketAddr, ScoreTarget)>,
 }
 
 impl UdpDnsProbeTarget {
@@ -169,12 +224,12 @@ impl UdpDnsProbeTarget {
         Self {
             raws,
             resolver,
-            resolved: tokio::sync::OnceCell::new_with(resolved),
+            resolved: ProbeTargetCache::new(resolved.is_none(), resolved),
         }
     }
 
     fn port(&self) -> u16 {
-        if let Some((target, _)) = self.resolved.get() {
+        if let Some((target, _)) = self.resolved.cached() {
             return target.port();
         }
         match honk_config::check::select_dns_check_target(&self.raws) {
@@ -183,11 +238,11 @@ impl UdpDnsProbeTarget {
         }
     }
 
-    pub(super) async fn resolve(&self) -> anyhow::Result<&(SocketAddr, ScoreTarget)> {
+    pub(super) async fn resolve(&self) -> anyhow::Result<(SocketAddr, ScoreTarget)> {
         // Only successful initialization is pinned; refusal or cancellation permits
         // a later health cycle to retry the same configured target.
         self.resolved
-            .get_or_try_init(|| async {
+            .resolve(|| async {
                 let target = resolve_udp_check_target(&self.raws, self.resolver.clone()).await?;
                 Ok((target, udp_probe_identity(&self.raws, target)))
             })
@@ -295,7 +350,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 if !dns_allowed {
                     return None;
                 }
-                let (dns_target, dns_identity) = cancel
+                let (dns_target, dns_identity) = &cancel
                     .run(tokio::time::timeout_at(
                         deadline,
                         cancel.scope_resolution(dns_probe.resolve()),
@@ -311,7 +366,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     return None;
                 }
                 let start = std::time::Instant::now();
-                let mut measurement = HealthMeasurement::Mixed;
                 let attempt = async {
                     let transport = runtime
                         .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
@@ -321,7 +375,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             connect_timeout,
                         )))
                         .await?;
-                    measurement = HealthMeasurement::DnsRoundTrip;
                     crate::dns::probe::udp_dns_probe(&*transport).await
                 };
                 let result = cancel
@@ -334,7 +387,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     let latency = sample.map(|s| s.latency);
                     dns_observation = Some(HealthObservation::probe(
                         ProbeDomain::DnsUdp,
-                        measurement,
+                        HealthMeasurement::DnsRoundTrip,
                         target_family(*dns_target),
                         latency,
                         sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
@@ -373,14 +426,21 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     .await
                 {
                     Some(Ok(Ok(Some(target)))) if allows_port(target.addr.port()) => target,
-                    Some(Ok(Err(error))) => return Some(Err(error)),
+                    // An epoch change during resolution cancels the measurement;
+                    // it is not a failed QUIC handshake. Keep packet refusals typed.
+                    Some(Ok(Err(error)))
+                        if local_refusal(error.as_ref())
+                            != Some(LocalRefusal::SocketProtection) =>
+                    {
+                        return Some(Err(error));
+                    }
                     _ => return None,
                 };
                 let result = quic_data_probe(
                     packet,
                     generation,
                     runtime.clone(),
-                    target,
+                    &target,
                     connect_timeout,
                     deadline.saturating_duration_since(tokio::time::Instant::now()),
                     &mut data_observation,
@@ -434,7 +494,6 @@ async fn quic_data_probe(
         return None;
     }
     let start = std::time::Instant::now();
-    let mut measurement = HealthMeasurement::Mixed;
     let attempt = async {
         let Some(transport) = cancel
             .run(tokio::time::timeout_at(
@@ -454,7 +513,6 @@ async fn quic_data_probe(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC probe dial timed out")
         })??;
         let dial_elapsed = start.elapsed();
-        measurement = HealthMeasurement::QuicHandshake;
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
@@ -483,7 +541,7 @@ async fn quic_data_probe(
         *observation = Some((
             HealthObservation::probe(
                 ProbeDomain::DataUdp,
-                measurement,
+                HealthMeasurement::QuicHandshake,
                 family,
                 sample.map(|sample| sample.latency),
                 sample.map_or_else(std::time::SystemTime::now, |sample| sample.observed_at),
@@ -501,7 +559,8 @@ async fn quic_data_probe(
 /// resolver can return DNS-poisoned answers for popular check domains
 /// (e.g. dns.google), which would send every probe to a black hole.
 /// Falls back to [`DEFAULT_UDP_CHECK_DNS`] when the list is empty, no entry
-/// resolves, or ordinary resolution fails. Typed local refusal is returned.
+/// resolves, or ordinary resolution fails. Typed local refusals and host
+/// network failures are final; neither authorizes a substitute target.
 pub(super) async fn resolve_udp_check_target(
     raws: &[String],
     resolver: Option<crate::outbound::ResolveHook>,
@@ -511,24 +570,10 @@ pub(super) async fn resolve_udp_check_target(
             honk_config::check::DnsCheckTarget::Literal(address) => return Ok(address),
             honk_config::check::DnsCheckTarget::Domain { host, port } => (host, port),
         };
-        let addrs = match resolver {
-            Some(resolve) => match resolve(host.to_string(), port).await {
-                Ok(addrs) => addrs,
-                Err(error) if is_local_refusal(error.as_ref()) => {
-                    return Err(error);
-                }
-                Err(_) => Vec::new(),
-            },
-            None => honk_outbound::bootstrap::resolve(host)
-                .await
-                .map(|ips| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        if let Some(addr) = addrs.into_iter().next() {
+        if let Some(&addr) = honk_outbound::bootstrap::resolve_probe_target(host, port, resolver)
+            .await?
+            .first()
+        {
             return Ok(addr);
         }
         warn!("Failed to resolve UDP DNS check target; using the default");
@@ -552,53 +597,31 @@ async fn resolve_quic_score_target(
     url: &str,
     resolver: Option<crate::outbound::ResolveHook>,
 ) -> anyhow::Result<Result<QuicScoreTarget, &'static str>> {
-    if !url.trim().starts_with("https://") {
-        warn!("Score QUIC probe disabled: tcp_check_url is not HTTPS");
-        return Ok(Err("unsupported_url"));
-    }
     let target = match honk_config::check::decode_health_http_target(url) {
-        Ok(target) => target,
-        Err(_) => {
-            warn!("Score QUIC probe disabled: invalid tcp_check_url");
+        Ok(target) if url.trim().starts_with("https://") => target,
+        _ => {
+            warn!("Score QUIC probe disabled: tcp_check_url is not a valid HTTPS URL");
             return Ok(Err("unsupported_url"));
         }
     };
     let host = target.host().to_owned();
     let port = target.port();
-    let addrs = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
+    let (addr, identity) = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        (addr, addr.into())
     } else {
-        match resolver {
-            Some(resolve) => match resolve(host.clone(), port).await {
-                Ok(addrs) => addrs,
-                Err(error) if is_local_refusal(error.as_ref()) => {
-                    return Err(error);
-                }
-                Err(_) => {
-                    warn!("Score QUIC probe disabled: tcp_check_url host resolution failed");
-                    return Ok(Err("resolution_failed"));
-                }
-            },
-            None => honk_outbound::bootstrap::resolve(&host)
-                .await
-                .map(|ips| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
-    };
-    let addr = match addrs.into_iter().next() {
-        Some(addr) => addr,
-        None => {
+        let resolved =
+            match honk_outbound::bootstrap::resolve_probe_target(&host, port, resolver).await {
+                Ok(addrs) => addrs.into_iter().next(),
+                Err(error) if is_local_refusal(error.as_ref()) => return Err(error),
+                Err(_) => None,
+            };
+        let Some(addr) = resolved else {
             warn!("Score QUIC probe disabled: tcp_check_url host did not resolve");
             return Ok(Err("resolution_failed"));
-        }
+        };
+        (addr, ScoreTarget::domain(&host, port))
     };
-    let identity = host
-        .parse::<std::net::IpAddr>()
-        .map_or_else(|_| ScoreTarget::domain(&host, port), |_| addr.into());
     let tls_node = Node {
         host: host.clone(),
         port,
@@ -676,3 +699,6 @@ pub(super) fn is_broadcast_or_multicast(ip: &std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "socket-protect"))]
+mod network_tests;

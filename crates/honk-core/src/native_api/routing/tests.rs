@@ -619,7 +619,7 @@ fn observed_route_uses_authoritative_domain_bitmap_and_preserves_action() {
     let mut conn = connection();
     conn.domain = Some("example.test".into());
     let zero = router.domain_bitmap("other.test").unwrap();
-    let observed = router.route_full_observed(&conn, Some(&zero), 64);
+    let observed = router.route_full_observed(&conn, Some(&zero.bitmap), 64);
     let matched = observed.matched.unwrap();
     assert_eq!(
         (
@@ -633,7 +633,7 @@ fn observed_route_uses_authoritative_domain_bitmap_and_preserves_action() {
     assert_eq!(observed.rules[1].conditions, [MatchResult::Matched]);
     conn.domain = None;
     let positive = router.domain_bitmap("example.test").unwrap();
-    let observed = router.route_full_observed(&conn, Some(&positive), 64);
+    let observed = router.route_full_observed(&conn, Some(&positive.bitmap), 64);
     assert_eq!(observed.matched.unwrap().action.outbound, "proxy");
     assert_eq!(observed.rules[0].conditions, [MatchResult::Matched]);
     assert_eq!(observed.rules[1].conditions, [MatchResult::Skipped]);

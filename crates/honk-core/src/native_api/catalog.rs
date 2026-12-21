@@ -89,7 +89,7 @@ fn millis(duration: Option<std::time::Duration>) -> Option<f64> {
 }
 
 fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
-    json!({
+    let mut row = json!({
         "transport": observation.transport,
         "purpose": observation.purpose,
         "ip_version": crate::observe::flows::producer::ip_family(observation.ip_version),
@@ -102,7 +102,13 @@ fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
         "avg10_ms": millis(averages.avg10),
         "observed_at": timestamp(observation.observed_at),
         "error": observation.error,
-    })
+    });
+    let stability = averages.stability;
+    if stability.attempts != 0 {
+        row["stability"] = json!({ "window": HealthAverages::WINDOW, "attempts": stability.attempts,
+            "successes": stability.successes, "jitter_ms": millis(stability.jitter) });
+    }
+    row
 }
 
 #[derive(serde::Serialize)]
@@ -158,7 +164,7 @@ fn node_server(node: &Node) -> Option<&str> {
 fn node_row<'a>(
     node: &'a honk_config::node::Node,
     config: &'a Config,
-    alive: &AliveDialerSet,
+    health: Vec<Value>,
     group_ids: Vec<&'a String>,
     secrets: &ListenerSecrets,
 ) -> NodeRow<'a> {
@@ -208,11 +214,23 @@ fn node_row<'a>(
             .map(ProviderId::Subscription)
             .or_else(|| is_inline_node(node).then_some(ProviderId::Inline("inline"))),
         group_ids,
-        health: alive
-            .health_samples(node.id)
+        health,
+    }
+}
+
+fn node_health(alive: &AliveDialerSet, node: Uuid, history: bool) -> Vec<Value> {
+    if history {
+        alive.health_samples_with_history(node).into_iter().map(|(sample, averages, history)| {
+            let mut row = health(sample, averages);
+            row["history"] = Value::Array(history.into_iter().map(|s| json!({"observed_at":timestamp(s.observed_at),"latency_ms":s.latency.as_secs_f64() * 1000.0})).collect());
+            row
+        }).collect()
+    } else {
+        alive
+            .health_samples(node)
             .into_iter()
-            .map(|(observation, averages)| health(observation, averages))
-            .collect(),
+            .map(|(sample, averages)| health(sample, averages))
+            .collect()
     }
 }
 
@@ -223,6 +241,7 @@ pub(super) fn node_value(
     alive: &AliveDialerSet,
     node_id: Uuid,
     secrets: &ListenerSecrets,
+    include_history: bool,
 ) -> Option<Value> {
     let node = config.nodes.iter().find(|node| node.id == node_id)?;
     let mut groups: Vec<_> = identity
@@ -237,7 +256,14 @@ pub(super) fn node_value(
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    serde_json::to_value(node_row(node, config, alive, groups, secrets)).ok()
+    serde_json::to_value(node_row(
+        node,
+        config,
+        node_health(alive, node_id, include_history),
+        groups,
+        secrets,
+    ))
+    .ok()
 }
 
 fn node_snapshot(
@@ -298,11 +324,21 @@ fn node_snapshot(
             }
         }
     }
-    for node in nodes {
+    let reports = alive.health_samples_batch(nodes.iter().map(|node| node.id));
+    for (node, samples) in nodes.into_iter().zip(reports) {
         let mut group_ids = membership.remove(&node.id).unwrap_or_default();
         group_ids.sort_unstable();
         group_ids.dedup();
-        let value = node_row(node, config, alive, group_ids, secrets);
+        let value = node_row(
+            node,
+            config,
+            samples
+                .into_iter()
+                .map(|(sample, averages)| health(sample, averages))
+                .collect(),
+            group_ids,
+            secrets,
+        );
         let bytes = super::body::serialize_bounded(&value, MAX_SNAPSHOT_BYTES - snapshot.bytes)
             .map_err(|_| snapshot_unavailable(id))?;
         snapshot.bytes += bytes.len();
@@ -377,6 +413,7 @@ pub(super) async fn node(
                 &state.alive_set,
                 node_id,
                 &listener_secrets(state),
+                true,
             )
         })
         .map(|value| Json(value).into_response())
@@ -486,7 +523,10 @@ fn group_health(
                 sample.member_id.to_string(),
                 sample.node_id,
                 sample.observation,
-                HealthAverages::default(),
+                HealthAverages {
+                    stability: sample.stability(),
+                    ..Default::default()
+                },
             )
         })
         .collect();
@@ -583,7 +623,7 @@ fn score_runtime(report: &ScoreRuntimeTelemetry) -> Value {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GroupView {
+pub(super) enum GroupView {
     Summary,
     Detail,
     Config,
@@ -771,6 +811,7 @@ pub(super) async fn groups(
                 GroupView::Summary,
             );
             value["config_revision"] = json!(revision);
+            value["source"] = json!(state.observation.configuration.group_source(&group.name));
             value
         })
         .collect();
@@ -819,13 +860,32 @@ async fn group_document(
         .group_name(group_id)
         .ok_or_else(|| group_not_found(id))?;
     let group = manager.group(name).ok_or_else(|| group_not_found(id))?;
-    let revision = state
-        .observation
-        .configuration
+    Ok(group_document_value(
+        &state.observation.configuration,
+        &manager,
+        group,
+        &identity,
+        &state.alive_set,
+        view,
+    ))
+}
+
+pub(super) fn group_document_value(
+    service: &super::config::ConfigService,
+    manager: &GroupManager,
+    group: &Group,
+    identity: &CatalogIdentity,
+    alive: &AliveDialerSet,
+    view: GroupView,
+) -> (Value, String) {
+    let revision = service
         .sources
         .revision()
         .unwrap_or_else(|| identity.revision.clone());
-    let mut value = group_value(&manager, group, &identity, &state.alive_set, view);
+    let mut value = group_value(manager, group, identity, alive, view);
+    if !matches!(view, GroupView::Config) {
+        value["source"] = json!(service.group_source(&group.name));
+    }
     match view {
         GroupView::Config => {}
         GroupView::Summary => {
@@ -833,7 +893,7 @@ async fn group_document(
         }
         GroupView::Detail => {
             value["config_revision"] = json!(revision);
-            if state.observation.configuration.group_writable(name) {
+            if service.group_writable(&group.name) {
                 let mutable: Vec<_> = super::groups::PatchField::ALL
                     .into_iter()
                     .map(super::groups::PatchField::wire_name)
@@ -843,8 +903,8 @@ async fn group_document(
             }
         }
     }
-    let value = super::config::administrative_projection(state, value)?;
-    Ok((value, revision))
+    service.current_secrets().mask_value(&mut value);
+    (value, revision)
 }
 
 fn group_not_found(id: &RequestId) -> ApiError {

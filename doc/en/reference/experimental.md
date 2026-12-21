@@ -197,7 +197,7 @@ To serve the UI from a single binary, use a full release build. Alternatively, b
 
 ### Geodata sources
 
-An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. honk rejects userinfo, fragments, redirects and content encoding. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
+An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and unsupported content encodings are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
 
 `assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
 
@@ -295,7 +295,7 @@ A download follows at most five redirects. Each HTTP exchange has a 30-second ti
 
 With the native API disabled, `default_mode` accepts `Rule`, `Global`, and `Direct` in any case. With `cache_file.enabled: true`, a valid cached Clash mode takes precedence, and invalid values fall back to `Rule`.
 
-With the native API enabled, both APIs share one transient mode owner. It does not restore or persist a mode, starts at `Rule`, and returns to `Rule` on every accepted explicit activation, a no-op included, when the backend reset succeeds. It keeps its mode across a provider or network refresh. A reset failure after commit retains the previous mode, closes admission and returns `CommittedDegraded`. Native `Global` mode targets a stable node/group identity and fails closed if a refresh removes it. See [runtime mode](./api.md#connection-closing-mode-and-datapath-lifecycle).
+With the native API enabled, both APIs share a transient mode that starts at `Rule`. Explicit activation preserves it unless the selected `Global` target ID is missing, in which case the mode returns to `Rule`. Provider and network refreshes preserve the mode and fail closed for a missing target. See [runtime mode](./api.md#connection-closing-mode-and-datapath-lifecycle).
 
 ## `cache_file`
 

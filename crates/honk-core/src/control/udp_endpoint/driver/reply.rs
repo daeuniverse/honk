@@ -23,15 +23,18 @@ struct PrivatePrefix<'a> {
     alive: &'a honk_outbound::alive::AliveDialerSet,
     stats: &'a StatsManager,
     outbound: &'a OutboundTracker,
-    sent: &'a Mutex<BatchSend>,
+    sent: Option<&'a Mutex<BatchSend>>,
     count: usize,
     bytes: usize,
 }
 
 impl PrivatePrefix<'_> {
-    fn flush(&mut self) {
+    fn flush(&mut self) -> bool {
+        let Some(sent) = self.sent else {
+            return false;
+        };
         let (count, bytes) = {
-            let sent = self.sent.lock();
+            let sent = sent.lock();
             (sent.accepted, sent.bytes)
         };
         if count > self.count {
@@ -45,19 +48,29 @@ impl PrivatePrefix<'_> {
                 self.outbound,
                 monotonic_nanos(),
             );
+            true
+        } else {
+            false
         }
+    }
+
+    fn finish(mut self) -> bool {
+        let flushed = self.flush();
+        self.sent = None;
+        flushed
     }
 }
 
 impl Drop for PrivatePrefix<'_> {
     fn drop(&mut self) {
-        self.flush();
+        let _ = self.flush();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn receive_loop(
     endpoint: Arc<UdpEndpoint>,
+    bare_idle: Option<ReplyIdle>,
     reply_socket: Arc<ReplySocket>,
     pool: Arc<UdpEndpointPool>,
     client_addr: SocketAddr,
@@ -69,7 +82,18 @@ pub(super) async fn receive_loop(
     let transport = endpoint.flow_transport().expect("private flow transport");
     let mut slots = budget::ReceiveSlots::new();
     let mut burst = source::ReplyBurst::<()>::default();
-    let send = async |reply_socket: &ReplySocket, run: &[&[u8]]| -> io::Result<()> {
+    let mut due = tokio::time::Instant::now() + ReplyIdle::window(bare_idle, false);
+    let reply_idle_timeout = tokio::time::sleep_until(due);
+    tokio::pin!(reply_idle_timeout);
+    let send = async |reply_socket: &ReplySocket,
+                      run: &[&[u8]],
+                      mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+                      due: &mut tokio::time::Instant|
+           -> io::Result<()> {
+        let _delivery = bare_idle
+            .map(|_| endpoint.begin_delivery())
+            .transpose()
+            .map_err(local_reply_error)?;
         let sent = Mutex::default();
         let current = || !endpoint.retired();
         let result = {
@@ -78,35 +102,59 @@ pub(super) async fn receive_loop(
                 alive: &alive_set,
                 stats: &stats,
                 outbound: &outbound_tracker,
-                sent: &sent,
+                sent: Some(&sent),
                 count: 0,
                 bytes: 0,
             };
             let mut send =
                 std::pin::pin!(reply_socket.send_batch(run, client_addr, &sent, &current));
-            std::future::poll_fn(|cx| {
+            let result = std::future::poll_fn(|cx| {
                 if !current() {
                     return Poll::Ready(Ok(()));
                 }
                 let result = send.as_mut().poll(cx);
-                if result.is_pending() {
-                    prefix.flush();
+                if result.is_ready() {
+                    return result;
                 }
-                result
+                if prefix.flush()
+                    && let Some(idle) = bare_idle
+                {
+                    *due = tokio::time::Instant::now() + idle.replied;
+                }
+                if bare_idle.is_some() {
+                    if timer.as_mut().deadline() != *due {
+                        timer.as_mut().reset(*due);
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            ReplyIdleTimeout,
+                        )));
+                    }
+                }
+                Poll::Pending
             })
-            .await
+            .await;
+            if prefix.finish()
+                && let Some(idle) = bare_idle
+            {
+                *due = tokio::time::Instant::now() + idle.replied;
+            }
+            result
         };
-        result.map_err(|error| endpoint.delivery_error(error))
+        result.map_err(|error| endpoint.delivery_error(error))?;
+        Ok(())
     };
-    let flush = async |burst: &mut source::ReplyBurst<()>| -> io::Result<()> {
+    let flush = async |burst: &mut source::ReplyBurst<()>,
+                       timer: std::pin::Pin<&mut tokio::time::Sleep>,
+                       due: &mut tokio::time::Instant|
+           -> io::Result<()> {
         let mut run = [&[][..]; honk_netstack::MAX_USO_TX];
         if let Some(((), _, len)) = burst.take(&mut run) {
-            send(&reply_socket, &run[..len]).await?;
+            send(&reply_socket, &run[..len], timer, due).await?;
         }
         Ok(())
     };
-    let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
-    tokio::pin!(reply_idle_timeout);
     while !endpoint.retired() {
         let received = 'read: {
             let mut read = std::pin::pin!(transport.recv_packets(slots.buffers()));
@@ -115,16 +163,20 @@ pub(super) async fn receive_loop(
                 if let Poll::Ready(result) = next {
                     break 'read result;
                 }
-                flush(&mut burst).await?;
+                flush(&mut burst, reply_idle_timeout.as_mut(), &mut due).await?;
                 if endpoint.retired() {
                     return Ok(());
                 }
             }
-            let last_wait_start = tokio::time::Instant::now();
+            if bare_idle.is_none() {
+                due = tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT;
+            } else if tokio::time::Instant::now() >= due {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+            }
             tokio::select! {
                 biased;
                 packet = read.as_mut() => packet,
-                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_wait_start) => {
+                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), due) => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
                 }
             }
@@ -132,7 +184,7 @@ pub(super) async fn receive_loop(
         let n = match received {
             Ok(n) if (1..=slots.buffers().len()).contains(&n) => n,
             other => {
-                flush(&mut burst).await?;
+                flush(&mut burst, reply_idle_timeout.as_mut(), &mut due).await?;
                 return Err(other
                     .err()
                     .unwrap_or_else(|| io::Error::other("invalid UDP receive count")));
@@ -148,7 +200,7 @@ pub(super) async fn receive_loop(
             if room && burst_candidate && transport.continue_receive_burst() {
                 continue;
             }
-            flush(&mut burst).await?;
+            flush(&mut burst, reply_idle_timeout.as_mut(), &mut due).await?;
         }
         let mut packets = slots.buffers()[used..n].iter_mut().peekable();
         while let Some(slot) = packets.next() {
@@ -225,15 +277,19 @@ pub(super) async fn receive_loop(
             {
                 break;
             }
-            send(reply_socket, &run[..len]).await?;
+            send(
+                reply_socket,
+                &run[..len],
+                reply_idle_timeout.as_mut(),
+                &mut due,
+            )
+            .await?;
         }
-        slots.grow(
-            Some(transport),
-            n,
-            || !endpoint.retired() && transport.receive_backlog(),
-            pool.memory_budget.as_ref(),
-            pool.live_cap.as_ref(),
-        );
+        if let Some(funded) = slots.after_receive(&pool, transport, n, bare_idle.is_some(), || {
+            !endpoint.retired() && transport.receive_backlog()
+        }) {
+            endpoint.set_receive_slots(funded);
+        }
     }
     Ok(())
 }

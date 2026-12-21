@@ -1,6 +1,7 @@
 use super::*;
 
 use honk_config::routing::RoutingCondition;
+use honk_ebpf_common::ROUTING_FACT_CAPACITY;
 
 fn sites(codes: &[&str]) -> RoutingCondition {
     RoutingCondition {
@@ -43,7 +44,7 @@ fn overlapping(second: &str) -> Vec<u8> {
 fn unions_intern_by_content_and_keep_display_order_separate() {
     let bytes = overlapping("b.example");
     let assets = assets_for(&bytes, &["a", "b", "union", "b@hot"]);
-    let mut registry = DomainRegistry::default();
+    let mut registry = DomainRegistry::new(crate::DatapathProfile::Daemon);
     let mut shared = SharedMatchers::default();
     let mut compile =
         |codes: &[&str]| id(&sites(codes), &assets, &mut shared, &mut registry).unwrap();
@@ -104,7 +105,7 @@ fn class_tags_unicode_folding_and_glob_text_determine_identity() {
             .collect::<Vec<_>>(),
     );
     let assets = assets_for(&bytes, &codes);
-    let mut registry = DomainRegistry::default();
+    let mut registry = DomainRegistry::new(crate::DatapathProfile::Daemon);
     let mut shared = SharedMatchers::default();
     let mut compile = |condition| id(&condition, &assets, &mut shared, &mut registry).unwrap();
     let geo_ids: Vec<_> = codes.iter().map(|code| compile(sites(&[code]))).collect();
@@ -144,7 +145,7 @@ fn class_tags_unicode_folding_and_glob_text_determine_identity() {
 #[test]
 fn capacity_counts_distinct_sets_and_allows_hits_at_the_limit() {
     let assets = assets_for(&[], &[]);
-    let mut registry = DomainRegistry::default();
+    let mut registry = DomainRegistry::new(crate::DatapathProfile::Daemon);
     let mut shared = SharedMatchers::default();
     let mut compile = |n| {
         id(
@@ -190,7 +191,13 @@ fn repeated_empty_selectors_share_across_routers_and_each_use_warns() {
         .finish();
     tracing::subscriber::with_default(subscriber, || {
         let mut shared = SharedMatchers::default();
-        let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
+        let router = Router::from_config_sharing(
+            &config.routing,
+            &sources,
+            &mut shared,
+            crate::DatapathProfile::Daemon,
+        )
+        .unwrap();
         let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
         let traffic = router.geosite_matchers();
         let queries = dns.geosite_matchers();
@@ -207,10 +214,7 @@ fn repeated_empty_selectors_share_across_routers_and_each_use_warns() {
     assert_eq!(
         logged
             .lines()
-            .filter(
-                |s| s.contains("geosite code expanded to zero matchers; rule will never match")
-                    && s.contains("b@absent")
-            )
+            .filter(|s| s.contains("empty_geosite") && s.contains("b@absent"))
             .count(),
         4,
         "{logged}"
@@ -243,7 +247,7 @@ fn cached_and_mixed_digests_match_an_independent_owned_encoding() {
         ("B", vec![full, suffix, regex, keyword]),
     ]);
     let assets = assets_for(&dat, &["a", "b", "a@hot", "a@cold"]);
-    let mut registry = DomainRegistry::default();
+    let mut registry = DomainRegistry::new(crate::DatapathProfile::Daemon);
     let mut shared = SharedMatchers::default();
     let a = &[(3, "ä.example"), (5, "Key")][..];
     let both = &[(3, "ä.example"), (4, "é.example"), (5, "Key"), (6, "x.+")][..];

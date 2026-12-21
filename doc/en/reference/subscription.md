@@ -141,7 +141,7 @@ Body parser selection:
 | Limits | Each body is at most 8 MiB, and all bodies together at most 32 MiB. A write that would pass 32 MiB first deletes bodies of subscriptions that are no longer enabled. If that is not enough, the write is refused, the previous body stays, and the fetch reports `subscription-store-write-failed`. A body whose subscription is not enabled at two consecutive maintenance ticks (every 60 seconds) is deleted. A start with `store_subscribe: false` empties the table even when `cache_file`, `password_auth` or `--store db` still opens the state db. |
 | Upgrade from `.sub` | Import eligible legacy bodies after acquiring the instance lock, as described below. |
 | Redirects | At most 5 hops. A redirect from `https` to another scheme fails the fetch. So does a redirect to a loopback, private, link-local, or unspecified literal address that the configured URL did not itself use. A hostname resolving to such an address is not detected. |
-| Body size | At most 8 MiB, enforced while reading rather than after the body is buffered. |
+| Body size | Both the wire body and decoded body are limited to 8 MiB while streaming. Unless overridden, `Accept-Encoding: gzip, br` requests compression. A response may be unencoded or use `identity`, `gzip`, `x-gzip` or `br`; stacked encodings are rejected. |
 
 Legacy `.sub` import runs at startup after the instance lock is held:
 

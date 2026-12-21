@@ -244,12 +244,12 @@ fn time_wait_occupies_a_bounded_slot_until_expiry_without_losing_duplicate_fin_a
     drain(&mut stack, now);
     assert_eq!(stack.stats().timewait_entries, 1);
     assert!(stack.tcp_retained(id));
+    stack.set_accepting(false);
     let other = Peer::new("10.0.0.3:40001", DST, 2000);
     assert_eq!(
         other.syn(&mut stack, now, 1460),
         Rx::Dropped(DropReason::Capacity)
     );
-    stack.set_accepting(false);
     peer.seq = peer.seq.wrapping_sub(1);
     assert_eq!(
         peer.seg(&mut stack, now + ms(1), snd, ACK | FIN, stamp, &[]),
@@ -264,6 +264,111 @@ fn time_wait_occupies_a_bounded_slot_until_expiry_without_losing_duplicate_fin_a
         other.syn(&mut stack, now + Duration::from_secs(61), 1460),
         Rx::Consumed
     );
+}
+
+#[test]
+fn netstack_evicts_oldest_timewait_when_slab_full() {
+    let base = Instant::now();
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let mut stack = Stack::new_accounted(config(&budget), base, 8).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..8u16 {
+        let t = base + Duration::from_secs(u64::from(i));
+        let client = format!("10.0.0.2:{}", 40_000 + i);
+        let mut peer = Peer::new(&client, DST, 1000 + u32::from(i) * 100);
+        assert_eq!(peer.syn(&mut stack, t, 1460), Rx::Consumed);
+        let id = info_of(&mut stack).id;
+        stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+        let synack = drain(&mut stack, t).remove(0).h;
+        let stamp = synack.options.timestamps.unwrap().0;
+        peer.seq += 1;
+        peer.seg(&mut stack, t, synack.seq.wrapping_add(1), ACK, stamp, &[]);
+        stack.tcp_close(id);
+        let fin = drain(&mut stack, t).remove(0).h;
+        peer.seg(
+            &mut stack,
+            t,
+            fin.seq.wrapping_add(1),
+            ACK | FIN,
+            stamp,
+            &[],
+        );
+        drain(&mut stack, t);
+        ids.push(id);
+    }
+    assert_eq!(stack.stats().flows, 0);
+    assert_eq!(stack.stats().timewait_entries, 8);
+    for &id in &ids {
+        assert!(stack.tcp_retained(id));
+    }
+    // 9th brand-new 4-tuple SYN at t0+8s evicts only the oldest TIME_WAIT (ids[0]).
+    let t9 = base + Duration::from_secs(8);
+    let ninth = Peer::new("10.0.0.9:50000", DST, 9000);
+    assert_eq!(ninth.syn(&mut stack, t9, 1460), Rx::Consumed);
+    assert!(
+        !stack.tcp_retained(ids[0]),
+        "oldest TIME_WAIT must be evicted"
+    );
+    for &id in &ids[1..] {
+        assert!(stack.tcp_retained(id), "newer TIME_WAIT must survive");
+    }
+    assert_eq!(stack.stats().flows, 1);
+    assert_eq!(stack.stats().timewait_entries, 7);
+    assert!(stack.poll_accept().is_some());
+    drop(stack);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn fin_wait2_timeout_applies_on_both_close_and_fin_ack_transitions() {
+    for close_before_ack in [false, true] {
+        let base = Instant::now();
+        let budget = MemoryBudget::new(8 * 1024 * 1024);
+        let mut cfg = config(&budget);
+        cfg.fin_wait2_timeout = Duration::from_secs(15);
+        let mut stack = Stack::new_accounted(cfg, base, 4).unwrap();
+        let mut peer = Peer::new(CLIENT, DST, 1000);
+        assert_eq!(peer.syn(&mut stack, base, 1460), Rx::Consumed);
+        let id = info_of(&mut stack).id;
+        stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+        let synack = drain(&mut stack, base).remove(0).h;
+        let stamp = synack.options.timestamps.unwrap().0;
+        peer.seq += 1;
+        peer.seg(
+            &mut stack,
+            base,
+            synack.seq.wrapping_add(1),
+            ACK,
+            stamp,
+            &[],
+        );
+        let t1 = base + Duration::from_secs(1);
+        if close_before_ack {
+            // FinWait1 -> FinWait2 transition in tcp/input.rs:478 after app already closed.
+            stack.tcp_close(id);
+            let fin = drain(&mut stack, t1).remove(0).h;
+            peer.seg(&mut stack, t1, fin.seq.wrapping_add(1), ACK, stamp, &[]);
+        } else {
+            // FinWait2 -> tcp_close() in tcp/mod.rs:547.
+            stack.tcp_shutdown(id).unwrap();
+            let fin = drain(&mut stack, t1).remove(0).h;
+            peer.seg(&mut stack, t1, fin.seq.wrapping_add(1), ACK, stamp, &[]);
+            assert_eq!(stack.tcp_state(id), Some(honk_netstack::TcpState::FinWait2));
+            stack.tcp_close(id);
+        }
+        assert_eq!(stack.stats().flows, 1);
+        stack.handle_timeout(t1 + Duration::from_secs(14));
+        assert_eq!(stack.stats().flows, 1, "must stay alive before 15s");
+        stack.handle_timeout(t1 + Duration::from_secs(15));
+        assert_eq!(
+            stack.stats().flows,
+            0,
+            "orphan FinWait2 must expire at configured 15s (close_before_ack={close_before_ack})"
+        );
+        assert_eq!(stack.stats().timewait_entries, 0);
+        drop(stack);
+        assert_eq!(budget.used(), 0);
+    }
 }
 
 #[test]

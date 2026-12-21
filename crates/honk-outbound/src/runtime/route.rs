@@ -99,7 +99,15 @@ impl RouteRuntime {
         prefixes: Arc<QuicPrefixes>,
         cached: bool,
     ) -> Option<Self> {
-        let get = |id: &uuid::Uuid| nodes.get(id).cloned();
+        Self::with_hops(ids, |id| nodes.get(id).cloned(), prefixes, cached)
+    }
+
+    pub(super) fn with_hops(
+        ids: &[uuid::Uuid],
+        get: impl Fn(&uuid::Uuid) -> Option<Arc<NodeRuntime>>,
+        prefixes: Arc<QuicPrefixes>,
+        cached: bool,
+    ) -> Option<Self> {
         let hops = match ids {
             [a, b] => RouteHops::Two([get(a)?, get(b)?]),
             [a, b, c] => RouteHops::Three([get(a)?, get(b)?, get(c)?]),
@@ -140,6 +148,10 @@ impl RouteRuntime {
             slots.insert(Box::from(&*ids), node.clone());
         }
         Ok(node)
+    }
+
+    pub(super) fn retire_private(&self) {
+        self.prefixes.retire();
     }
 
     pub(super) async fn close_private(&self) {

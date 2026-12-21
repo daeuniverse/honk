@@ -248,7 +248,7 @@ impl OutputWindowGrowth {
         let original_bytes = inner._storage.bytes();
         let layout =
             ScopeFrameLayout::new(limits, frame_size, scope.worker(), workers, true).ok()?;
-        let old_frame_bytes = retained_frames * frame_size;
+        let old_frame_bytes: usize = inner.frames.iter().flatten().map(|f| f.len()).sum();
         let old_metadata_bytes = original_bytes - old_frame_bytes;
         let growth_bytes = layout.storage_bytes + layout.metadata_bytes - original_bytes;
         let budget = &scope.0.budget;

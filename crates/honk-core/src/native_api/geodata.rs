@@ -236,7 +236,7 @@ const CREDENTIAL_NAMES: [&str; 15] = [
 /// Random tokens mix cases and digits, or run long without separators; UUIDs
 /// and 32-digit hex are subscription tokens. Git commit hashes (40-digit
 /// lower-case hex) and dash-separated release tags stay.
-fn looks_like_token(segment: &str) -> bool {
+pub(super) fn looks_like_token(segment: &str) -> bool {
     let hex = |part: &str| part.bytes().all(|byte| byte.is_ascii_hexdigit());
     let uuid =
         segment.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && hex(&segment.replace('-', ""));
@@ -482,14 +482,14 @@ pub(super) async fn schedule(state: Arc<NativeState>, mut stop: watch::Receiver<
                         if queue(&state, reservation).await {
                             sources.postpone();
                         } else {
-                            sources.record(Err("update_unavailable".into()));
+                            sources.record(Err(("update_unavailable".into(), None)));
                         }
                     }
                     Err(error) => {
                         if error.into_response().status() == StatusCode::CONFLICT {
                             sources.postpone();
                         } else {
-                            sources.record(Err("update_unavailable".into()));
+                            sources.record(Err(("update_unavailable".into(), None)));
                         }
                     }
                 }
@@ -512,11 +512,26 @@ fn unsupported() -> ApiError {
 pub(crate) struct Failure {
     pub(crate) code: &'static str,
     pub(crate) status: Option<u16>,
+    pub(crate) socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
 }
 
 impl From<&'static str> for Failure {
     fn from(code: &'static str) -> Self {
-        Self { code, status: None }
+        Self {
+            code,
+            status: None,
+            socket_error: None,
+        }
+    }
+}
+
+impl From<crate::marked_http::Error> for Failure {
+    fn from(error: crate::marked_http::Error) -> Self {
+        Self {
+            code: error.stage,
+            status: None,
+            socket_error: error.socket_error(),
+        }
     }
 }
 
@@ -584,7 +599,7 @@ pub(crate) async fn fetch(
                 Err(error) => {
                     last = Failure {
                         code: "checksum_unavailable",
-                        status: error.status,
+                        ..error
                     };
                     continue;
                 }
@@ -656,7 +671,8 @@ async fn exchange(
         wants_body: |status, _| status == StatusCode::OK,
         deadline,
         max_bytes,
-        bootstrap: Some(bootstrap),
+        // An unset resolver is empty: resolve like subscriptions do, through the global bootstrap.
+        bootstrap: Some(bootstrap).filter(|b| !b.is_empty()),
     };
     let (reply, group) = match routed {
         None => (download_route::fetch_direct(&request).await?, None),
@@ -665,8 +681,8 @@ async fn exchange(
             .await
             .map(|(reply, group, _)| (reply, group))
             .map_err(|failed| match failed {
-                Failed::Route(_) => "group_unavailable",
-                Failed::Stage(stage, _) => stage,
+                Failed::Route(_) => Failure::from("group_unavailable"),
+                Failed::Stage(error, _) => Failure::from(error),
             })?,
     };
     match reply.status {
@@ -674,6 +690,7 @@ async fn exchange(
         status => Err(Failure {
             code: download_route::status_stage(status),
             status: Some(status.as_u16()),
+            socket_error: None,
         }),
     }
 }

@@ -215,6 +215,7 @@ pub(super) struct SourceOwner {
     sent: AtomicBool,
     receive_started: AtomicBool,
     has_reply: AtomicBool,
+    receive_slots: AtomicU8,
     send_gate: tokio::sync::Mutex<()>,
     next_view: AtomicU64,
     receive_notify: Notify,
@@ -235,6 +236,14 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
+    pub(super) fn set_receive_slots(&self, slots: u8) {
+        self.receive_slots.store(slots, Ordering::Relaxed);
+    }
+
+    pub(super) fn receive_slots(&self) -> u8 {
+        self.receive_slots.load(Ordering::Relaxed)
+    }
+
     fn observe_reuse(&self) {
         use honk_outbound::runtime::flow_observation::{self, FlowEvent, ResolutionLocation};
         if let Some(observer) = flow_observation::current()
@@ -312,6 +321,7 @@ impl SourceOwner {
             sent: AtomicBool::new(false),
             receive_started: AtomicBool::new(false),
             has_reply: AtomicBool::new(false),
+            receive_slots: AtomicU8::new(1),
             receive_notify: Notify::new(),
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
@@ -437,29 +447,6 @@ impl SourceOwner {
         changed
     }
 
-    fn start_retiring_without_reply(&self, origin: FaultOrigin) -> bool {
-        let changed = {
-            let mut state = self.state.lock();
-            if state.retirement.is_some()
-                || !packet_binding_active(self.packet_source.as_ref())
-                || !self.sent.load(Ordering::Acquire)
-                || self.has_reply.load(Ordering::Acquire)
-            {
-                false
-            } else {
-                state.retirement = Some(SourceRetirement::Failure(
-                    origin.to_score_outcome(),
-                    DialFailureScope::Unattributed,
-                ));
-                true
-            }
-        };
-        if changed {
-            self.signal_retiring();
-        }
-        changed
-    }
-
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -574,18 +561,6 @@ impl SourceOwner {
             })
     }
 
-    fn flow_idle_expired(&self) {
-        if self.retire_if_drained() {
-            return;
-        }
-        let origin = self.no_reply_origin();
-        if let Some(pool) = self.pool.upgrade()
-            && self.start_retiring_without_reply(origin)
-        {
-            pool.finish_source_failure(self, origin, None);
-        }
-    }
-
     fn idle_expired(&self) {
         if self.retire_if_drained() {
             return;
@@ -654,6 +629,10 @@ struct SourceEndpointBinding {
 impl SourceEndpoint {
     pub(super) fn packet_source(&self) -> Option<&SourceWork> {
         self.owner.packet_source.as_ref()
+    }
+
+    pub(super) fn receive_slots(&self) -> u8 {
+        self.owner.receive_slots()
     }
 
     pub(super) fn new(
@@ -897,7 +876,34 @@ impl SourceEndpoint {
     }
 
     pub(super) fn flow_idle_expired(&self) {
-        self.owner.flow_idle_expired();
+        let owner = &self.owner;
+        if owner.retire_if_drained() {
+            return;
+        }
+        let Some(pool) = owner.pool.upgrade() else {
+            return;
+        };
+        let origin = owner.no_reply_origin();
+        let mut state = owner.state.lock();
+        // Only a still-bound last bare view can expire its unanswered carrier.
+        if state.retirement.is_some()
+            || !packet_binding_active(owner.packet_source.as_ref())
+            || !owner.sent.load(Ordering::Acquire)
+            || owner.has_reply.load(Ordering::Acquire)
+            || (pool.bare_idle.is_some()
+                && (self.retired.load(Ordering::Acquire)
+                    || state.bindings != 1
+                    || state.attachments != 0))
+        {
+            return;
+        }
+        state.retirement = Some(SourceRetirement::Failure(
+            origin.to_score_outcome(),
+            DialFailureScope::Unattributed,
+        ));
+        drop(state);
+        owner.signal_retiring();
+        pool.finish_source_failure(owner, origin, None);
     }
 }
 
@@ -1029,7 +1035,8 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                     _ = retired.as_mut() => return,
                     result = std::future::poll_fn(|cx| read.as_mut().poll_recv_batch(cx)) => break result.map(|(n, _)| n),
                     ready = pipe.wait_ready(), if pipe.has_pending() => { pipe.settle(ready); }
-                    _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), pipe.last_reply) => {
+                    // Bare views own independent deadlines. The last binding retires the carrier.
+                    _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), pipe.last_reply + REPLY_IDLE_TIMEOUT), if pool.bare_idle.is_none() => {
                         pipe.flush_all().await;
                         if !owner.is_ready() { return; }
                         if tokio::time::Instant::now() >= pipe.last_reply + REPLY_IDLE_TIMEOUT {
@@ -1057,13 +1064,17 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
             Err(e) => Err(e),
         };
         match result {
-            Ok(n) => slots.grow(
-                Some(owner.transport.as_ref()),
-                n,
-                || owner.transport.receive_backlog(),
-                pool.memory_budget.as_ref(),
-                pool.live_cap.as_ref(),
-            ),
+            Ok(n) => {
+                if let Some(funded) = slots.after_receive(
+                    pool,
+                    owner.transport.as_ref(),
+                    n,
+                    pool.bare_idle.is_some(),
+                    || owner.transport.receive_backlog(),
+                ) {
+                    owner.set_receive_slots(funded);
+                }
+            }
             Err(error) => {
                 receive::flush(pool, &mut pipe, &mut burst).await;
                 pipe.flush_all().await;

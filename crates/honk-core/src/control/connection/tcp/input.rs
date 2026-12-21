@@ -26,6 +26,99 @@ pub(super) struct PacketFlow {
     completion_installed: bool,
 }
 
+type DeferredRefill = (dial::TcpPoolRefill, Arc<Node>, tokio::runtime::Handle);
+// The sniffed hostname limit; IP-only targets have no additional allocation.
+const REFILL_DOMAIN: usize = 253;
+
+// One pre-funded cell shared only by the original stream and its exact
+// callback. Never retain the scope or application buffers in the callback.
+pub(in crate::control) struct BareTcp {
+    shutdown: Arc<ShutdownIntent>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) app: parking_lot::Mutex<(Option<uid::app::AppFlow>, MemoryReservation)>,
+    launch: Option<((MemoryReservation, MemoryReservation), MemoryReservation)>,
+    ack: parking_lot::Mutex<Option<PacketCompletion>>,
+    refill: parking_lot::Mutex<Option<DeferredRefill>>,
+    _memory: MemoryReservation,
+}
+
+impl std::fmt::Debug for BareTcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BareTcp")
+    }
+}
+
+impl BareTcp {
+    pub(in crate::control) fn current(&self) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if !self
+            .app
+            .try_lock()
+            .is_some_and(|app| app.0.as_ref().is_some_and(uid::app::AppFlow::current))
+        {
+            return false;
+        }
+        !self.shutdown.requested()
+    }
+
+    fn finish(&self) {
+        if let Some(completion) = self.ack.lock().take() {
+            completion.finish();
+        }
+        if let Some((refill, node, runtime)) = self.refill.lock().take() {
+            let _entered = runtime.enter();
+            refill.deposit(node, dial::PoolDemand::RelaySuccess);
+        }
+    }
+}
+
+impl FlowIo {
+    pub(in crate::control) fn fund_bare(&mut self, shutdown: &Arc<ShutdownIntent>) -> Option<()> {
+        let reserve = |n| self.try_reserve_memory(n);
+        let buffers = (
+            reserve(relay::COPY_BUFFER_BASE)?,
+            reserve(sniffing::SNIFF_MEMORY)?,
+        );
+        let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
+        let bytes = size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN;
+        self.bare = Some(Arc::new(BareTcp {
+            shutdown: Arc::clone(shutdown),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            app: parking_lot::Mutex::new((None, reserve(uid::app::FLOW_BYTES)?)),
+            launch: Some((buffers, callback)),
+            ack: Default::default(),
+            refill: Default::default(),
+            _memory: reserve(bytes)?,
+        }));
+        Some(())
+    }
+
+    // First poll, after TaskRegistry owns both the real future charge and slot.
+    pub(in crate::control) fn prepare_bare(
+        &mut self,
+        admission: &mut TcpAdmissionGuard,
+    ) -> Option<(MemoryReservation, MemoryReservation)> {
+        let bare = self.bare.as_mut()?;
+        let (buffers, credit) = Arc::get_mut(bare)?.launch.take()?;
+        let bare = Arc::clone(bare);
+        let lifetime = admission.lifetime.take()?;
+        let installed = self.set_retirement_callback_with_credit(Some(credit), None, move || {
+            let _lifetime = lifetime;
+            bare.finish();
+        });
+        if installed.is_err() || self.bare.as_ref()?.shutdown.requested() {
+            self.drop_syn(false);
+            return None;
+        }
+        Some(buffers)
+    }
+}
+
+pub(super) enum Retirement {
+    Exact,
+    Transferred,
+}
+
 struct PacketCompletion {
     tracked: Option<(Arc<ConnectionTracker>, uuid::Uuid)>,
     ack: RetireAck,
@@ -72,7 +165,7 @@ impl PacketFlow {
         id: Option<uuid::Uuid>,
         credit: Option<MemoryReservation>,
     ) -> std::io::Result<()> {
-        if credit.is_none() && id.is_none() {
+        if self.stream.bare.is_none() && credit.is_none() && id.is_none() {
             return self
                 .stream
                 .set_retirement_callback(move || finish_packet_ack(ack));
@@ -85,6 +178,10 @@ impl PacketFlow {
             tracked: id.map(|id| (Arc::clone(&self.tracker), id)),
             ack,
         };
+        if let Some(bare) = &self.stream.bare {
+            *bare.ack.lock() = Some(completion);
+            return Ok(());
+        }
         self.stream
             .set_retirement_callback_with_credit(credit, on_failure, move || completion.finish())
     }
@@ -136,6 +233,10 @@ impl TcpFlow {
         self.packet_stream().and_then(FlowIo::packet_source)
     }
 
+    pub(super) fn bare_stream(&self) -> Option<&FlowIo> {
+        self.packet_stream().filter(|s| s.bare.is_some())
+    }
+
     pub(super) fn packet_memory_budget(&self) -> Option<&Arc<MemoryBudget>> {
         self.packet_stream().map(FlowIo::memory_budget)
     }
@@ -155,6 +256,20 @@ impl TcpFlow {
         if let Some(stream) = self.packet_stream().filter(|stream| !stream.is_local()) {
             stream.mark_rx_admitted();
         }
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) async fn serve_app_direct_virtual_dns(
+        &mut self,
+        auxiliary: Option<&AuxiliaryWork>,
+    ) -> anyhow::Result<bool> {
+        let Self::Packet(flow) = self else {
+            return Ok(false);
+        };
+        crate::control::dns_control::serve_app_direct_tcp_dns(&mut flow.stream, &|| {
+            auxiliary.is_some_and(|w| !w.is_active())
+        })
+        .await
     }
 
     pub(super) async fn serve_dns(
@@ -244,10 +359,8 @@ impl TcpFlow {
         progress: relay::RelayProgress,
         prefix: SniffPrefix,
         close: Option<&Arc<CloseSignal>>,
-        #[cfg(target_os = "linux")] (worker, buffered_tun): (
-            Option<super::physical::WorkerRemote<'_>>,
-            bool,
-        ),
+        #[cfg(target_os = "linux")] worker: Option<super::physical::WorkerRemote<'_>>,
+        #[cfg(packet_datapath)] buffered_tun: bool,
         observer: Option<&FlowObserver>,
     ) -> Option<(Self, RelayCompletion)> {
         #[cfg(target_os = "linux")]
@@ -286,6 +399,7 @@ impl TcpFlow {
                         return early;
                     }
                     drop(prefix);
+                    let budget = flow.stream.bare_budget();
                     // Each copy turn consumes Tokio's socket budget on upstream reads or writes.
                     relay_until_close(
                         close.as_ref(),
@@ -295,6 +409,7 @@ impl TcpFlow {
                             client,
                             destination,
                             Some(progress),
+                            budget.as_ref(),
                         ),
                     )
                     .await
@@ -322,10 +437,17 @@ impl TcpFlow {
                 return early;
             }
             drop(prefix);
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             if buffered_tun && let Self::Packet(flow) = &mut self {
-                let relay =
-                    relay::relay_tun_proxy(&mut flow.stream, proxy, client, destination, progress);
+                let budget = flow.stream.bare_budget();
+                let relay = relay::relay_tun_proxy(
+                    &mut flow.stream,
+                    proxy,
+                    client,
+                    destination,
+                    progress,
+                    budget.as_ref(),
+                );
                 return relay_until_close(close, relay).await;
             }
             relay_until_close(close, self.relay_io(proxy, client, destination, progress)).await
@@ -346,35 +468,70 @@ impl TcpFlow {
                 relay::relay_proxy(flow.stream_mut(), proxy, client, destination, progress).await
             }
             Self::Packet(flow) => {
+                let budget = flow.stream.bare_budget();
                 relay::splice::relay_auto(
                     &mut flow.stream,
                     proxy.into_boxed_io(),
                     client,
                     destination,
                     Some(progress),
+                    budget.as_ref(),
                 )
                 .await
             }
         }
     }
 
-    pub(super) async fn retire(self, ack: RetireAck, credit: Option<MemoryReservation>) -> bool {
+    pub(super) async fn retire<N: std::borrow::Borrow<Node> + Send + 'static>(
+        self,
+        ack: RetireAck,
+        credit: Option<MemoryReservation>,
+        settled: bool,
+        refill: Option<(dial::TcpPoolRefill, N)>,
+    ) -> anyhow::Result<Retirement> {
         match self {
-            Self::Kernel(flow) => flow.retire(ack).await,
+            Self::Kernel(flow) => anyhow::ensure!(flow.retire(ack).await, "TCP retirement failed"),
             Self::Packet(mut flow) => {
-                if !flow.completion_installed
-                    && let Err(error) = flow.install_completion(ack, None, credit)
+                if !flow.completion_installed {
+                    flow.install_completion(ack, None, credit)?;
+                }
+                if settled
+                    && let Some(bare) = &flow.stream.bare
+                    && flow.stream.can_commit_application()
                 {
-                    error!(%error, "packet TCP completion reservation failed");
-                    return false;
+                    // Never move an unpriced owned Node or oversized string into the callback.
+                    let deferred = refill.as_ref().and_then(|(r, n)| {
+                        let node = &r.generation.get_ref(&n.borrow().id)?.node;
+                        r.target
+                            .1
+                            .as_ref()
+                            .is_none_or(|d| d.capacity() <= REFILL_DOMAIN)
+                            .then(|| Arc::clone(node))
+                    });
+                    if refill.is_none() || deferred.is_some() {
+                        if let (Some((r, _)), Some(node)) = (refill, deferred) {
+                            *bare.refill.lock() =
+                                Some((r, node, tokio::runtime::Handle::current()));
+                        }
+                        // TIME_WAIT retains the exact callback, not a finished relay's
+                        // policy or its credit. Aborts keep both until exact retirement.
+                        #[cfg(all(feature = "embedded", packet_datapath))]
+                        {
+                            let (owner, credit) = &mut *bare.app.lock();
+                            owner.take();
+                            credit.shrink_to(0);
+                        }
+                        flow.stream.commit_application();
+                        return Ok(Retirement::Transferred);
+                    }
                 }
-                if let Err(error) = flow.stream.retire().await {
-                    error!(%error, "packet TCP application retirement failed");
-                    return false;
-                }
-                true
+                flow.stream.retire().await?;
             }
         }
+        if let Some((r, node)) = refill {
+            r.deposit(node, dial::PoolDemand::RelaySuccess);
+        }
+        Ok(Retirement::Exact)
     }
 }
 

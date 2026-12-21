@@ -103,6 +103,42 @@ impl EndpointRemoval {
     }
 }
 
+impl EndpointEntry {
+    // Publication holds the shard through enqueue. Each datagram keeps its flow permit
+    // through send settlement; the delivery gate covers asynchronous reply receipts.
+    fn idle_stamp(&self, idle: ReplyIdle, now: i64, claim: Option<i64>) -> Option<i64> {
+        let Self::Ready(ready) = self else {
+            return None;
+        };
+        let ep = &ready.endpoint;
+        let mut delivery = ep.send_gate.try_lock()?;
+        if *delivery != DeliveryState::Idle
+            || !ready.alive.load(Ordering::Acquire)
+            || ep.dead.load(Ordering::Acquire)
+            || !ep.has_sent_datagram.load(Ordering::Acquire)
+            || ready.flow_slots.available_permits() != FLOW_QUEUE_CAPACITY
+        {
+            return None;
+        }
+        let stamp = ep.expires_at.load(Ordering::Relaxed) - nanos_from_dur(DEFAULT_NAT_TIMEOUT);
+        let protect = if ep.has_reply() {
+            idle.replied.min(Duration::from_secs(5))
+        } else {
+            idle.unreplied.min(Duration::from_millis(1_500))
+        };
+        if claim.is_some_and(|expected| stamp != expected)
+            || now.saturating_sub(stamp) < nanos_from_dur(protect)
+        {
+            return None;
+        }
+        if claim.is_some() {
+            *delivery = DeliveryState::Evicting;
+            ep.dead.store(true, Ordering::Release);
+        }
+        Some(stamp)
+    }
+}
+
 impl UdpEndpointPool {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::control) fn register_ready_tracker(
@@ -172,7 +208,7 @@ impl UdpEndpointPool {
         packet_lineage: Option<NonZeroU64>,
     ) -> bool {
         let key = EndpointKey::new(scope, client, dst, packet_lineage);
-        self.close_if_same(key, token, generation)
+        self.close_if_same(key, token, generation, None)
             || self.endpoints.get(&key).is_some_and(|entry| {
                 matches!(entry.value(), EndpointEntry::Retiring { generation: found, owner, .. }
                     if *found == generation && owner.token == token)
@@ -301,7 +337,7 @@ impl UdpEndpointPool {
             .map(|entry| (*entry.key(), entry.owner().token, entry.generation()))
             .collect();
         for (key, token, generation) in entries {
-            self.close_if_same(key, token, generation);
+            self.close_if_same(key, token, generation, None);
         }
         self.foreign_replies.clear_scope(scope);
     }
@@ -314,7 +350,7 @@ impl UdpEndpointPool {
                 .then(|| (entry.value().owner().token, entry.value().generation()))
         });
         if let Some((token, generation)) = identity {
-            self.close_if_same(key, token, generation);
+            self.close_if_same(key, token, generation, None);
         }
     }
 
@@ -363,15 +399,85 @@ impl UdpEndpointPool {
             )
     }
 
+    fn needs_eviction(&self, bytes: usize) -> (bool, bool) {
+        if self.active_retirements.load(Ordering::Acquire) != 0 {
+            return (false, false);
+        }
+        let slots_full = self.endpoint_slots.available_permits() == 0
+            || self
+                .metadata_slots
+                .as_ref()
+                .is_some_and(|slots| slots.available_permits() == 0);
+        let mem_short = [&self.memory_budget, &self.live_cap]
+            .into_iter()
+            .flatten()
+            .any(|b| b.limit().saturating_sub(b.used()) < bytes);
+        (slots_full || mem_short, mem_short)
+    }
+
+    pub(super) fn evict_idle(&self, epoch: u64, name_bytes: usize) {
+        let Some(idle) = self.bare_idle else { return };
+        let Some(_scan) = self.eviction.try_lock() else {
+            return;
+        };
+        let Some(bytes) = self.entry_bytes(name_bytes) else {
+            return;
+        };
+        let (needed, mem_short) = self.needs_eviction(bytes);
+        if !needed || !self.initialization_epoch_is(epoch) {
+            return;
+        }
+        let now = monotonic_nanos();
+        let candidate = self
+            .endpoints
+            .iter()
+            .filter_map(|entry| {
+                let stamp = entry.idle_stamp(idle, now, None)?;
+                let EndpointEntry::Ready(ready) = entry.value() else {
+                    return None;
+                };
+                let ep = &ready.endpoint;
+                Some((
+                    ep.has_reply(),
+                    ep.receive_slots(),
+                    ep.flow_transport().is_some(),
+                    stamp,
+                    entry.generation(),
+                    *entry.key(),
+                    entry.owner().token,
+                ))
+            })
+            .min_by_key(
+                |&(has_reply, receive_slots, private_flow, stamp, generation, ..)| {
+                    (
+                        has_reply,
+                        std::cmp::Reverse(if mem_short { receive_slots } else { 0 }),
+                        std::cmp::Reverse(mem_short && private_flow),
+                        stamp,
+                        generation,
+                    )
+                },
+            );
+        if let Some((_, _, _, stamp, generation, key, token)) = candidate {
+            self.close_if_same(key, token, generation, Some((stamp, epoch, bytes)));
+        }
+    }
+
     /// Replace only the exact live incarnation with its removal tombstone.
     pub(super) fn retire_if_same(&self, key: EndpointKey, token: u32, generation: u64) -> bool {
-        self.retire_exact(key, token, generation, false)
+        self.retire_exact(key, token, generation, false, None)
     }
 
     /// Like `retire_if_same`, but a shared source then drops the closed
     /// destination's late replies instead of delivering them as foreign.
-    fn close_if_same(&self, key: EndpointKey, token: u32, generation: u64) -> bool {
-        self.retire_exact(key, token, generation, true)
+    fn close_if_same(
+        &self,
+        key: EndpointKey,
+        token: u32,
+        generation: u64,
+        eviction: Option<(i64, u64, usize)>,
+    ) -> bool {
+        self.retire_exact(key, token, generation, true, eviction)
     }
 
     fn retire_exact(
@@ -380,51 +486,55 @@ impl UdpEndpointPool {
         token: u32,
         generation: u64,
         fence_peer: bool,
+        eviction: Option<(i64, u64, usize)>,
     ) -> bool {
         let entry = match self.endpoints.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
-                if occupied.get().matches_identity(generation, token)
-                    && !matches!(occupied.get(), EndpointEntry::Retiring { .. }) =>
+                if occupied.get().matches_identity(generation, token) =>
             {
-                if let EndpointEntry::Initializing(initializing) = occupied.get() {
-                    if let Some(terminal) = initializing
-                        .native_terminal
-                        .get_if(|| !packet_binding_active(initializing.packet_source.as_ref()))
-                    {
-                        terminal.outcome(UdpTerminal::IntentionalRetirement);
-                    }
-                    initializing.cancel();
+                if let (Some((stamp, epoch, bytes)), Some(idle)) = (eviction, self.bare_idle)
+                    && (!self.needs_eviction(bytes).0
+                        || !self.initialization_epoch_is(epoch)
+                        || occupied
+                            .get()
+                            .idle_stamp(idle, monotonic_nanos(), Some(stamp))
+                            .is_none())
+                {
+                    return false;
                 }
-                self.active_retirements.fetch_add(1, Ordering::AcqRel);
-                let io = match occupied.get() {
-                    EndpointEntry::Ready(ready) => Some(Arc::clone(&ready.endpoint.retirement.0)),
-                    _ => None,
-                };
-                let native_terminal = match occupied.get() {
-                    EndpointEntry::Initializing(initializing) => {
-                        initializing.native_terminal.get().cloned()
-                    }
-                    EndpointEntry::Ready(ready) => ready.endpoint.native.terminal().cloned(),
-                    EndpointEntry::Retiring { .. } => None,
-                };
                 let owner = occupied.get().owner();
-                let memory = match occupied.get() {
-                    EndpointEntry::Initializing(entry) => entry.memory.clone(),
-                    EndpointEntry::Ready(entry) => entry.memory.clone(),
-                    EndpointEntry::Retiring { .. } => None,
+                let (io, native_terminal, memory, packet_source) = match occupied.get() {
+                    EndpointEntry::Initializing(init) => {
+                        if let Some(terminal) = init
+                            .native_terminal
+                            .get_if(|| !packet_binding_active(init.packet_source.as_ref()))
+                        {
+                            terminal.outcome(UdpTerminal::IntentionalRetirement);
+                        }
+                        init.cancel();
+                        (
+                            None,
+                            init.native_terminal.get(),
+                            &init.memory,
+                            init.packet_source.as_ref(),
+                        )
+                    }
+                    EndpointEntry::Ready(ready) => (
+                        Some(Arc::clone(&ready.endpoint.retirement.0)),
+                        ready.endpoint.native.terminal(),
+                        &ready.memory,
+                        ready.endpoint.packet_source(),
+                    ),
+                    EndpointEntry::Retiring { .. } => return false,
                 };
-                let packet_source = match occupied.get() {
-                    EndpointEntry::Initializing(entry) => entry.packet_source.clone(),
-                    EndpointEntry::Ready(entry) => entry.endpoint.packet_source().cloned(),
-                    EndpointEntry::Retiring { .. } => None,
-                };
+                self.active_retirements.fetch_add(1, Ordering::AcqRel);
                 occupied.insert(EndpointEntry::Retiring {
                     generation,
                     owner,
                     io,
-                    _packet_source: packet_source,
-                    _memory: memory,
-                    native_terminal: observation::TerminalSlot::new(native_terminal),
+                    _packet_source: packet_source.cloned(),
+                    _memory: memory.clone(),
+                    native_terminal: observation::TerminalSlot::new(native_terminal.cloned()),
                 })
             }
             _ => return false,
@@ -518,7 +628,7 @@ impl UdpEndpointPool {
             .collect();
         let removed = stale
             .into_iter()
-            .filter(|(key, token, generation)| self.close_if_same(*key, *token, *generation))
+            .filter(|(key, token, generation)| self.close_if_same(*key, *token, *generation, None))
             .count();
         if removed != 0 {
             debug!(
@@ -559,7 +669,7 @@ impl UdpEndpointPool {
             })
             .collect();
         for (key, token, generation) in stale {
-            self.close_if_same(key, token, generation);
+            self.close_if_same(key, token, generation, None);
         }
         drop(_binding_gate);
         self.retire_sources_matching(matches);
@@ -569,7 +679,7 @@ impl UdpEndpointPool {
     /// I/O failure. Keep this janitor as a conservative backstop for entries
     /// whose reply task has already released its reference.
     pub fn janitor_cycle(&self) -> usize {
-        self.reap_tasks();
+        self.reap_registered_tasks();
         let stale: Vec<(EndpointKey, u32, u64)> = self
             .endpoints
             .iter()
@@ -603,6 +713,14 @@ impl UdpEndpointPool {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                crate::pool::wait_for_pool_work(&pool.foreign_replies.janitor_work, || {
+                    !pool.endpoints.is_empty()
+                        || !pool.foreign_replies.is_empty()
+                        || [&pool.slow_tasks, &pool.drivers, &pool.source_tasks]
+                            .iter()
+                            .any(|tasks| !tasks.lock().is_empty())
+                })
+                .await;
                 tokio::time::sleep(JANITOR_INTERVAL).await;
                 pool.janitor_cycle();
             }
@@ -711,5 +829,97 @@ impl UdpEndpointPool {
                 && drivers.graceful
                 && sources.graceful,
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bare_udp_eviction_rechecks_original_stamp_and_identity_under_write_lock() {
+    use honk_outbound::proxy::UdpSocketTransport;
+    let client = "192.0.2.2:40001".parse().unwrap();
+    let dst = "198.51.100.1:1234".parse().unwrap();
+    let idle = ReplyIdle {
+        unreplied: Duration::from_secs(10),
+        replied: Duration::from_secs(30),
+    };
+    let root = honk_netstack::MemoryBudget::new(24 << 20);
+    for bare in [None, Some(idle)] {
+        let pool = Arc::new(
+            UdpEndpointPool::with_packet_reply_factory(
+                (1, bare),
+                Arc::new(SystemUdpReplySocketFactory),
+                root.clone(),
+            )
+            .unwrap(),
+        );
+        let stats = StatsManager::new();
+        let mut lease =
+            super::tests::reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+        let key = lease.key;
+        let generation = lease.generation();
+        let token = lease.decision_token();
+        let epoch = pool.initialization_epoch();
+        let endpoint = Arc::new(UdpEndpoint::new(
+            Arc::new(UdpSocketTransport::new(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                dst,
+            )),
+            dst,
+            uuid::Uuid::new_v4(),
+        ));
+        let miss = || {
+            let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            assert!(matches!(
+                pool.reserve_or_enqueue(
+                    ScopeId::HOST,
+                    client,
+                    "198.51.100.2:1234".parse().unwrap(),
+                    b"next",
+                    slow,
+                    &stats
+                ),
+                EndpointReservation::CapacityRejected
+            ));
+        };
+        miss();
+        assert!(lease.still_initializing());
+        assert!(lease.commit_ready(endpoint.clone()));
+        endpoint.has_sent_datagram.store(true, Ordering::Release);
+        endpoint.expire_for_test();
+        miss();
+        assert!(!endpoint.retired(), "first packet still holds flow credit");
+        drop(lease);
+        if bare.is_some() {
+            let stamp = pool
+                .endpoints
+                .get(&key)
+                .unwrap()
+                .idle_stamp(idle, monotonic_nanos(), None)
+                .unwrap();
+            let attempt = |generation, stamp| {
+                pool.close_if_same(
+                    key,
+                    token,
+                    generation,
+                    Some((stamp, epoch, pool.entry_bytes(0).unwrap())),
+                )
+            };
+            assert!(!attempt(generation + 1, stamp));
+            // A newer success still old enough to qualify must defeat the stale scan.
+            endpoint.refresh_at(stamp + 2);
+            endpoint.refresh_at(stamp + 1);
+            assert!(!attempt(generation, stamp), "stale LRU snapshot won");
+            let receipt = endpoint.begin_delivery().unwrap();
+            assert!(!attempt(generation, stamp + 2));
+            drop(receipt);
+            assert!(attempt(generation, stamp + 2));
+        } else {
+            miss();
+            assert!(!endpoint.retired(), "ordinary pools must never evict");
+        }
+        drop(endpoint);
+        assert!(pool.shutdown().await.graceful);
+        drop(pool);
+        assert_eq!(root.used(), 0);
     }
 }

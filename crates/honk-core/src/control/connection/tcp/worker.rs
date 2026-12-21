@@ -19,26 +19,20 @@ type Admission = crate::control::TcpAdmissionGuard;
 
 pub(super) struct WorkerTcp<'a> {
     pub(super) completion_credit: Option<MemoryReservation>,
-    copy_credit: Option<MemoryReservation>,
     completions: &'a mpsc::UnboundedSender<DirectCompletion>,
     admission: Option<Admission>,
     #[cfg(target_os = "linux")]
     remote: Option<RemoteAccounting>,
-    handed_off: bool,
+    pub(super) handed_off: bool,
 }
 
 impl<'a> WorkerTcp<'a> {
     pub(super) fn complete_on_worker(
         &mut self,
-        mut job: WorkerDirect,
+        job: WorkerDirect,
         credit: MemoryReservation,
     ) -> anyhow::Result<()> {
         let admission = self.admission.take().expect("one worker admission");
-        if job.tun_lease.is_some() {
-            job.tun_copy = self.copy_credit.take();
-        } else {
-            drop(self.copy_credit.take());
-        }
         self.completions
             .send(Box::pin(job.finish(admission, credit)))
             .map_err(|_| anyhow::anyhow!("packet Direct completion owner closed"))?;
@@ -49,22 +43,16 @@ impl<'a> WorkerTcp<'a> {
     #[cfg(target_os = "linux")]
     pub(super) fn remote<'b>(
         &'b mut self,
+        copy_credit: MemoryReservation,
         meter: Option<&'b crate::observe::meter::CoreFlowMeter>,
         direct_fallback: Option<DirectFallback<'b>>,
     ) -> WorkerRemote<'b> {
         WorkerRemote {
             accounting: &mut self.remote,
-            copy_credit: self
-                .copy_credit
-                .take()
-                .expect("one worker copy reservation"),
+            copy_credit,
             meter,
             direct_fallback,
         }
-    }
-
-    pub(super) fn release_copy_credit(&mut self) {
-        drop(self.copy_credit.take());
     }
 }
 
@@ -72,7 +60,11 @@ impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_worker_packet_connection(
         &self,
         stream: FlowIo,
-        (completion_credit, copy_credit): (MemoryReservation, MemoryReservation),
+        (completion_credit, copy_credit, sniff_credit): (
+            Option<MemoryReservation>,
+            MemoryReservation,
+            Option<MemoryReservation>,
+        ),
         cancel: AbortRegistration,
         completions: mpsc::UnboundedSender<DirectCompletion>,
         admission: Admission,
@@ -81,8 +73,7 @@ impl ControlPlaneHandle {
         let destination = stream.local_addr();
         let mut retirement = stream.retirement();
         let mut worker = WorkerTcp {
-            completion_credit: Some(completion_credit),
-            copy_credit: Some(copy_credit),
+            completion_credit,
             completions: &completions,
             admission: Some(admission),
             #[cfg(target_os = "linux")]
@@ -95,13 +86,14 @@ impl ControlPlaneHandle {
                 biased;
                 _ = stop => None,
                 result = self.serve_tcp_input(
-                    IngressStream::Packet(stream), (client, destination), TcpOwner::Worker(&mut worker),
+                    IngressStream::Packet(stream),
+                    (client, destination),
+                    TcpOwner::Worker(&mut worker, copy_credit, sniff_credit),
                 ) => Some(result),
             }
         })
         .catch_unwind()
         .await;
-        worker.release_copy_credit();
         let retired = if worker.handed_off {
             retirement.transfer();
             Ok(())
@@ -215,7 +207,6 @@ pub(super) struct WorkerDirect {
     pub(super) runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
     pub(super) tun_lease: Option<DirectRelayLease>,
-    pub(super) tun_copy: Option<MemoryReservation>,
     pub(super) flow: TcpFlow,
     pub(super) observer: DirectObserver,
     pub(super) close: Option<Arc<CloseSignal>>,
@@ -256,10 +247,19 @@ impl WorkerDirect {
         #[cfg(target_os = "linux")]
         let local = captured_local.as_ref();
         let close = self.close.take();
+        #[cfg(feature = "embedded")]
+        let policy = self
+            .flow
+            .packet_stream()
+            .and_then(|s| s.bare.as_ref())
+            .and_then(|b| b.app.lock().0.as_ref().map(|app| app.decision.stop.clone()));
+        #[cfg(not(feature = "embedded"))]
+        let policy = None;
         let lease = self.tun_lease.take();
         let mut cancelled = std::pin::pin!(async {
             tokio::select! {
                 ()=wait_for_close(close.as_ref())=>(),
+                ()=wait_for_close(policy.as_ref())=>(),
                 ()=async { if let Some(l)=&lease {l.wait_closed().await} else {std::future::pending().await} }=>(),
             }
         });
@@ -277,9 +277,6 @@ impl WorkerDirect {
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
             };
-            if update.attached {
-                drop(self.tun_copy.take());
-            }
             self.observe(&observed, &update);
             observed = update;
             match outcome {
@@ -313,7 +310,14 @@ impl WorkerDirect {
                 None => {}
             }
         };
-        if matches!(completion, RelayCompletion::LocalError(_)) {
+        // Finished may have won the race with the reactor's cancellation,
+        // even on an attached socket. The endpoint still belongs to us.
+        #[cfg(feature = "embedded")]
+        let policy_closed = policy.as_ref().is_some_and(|p| p.is_closing());
+        #[cfg(not(feature = "embedded"))]
+        let policy_closed = false;
+        closing |= policy_closed;
+        if policy_closed || matches!(completion, RelayCompletion::LocalError(_)) {
             retirement.abort();
         }
         let terminal = completion.terminal();
@@ -360,16 +364,28 @@ impl WorkerDirect {
                 outcome
             });
         }
-        let retired = self
-            .flow
-            .retire(
-                RetireAck {
-                    close: None,
-                    outbound: None,
-                },
-                None,
-            )
-            .await;
+        let retire = self.flow.retire(
+            RetireAck::default(),
+            None,
+            relay_succeeded,
+            self.refill.filter(|_| relay_succeeded),
+        );
+        // A committed application returns immediately. Otherwise keep the
+        // exact retirement waiter (and its output receipts) through an abort.
+        let retired = if policy.is_some() && !policy_closed {
+            tokio::pin!(retire);
+            tokio::select! {
+                biased;
+                () = wait_for_close(policy.as_ref()) => {
+                    retirement.abort();
+                    retire.await
+                }
+                result = &mut retire => result,
+            }
+        } else {
+            retire.await
+        }
+        .is_ok();
         {
             let (state, reason) = if retired {
                 terminal
@@ -378,12 +394,6 @@ impl WorkerDirect {
             }
             .outcome();
             self.observation.finish(state, reason);
-        }
-        if retired
-            && relay_succeeded
-            && let Some((refill, node)) = self.refill
-        {
-            refill.deposit(node, super::dial::PoolDemand::RelaySuccess);
         }
     }
 
@@ -394,12 +404,20 @@ impl WorkerDirect {
         fn frame_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
             size_of::<F>()
         }
-        let metadata = self
-            .flow
-            .packet_stream()
-            .expect("packet direct flow")
-            .try_reserve_memory(frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let stream = self.flow.packet_stream().expect("packet direct flow");
+        let copy_bytes = if stream.bare.is_some() {
+            crate::relay::COPY_BUFFER_BASE
+        } else {
+            crate::relay::COPY_BUFFER_MEMORY
+        };
+        let Some(metadata) = stream
+            .try_reserve_memory(copy_bytes + frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
+        else {
+            if !self.runtime_generation.is_shutdown() {
+                stream.record_budget_abort();
+            }
+            return Err(io::ErrorKind::OutOfMemory.into());
+        };
         let copy = Box::pin(self.copy_tun(TcpStream::from_std(socket)?));
         Ok(async move {
             let _metadata = metadata;
@@ -408,7 +426,6 @@ impl WorkerDirect {
     }
 
     async fn copy_tun(&mut self, socket: TcpStream) -> RelayCompletion {
-        let _credit = self.tun_copy.take().expect("pre-funded TUN copy fallback");
         #[cfg(target_os = "linux")]
         self.stats.record_direct_attach_fallback(true);
         let progress = self.copy_progress();
@@ -590,7 +607,7 @@ mod tests {
                 let mut job = WorkerDirect {
                     runtime_generation: Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
                     refill: None,
-                    tun_lease:None,tun_copy:None,
+                    tun_lease: None,
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
                     observer,
                     close: None,

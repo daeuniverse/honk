@@ -950,3 +950,58 @@ async fn max_age_drain_wakes_waiters_with_live_children() {
     drop(held);
     pool.shutdown();
 }
+
+#[tokio::test(start_paused = true)]
+async fn running_idle_empty_session_pool_janitor_zero_wakeups_over_120s() {
+    use std::task::Context;
+
+    let pool = Arc::new(pool(SessionPoolConfig {
+        janitor_interval: Duration::from_secs(30),
+        ..Default::default()
+    }));
+    let shutdown_rx = pool.shutdown_tx.subscribe();
+    let mut janitor = std::pin::pin!(Arc::clone(&pool).run_janitor(
+        Duration::from_secs(60),
+        || async { Ok(TestSession::new()) },
+        shutdown_rx,
+    ));
+
+    let (counter, waker) = crate::test_support::counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(janitor.as_mut().poll(&mut cx).is_pending());
+    counter.store(0, Ordering::SeqCst);
+
+    // Advance 120s (4 janitor intervals) while empty and min_idle == 0: 0 wakeups.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "empty SessionPool janitor must park at 0 Hz over 120s"
+    );
+
+    // Raising warm_retained wakes the parked janitor immediately.
+    pool.set_warm_retained(true);
+    assert!(
+        counter.load(Ordering::SeqCst) >= 1,
+        "set_warm_retained(true) must wake parked janitor"
+    );
+    pool.set_warm_retained(false);
+    assert!(janitor.as_mut().poll(&mut cx).is_pending());
+    counter.store(0, Ordering::SeqCst);
+
+    // Still empty and unretained -> stays parked over another 60s.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    // Inserting a session wakes the parked janitor immediately.
+    let session = TestSession::new();
+    pool.insert(&session);
+    assert!(
+        counter.load(Ordering::SeqCst) >= 1,
+        "inserting a session must wake parked janitor"
+    );
+
+    pool.shutdown();
+    assert!(janitor.as_mut().poll(&mut cx).is_ready());
+}

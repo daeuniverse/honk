@@ -309,7 +309,7 @@ impl Score {
         {
             Some(c.previous)
         } else {
-            self.winner
+            self.winner.filter(|id| self.members[id].closed())
         }
     }
     pub(in crate::group) fn settle_expired_canary(&mut self, now: Instant) {

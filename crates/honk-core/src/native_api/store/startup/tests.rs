@@ -91,6 +91,10 @@ fn import_preserves_declared_nodes_groups_and_subscriptions() {
          group { proxy { filter: name(edge)\n policy: select } }\n",
     );
     fs::write(&entry, &content).unwrap();
+    let (_, file_sources) = super::load_operator_config_captured(&entry, &mut Vec::new()).unwrap();
+    let file = file_sources.unwrap();
+    let declaration = file.index.as_ref().unwrap().groups["proxy"];
+    assert_eq!(file.sources[declaration.source_index].path, entry);
     let mut startup = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
     startup.record().unwrap();
     drop(startup);
@@ -107,6 +111,10 @@ fn import_preserves_declared_nodes_groups_and_subscriptions() {
     assert_eq!(reopened.config.groups[0].name, "proxy");
     assert_eq!(reopened.config.groups[0].nodes, vec![edge.id]);
     assert_eq!(reopened.config.subscriptions[0].name, "feed");
+    assert_eq!(
+        reopened.sources.index.as_ref().unwrap().groups["proxy"],
+        declaration
+    );
     assert_eq!(
         reopened.config.subscriptions[0].url,
         "http://127.0.0.1:9/feed"
@@ -185,7 +193,7 @@ fn head_moved_before_the_instance_lock_refuses_startup() {
     let mut waiting = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
     let running = DbStore::open_in(&data_dir, &entry).unwrap();
     let pin = running.pin(running.entry()).unwrap();
-    let mut candidate = waiting.sources.sources.clone();
+    let mut candidate = waiting.sources.sources.to_vec();
     let content = format!("{}# edited\n", candidate[0].content);
     candidate[0].content = Arc::from(content.as_str());
     let pending = running
@@ -227,7 +235,7 @@ fn clash_controller_in_the_head_refuses_startup() {
         startup.record().unwrap();
         startup
     };
-    let mut candidate = startup.sources.sources.clone();
+    let mut candidate = startup.sources.sources.to_vec();
     drop(startup);
     let store = DbStore::open_in(&data_dir, &entry).unwrap();
     let auth = candidate
@@ -414,7 +422,7 @@ async fn packet_only_rejects_active_db_tc_even_if_file_selects_tun() {
     let (_src, entry) = tree(&data);
     let mut startup = DatabaseStartup::open(&entry, &data, &mut Vec::new()).unwrap();
     startup.record().unwrap();
-    let mut candidate = startup.sources.sources.clone();
+    let mut candidate = startup.sources.sources.to_vec();
     drop(startup);
     let store = DbStore::open_in(&data, &entry).unwrap();
     let pin = store.pin(&entry).unwrap();

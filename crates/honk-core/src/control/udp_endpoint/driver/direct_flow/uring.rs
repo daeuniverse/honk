@@ -61,7 +61,11 @@ impl DirectUdpFlow {
         t: &Turn,
         counts: &mut DirectUdpCounters,
     ) {
-        if let Some((offered, Ok(sent))) = n.collect(&self.socket, &mut self.tx) {
+        if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            let Ok(sent) = result else {
+                self.report_physical_send(&result.unwrap_err());
+                return;
+            };
             counts.submitted(sent, sent > 1);
             if n.entry(&self.socket).finished {
                 self.record_late_send(sent);
@@ -91,6 +95,9 @@ impl DirectUdpFlow {
             n.entry(&self.socket).timed_out = false;
         }
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            if let Err(e) = &result {
+                self.report_physical_send(e);
+            }
             match result {
                 Ok(sent) => {
                     // A rejected GSO prefix can complete as one plain datagram.

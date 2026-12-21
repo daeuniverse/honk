@@ -8,7 +8,7 @@ use honk_ebpf_common::DomainRouting;
 use honk_outbound::alive::IpVersion;
 
 use crate::ebpf::DomainProjectionSink;
-use crate::routing::Router;
+use crate::routing::{DomainFacts, Router};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProjectionSource {
@@ -142,8 +142,8 @@ impl RoutingProjectionSnapshot {
         self.generation
     }
 
-    pub(crate) fn bitmap_for(&self, domain: &str) -> Option<DomainRouting> {
-        self.matcher.domain_bitmap(domain)
+    pub(crate) fn bitmap_for(&self, domain: &str) -> Option<DomainFacts> {
+        self.matcher.domain_facts(domain)
     }
 }
 
@@ -210,7 +210,7 @@ pub(crate) struct RoutingProjection {
 
 #[derive(Default)]
 pub(crate) struct PacketDomainBitmap {
-    pub(crate) bitmap: Option<DomainRouting>,
+    pub(crate) bitmap: Option<DomainFacts>,
     #[cfg(target_os = "linux")]
     fill: Option<(Arc<GatewayDnsBank>, GatewayDnsFill)>,
 }
@@ -249,11 +249,17 @@ impl Drop for PreparedProjectionPublication<'_> {
 }
 
 impl PreparedProjectionPublication<'_> {
-    pub(crate) fn project(
+    /// Only TC pre-fills a kernel map. Reject the entire set rather than
+    /// publishing a partial map if given a userspace-only snapshot.
+    pub(crate) fn project_kernel(
         &self,
         snapshot: &RoutingProjectionSnapshot,
-    ) -> BTreeMap<IpAddr, DomainRouting> {
-        self.projection.state.lock().project(snapshot)
+    ) -> Option<BTreeMap<IpAddr, DomainRouting>> {
+        let projected = self.projection.state.lock().project(snapshot);
+        projected
+            .into_iter()
+            .map(|(ip, facts)| Some((ip, facts.kernel()?)))
+            .collect()
     }
 
     pub(crate) fn commit(
@@ -343,7 +349,7 @@ impl RoutingProjection {
     pub(crate) fn project(
         &self,
         snapshot: &RoutingProjectionSnapshot,
-    ) -> Vec<(IpAddr, DomainRouting)> {
+    ) -> Vec<(IpAddr, DomainFacts)> {
         self.state.lock().project(snapshot).into_iter().collect()
     }
 
@@ -363,9 +369,9 @@ impl RoutingProjection {
         let ip = ip.to_canonical();
         let bitmap = state.bitmap(ip);
         Ok(PacketDomainBitmap {
-            bitmap,
             #[cfg(target_os = "linux")]
-            fill: state.gateway_packet_fill(ip, bitmap),
+            fill: state.gateway_packet_fill(ip, bitmap.as_ref().and_then(DomainFacts::kernel)),
+            bitmap,
         })
     }
 
@@ -375,10 +381,8 @@ impl RoutingProjection {
         ip: IpAddr,
         router: &Router,
         generation: u64,
-    ) -> anyhow::Result<Option<DomainRouting>> {
-        let mut state = self.state.lock();
-        check_packet_authority(&state, router, generation)?;
-        Ok(state.bitmap(ip))
+    ) -> anyhow::Result<Option<DomainFacts>> {
+        Ok(self.packet_domain_bitmap(ip, router, generation)?.bitmap)
     }
 
     pub(crate) fn try_submit(
@@ -660,12 +664,6 @@ impl Drop for RoutingProjection {
         if let Some(handle) = self.worker.get_mut().take() {
             handle.abort();
         }
-    }
-}
-
-fn or_bitmap(target: &mut DomainRouting, source: &DomainRouting) {
-    for (target, source) in target.bitmap.iter_mut().zip(source.bitmap) {
-        *target |= source;
     }
 }
 

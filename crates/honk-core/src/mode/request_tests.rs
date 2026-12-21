@@ -292,9 +292,9 @@ async fn refresh_retains_identity_and_missing_or_recreated_targets_fail_closed()
 }
 
 #[tokio::test]
-async fn explicit_activation_reset_is_transactional_and_keeps_the_fence() {
+async fn explicit_activation_preserves_mode_transactionally_under_fence() {
     use honk_ebpf_common::{
-        DATAPATH_FLAG_NFQ_ENABLED as ENABLED, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT as RULE,
+        DATAPATH_FLAG_NFQ_ENABLED as ENABLED, DATAPATH_FLAG_OFFLOAD_ALL as DIRECT,
         DATAPATH_FLAG_TRACE_ENABLED as TRACE,
     };
     let config = config();
@@ -310,19 +310,25 @@ async fn explicit_activation_reset_is_transactional_and_keeps_the_fence() {
         let mut publication = flags.publication().await;
         let mut backend = backend.write().await;
         backend.arm_datapath_flags_write_fault(1).unwrap();
-        assert!(publication.reset_for_activation(backend.as_mut()).is_err());
+        assert!(
+            publication
+                .rebind_for_activation(backend.as_mut(), &config, Some(&catalog.snapshot()))
+                .is_err()
+        );
         assert_eq!(flags.snapshot().mode, "Direct");
         assert_eq!(flags.snapshot().source, ModeSource::Runtime);
-        publication.reset_for_activation(backend.as_mut()).unwrap();
-        assert_eq!(flags.snapshot().mode, "Rule");
-        assert_eq!(flags.snapshot().source, ModeSource::Config);
+        publication
+            .rebind_for_activation(backend.as_mut(), &config, Some(&catalog.snapshot()))
+            .unwrap();
+        assert_eq!(flags.snapshot().mode, "Direct");
+        assert_eq!(flags.snapshot().source, ModeSource::Runtime);
         assert_eq!(flags.snapshot().selection, Selection::Target(None));
         assert_eq!(
             backend.datapath_flags_write_log().last().copied(),
-            Some(RULE | ENABLED | TRACE)
+            Some(DIRECT | ENABLED | TRACE)
         );
     }
-    // A no-op explicit activation has the same reset semantics; ordinary reads do not.
+    // An unchanged activation must not erase a runtime Rule selection either.
     flags
         .set_clash_mode("Rule", &config, &catalog.snapshot().groups)
         .await
@@ -331,9 +337,13 @@ async fn explicit_activation_reset_is_transactional_and_keeps_the_fence() {
     flags
         .publication()
         .await
-        .reset_for_activation(backend.write().await.as_mut())
+        .rebind_for_activation(
+            backend.write().await.as_mut(),
+            &config,
+            Some(&catalog.snapshot()),
+        )
         .unwrap();
-    assert_eq!(flags.snapshot().source, ModeSource::Config);
+    assert_eq!(flags.snapshot().source, ModeSource::Runtime);
 }
 
 #[tokio::test]
@@ -372,7 +382,11 @@ async fn native_clash_mutations_do_not_restore_or_persist_legacy_mode_cache() {
     legacy
         .publication()
         .await
-        .reset_for_activation(backend.write().await.as_mut())
+        .rebind_for_activation(
+            backend.write().await.as_mut(),
+            &config,
+            Some(&catalog.snapshot()),
+        )
         .unwrap();
     assert_eq!(legacy.snapshot().mode, "Global");
     assert_eq!(

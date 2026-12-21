@@ -401,6 +401,51 @@ fn invalid_probe_nodes() -> Vec<Node> {
 }
 
 #[tokio::test]
+async fn only_network_warm_failure_produces_unavailable_evidence() {
+    use honk_outbound::alive::HealthState;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap(); // Bound, not listening: guaranteed refusal.
+    let node = Node::from_share_link(&format!("anytls://credential@{addr}#test")).unwrap();
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(Config {
+            nodes: vec![node.clone()],
+            ..Default::default()
+        }),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::new(GroupManager::new(&[], std::slice::from_ref(&node))),
+        Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+                .unwrap(),
+        ),
+    );
+    let prober = ProxyHttpProber::new(
+        published.downgrade(),
+        Arc::new(ProxyRegistry::default_resolver().unwrap()),
+        "HEAD".into(),
+    );
+    let probe = |id| {
+        prober.probe_http(
+            id,
+            addr,
+            "http://localhost/",
+            Duration::from_secs(1),
+            Default::default(),
+        )
+    };
+    let network = probe(node.id).await;
+    assert!(matches!(network.result, HttpProbeResult::SetupFailure(_)));
+    let sample = network.observation.unwrap();
+    assert_eq!(
+        (sample.state, sample.latency, sample.error),
+        (HealthState::Unavailable, None, Some("warm_failed"))
+    );
+    let missing = probe(uuid::Uuid::new_v4()).await;
+    assert!(matches!(missing.result, HttpProbeResult::SetupFailure(_)));
+    assert!(missing.observation.is_none());
+}
+
+#[tokio::test]
 async fn c27_http_rejects_invalid_nodes_before_dial() {
     for node in invalid_probe_nodes() {
         let original = udp_test_node();
@@ -440,6 +485,7 @@ async fn c27_http_rejects_invalid_nodes_before_dial() {
             )
             .await;
         assert!(matches!(result.result, HttpProbeResult::SetupFailure(_)));
+        assert!(result.observation.is_none());
         assert!(
             captured.lock().unwrap().is_none(),
             "invalid node reached TCP dial"
@@ -807,6 +853,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             .unwrap_err();
         assert_eq!(local_refusal(error.as_ref()), Some(rejection));
         assert_eq!(dials.load(Ordering::SeqCst), 1, "only DNS was dialed");
+        assert!(first.observations[1].is_none());
 
         let second = prober
             .probe_udp(
@@ -820,6 +867,15 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
         assert_eq!(local_refusal(error.as_ref()), None);
         assert_eq!(resolutions.load(Ordering::SeqCst), 3);
         assert_eq!(dials.load(Ordering::SeqCst), 3, "DNS and QUIC were dialed");
+        for (sample, expected) in second.observations.into_iter().zip([
+            HealthMeasurement::DnsRoundTrip,
+            HealthMeasurement::QuicHandshake,
+        ]) {
+            let sample = sample.unwrap();
+            assert_eq!(sample.measurement, expected);
+            assert_eq!(sample.latency, None);
+            assert_eq!(sample.state, honk_outbound::alive::HealthState::Unavailable);
+        }
     }
 }
 
@@ -1205,6 +1261,90 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn quic_resolution_interrupted_by_network_change_is_health_neutral() {
+    use honk_outbound::alive::{AliveDialerSet, HealthState};
+    use honk_outbound::proxy::direct::DirectHandler;
+    use tokio::sync::{mpsc, oneshot};
+
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "control::probers::tests::quic_resolution_interrupted_by_network_change_is_health_neutral",
+    ) {
+        return;
+    }
+    let node = udp_test_node();
+    let mut config = Config::default();
+    config.global.nfqueue_enable = false;
+    config.nodes.push(node.clone());
+    let cp = crate::control::tests::support::control_plane(config);
+    let mut registry = ProxyRegistry::new();
+    let direct = Arc::new(DirectHandler::new());
+    registry.register(ProtocolEntry::new(node.protocol(), direct.clone()).with_packet(direct));
+    let (requests, mut pending) = mpsc::unbounded_channel();
+    let resolve: crate::outbound::ResolveHook = Arc::new(move |_, _| {
+        let (answer, receive) = oneshot::channel();
+        requests.send(answer).unwrap();
+        Box::pin(async move { Ok(vec![receive.await.unwrap()]) })
+    });
+    let alive = AliveDialerSet::new();
+    alive.enable_health_history();
+    alive.set_udp_probe(Arc::new(ProxyUdpProber::new(
+        cp.published().downgrade(),
+        Arc::new(registry),
+        cp.stats_handle(),
+        UdpDnsProbeTarget::new(Vec::new(), None),
+        Some(Arc::new(QuicScoreProbeTarget::new(
+            "https://quic.example/".into(),
+            Some(resolve),
+            Arc::default(),
+            true,
+        ))),
+    )));
+    let probe = || {
+        alive.probe_node_udp_domains(node.id, UdpProbeDomains::DATA_ONLY, Duration::from_secs(2))
+    };
+    // Without registration there is no startup grace to hide a failure.
+    // With registration, an erroneous observation could also enter history.
+    for registered in [false, true] {
+        if registered {
+            alive.register_node(node.id, node.name.clone(), None);
+        }
+        let mut attempt = std::pin::pin!(probe());
+        assert!(futures::poll!(&mut attempt).is_pending());
+        let answer = pending.try_recv().unwrap();
+        honk_outbound::util::advance_network_epoch();
+        answer.send("127.0.0.1:9443".parse().unwrap()).unwrap();
+        assert!(!attempt.await);
+        for family in [IpVersion::V4, IpVersion::V6] {
+            assert_eq!(
+                alive
+                    .store()
+                    .failure_counts(node.id, ProbeDomain::DataUdp, family),
+                (0, 0)
+            );
+        }
+        assert!(!alive.store().has_udp_state(node.id));
+        assert!(alive.health_observations(node.id).is_empty());
+    }
+
+    let (server, addr) = honk_outbound::quic::testutil::server_endpoint(&[b"h3"], false).unwrap();
+    let mut retry = std::pin::pin!(probe());
+    assert!(futures::poll!(&mut retry).is_pending());
+    pending.try_recv().unwrap().send(addr).unwrap();
+    let (healthy, _peer) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(retry, async { server.accept().await.unwrap().await })
+    })
+    .await
+    .unwrap();
+    assert!(healthy);
+    let history = alive.health_observations(node.id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].measurement, HealthMeasurement::QuicHandshake);
+    assert_eq!(history[0].state, HealthState::Healthy);
 }
 
 #[tokio::test]

@@ -2,13 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use honk_config::parser::{SourceLimits, SourceSnapshot};
+use honk_config::parser::{SourceSnapshot, source_edit::SourceIndex};
 use parking_lot::{Mutex, RwLock};
-
-use super::digest;
-
-pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
-pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DependencySnapshot {
@@ -31,32 +26,128 @@ impl std::fmt::Debug for DependencySnapshot {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SourceUpdate {
-    pub(crate) sources: Vec<SourceSnapshot>,
-    pub(crate) dependencies: Vec<DependencySnapshot>,
+    pub(crate) sources: Arc<[SourceSnapshot]>,
+    pub(crate) dependencies: Arc<[DependencySnapshot]>,
+    pub(crate) index: Option<Arc<SourceIndex>>,
+    hashes: Arc<[String]>,
     pub(crate) geo_sources: Option<crate::routing::GeoSourceSet>,
 }
 
-type SourceIndices = (
-    HashMap<String, usize>,
-    honk_config::parser::source_edit::RuleSourceIndex,
-);
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) const MAX_SOURCE_BYTES: usize = honk_config::parser::SourceLimits::DEFAULT.max_bytes;
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) const MAX_SOURCES: usize = honk_config::parser::SourceLimits::DEFAULT.max_sources;
+
+#[cfg(any(test, feature = "native-api"))]
+impl SourceUpdate {
+    pub(crate) fn new(
+        sources: Vec<SourceSnapshot>,
+        dependencies: Vec<DependencySnapshot>,
+        geo_sources: Option<crate::routing::GeoSourceSet>,
+    ) -> Self {
+        let budgeted = dependencies.iter().filter(|d| !d.asset);
+        let fits = !sources.is_empty()
+            && sources.len().saturating_add(budgeted.clone().count()) <= MAX_SOURCES
+            && sources
+                .iter()
+                .map(|s| s.content.len())
+                .chain(budgeted.map(|d| d.bytes))
+                .try_fold(0usize, usize::checked_add)
+                .is_some_and(|n| n <= MAX_SOURCE_BYTES);
+        let index = fits
+            .then(|| SourceIndex::build(&sources).ok())
+            .flatten()
+            .map(Arc::new);
+        let hashes = if index.is_some() {
+            sources
+                .iter()
+                .map(|s| super::digest(s.content.as_bytes()))
+                .collect()
+        } else {
+            Arc::default()
+        };
+        Self {
+            sources: sources.into(),
+            dependencies: dependencies.into(),
+            geo_sources,
+            index,
+            hashes,
+        }
+    }
+}
+
+#[cfg(feature = "native-api")]
+mod native_meta {
+    use super::*;
+    use crate::native_api::config::CompatReport;
+    use honk_config::parser::source_edit::compat::CompatProfile;
+
+    #[derive(Default)]
+    pub(super) struct Profile(CompatProfile);
+
+    #[derive(Clone)]
+    pub(crate) struct Meta {
+        pub(crate) compatibility: Arc<CompatReport>,
+        pub(crate) accepted_at: std::time::SystemTime,
+    }
+
+    impl Profile {
+        pub(super) fn prepare(&self, unchanged: Option<&Meta>, index: &SourceIndex) -> Meta {
+            let compatibility = match unchanged {
+                Some(current) => Arc::clone(&current.compatibility),
+                None => Arc::new(CompatReport::new(&index.compatibility, self.0)),
+            };
+            Meta {
+                compatibility,
+                accepted_at: std::time::SystemTime::now(),
+            }
+        }
+    }
+
+    impl AcceptedSources {
+        pub(crate) fn new(profile: CompatProfile) -> Self {
+            Self {
+                accepted: RwLock::new(None),
+                entry: Mutex::new(None),
+                profile: Profile(profile),
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "native-api"))]
+mod native_meta {
+    use super::*;
+
+    #[derive(Default)]
+    pub(super) struct Profile;
+    #[derive(Clone)]
+    pub(crate) struct Meta;
+
+    impl Profile {
+        pub(super) fn prepare(&self, _: Option<&Meta>, _: &SourceIndex) -> Meta {
+            Meta
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Accepted {
     pub(crate) update: Arc<SourceUpdate>,
     pub(crate) ids: HashMap<PathBuf, String>,
-    pub(crate) hashes: Vec<String>,
+    pub(crate) hashes: Arc<[String]>,
     pub(crate) revision: String,
     config_key: String,
     pub(crate) generation: u64,
-    /// Frozen parser positions and the time this source snapshot was accepted.
-    pub(crate) indexed: (Arc<SourceIndices>, std::time::SystemTime),
+    pub(crate) index: Arc<SourceIndex>,
+    pub(crate) meta: native_meta::Meta,
 }
 
 #[derive(Default)]
 pub(crate) struct AcceptedSources {
     pub(crate) accepted: RwLock<Option<Accepted>>,
     entry: Mutex<Option<PathBuf>>,
+    profile: native_meta::Profile,
 }
 
 pub(crate) struct PreparedAcceptance {
@@ -91,35 +182,18 @@ impl AcceptedSources {
         let expected = current
             .as_ref()
             .map(|accepted| (accepted.revision.clone(), accepted.generation));
-        let budgeted = update
-            .dependencies
-            .iter()
-            .filter(|dependency| !dependency.asset);
-        let valid = !update.sources.is_empty()
-            && update.sources.len() + budgeted.clone().count() <= MAX_SOURCES
-            && update
-                .sources
-                .iter()
-                .map(|source| source.content.len())
-                .chain(budgeted.map(|source| source.bytes))
-                .try_fold(0usize, usize::checked_add)
-                .is_some_and(|bytes| bytes <= MAX_SOURCE_BYTES)
-            && self
-                .entry
+        let Some(index) = update.index.as_ref().filter(|_| {
+            self.entry
                 .lock()
                 .as_ref()
-                .is_none_or(|path| path == &update.sources[0].path);
-        if !valid {
+                .is_none_or(|path| path == &update.sources[0].path)
+        }) else {
             return PreparedAcceptance {
                 expected,
                 accepted: None,
             };
-        }
-        let hashes: Vec<_> = update
-            .sources
-            .iter()
-            .map(|source| digest(source.content.as_bytes()))
-            .collect();
+        };
+        let hashes = Arc::clone(&update.hashes);
         let unchanged = current.as_ref().filter(|current| {
             current.hashes == hashes
                 && current
@@ -145,18 +219,11 @@ impl AcceptedSources {
                 (source.path.clone(), id)
             })
             .collect();
-        let (revision, indices) = if let Some(current) = unchanged {
-            (current.revision.clone(), Arc::clone(&current.indexed.0))
-        } else {
-            let Ok(indices) = honk_config::parser::source_edit::source_indices(&update.sources)
-            else {
-                return PreparedAcceptance {
-                    expected,
-                    accepted: None,
-                };
-            };
-            (uuid::Uuid::new_v4().to_string(), Arc::new(indices))
+        let (revision, index) = match unchanged {
+            Some(current) => (current.revision.clone(), Arc::clone(&current.index)),
+            None => (uuid::Uuid::new_v4().to_string(), Arc::clone(index)),
         };
+        let meta = self.profile.prepare(unchanged.map(|c| &c.meta), &index);
         let config_key = current
             .as_ref()
             .map(|current| current.config_key.clone())
@@ -168,13 +235,16 @@ impl AcceptedSources {
                     sources: update.sources.clone(),
                     dependencies: update.dependencies.clone(),
                     geo_sources: None,
+                    index: Some(Arc::clone(&index)),
+                    hashes: Arc::clone(&hashes),
                 }),
                 ids,
                 hashes,
                 revision,
                 config_key,
                 generation: 0,
-                indexed: (indices, std::time::SystemTime::now()),
+                index,
+                meta,
             }),
         }
     }
@@ -221,6 +291,58 @@ fn same_identity(current: Option<&Accepted>, expected: &Option<(String, u64)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::configuration::digest;
+    use honk_config::parser::SourceLimits;
+
+    #[test]
+    fn non_asset_dependencies_share_the_index_admission_budget() {
+        let docs = honk_config::parser::parse_dae_sources(
+            &[(PathBuf::from("main.dae"), Arc::from("routing {}"))],
+            SourceLimits::DEFAULT,
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .sources;
+        let dependency = DependencySnapshot {
+            path: "hosts".into(),
+            sha256: String::new(),
+            bytes: MAX_SOURCE_BYTES,
+            asset: false,
+            readers: vec![],
+        };
+        assert!(
+            SourceUpdate::new(docs.clone(), vec![dependency.clone()], None)
+                .index
+                .is_none()
+        );
+        assert!(
+            SourceUpdate::new(
+                docs.clone(),
+                vec![
+                    DependencySnapshot {
+                        bytes: 0,
+                        ..dependency.clone()
+                    };
+                    MAX_SOURCES
+                ],
+                None
+            )
+            .index
+            .is_none()
+        );
+        assert!(
+            SourceUpdate::new(
+                docs,
+                vec![DependencySnapshot {
+                    asset: true,
+                    ..dependency
+                }],
+                None
+            )
+            .index
+            .is_some()
+        );
+    }
 
     #[test]
     fn prepared_sources_cannot_overwrite_a_newer_runtime_publication() {
@@ -235,14 +357,22 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap();
-            SourceUpdate {
-                sources: loaded.sources,
-                dependencies: Vec::new(),
-                geo_sources: None,
-            }
+            SourceUpdate::new(loaded.sources, Vec::new(), None)
         };
         let original = load("routing { fallback: direct }\n");
         assert!(service.accept(service.prepare_accept(&original), 7));
+        {
+            let guard = service.accepted.read();
+            let accepted = guard.as_ref().unwrap();
+            assert!(Arc::ptr_eq(
+                original.index.as_ref().unwrap(),
+                &accepted.index
+            ));
+            assert!(Arc::ptr_eq(
+                accepted.update.index.as_ref().unwrap(),
+                &accepted.index
+            ));
+        }
         service.generation_committed("old-runtime", 7);
         let candidate = load("# new source bytes\nrouting { fallback: direct }\n");
         let prepared = service.prepare_accept(&candidate);

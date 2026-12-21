@@ -155,8 +155,7 @@ impl WireGuardRuntime {
     }
 }
 
-#[allow(dead_code)]
-fn _config_is_send() {
+const _: () = {
     fn assert_send<T: Send + Sync>() {}
-    assert_send::<WireGuardRuntime>();
-}
+    let _ = assert_send::<WireGuardRuntime>;
+};

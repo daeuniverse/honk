@@ -14,6 +14,7 @@ use super::{core::QuicConnCore, driver::Shared, tx::TxBatch};
 use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
 };
+use crate::socket_error::{PhysicalSocketError, RaceError};
 
 const RX_MSGS: usize = 8;
 const MAX_RECV: usize = 64;
@@ -246,7 +247,10 @@ impl DirectUdp {
                         {
                             (1, 0)
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            state.failure = PhysicalSocketError::from_syscall(peer.ip(), &e);
+                            return Err(e);
+                        }
                     };
                     shared
                         .core
@@ -479,6 +483,7 @@ pub(super) struct TxState {
     gso: bool,
     first: bool,
     filtered: Vec<(SocketAddr, Vec<u8>)>,
+    failure: Option<PhysicalSocketError>,
 }
 
 impl TxState {
@@ -487,6 +492,7 @@ impl TxState {
             gso,
             first: true,
             filtered: Vec::new(),
+            failure: None,
         }
     }
 }
@@ -605,7 +611,12 @@ impl DriverIo {
                 }
                 match &self.carrier {
                     Carrier::Direct(io) => {
-                        io.send(shared, &mut batch, &mut state, n, closing).await?
+                        if let Err(e) = io.send(shared, &mut batch, &mut state, n, closing).await {
+                            return Err(match state.failure {
+                                Some(fact) => e.with_fact(fact),
+                                None => e,
+                            });
+                        }
                     }
                     Carrier::Packet(io) => {
                         for _ in 0..n {

@@ -156,12 +156,15 @@ mod tests {
             snd_nxt: 100,
             rcv_nxt: 200,
             max_snd_wnd: u16::MAX.into(),
-            ts_recent: None,
+            ts_recent_val: 0,
             ts_offset: 0,
             ts_last: 0,
             window: 0,
+            has_ts_recent: false,
             expiry,
             ack_due: false,
+            prev: crate::flow::NO_SLOT,
+            next: crate::flow::NO_SLOT,
         })
     }
 

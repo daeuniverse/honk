@@ -67,6 +67,10 @@ struct Extension {
     #[serde(skip_serializing_if = "Option::is_none")]
     routing: Option<Value>,
     xdp: Option<crate::stats::read::XdpWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_admission: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tun_write_pressure_drops: Option<String>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the
@@ -297,7 +301,22 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
             }),
         }),
         errors: observation.errors.into_iter().map(safe_error).collect(),
-        extension: Extension { routing, xdp: None },
+        extension: Extension {
+            routing,
+            xdp: None,
+            tcp_admission: None,
+            tun_write_pressure_drops: None,
+        },
+    }
+}
+
+impl NativeState {
+    pub(crate) fn tcp_admission(&self) -> Option<crate::stats::TcpAdmissionSnapshot> {
+        self.observation
+            .configuration
+            .profile
+            .in_process()
+            .then(|| self.stats.tcp_admission())
     }
 }
 
@@ -316,6 +335,20 @@ pub(super) async fn get(
     };
     let mut datapath = detail(observation, &state.instance_id, healthy, full);
     datapath.extension.xdp = state.stats.xdp_json(full);
+    datapath.extension.tcp_admission = state.tcp_admission().map(|s| {
+        json!({
+            "pre_accept_capacity_drops": s.pre_accept_capacity_drops.to_string(),
+            "post_accept_budget_aborts": s.post_accept_budget_aborts.to_string(),
+        })
+    });
+    let tun_active = matches!(
+        state.published.load().config.datapath,
+        Some(honk_config::datapath::DatapathConfig::Tun(_))
+    ) || state.observation.configuration.profile.in_process();
+    if tun_active && datapath.kind == "userspace" {
+        datapath.extension.tun_write_pressure_drops =
+            Some(crate::stats::tun_write_pressure_drops().to_string());
+    }
     Ok(Json(datapath).into_response())
 }
 
@@ -327,6 +360,13 @@ pub(super) fn capability() -> Value {
 mod tests {
     use super::*;
     use crate::ebpf::{DatapathAttachment, PolicyBackend, mock::MockEbpfBackend};
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    impl NativeState {
+        pub(crate) fn test_stats(&self) -> &crate::stats::StatsManager {
+            &self.stats
+        }
+    }
 
     #[test]
     fn mock_admission_never_claims_kernel_activity() {
@@ -521,5 +561,52 @@ mod tests {
         assert_eq!(summary.state, "detached");
         assert_eq!(ebpf.hooks, "detached");
         assert_eq!(ebpf.health, "unknown");
+    }
+
+    #[cfg(packet_datapath)]
+    #[tokio::test]
+    async fn tun_write_pressure_drops_reported_only_when_userspace_tun_is_active() {
+        use axum::body::to_bytes;
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::Instant;
+
+        let _lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
+        crate::stats::record_tun_write_pressure_drop();
+        let expected = crate::stats::tun_write_pressure_drops().to_string();
+        let uri: Uri = "/api/v1/datapath".parse().unwrap();
+        let id = RequestId("req-dp".into());
+
+        let mut mock_cfg = honk_config::Config::default();
+        mock_cfg.global.nfqueue_enable = false;
+        let mut plane = crate::control::tests::support::control_plane(mock_cfg);
+        let mut state = NativeState::new(
+            &mut plane,
+            "127.0.0.1:0".parse().unwrap(),
+            SystemTime::now(),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let resp = get(&state, &uri, &id).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert!(body["x-honk"].get("tun_write_pressure_drops").is_none());
+
+        let tun_cfg = honk_config::parser::parse_dae_config(
+            "global { nfqueue_enable: false }\ndatapath { tun { name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 } } }\nrouting { fallback: direct }\n",
+        )
+        .unwrap();
+        *state.backend.write().await = Box::new(crate::ebpf::userspace::UserspaceBackend::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(parking_lot::RwLock::new(
+                crate::ebpf::PnameSupport::Unavailable,
+            )),
+        ));
+        state.published = crate::control::PublishedGenerationHandle::for_config(tun_cfg);
+        let resp = get(&state, &uri, &id).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["kind"], "userspace");
+        assert_eq!(body["x-honk"]["tun_write_pressure_drops"], expected);
     }
 }

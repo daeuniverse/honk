@@ -455,7 +455,7 @@ impl ControlPlane {
             score,
         ));
         let runtimes = &current.runtime_registry;
-        new_gm.bind_transport_quality(runtimes);
+        new_gm.bind_transport_quality(runtimes, Some(self.stats.transport_quality_work()));
         // Migrate runtime choices before wiring callbacks: migration must
         // not fire persistence or connection interruption.
         new_gm.migrate_selector_choices_from(&current.group_manager);

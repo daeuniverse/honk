@@ -162,6 +162,7 @@ pub(super) fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Records> {
     Ok(Records {
         min_ttl: (!ips.is_empty()).then_some(ttl),
         ips,
+        sort_by_strategy: false,
     })
 }
 

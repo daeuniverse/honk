@@ -12,7 +12,7 @@ pub(super) struct UrlTestEntry {
 }
 
 /// Per-network URLTest caches. UDP affinity never overwrites the TCP entry.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct UrlTestSelections {
     pub(super) tcp: Option<UrlTestEntry>,
     udp: Option<UrlTestEntry>,
@@ -691,6 +691,41 @@ impl GroupManager {
             .read()
             .get(group_name)
             .and_then(|pins| pins[network.slot()].clone())
+    }
+
+    /// Carry incumbents, not overrides, across a membership refresh. A display
+    /// tag alone cannot identify a replacement or disambiguate two members.
+    pub(super) fn migrate_automatic_selections_from(&self, old: &Self) {
+        let retained = |name: &str, tag: &str| {
+            let (Some(before), Some(after)) = (old.group(name), self.group(name)) else {
+                return false;
+            };
+            let unique = |manager: &Self| {
+                let mut matches = manager.group_members(name).filter(|m| m.tag() == tag);
+                let member = matches.next()?;
+                matches.next().is_none().then(|| member.identity())
+            };
+            before.policy == after.policy
+                && before.check_url == after.check_url
+                && before.exit == after.exit
+                && unique(old).is_some_and(|id| unique(self) == Some(id))
+        };
+        let mut urltest = old.urltest_cache.read().clone();
+        urltest.retain(|name, entries| {
+            for entry in [&mut entries.tcp, &mut entries.udp] {
+                entry.take_if(|e| !retained(name, &e.tag));
+            }
+            entries.tcp.is_some() || entries.udp.is_some()
+        });
+        *self.urltest_cache.write() = urltest;
+        let mut fallback = old.fallback_cache.read().clone();
+        fallback.retain(|name, pins| {
+            for pin in &mut *pins {
+                pin.take_if(|tag| !retained(name, tag));
+            }
+            pins.iter().any(Option::is_some)
+        });
+        *self.fallback_cache.write() = fallback;
     }
 
     /// Record `candidate` as the group's URLTest selection for `network`.

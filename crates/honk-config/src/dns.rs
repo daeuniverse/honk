@@ -500,7 +500,7 @@ pub struct DnsLegacyRule {
 }
 
 /// Request action: what to do with the DNS query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DnsRequestAction {
     /// Drop the query — return empty success answer.
     Reject,
@@ -522,7 +522,7 @@ impl DnsRequestAction {
 }
 
 /// Response action: what to do with the DNS response.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum DnsResponseAction {
     /// Accept the response as-is.
     #[default]
@@ -545,7 +545,7 @@ impl DnsResponseAction {
 }
 
 /// How to match a domain name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsDomainMatcher {
     /// Exact full-domain match.
@@ -561,7 +561,7 @@ pub enum DnsDomainMatcher {
 }
 
 /// How to match a subscription tag, with group `subtag(...)` semantics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsTagMatcher {
     /// Case-sensitive whole-tag match.
@@ -573,7 +573,7 @@ pub enum DnsTagMatcher {
 }
 
 /// One AND-ed condition. Matchers within the condition are OR-ed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DnsCond {
     /// Match the query name.
     Qname {
@@ -625,7 +625,7 @@ pub enum DnsCond {
 /// A single request routing rule.
 ///
 /// All conditions are AND-ed; first matching rule wins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsRequestRule {
     /// Conditions that must all be true.
     pub conditions: Vec<DnsCond>,
@@ -636,7 +636,7 @@ pub struct DnsRequestRule {
 /// A single response routing rule.
 ///
 /// All conditions are AND-ed; first matching rule wins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsResponseRule {
     /// Conditions that must all be true.
     pub conditions: Vec<DnsCond>,

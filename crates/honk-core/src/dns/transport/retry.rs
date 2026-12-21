@@ -97,7 +97,6 @@ pub(crate) fn score_failure(
 
 fn should_retry(error: &anyhow::Error) -> bool {
     !honk_outbound::fault::is_local_refusal(error.as_ref())
-        && !honk_outbound::util::has_socket_protection_error(error)
         && !error.chain().any(|cause| {
             cause.is::<super::doh_message::DeterministicResponse>()
                 || cause.is::<super::body::DnsMessageTooLarge>()

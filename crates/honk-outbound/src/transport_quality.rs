@@ -26,7 +26,9 @@ pub struct TransportPressure {
 #[derive(Debug, Default)]
 pub struct TransportQuality {
     enabled: AtomicBool,
+    pending: AtomicBool,
     pressure: Mutex<[Option<TransportPressure>; 2]>,
+    wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 tokio::task_local! {
@@ -37,6 +39,21 @@ impl TransportQuality {
     /// Enable collection only when a Score authority binds this runtime.
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn bind_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        *self.wake.lock() = Some(Arc::clone(&wake));
+        if self.pending.load(Ordering::Acquire) {
+            wake.notify_one();
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -58,21 +75,27 @@ impl TransportQuality {
         CURRENT_QUALITY.try_with(Arc::clone).ok()
     }
 
-    pub(crate) fn report(&self, ipv6: bool, reason: PressureReason, now: Instant) {
+    pub fn report(&self, ipv6: bool, reason: PressureReason, now: Instant) {
         if !self.is_enabled() {
             return;
         }
-        let mut slots = self.pressure.lock();
-        let slot = &mut slots[usize::from(ipv6)];
-        if slot.is_some_and(|previous| {
-            now.saturating_duration_since(previous.observed_at) < Duration::from_secs(30)
-        }) {
-            return;
+        {
+            let mut slots = self.pressure.lock();
+            let slot = &mut slots[usize::from(ipv6)];
+            if slot.is_some_and(|previous| {
+                now.saturating_duration_since(previous.observed_at) < Duration::from_secs(30)
+            }) {
+                return;
+            }
+            *slot = Some(TransportPressure {
+                observed_at: now,
+                reason,
+            });
+            self.pending.store(true, Ordering::Release);
         }
-        *slot = Some(TransportPressure {
-            observed_at: now,
-            reason,
-        });
+        if let Some(wake) = self.wake.lock().as_ref().cloned() {
+            wake.notify_one();
+        }
     }
 }
 

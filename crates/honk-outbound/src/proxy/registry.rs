@@ -261,6 +261,18 @@ impl ProxyRegistry {
         }
     }
 
+    pub async fn dial_ephemeral_route_tcp(
+        &self,
+        guard: &crate::runtime::EphemeralRouteGuard,
+        target: SocketAddr,
+        timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        self.chain()
+            .ok_or(MissingProtocolHandler(NodeProtocol::Chain))?
+            .dial_route_tcp(guard.runtime(), target, None, timeout)
+            .await
+    }
+
     /// Dial a route over the captured generation's hop runtimes. The dial's
     /// tasks have no owner of their own; each hop scopes its own to its
     /// runtime, as for a configured chain.

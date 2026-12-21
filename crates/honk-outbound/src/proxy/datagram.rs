@@ -1,7 +1,7 @@
 //! Nonblocking wire I/O on an already connected socket. Framing stays with the protocol.
 
 use super::DatagramSlot;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use super::MAX_NATIVE_DATAGRAMS as CAP;
 use crate::util::retry_interrupted;
 use socket2::{MaybeUninitSlice, SockRef};
@@ -17,7 +17,7 @@ pub(super) fn send<'a, const N: usize>(
     parts: impl Fn(usize) -> [&'a [u8]; N],
 ) -> io::Result<usize> {
     debug_assert!(count != 0);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if count > 1 {
         use std::os::fd::AsRawFd;
         let len = count.min(CAP);
@@ -71,7 +71,7 @@ pub(super) fn receive(
     slots: &mut [DatagramSlot],
     mut decode: impl FnMut(&mut [u8]) -> io::Result<Option<(Range<usize>, SocketAddr)>>,
 ) -> io::Result<usize> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if slots.len() > 1 {
         use std::os::fd::AsRawFd;
         let len = slots.len().min(CAP);
@@ -196,7 +196,7 @@ pub(super) fn receive_packets<'a>(
 }
 
 pub(super) fn backlog(socket: &UdpSocket) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut probe = [std::mem::MaybeUninit::uninit()];
         socket
@@ -205,7 +205,7 @@ pub(super) fn backlog(socket: &UdpSocket) -> bool {
             })
             .is_ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = socket;
         false

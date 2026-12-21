@@ -18,7 +18,13 @@ async fn state(config: Config) -> Arc<NativeState> {
     Arc::new(state_with_control(config).await.0)
 }
 
-async fn state_with_control(mut config: Config) -> (NativeState, crate::control::ControlPlane) {
+async fn state_with_control(config: Config) -> (NativeState, crate::control::ControlPlane) {
+    profiled(config, super::super::AdmissionProfile::Daemon).await
+}
+async fn profiled(
+    mut config: Config,
+    profile: super::super::AdmissionProfile,
+) -> (NativeState, crate::control::ControlPlane) {
     config.global.nfqueue_enable = false;
     config.experimental.native_api.enabled = true;
     config.experimental.native_api.allow_anonymous_loopback = true;
@@ -34,8 +40,11 @@ async fn state_with_control(mut config: Config) -> (NativeState, crate::control:
         forwarder,
     )
     .unwrap();
-    let state = NativeState::new(
+    let observation =
+        super::super::observation::NativeObservation::attach_for(&mut control, profile).await;
+    let state = NativeState::with_observation(
         &mut control,
+        observation,
         "127.0.0.1:9527".parse().unwrap(),
         SystemTime::now(),
         std::time::Instant::now(),
@@ -118,6 +127,53 @@ async fn receive_headers(socket: &mut tokio::net::TcpStream) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn raw_probe_projects_only_a_completed_physical_failure() {
+    let leaf = node(([255; 4], 443).into());
+    let mut config = Config::default();
+    config.nodes.push(leaf.clone());
+    let state = state(config).await;
+    for (stop, remaining, reason) in [
+        (false, 2, "probe_failed"),
+        (false, 0, "deadline"),
+        (true, 2, "cancelled"),
+    ] {
+        let input = request(
+            json!({"type":"node", "node_id":leaf.id}),
+            "tcp_connect",
+            json!(["tcp"]),
+            "ipv4",
+        );
+        let mut plan = prepare(
+            capture(&state, serde_json::from_value(input).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let (_tx, rx) = watch::channel(stop);
+        execute(
+            &state,
+            &mut plan,
+            Instant::now() + Duration::from_secs(remaining),
+            rx,
+        )
+        .await
+        .unwrap();
+        let row = serde_json::to_value(&plan.result.results[0]).unwrap();
+        assert_eq!(row["error"], reason);
+        assert_eq!(
+            row.get("socket_error"),
+            Some(&if reason == "probe_failed" {
+                json!({"dialed_ip":"255.255.255.255", "os_error":"network_unreachable"})
+            } else {
+                Value::Null
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -157,6 +213,10 @@ async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
     assert_eq!(result["status"], "succeeded");
     assert_eq!(result["result"]["results"][0]["state"], "healthy");
     assert_eq!(result["result"]["results"][0]["warmth"], "cold");
+    assert_eq!(
+        result["result"]["results"][0].get("socket_error"),
+        Some(&Value::Null)
+    );
     assert_eq!(result["result"]["results"][1]["state"], "unknown");
     assert_eq!(result["result"]["results"][1]["health_updated"], false);
     let samples = state.alive_set.health_observations(id);
@@ -292,6 +352,47 @@ async fn duplicate_group_members_share_execution_but_keep_both_associations() {
             .await
             .is_err(),
         "deduplicated leaf must execute only once"
+    );
+}
+
+#[tokio::test]
+async fn stale_group_and_batch_tickets_cannot_publish_into_node_health() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf = node(listener.local_addr().unwrap());
+    let id = leaf.id;
+    let mut config = Config::default();
+    config.nodes.push(leaf);
+    config
+        .groups
+        .push(serde_json::from_value(json!({"name":"group","nodes":[id]})).unwrap());
+    let state = state(config).await;
+    let group = state.observation.core.catalog.snapshot().groups["group"].clone();
+    let mut plans = Vec::new();
+    for target in [
+        json!({"type":"group","group_id":group}),
+        json!({"type":"nodes","node_ids":[id]}),
+    ] {
+        let input = request(target, "tcp_connect", json!(["tcp"]), "ipv4");
+        let plan = capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap();
+        plans.push(prepare(plan).await.unwrap());
+    }
+    state.alive_set.invalidate_group_health_observations();
+    let (_cancel, stop) = watch::channel(false);
+    for mut plan in plans {
+        execute(&state, &mut plan, Instant::now() + DEADLINE, stop.clone())
+            .await
+            .unwrap();
+        assert_eq!(plan.result.results[0].state, "healthy");
+        assert!(!plan.result.results[0].health_updated);
+    }
+    assert!(state.alive_set.health_observations(id).is_empty());
+    assert!(
+        state
+            .alive_set
+            .group_health_observations(group.parse().unwrap())
+            .is_empty()
     );
 }
 
@@ -497,6 +598,7 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     "ip_version":"ipv4", "warmth":"cold", "sample_source":"probe",
                     "state":"healthy", "latency_ms":row.latency_ms, "observed_at":row.observed_at,
                     "moving_avg_ms":null, "avg10_ms":null, "error":null,
+                    "stability":{"window":10,"attempts":1,"successes":1,"jitter_ms":null},
                     "sorting_latency_ms":null, "ranking":null
                 }));
             }
@@ -528,7 +630,12 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                         .unwrap(),
                 )
                 .await;
-                assert_eq!(unrelated["runtime"]["health"], json!([]));
+                // Child groups get no new private association. A global observation
+                // remains visible via the existing inherited node projection.
+                assert_eq!(
+                    unrelated["runtime"]["health"].as_array().unwrap().len(),
+                    usize::from(!custom_url)
+                );
             }
             let nodes = body(
                 super::super::catalog::nodes(&state, &"/api/v1/nodes".parse().unwrap(), &id)
@@ -536,13 +643,30 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     .unwrap(),
             )
             .await;
-            assert!(
-                nodes["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|node| node["health"] == json!([]))
-            );
+            let node = nodes["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == leaf.to_string())
+                .unwrap();
+            if custom_url {
+                assert!(
+                    nodes["nodes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|node| node["health"] == json!([]))
+                );
+            } else {
+                let sample = &node["health"][0];
+                assert_eq!(
+                    sample["observed_at"],
+                    expected.last().unwrap()["observed_at"]
+                );
+                let rounds = if scope == "direct" { 1 } else { 2 };
+                assert_eq!(sample["stability"]["attempts"], rounds);
+                assert_eq!(sample["stability"]["successes"], rounds);
+            }
         }
         peer.await.unwrap();
     }
@@ -876,4 +1000,23 @@ async fn ipv6_raw_probe_dials_the_requested_family_without_ipv4_fallback() {
             .iter()
             .all(|sample| sample.ip_version == IpVersion::V6)
     );
+}
+
+#[tokio::test]
+async fn direct_fanout_413_includes_member_and_result_limit_details() {
+    let ids: Vec<String> = (0..=MAX_RESULTS)
+        .map(|_| Uuid::new_v4().to_string())
+        .collect();
+    let input = request(
+        json!({"type": "nodes", "node_ids": ids}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let err = planning::validate(&serde_json::from_value(input).unwrap()).unwrap_err();
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let payload = body(response).await;
+    assert_eq!(payload["error"]["details"]["max_members"], MAX_MEMBERS);
+    assert_eq!(payload["error"]["details"]["max_results"], MAX_RESULTS);
 }

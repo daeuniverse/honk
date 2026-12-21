@@ -254,6 +254,7 @@ pub(crate) async fn run(
         None,
         honk_dns::executor::CacheAccess::Normal,
         true,
+        false,
         None,
         None,
     )
