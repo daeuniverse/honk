@@ -1067,8 +1067,8 @@ UDP 为 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`�
 registry 归 runtime 的所有者：control plane 的第一个 `OutboundRuntimeRegistry` 创建它，其重载后继代（`build_reusing*`）、DNS fork（`fork_for_dns`）与冷探测 runtime 继承它，
 所以单个 plane 内与过去的进程级表完全一样地共享隧道。同一进程中的两个 plane（嵌入方、测试）互不可见，也不会关闭对方的隧道；不带 runtime 的拨号（honk-tool、手工构造的节点）共用一个单独的进程级 registry。
 下文的内存预算仍是进程级的，隧道数量上限则按 registry 计。订阅列表常常在许多端点之间复用同一对密钥（WARP 风格），它们是不同的 peer，各有自己的隧道。runtime 获取隧道时，设置完全相同则共享现有隧道，
-否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU 或 keepalive 的重载保持节点 ID，
-上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节与 allowed IPs。
+否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU、keepalive 或 `wg_tcp_congestion_control` 的重载保持节点 ID，
+上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节、allowed IPs 与 TCP 拥塞控制。
 
 这里刻意包含重载后继代与 DNS fork runtime（它们对其他协议拥有全新的协议状态）：fork 另开会话会使业务 runtime 原有隧道的握手失效。
 owner 任务属于 registry 而不属于任何节点的 task owner（无论是否启用 `owned-tasks`）：它在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`、
