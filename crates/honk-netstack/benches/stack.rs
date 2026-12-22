@@ -6,6 +6,7 @@
 //! `OFFLOAD` is the one-line switch for transparent TCP GRO/TSO; element throughput still counts
 //! wire segments, not super-packets. Endpoint/WireGuard and IP-fragmented UDP stay plain.
 
+use std::collections::VecDeque;
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    AcceptOpts, Config, Csum, ExcludeSet, FlowId, GsoKind, GsoRx, Mode, ReceiveOptions, Rx, RxMeta,
-    Stack, StreamError, TcpState, TxCaps,
+    AcceptOpts, Config, CongestionControl, Csum, ExcludeSet, FlowId, GsoKind, GsoRx, Mode,
+    ReceiveOptions, Rx, RxMeta, Stack, StreamError, TcpState, TxCaps,
 };
 
 /// Config MTU 1420 minus IPv4 and TCP headers; no timestamps are negotiated.
@@ -26,6 +27,9 @@ const OUTSTANDING: u32 = 1000;
 /// Toggle only this line for the transparent TCP GSO comparison.
 const OFFLOAD: bool = false;
 const GRO_SEGMENTS: usize = 32;
+/// Fixed 100 MB/s (800 Mbps) virtual bottleneck for BBR bulk-transmit pacing: at 10 ms RTT,
+/// BDP is ~725 MSS so even ProbeRTT's 0.5*BDP cwnd (~362 MSS) stays above `BATCH`.
+const BBR_LINK_NS_PER_BYTE: u64 = 10;
 
 fn remote() -> SocketAddr {
     "198.51.100.2:443".parse().unwrap()
@@ -61,6 +65,7 @@ struct Flow {
     local: SocketAddr,
     /// The other end: `remote()` for an active open, the client for an accepted flow.
     peer: SocketAddr,
+    cc: CongestionControl,
     transparent: bool,
     now: Instant,
     /// Next sequence number the stack will send.
@@ -73,7 +78,16 @@ struct Flow {
 impl Flow {
     /// Handshake with a 10 ms RTT, SACK and a window-scale-7 peer so 1000 segments fit its window.
     fn connect() -> Flow {
+        Flow::connect_with(CongestionControl::Cubic)
+    }
+
+    fn connect_bbr() -> Flow {
+        Flow::connect_with(CongestionControl::Bbr)
+    }
+
+    fn connect_with(cc: CongestionControl) -> Flow {
         let mut cfg = Config::new([0x37; 32]);
+        cfg.congestion_control = cc;
         cfg.local_v4 = Some("192.0.2.1".parse().unwrap());
         let local_ip = IpAddr::V4(cfg.local_v4.unwrap());
         let mut now = Instant::now();
@@ -88,6 +102,7 @@ impl Flow {
             id,
             local: SocketAddr::new(local_ip, syn.src_port),
             peer: remote(),
+            cc,
             transparent: false,
             now,
             snd_nxt: syn.seq.wrapping_add(1),
@@ -140,6 +155,7 @@ impl Flow {
             id: info.id,
             local: original_dst(),
             peer: client(),
+            cc: CongestionControl::Cubic,
             transparent: true,
             now,
             snd_nxt: synack.seq.wrapping_add(1),
@@ -227,6 +243,10 @@ impl Flow {
 
     /// Opens the congestion window to `segments` full segments with healthy slow-start rounds.
     fn grow(&mut self, segments: u32) {
+        if self.cc == CongestionControl::Bbr {
+            self.grow_bbr(segments);
+            return;
+        }
         let data = vec![0xa5u8; segments as usize * MSS];
         while self.stack.tcp_stats(self.id).unwrap().cwnd < segments * MSS as u32 {
             let round = self.stack.tcp_stats(self.id).unwrap().cwnd as usize / MSS;
@@ -238,12 +258,72 @@ impl Flow {
             self.ack_all();
         }
     }
+
+    /// Pipelined 10 ms RTT warmup so BBR measures continuous full-pipe delivery without idle gaps.
+    fn grow_bbr(&mut self, segments: u32) {
+        let target = segments * MSS as u32;
+        let data = vec![0xa5u8; 256 * MSS];
+        let mut pending: VecDeque<(Instant, u32)> = VecDeque::new();
+        let mut queued = 0usize;
+        while self.stack.tcp_stats(self.id).unwrap().cwnd < target
+            || !pending.is_empty()
+            || queued > 0
+        {
+            let st = self.stack.tcp_stats(self.id).unwrap();
+            if st.cwnd < target {
+                let used = st.bytes_in_flight as usize + queued;
+                let room = (st.cwnd as usize)
+                    .saturating_sub(used)
+                    .min((4 * 1024 * 1024usize).saturating_sub(used));
+                let segs = (room / MSS).min(256);
+                if segs > 0 {
+                    let n = self.stack.tcp_write(self.id, &data[..segs * MSS]).unwrap();
+                    queued += n;
+                }
+            }
+            while let Some(tx) =
+                self.stack
+                    .poll_transmit_with(self.now, &mut self.out, TxCaps::NONE)
+            {
+                let payload = tx.len - 40;
+                assert_eq!(payload % MSS, 0, "whole full-sized wire segments");
+                queued = queued.saturating_sub(payload);
+                self.snd_nxt = self.snd_nxt.wrapping_add(payload as u32);
+                pending.push_back((self.now + 10 * MS, self.snd_nxt));
+            }
+            if pending.is_empty() && queued == 0 {
+                break;
+            }
+            let next_ack = pending.front().map(|&(t, _)| t);
+            let next_timer = self.stack.poll_timeout().filter(|_| queued > 0);
+            let next = match (next_ack, next_timer) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => panic!("BBR grow stalled"),
+            };
+            self.now = next.max(self.now);
+            let mut ack_seq = None;
+            while pending.front().is_some_and(|&(t, _)| t <= self.now) {
+                ack_seq = Some(pending.pop_front().unwrap().1);
+            }
+            if let Some(seq) = ack_seq {
+                let pkt = self.ack_packet(seq, &[]);
+                assert_eq!(self.stack.receive(self.now, &pkt), Rx::Consumed);
+            }
+            if self.stack.poll_timeout().is_some_and(|t| t <= self.now) {
+                self.stack.handle_timeout(self.now);
+            }
+        }
+        assert_eq!(self.stack.tcp_stats(self.id).unwrap().bytes_in_flight, 0);
+    }
 }
 
 /// The flavours every TCP case runs for: an active-open client and a transparent terminator.
 type Make = fn() -> Flow;
-const FLAVOURS: [(&str, Make); 2] = [
+const FLAVOURS: [(&str, Make); 3] = [
     ("tcp", Flow::connect),
+    ("tcp_bbr", Flow::connect_bbr),
     (
         if OFFLOAD {
             "transparent_tcp_gso"
@@ -323,6 +403,59 @@ fn transmit_bulk(c: &mut Criterion) {
         g.bench_function("poll_transmit_full_segments", |b| {
             b.iter_custom(|iters| {
                 let mut f = make();
+                if f.cc == CongestionControl::Bbr {
+                    f.grow(4 * BATCH as u32);
+                    let data = vec![0xa5u8; BATCH as usize * MSS];
+                    let mut pending: VecDeque<(Instant, u32)> = VecDeque::new();
+                    let mut link_free = f.now;
+                    let mut elapsed = Duration::ZERO;
+                    let mut left = iters;
+                    while left > 0 {
+                        let mut ack_seq = None;
+                        while pending.front().is_some_and(|&(t, _)| t <= f.now) {
+                            ack_seq = Some(pending.pop_front().unwrap().1);
+                        }
+                        if let Some(seq) = ack_seq {
+                            let pkt = f.ack_packet(seq, &[]);
+                            assert_eq!(f.stack.receive(f.now, &pkt), Rx::Consumed);
+                        }
+                        let want = left.min(BATCH) as usize;
+                        loop {
+                            let st = f.stack.tcp_stats(f.id).unwrap();
+                            let cwnd_room =
+                                st.cwnd.saturating_sub(st.bytes_in_flight) as usize / MSS;
+                            let buf_room = (4 * 1024 * 1024usize)
+                                .saturating_sub(st.bytes_in_flight as usize)
+                                / MSS;
+                            if cwnd_room.min(buf_room) >= want || pending.is_empty() {
+                                break;
+                            }
+                            let (t, seq) = pending.pop_front().unwrap();
+                            f.now = t.max(f.now);
+                            let mut latest = seq;
+                            while pending.front().is_some_and(|&(pt, _)| pt <= f.now) {
+                                latest = pending.pop_front().unwrap().1;
+                            }
+                            let pkt = f.ack_packet(latest, &[]);
+                            assert_eq!(f.stack.receive(f.now, &pkt), Rx::Consumed);
+                        }
+                        let st = f.stack.tcp_stats(f.id).unwrap();
+                        let avail =
+                            (st.cwnd.saturating_sub(st.bytes_in_flight) as usize / MSS).max(1);
+                        let n = want.min(avail);
+                        assert_eq!(f.stack.tcp_write(f.id, &data[..n * MSS]), Ok(n * MSS));
+                        let tx_start = f.now;
+                        let t = Instant::now();
+                        f.send(n);
+                        elapsed += t.elapsed();
+                        let wire_time =
+                            Duration::from_nanos((n * MSS) as u64 * BBR_LINK_NS_PER_BYTE);
+                        link_free = link_free.max(tx_start) + wire_time;
+                        pending.push_back(((link_free + 10 * MS).max(f.now + 10 * MS), f.snd_nxt));
+                        left -= n as u64;
+                    }
+                    return elapsed;
+                }
                 f.grow(2 * BATCH as u32);
                 let data = vec![0xa5u8; BATCH as usize * MSS];
                 let mut elapsed = Duration::ZERO;
@@ -643,16 +776,18 @@ fn transparent_udp(c: &mut Criterion) {
 /// ACK carrying SACK blocks over the flight. `blocks(i, una)` builds the options of the i-th ACK.
 fn sack_ack_stream(
     c: &mut Criterion,
+    group: &str,
     name: &str,
+    cc: CongestionControl,
     acks: u32,
     blocks: impl Fn(u32, u32) -> Vec<(u32, u32)>,
 ) {
-    let mut g = c.benchmark_group("tcp");
+    let mut g = c.benchmark_group(group);
     g.throughput(Throughput::Elements(u64::from(acks)));
     g.bench_function(name, |b| {
         b.iter_batched(
             || {
-                let mut f = Flow::connect();
+                let mut f = Flow::connect_with(cc);
                 f.grow(OUTSTANDING + 100);
                 let una = f.snd_nxt;
                 let data = vec![0xa5u8; OUTSTANDING as usize * MSS];
@@ -683,21 +818,33 @@ fn seg(una: u32, i: u32) -> u32 {
 }
 
 fn sack_processing(c: &mut Criterion) {
-    // Four wide blocks, repeated unchanged: the scoreboard walk without new information.
-    sack_ack_stream(c, "sack_1000_wide_blocks", OUTSTANDING, |_, una| {
-        (0..4)
-            .map(|j| (seg(una, 250 * j + 1), seg(una, 250 * j + 250)))
-            .collect()
-    });
-    // Four blocks each growing by one segment per ACK until they are 249 segments wide.
-    sack_ack_stream(c, "sack_1000_extending_blocks", 996, |i, una| {
-        (0..4)
-            .filter_map(|j| {
-                let width = (i + 4 - j) / 4;
-                (width > 0).then(|| (seg(una, 250 * j + 1), seg(una, 250 * j + 1 + width)))
-            })
-            .collect()
-    });
+    for (group, cc) in [
+        ("tcp", CongestionControl::Cubic),
+        ("tcp_bbr", CongestionControl::Bbr),
+    ] {
+        // Four wide blocks, repeated unchanged: the scoreboard walk without new information.
+        sack_ack_stream(
+            c,
+            group,
+            "sack_1000_wide_blocks",
+            cc,
+            OUTSTANDING,
+            |_, una| {
+                (0..4)
+                    .map(|j| (seg(una, 250 * j + 1), seg(una, 250 * j + 250)))
+                    .collect()
+            },
+        );
+        // Four blocks each growing by one segment per ACK until they are 249 segments wide.
+        sack_ack_stream(c, group, "sack_1000_extending_blocks", cc, 996, |i, una| {
+            (0..4)
+                .filter_map(|j| {
+                    let width = (i + 4 - j) / 4;
+                    (width > 0).then(|| (seg(una, 250 * j + 1), seg(una, 250 * j + 1 + width)))
+                })
+                .collect()
+        });
+    }
 }
 
 criterion_group!(

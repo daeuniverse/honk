@@ -8,8 +8,8 @@ use super::engine::{Host, epoch};
 use super::smol::Family;
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    AcceptOpts, AcceptWhen, Config, ExcludeSet, FlowId, Mode, Stack, StreamError as NsError,
-    TcpState,
+    AcceptOpts, AcceptWhen, Config, CongestionControl, ExcludeSet, FlowId, Mode, Stack,
+    StreamError as NsError, TcpState,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -136,6 +136,25 @@ impl HonkServerHost {
     /// `defer`: hold every SYN-ACK this long (a simulated upstream dial) before completing.
     pub fn new(family: Family, buffer: usize, plan: Plan, defer: Option<Duration>) -> Self {
         Self::with(family, buffer, plan, defer, ServerOpts::default())
+    }
+
+    pub fn with_cc(
+        family: Family,
+        buffer: usize,
+        plan: Plan,
+        defer: Option<Duration>,
+        cc: CongestionControl,
+    ) -> Self {
+        Self::with(
+            family,
+            buffer,
+            plan,
+            defer,
+            ServerOpts {
+                config: Some(Box::new(move |cfg| cfg.congestion_control = cc)),
+                ..ServerOpts::default()
+            },
+        )
     }
 
     pub fn with(
