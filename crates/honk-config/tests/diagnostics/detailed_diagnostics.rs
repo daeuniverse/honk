@@ -1,5 +1,5 @@
 use honk_config::diagnostic::{
-    DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath, finish_attempt,
+    DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath, Severity, finish_attempt,
 };
 use honk_config::error::{DetailedConfigError, ErrorCategory};
 
@@ -127,6 +127,97 @@ fn parser_errors_name_the_entry_being_read() {
         );
         assert!(!format!("{error:?}").contains("PRIVATE"));
     }
+}
+
+fn assert_routing_parenthesis_diagnostic(
+    diagnostic: &DetailedDiagnostic,
+    input: &str,
+    line: usize,
+    column: usize,
+    text: &str,
+) {
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert!(diagnostic.terminal);
+    assert_eq!(diagnostic.code, "config-parse");
+    assert_eq!(diagnostic.message, "invalid configuration");
+    assert_eq!(diagnostic.setting.to_string(), "routing");
+    assert_eq!(diagnostic.line, Some(line));
+    assert_eq!(diagnostic.byte_column, Some(column));
+    assert_eq!(&input[diagnostic.span.clone().unwrap()], text);
+    assert_eq!(diagnostic.span_end, Some((line, column + text.len())));
+}
+
+#[test]
+fn open_routing_parenthesis_after_fallback_points_to_the_rule() {
+    let input = "routing {\n  fallback: direct\n  domain(example.com -> direct\n}\n";
+    let error =
+        honk_config::parser::parse_dae_config_with_detailed_diagnostics(input, &mut Vec::new())
+            .unwrap_err();
+    assert_routing_parenthesis_diagnostic(
+        &error.diagnostic,
+        input,
+        3,
+        3,
+        "domain(example.com -> direct",
+    );
+}
+
+#[test]
+fn open_routing_parenthesis_in_first_statement_points_to_its_first_line() {
+    let input = "routing {\n  domain(\n    example.com -> direct\n}\n";
+    let error =
+        honk_config::parser::parse_dae_config_with_detailed_diagnostics(input, &mut Vec::new())
+            .unwrap_err();
+    assert_routing_parenthesis_diagnostic(&error.diagnostic, input, 2, 3, "domain(");
+}
+
+#[test]
+fn open_routing_parenthesis_at_include_boundary_points_to_the_earlier_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.dae");
+    let open = dir.path().join("open.dae");
+    let next = dir.path().join("next.dae");
+    let input = "routing {\n  domain(example.com -> direct\n}\n";
+    std::fs::write(
+        &root,
+        "routing {\n  fallback: direct\n}\ninclude {\n  open.dae\n  next.dae\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&open, input).unwrap();
+    std::fs::write(&next, "routing {\n  domain(other.example) -> direct\n}\n").unwrap();
+    let error = honk_config::Config::from_file_with_detailed_diagnostics(
+        root.to_str().unwrap(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error.category, ErrorCategory::Include);
+    let source = &error.diagnostic.source;
+    assert_eq!(
+        source.sources().metadata()[source.index()].path.as_ref(),
+        Some(&open)
+    );
+    assert_routing_parenthesis_diagnostic(
+        &error.diagnostic,
+        input,
+        2,
+        3,
+        "domain(example.com -> direct",
+    );
+}
+
+#[test]
+fn extra_routing_parenthesis_points_to_the_line_with_the_extra_close() {
+    let input = "routing {\n  domain(\n    example.com)) -> direct\n}\n";
+    let error =
+        honk_config::parser::parse_dae_config_with_detailed_diagnostics(input, &mut Vec::new())
+            .unwrap_err();
+    assert_routing_parenthesis_diagnostic(
+        &error.diagnostic,
+        input,
+        3,
+        5,
+        "example.com)) -> direct",
+    );
 }
 
 #[test]
