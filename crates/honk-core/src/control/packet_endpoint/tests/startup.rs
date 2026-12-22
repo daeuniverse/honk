@@ -31,6 +31,7 @@ async fn packet_plane_with(
             rule_priority: 10000,
             host_facts: false,
             capture: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            tcp_congestion_control: honk_config::datapath::TcpCongestionControl::default(),
         }));
         config.validate_assembled().unwrap();
         plane
