@@ -653,6 +653,8 @@ pub(super) async fn prepare(
         realm_count,
         "XDP prepare: after metadata reservation"
     );
+    let cc =
+        crate::control::netstack::congestion_control(datapath.effective_tcp_congestion_control());
     let routing_scope = ScopeId::allocate().context("XDP routing domain exhausted")?;
     let mut realms = Vec::with_capacity(realm_count);
     let mut scope_pairs = Vec::with_capacity(realm_count + aux_count);
@@ -662,8 +664,14 @@ pub(super) async fn prepare(
         assert!(workers.auxiliary.set(tasks).is_ok());
         for (index, port) in auxiliary_interfaces.iter().enumerate() {
             let id = u32::try_from(plan.realms().len() + index + 1)?;
-            let (aux, scope, owner) =
-                tcx_aux::PreparedAux::new(port.spec.name, port.spec.optional, id, index, &budget)?;
+            let (aux, scope, owner) = tcx_aux::PreparedAux::new(
+                port.spec.name,
+                port.spec.optional,
+                id,
+                index,
+                cc,
+                &budget,
+            )?;
             let realm = PacketRealm::singleton(scope)?;
             scope_pairs.push((realm, vec![owner]));
             auxiliary.push(aux);
@@ -684,6 +692,7 @@ pub(super) async fn prepare(
                     .iter()
                     .filter(|sibling| *sibling != name)
                     .map(String::as_str),
+                cc,
                 &budget,
             )?;
             scope_pairs.push((PacketRealm::singleton(scope)?, vec![owner]));
@@ -868,6 +877,7 @@ pub(super) async fn prepare(
             local,
             logical.role,
             honk_netstack::TxCaps::NONE,
+            cc,
             &budget,
         )?;
         realm.install_admission_fence(Arc::clone(&admission))?;

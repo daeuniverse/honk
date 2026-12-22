@@ -337,6 +337,7 @@ pub(crate) fn capture_realm(
         members == 1,
         crate::xdp::InterfaceRole::Lan,
         TxCaps::NONE,
+        CongestionControl::Cubic,
         budget,
     )
 }
@@ -355,6 +356,7 @@ pub(crate) fn capture_realm_for_workers(
     local: bool,
     role: crate::xdp::InterfaceRole,
     caps: TxCaps,
+    cc: CongestionControl,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketRealm, Vec<PacketOwner>)> {
     let (scopes, owners) = capture_partition(
@@ -364,6 +366,7 @@ pub(crate) fn capture_realm_for_workers(
         workers,
         usize::try_from(mtu.max(1280))?,
         caps,
+        cc,
         budget,
         members,
         local,
@@ -380,6 +383,7 @@ pub(crate) fn capture_tun_realm(
     mtu: u32,
     queues: usize,
     caps: TxCaps,
+    cc: CongestionControl,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketRealm, Vec<PacketOwner>)> {
     let (scopes, owners) = capture_partition(
@@ -389,6 +393,7 @@ pub(crate) fn capture_tun_realm(
         queues,
         u16::MAX as usize,
         caps,
+        cc,
         budget,
         0,
         false,
@@ -435,6 +440,7 @@ pub(super) fn capture_partition(
     workers: usize,
     output_capacity: usize,
     caps: TxCaps,
+    cc: CongestionControl,
     budget: &Arc<MemoryBudget>,
     members: usize,
     local: bool,
@@ -515,6 +521,7 @@ pub(super) fn capture_partition(
     let mut owners = Vec::with_capacity(workers);
     for worker in 0..workers {
         let mut cfg = Config::new(rand::random());
+        cfg.congestion_control = cc;
         cfg.mode = Mode::Transparent {
             exclude: Default::default(),
         };
@@ -592,7 +599,9 @@ fn tun_chunk_promotion_preserves_shard_admission() {
         for queues in 1..=8 {
             let bytes = mib << 20;
             let budget = MemoryBudget::new(bytes);
-            let (realm, owners) = capture_tun_realm(1500, queues, TxCaps::ALL, &budget).unwrap();
+            let (realm, owners) =
+                capture_tun_realm(1500, queues, TxCaps::ALL, CongestionControl::Cubic, &budget)
+                    .unwrap();
             let (slots, _) = flow_limits(bytes, 1);
             let mut floors = 0;
             for (i, scope) in realm.owners().iter().enumerate() {

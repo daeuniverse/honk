@@ -15,6 +15,7 @@ pub fn capture_scope_with_output(
     bulk_frames: usize,
     output_capacity: usize,
     caps: TxCaps,
+    cc: CongestionControl,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketScope, PacketOwner)> {
     let (mut scopes, mut owners) = realm::capture_partition(
@@ -24,6 +25,7 @@ pub fn capture_scope_with_output(
         1,
         output_capacity,
         caps,
+        cc,
         budget,
         0,
         false,

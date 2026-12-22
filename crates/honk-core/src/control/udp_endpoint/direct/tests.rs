@@ -220,6 +220,7 @@ impl Device {
                     uso6: uso,
                     ..TxCaps::NONE
                 },
+                honk_netstack::CongestionControl::Cubic,
                 &budget,
             )
             .unwrap();
@@ -1190,6 +1191,7 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
             if pressure { 1 } else { 64 },
             1500,
             TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
             &root,
         )
         .unwrap();

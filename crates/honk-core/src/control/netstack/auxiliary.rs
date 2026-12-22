@@ -7,6 +7,8 @@ pub(super) struct Auxiliary {
     pub(super) root: Arc<MemoryBudget>,
     #[cfg(packet_datapath)]
     prepared_mtu: u32,
+    #[cfg(packet_datapath)]
+    congestion_control: CongestionControl,
     // Even stamps admit work. Closing sets the low bit; reopening always uses a new pair.
     stamp: AtomicU64,
     work: AtomicUsize,
@@ -130,8 +132,13 @@ impl PacketScope {
 const BASE_GRANT: usize = 4 << 20;
 
 #[cfg(packet_datapath)]
-pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config> {
+pub(super) fn config(
+    mtu: u32,
+    cc: CongestionControl,
+    budget: &Arc<MemoryBudget>,
+) -> io::Result<Config> {
     let mut cfg = Config::new(rand::random());
+    cfg.congestion_control = cc;
     cfg.mtu = u16::try_from(mtu)
         .ok()
         .filter(|&mtu| mtu >= 1280)
@@ -153,12 +160,13 @@ pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config>
 #[cfg(packet_datapath)]
 pub(crate) fn auxiliary_scope(
     mtu: u32,
+    cc: CongestionControl,
     root: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketScope, PacketOwner)> {
     // Twelve full grants together use at most an eighth above the default budget.
     let grant = (root.limit() / 96).clamp(BASE_GRANT, 32 << 20);
     let budget = root.child(grant).ok_or_else(capacity)?;
-    let cfg = config(mtu, &budget)?;
+    let cfg = config(mtu, cc, &budget)?;
     // Compact TIME_WAIT entries still need slab slots, not full-size TUN frames.
     let slots = grant / (32 << 10);
     let live = cfg.max_flows as usize;
@@ -174,6 +182,7 @@ pub(crate) fn auxiliary_scope(
     let auxiliary = Arc::new(Auxiliary {
         root: Arc::clone(root),
         prepared_mtu: mtu,
+        congestion_control: cc,
         stamp: AtomicU64::new(1),
         work: AtomicUsize::new(WORK_CLOSED),
         cancelled: Notify::new(),
@@ -332,7 +341,7 @@ impl PacketDriver {
         let mut stack = match prepared {
             Some(stack) => stack,
             None => Stack::new_accounted(
-                config(mtu, &shared.budget)?,
+                config(mtu, aux.congestion_control, &shared.budget)?,
                 Instant::now(),
                 shared.device.configured_slots,
             )

@@ -1760,7 +1760,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
 #[tokio::test]
 async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
     let root = MemoryBudget::new(4 << 20);
-    let (scope, owner) = auxiliary_scope(1420, &root).unwrap();
+    let (scope, owner) = auxiliary_scope(1420, CongestionControl::Cubic, &root).unwrap();
     let mut driver = owner.hand_off();
     let client = "192.0.2.4:40000".parse().unwrap();
     driver.resume_auxiliary(1420, || true).unwrap();
@@ -1801,13 +1801,13 @@ async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
 #[tokio::test]
 async fn auxiliary_rebind_waits_for_output_and_invalidates_retained_senders() {
     let root = MemoryBudget::new(8 << 20);
-    let (scope, owner) = auxiliary_scope(1280, &root).unwrap();
+    let (scope, owner) = auxiliary_scope(1280, CongestionControl::Cubic, &root).unwrap();
     let record = scope
         .auxiliary_budget()
         .unwrap()
         .reserve(crate::tun::pump::MAX_IP_BYTES + 11)
         .unwrap();
-    let (other, other_owner) = auxiliary_scope(1500, &root).unwrap();
+    let (other, other_owner) = auxiliary_scope(1500, CongestionControl::Cubic, &root).unwrap();
     assert_eq!(root.used(), 8 << 20);
     assert!(Arc::ptr_eq(&scope.budget(), &root));
     let mut driver = owner.hand_off();

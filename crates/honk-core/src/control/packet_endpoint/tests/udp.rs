@@ -214,6 +214,7 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
         2,
         u16::MAX as usize,
         honk_netstack::TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
         &budget,
     )
     .unwrap();
@@ -311,8 +312,14 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
         };
         drop(probe);
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, owners) =
-            capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1500,
+            1,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let scope = realm.scope();
         let (endpoints, mut owner, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
@@ -384,8 +391,14 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
             })
             .await;
             let budget = MemoryBudget::new(CAPTURE_MEMORY);
-            let (realm, owners) =
-                capture_tun_realm(1280, queues, honk_netstack::TxCaps::NONE, &budget).unwrap();
+            let (realm, owners) = capture_tun_realm(
+                1280,
+                queues,
+                honk_netstack::TxCaps::NONE,
+                honk_netstack::CongestionControl::Cubic,
+                &budget,
+            )
+            .unwrap();
             let worker = queues - 1;
             let client = udp_client_on(&realm, client_ip.parse().unwrap(), worker);
             let (endpoints, mut supervisor, _) = PacketEndpoints::start(
@@ -1584,7 +1597,12 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
         config.routing.default_outbound = "direct".into();
         let (plane, _health) = plane(config).await;
         let budget = MemoryBudget::new(32 << 20);
-        let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+        let (scope, owner) = crate::control::netstack::auxiliary_scope(
+            1500,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let id = scope.scope();
         let (endpoints, mut supervisor, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![(scope, owner)], 2, None, ScopeId::HOST)
@@ -1748,6 +1766,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
                 false,
                 role,
                 honk_netstack::TxCaps::NONE,
+                honk_netstack::CongestionControl::Cubic,
                 &budget,
             )
             .unwrap();

@@ -332,4 +332,62 @@ mod syslog_tests {
         let paths: Vec<_> = changed.iter().map(|field| field.path).collect();
         assert_eq!(paths, ["global.syslog_cee_enabled"]);
     }
+
+    #[test]
+    fn datapath_tcp_congestion_control_changes_require_restart_except_omitted_cubic() {
+        let check = |current: &Config, candidate: &Config| {
+            restart_required_changes(
+                current,
+                candidate,
+                None,
+                None,
+                current.global.effective_udp_check_dns(),
+            )
+            .into_iter()
+            .map(|field| field.path)
+            .collect::<Vec<_>>()
+        };
+
+        // TUN: omitted <-> explicit cubic needs no restart; cubic <-> bbr requires datapath restart.
+        let tun_base = |cc: &str| {
+            let line = if cc.is_empty() {
+                String::new()
+            } else {
+                format!("tcp_congestion_control: {cc}\n")
+            };
+            honk_config::parser::parse_dae_config(&format!(
+                "datapath {{ tun {{ name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n {line} capture {{ 0.0.0.0/0 }} }} }}"
+            ))
+            .unwrap()
+        };
+        let tun_omitted = tun_base("");
+        let tun_cubic = tun_base("cubic");
+        let tun_bbr = tun_base("bbr");
+        assert!(check(&tun_omitted, &tun_cubic).is_empty());
+        assert!(check(&tun_cubic, &tun_omitted).is_empty());
+        assert_eq!(check(&tun_omitted, &tun_bbr), ["datapath"]);
+        assert_eq!(check(&tun_cubic, &tun_bbr), ["datapath"]);
+        assert_eq!(check(&tun_bbr, &tun_cubic), ["datapath"]);
+
+        // XDP: omitted <-> explicit cubic needs no restart; cubic <-> bbr requires datapath restart.
+        let xdp_base = |cc: &str| {
+            let line = if cc.is_empty() {
+                String::new()
+            } else {
+                format!("tcp_congestion_control: {cc}\n")
+            };
+            honk_config::parser::parse_dae_config(&format!(
+                "datapath {{ xdp {{ lan: eth0\n {line} }} }}"
+            ))
+            .unwrap()
+        };
+        let xdp_omitted = xdp_base("");
+        let xdp_cubic = xdp_base("cubic");
+        let xdp_bbr = xdp_base("bbr");
+        assert!(check(&xdp_omitted, &xdp_cubic).is_empty());
+        assert!(check(&xdp_cubic, &xdp_omitted).is_empty());
+        assert_eq!(check(&xdp_omitted, &xdp_bbr), ["datapath"]);
+        assert_eq!(check(&xdp_cubic, &xdp_bbr), ["datapath"]);
+        assert_eq!(check(&xdp_bbr, &xdp_cubic), ["datapath"]);
+    }
 }

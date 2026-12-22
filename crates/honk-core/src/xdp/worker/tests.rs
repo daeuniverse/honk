@@ -1169,6 +1169,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             queues == [workers],
             crate::xdp::InterfaceRole::Lan,
             honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
             &budget,
         )
         .unwrap();

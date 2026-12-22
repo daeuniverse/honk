@@ -38,7 +38,13 @@ impl WorkerWire {
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Arc<MemoryBudget>)> {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = if plain {
-            capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget)?
+            capture_tun_realm(
+                1500,
+                1,
+                honk_netstack::TxCaps::NONE,
+                honk_netstack::CongestionControl::Cubic,
+                &budget,
+            )?
         } else {
             capture_realm(1500, 1, 16, 1, 1, &budget)?
         };

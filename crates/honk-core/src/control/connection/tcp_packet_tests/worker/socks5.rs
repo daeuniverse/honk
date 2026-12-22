@@ -158,6 +158,7 @@ impl Fixture {
                     64,
                     1500,
                     honk_netstack::TxCaps::NONE,
+                    honk_netstack::CongestionControl::Cubic,
                     &budget,
                 )?;
                 let idle = ReplyIdle {

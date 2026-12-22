@@ -1102,10 +1102,26 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
             tso6: true,
             ..honk_netstack::TxCaps::NONE
         };
-        let plain =
-            capture_scope_with_output(1500, 2, 128, u16::MAX as usize, caps, &budget).unwrap();
-        let host =
-            capture_scope_with_output(1500, 2, 128, u16::MAX as usize, caps, &budget).unwrap();
+        let plain = capture_scope_with_output(
+            1500,
+            2,
+            128,
+            u16::MAX as usize,
+            caps,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
+        let host = capture_scope_with_output(
+            1500,
+            2,
+            128,
+            u16::MAX as usize,
+            caps,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         host.0.prepare_host().unwrap();
         let dns_scope = plain.0.scope();
         let (plane, _health) = packet_plane(true, "Rule", "block").await;
@@ -1243,8 +1259,14 @@ async fn tun_driven_startup_enforces_configured_multiqueue_plain_realm() {
         (4, 4, Layout::WrongDns, false),
     ] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, realm_owners) =
-            capture_tun_realm(1500, owners, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let (realm, realm_owners) = capture_tun_realm(
+            1500,
+            owners,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let dns_scope = if matches!(layout, Layout::WrongDns) {
             ScopeId::HOST
         } else {
