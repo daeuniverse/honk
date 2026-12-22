@@ -210,6 +210,7 @@ pub(super) fn parse_section_indexed(
     let mut ordinal = 0;
     for end in 0..lines.len() {
         if start < end && lines[start].span.source != lines[end].span.source {
+            diagnostics.at_text(lines[start]);
             return Err(crate::ConfigError::Parse(
                 "routing: unterminated parenthesized rule at source boundary".into(),
             )
@@ -220,6 +221,7 @@ pub(super) fn parse_section_indexed(
                 depth += 1;
             } else {
                 depth = depth.checked_sub(1).ok_or_else(|| {
+                    diagnostics.at_text(lines[end]);
                     crate::ConfigError::Parse("routing: unmatched closing parenthesis".into())
                 })?;
             }
@@ -282,6 +284,7 @@ pub(super) fn parse_section_indexed(
         }
     }
     if depth != 0 {
+        diagnostics.at_text(lines[start]);
         return Err(
             crate::ConfigError::Parse("routing: unterminated parenthesized rule".into()).into(),
         );

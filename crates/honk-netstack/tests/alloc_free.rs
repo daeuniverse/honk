@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    Config, ExcludeSet, FlowId, MemoryBudget, Mode, Refuse, Rx, Stack, TcpState, UdpError,
-    UdpRefuse,
+    Config, CongestionControl, ExcludeSet, FlowId, MemoryBudget, Mode, Refuse, Rx, Stack, TcpState,
+    UdpError, UdpRefuse,
 };
 
 #[path = "alloc_free/accounted.rs"]
@@ -120,12 +120,9 @@ struct Flow {
 
 impl Flow {
     /// Handshake with a 10 ms RTT, SACK and a window-scale-7 peer.
-    fn connect() -> Flow {
-        Self::configured(None)
-    }
-
-    fn configured(budget: Option<std::sync::Arc<MemoryBudget>>) -> Flow {
+    fn configured(cc: CongestionControl, budget: Option<std::sync::Arc<MemoryBudget>>) -> Flow {
         let mut cfg = Config::new([0x37; 32]);
+        cfg.congestion_control = cc;
         cfg.local_v4 = Some("192.0.2.1".parse().unwrap());
         let local_ip = IpAddr::V4(cfg.local_v4.unwrap());
         let mut now = Instant::now();
@@ -240,8 +237,8 @@ impl Flow {
 }
 
 /// The peer streams `WARMUP + MEASURED` full segments; the stack reads them and emits ACKs.
-fn receive_phase(control_only: bool) -> usize {
-    let mut f = Flow::connect();
+fn receive_phase(cc: CongestionControl, control_only: bool) -> usize {
+    let mut f = Flow::configured(cc, None);
     let payload = vec![0x5au8; MSS];
     let packets: Vec<Vec<u8>> = (0..WARMUP + MEASURED)
         .map(|_| f.data_packet(&payload))
@@ -285,11 +282,11 @@ fn receive_phase(control_only: bool) -> usize {
 
 /// The stack writes and transmits rounds of full segments; the peer acknowledges each round except
 /// its last segment, so the flight never empties (an empty flight releases descriptor capacity).
-fn transmit_phase() -> usize {
+fn transmit_phase(cc: CongestionControl) -> usize {
     const ROUND: usize = 50;
     const ROUNDS: usize = 60;
     const WARM_ROUNDS: usize = 20;
-    let mut f = Flow::connect();
+    let mut f = Flow::configured(cc, None);
     f.grow(2 * ROUND as u32);
     let data = vec![0xa5u8; ROUND * MSS];
     let acks: Vec<Vec<u8>> = (1..=ROUNDS)
@@ -320,21 +317,24 @@ fn transmit_phase() -> usize {
 // One test: the counter is process-global, so the phases must not interleave.
 #[test]
 fn steady_state_data_movement_allocates_nothing() {
-    assert_eq!(
-        receive_phase(false),
-        0,
-        "receive + tcp_read + ordinary ACK transmit"
-    );
-    assert_eq!(
-        receive_phase(true),
-        0,
-        "receive + tcp_read + control-only ACK transmit"
-    );
-    assert_eq!(
-        transmit_phase(),
-        0,
-        "tcp_write + full-segment transmit + ACK receive"
-    );
+    for cc in [CongestionControl::Cubic, CongestionControl::Bbr] {
+        assert_eq!(
+            receive_phase(cc, false),
+            0,
+            "receive + tcp_read + ordinary ACK transmit"
+        );
+        assert_eq!(
+            receive_phase(cc, true),
+            0,
+            "receive + tcp_read + control-only ACK transmit"
+        );
+        assert_eq!(
+            transmit_phase(cc),
+            0,
+            "tcp_write + full-segment transmit + ACK receive"
+        );
+        accounted::stress(cc);
+    }
     let mut cfg = Config::new([41; 32]);
     cfg.mode = Mode::Transparent {
         exclude: Default::default(),
@@ -353,5 +353,4 @@ fn steady_state_data_movement_allocates_nothing() {
         0,
         "Direct UDP scatter must only write the caller's frame"
     );
-    accounted::stress();
 }

@@ -1053,6 +1053,7 @@ fn simultaneous_open(final_syn: bool) {
     let now = base + Duration::from_millis(12);
     assert_eq!(stack.receive(now, &bytes[..n]), Rx::Consumed);
     assert_eq!(stack.tcp_state(id), Some(TcpState::Established));
+    assert_eq!(stack.tcp_stats(id).unwrap().srtt, None);
     let (flow, ready) = stack.poll_event().expect("simultaneous open completed");
     assert_eq!(flow, id);
     assert!(ready.contains(Ready::CONNECTED | Ready::WRITABLE));
@@ -1487,6 +1488,8 @@ fn simultaneous_open_crossed_synack_keeps_the_syn_window_unscaled_for_data() {
         let now = base + Duration::from_millis(11);
         assert_eq!(stack.receive(now, &bytes[..n]), Rx::Consumed);
         assert_eq!(stack.tcp_state(id), Some(TcpState::Established));
+        // Even without a duplicate SYN, the SYN and SYN-ACK used the same ISN.
+        assert_eq!(stack.tcp_stats(id).unwrap().srtt, None);
         let ack = pull(&mut stack, now).expect("crossed SYNACK requires final ACK");
         ack.assert_tcp(syn.seq.wrapping_add(1), peer_isn + 1, ACK, &[]);
         assert_eq!((ack.src, ack.dst), (syn.src, peer));

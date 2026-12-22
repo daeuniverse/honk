@@ -31,8 +31,18 @@ pub use rx::ReceiveOptions;
 pub(crate) use rx::SourceReport;
 pub use transmit_iov::IovTransmit;
 
+/// Sender-side TCP congestion control, for both active and passive opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CongestionControl {
+    #[default]
+    Cubic,
+    /// BBRv3 (draft-ietf-ccwg-bbr-07). Adds one fixed-size allocation per TCP flow.
+    Bbr,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub congestion_control: CongestionControl,
     pub mtu: u16,
     pub local_v4: Option<Ipv4Addr>,
     pub local_v6: Option<Ipv6Addr>,
@@ -67,6 +77,7 @@ pub struct Config {
 impl Config {
     pub fn new(secret: [u8; 32]) -> Config {
         Config {
+            congestion_control: CongestionControl::Cubic,
             mtu: 1420,
             local_v4: None,
             local_v6: None,
@@ -596,7 +607,7 @@ impl Stack {
         let queues = max_slots.max(16).checked_mul(3)?;
         std::mem::size_of::<Self>()
             .checked_add(Table::overhead_bound(max_slots)?)?
-            .checked_add(tcp.checked_mul(Tcb::overhead_bound()?)?)?
+            .checked_add(tcp.checked_mul(Tcb::overhead_bound(cfg.congestion_control)?)?)?
             .checked_add(collection_peak::<FlowId>(queues)?.checked_mul(6)?)?
             .checked_add(Timers::overhead_bound(max_slots)?)?
             .checked_add(collection_peak::<Control>(
@@ -889,7 +900,7 @@ mod tests {
         assert_eq!(stack.table.slots.len(), 1);
         assert_eq!(stack.tcp_write(first, b"stale"), Err(StreamError::Stale));
         assert!(
-            std::mem::size_of::<Tcb>() <= 1024,
+            std::mem::size_of::<Tcb>() <= 1016,
             "idle state excludes rings' separately allocated storage ({} bytes)",
             std::mem::size_of::<Tcb>()
         );

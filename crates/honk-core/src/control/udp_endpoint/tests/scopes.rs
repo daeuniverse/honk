@@ -9,7 +9,12 @@ fn slow_permit() -> OwnedSemaphorePermit {
 async fn first_send_channel_exit_is_an_error_but_only_auxiliary_pause_returns_false() {
     for pause in [true, false] {
         let root = honk_netstack::MemoryBudget::new(4 << 20);
-        let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &root).unwrap();
+        let (scope, owner) = crate::control::netstack::auxiliary_scope(
+            1500,
+            honk_netstack::CongestionControl::Cubic,
+            &root,
+        )
+        .unwrap();
         let mut driver = owner.hand_off();
         driver.resume_auxiliary(1500, || true).unwrap();
         let pool = Arc::new(UdpEndpointPool::with_capacity_limit(1));

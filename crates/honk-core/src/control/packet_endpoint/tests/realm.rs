@@ -25,8 +25,14 @@ async fn udp_source_ports_distribute_one_ip_and_preserve_destination_affinity() 
 
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     for count in [4, 8] {
-        let (realm, owners) =
-            capture_tun_realm(1280, count, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            count,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         for (ip, a, b) in [
             ("192.0.2.10", "203.0.113.1:53", "198.51.100.2:9000"),
             ("2001:db8::10", "[2001:db8::1]:53", "[2001:db8:1::2]:9000"),
@@ -70,7 +76,14 @@ async fn udp_source_ports_distribute_one_ip_and_preserve_destination_affinity() 
 async fn incomplete_udp_headers_stay_on_owner_zero() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = capture_tun_realm(1280, 4, honk_netstack::TxCaps::NONE, &budget).unwrap();
+    let (realm, owners) = capture_tun_realm(
+        1280,
+        4,
+        honk_netstack::TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     for (src, dst) in [
         ("192.0.2.10", "203.0.113.9"),
         ("2001:db8::10", "2001:db8::9"),
@@ -106,7 +119,14 @@ async fn tun_sharded_receive_preserves_routed_rxmeta_and_verifies_reassembly() {
     use honk_netstack::{Csum, DropReason, Stack, TxCaps};
 
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = capture_tun_realm(1280, 3, TxCaps::NONE, &budget).unwrap();
+    let (realm, owners) = capture_tun_realm(
+        1280,
+        3,
+        TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     let (plane, _health) = local_plane().await;
     let (endpoints, mut supervisor, drivers) = PacketEndpoints::start(
         &mut Some(plane),
@@ -438,8 +458,14 @@ async fn shared_reply_factory_resolves_each_foreign_client_to_its_actual_owner()
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     for count in [4, 8] {
-        let (realm, owners) =
-            capture_tun_realm(1280, count, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            count,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let factory = Replies(Arc::from([realm.clone()]));
         for (ip, peer) in [
             ("192.0.2.10", "203.0.113.9:9000"),
@@ -557,7 +583,12 @@ async fn auxiliary_rebind_forgets_positive_and_negative_quic_decisions() {
     use crate::control::quic::test_utils::rfc9001_client_initial;
 
     let budget = MemoryBudget::new(32 << 20);
-    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(
+        1500,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     assert!(scope.prepare_host().is_err());
     assert!(!scope.is_host());
     let (plane, _health) = local_plane().await;

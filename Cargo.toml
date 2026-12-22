@@ -79,7 +79,6 @@ hyper-util = { version = "0.1", features = [
 aya = "0.16"
 aya-obj = "0.6"
 aya-log = "0.4"
-aya-ebpf = "0.3"
 aya-ebpf-bindings = "0.3"
 network-types = "0.2"
 

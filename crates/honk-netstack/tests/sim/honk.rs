@@ -3,7 +3,7 @@
 use super::app::{Driver, Plan, Role, StreamError, StreamIo};
 use super::engine::{Host, epoch};
 use super::smol::Family;
-use honk_netstack::{Config, FlowId, Stack, StreamError as NsError, TcpState};
+use honk_netstack::{Config, CongestionControl, FlowId, Stack, StreamError as NsError, TcpState};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -14,12 +14,18 @@ pub struct HonkTcp {
 
 impl HonkTcp {
     pub fn new(family: Family, buffer: usize) -> Self {
-        Self::at(family.address(Role::Client).into(), buffer, epoch())
+        Self::at(
+            family.address(Role::Client).into(),
+            buffer,
+            epoch(),
+            CongestionControl::Cubic,
+        )
     }
 
     /// A client stack whose source address is `local`.
-    pub fn at(local: IpAddr, buffer: usize, now: Instant) -> Self {
+    pub fn at(local: IpAddr, buffer: usize, now: Instant, cc: CongestionControl) -> Self {
         let mut cfg = Config::new([7; 32]);
+        cfg.congestion_control = cc;
         match local {
             IpAddr::V4(a) => cfg.local_v4 = Some(a),
             IpAddr::V6(a) => cfg.local_v6 = Some(a),
@@ -77,19 +83,38 @@ pub struct HonkHost {
 
 impl HonkHost {
     pub fn new(family: Family, buffer: usize, plan: Plan) -> Self {
+        Self::with_cc(family, buffer, plan, CongestionControl::Cubic)
+    }
+
+    pub fn with_cc(family: Family, buffer: usize, plan: Plan, cc: CongestionControl) -> Self {
         let server: IpAddr = family.address(Role::Server).into();
-        Self::at(
+        Self::at_with_cc(
             family.address(Role::Client).into(),
             server,
             buffer,
             plan,
             epoch(),
+            cc,
         )
     }
 
     /// A client at `local` that dials `server:8000+i` for each flow `i`.
     pub fn at(local: IpAddr, server: IpAddr, buffer: usize, plan: Plan, now: Instant) -> Self {
-        let mut io = HonkTcp::at(local, buffer, now);
+        Self::at_with_cc(local, server, buffer, plan, now, CongestionControl::Cubic)
+    }
+
+    pub fn at_with_cc(
+        local: IpAddr,
+        server: IpAddr,
+        buffer: usize,
+        plan: Plan,
+        now: Instant,
+        cc: CongestionControl,
+    ) -> Self {
+        Self::connect(HonkTcp::at(local, buffer, now, cc), server, plan, now)
+    }
+
+    pub fn connect(mut io: HonkTcp, server: IpAddr, plan: Plan, now: Instant) -> Self {
         let ids: Vec<_> = (0..plan.flows)
             .map(|i| {
                 let remote = SocketAddr::new(server, 8000 + u16::try_from(i).unwrap());

@@ -9,6 +9,9 @@ use honk_netstack::{Config, FlowId, Rx, Stack, TcpState, TcpStats};
 
 use super::packet::pattern;
 
+#[path = "tcp_recovery/bbr.rs"]
+mod bbr;
+
 const MSS: u32 = 1000;
 const MS: Duration = Duration::from_millis(1);
 
@@ -161,9 +164,18 @@ impl Peer {
 /// Connects `stack` to a scripted peer (10 ms handshake RTT, MSS 1000, window scaling off).
 /// With `syn_lost` the first SYN is lost, so the handshake yields no RTT sample.
 fn connect(sack: bool, timestamps: bool, syn_lost: bool) -> (Stack, Instant, Peer) {
+    connect_with(config(), sack, timestamps, syn_lost)
+}
+
+fn connect_with(
+    cfg: Config,
+    sack: bool,
+    timestamps: bool,
+    syn_lost: bool,
+) -> (Stack, Instant, Peer) {
     let mut now = Instant::now();
     let epoch = now;
-    let mut stack = Stack::new(config(), now);
+    let mut stack = Stack::new(cfg, now);
     let id = stack.tcp_connect(now, remote()).unwrap();
     let mut syn = pull(&mut stack, now).expect("SYN");
     if syn_lost {
@@ -356,6 +368,21 @@ fn rack_waits_out_the_reorder_window_then_retransmits_only_older_segments() {
         "segments sent after the newest delivered one are never presumed lost"
     );
     assert_eq!(stats(&stack, &peer).loss_events, 1);
+}
+
+#[test]
+fn rack_rechecks_a_retransmission_sent_in_the_same_tick_as_the_sacked_tail() {
+    // Without a handshake RTT, pacing allows the retransmit in this same tick.
+    let (mut stack, now, peer) = connect(true, false, true);
+    assert_eq!(stack.tcp_write(peer.id, &pattern(4000)), Ok(4000));
+    let packets = pull_all(&mut stack, now);
+    assert_eq!(packets.len(), 4);
+    let tail = [(packets[1].h.seq, packets[3].end())];
+    peer.ack(&mut stack, now, peer.start, &tail);
+    assert_eq!(pull(&mut stack, now).unwrap().h.seq, peer.start);
+    assert_eq!(stats(&stack, &peer).retrans_in_flight, MSS);
+    peer.ack(&mut stack, now + MS, peer.start, &tail);
+    assert_eq!(stats(&stack, &peer).retrans_in_flight, 0);
 }
 
 #[test]
@@ -709,19 +736,23 @@ fn a_lower_segment_arriving_after_a_higher_one_is_reordering_not_loss() {
 #[test]
 fn ack_compressed_rate_samples_are_discarded() {
     let (mut stack, mut now, peer) = connect(false, false, false);
-    assert_eq!(stack.tcp_write(peer.id, &pattern(10_000)), Ok(10_000));
-    let packets = drain(&mut stack, &mut now);
-    now += 50 * MS;
-    peer.ack(&mut stack, now, packets.last().unwrap().end(), &[]);
-    let measured = stats(&stack, &peer).delivery_rate;
-    // A window-filling flight "delivered" within a millisecond of its last transmission, far
-    // faster than the 10 ms path RTT allows: the ACKs were compressed, the rate is not real.
-    let cwnd = stats(&stack, &peer).cwnd as usize;
-    assert_eq!(stack.tcp_write(peer.id, &pattern(cwnd)), Ok(cwnd));
-    let flight = drain(&mut stack, &mut now);
-    now += MS;
-    peer.ack(&mut stack, now, flight.last().unwrap().end(), &[]);
-    assert_eq!(stats(&stack, &peer).delivery_rate, measured);
+    assert_eq!(stats(&stack, &peer).srtt, Some(10 * MS));
+    assert_eq!(stack.tcp_write(peer.id, &pattern(1000)), Ok(1000));
+    let first = pull(&mut stack, now).unwrap();
+    now += 5 * MS;
+    peer.ack(&mut stack, now, first.end(), &[]);
+    assert_eq!(stats(&stack, &peer).delivery_rate, 200_000);
+
+    // A partial ACK delivers 500 bytes in 1 ms but supplies no new RTT sample.
+    // Its apparent 500 kB/s must not replace the rate measured over the 5 ms minimum.
+    assert_eq!(stack.tcp_write(peer.id, &pattern(1000)), Ok(1000));
+    let second = pull(&mut stack, now).unwrap();
+    peer.ack(&mut stack, now + MS, second.h.seq.wrapping_add(500), &[]);
+    let after = stats(&stack, &peer);
+    assert_eq!(
+        (after.outstanding_bytes, after.delivery_rate),
+        (500, 200_000)
+    );
 }
 
 #[test]

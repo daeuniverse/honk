@@ -6,7 +6,8 @@
 //! stack-owned rings, so a driver may recycle any buffer as soon as a call returns.
 //!
 //! TCP supports active open (including simultaneous open), SACK/DSACK, timestamps,
-//! scaled/autotuned receive windows, CUBIC with HyStart++, RACK-TLP loss detection, PRR,
+//! scaled/autotuned receive windows, CUBIC with HyStart++ and PRR (default) or opt-in
+//! BBRv3 (see [`Config::congestion_control`]), RACK-TLP loss detection,
 //! spurious-loss undo (DSACK, Eifel, F-RTO), pacing, delayed ACKs, RTO and zero-window
 //! probes. In [`Mode::Endpoint`] (the default) there is no listen API, IP reassembly or ICMP
 //! emission; ECN and urgent data are never supported. See "Transparent termination" below.
@@ -221,9 +222,10 @@ pub use offload::{
     udp_gso_prefix,
 };
 pub use stack::{
-    AccountedTransmit, BindError, BurstStop, Config, ConnectError, ConstructionError, DropReason,
-    FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,
-    ReceiveReport, Rx, Stack, StackStats, StreamError, TcpConsumeError, UdpError, ValidatedSource,
+    AccountedTransmit, BindError, BurstStop, Config, CongestionControl, ConnectError,
+    ConstructionError, DropReason, FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready,
+    ReceiveOptions, ReceiveOutcome, ReceiveReport, Rx, Stack, StackStats, StreamError,
+    TcpConsumeError, UdpError, ValidatedSource,
 };
 pub use tcp::ring::{MAX_PARTS as TCP_PAYLOAD_PARTS, TcpPayload};
 

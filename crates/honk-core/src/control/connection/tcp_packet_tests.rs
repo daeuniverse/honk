@@ -1721,6 +1721,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
                 false,
                 crate::xdp::InterfaceRole::Wan,
                 honk_netstack::TxCaps::NONE,
+                honk_netstack::CongestionControl::Cubic,
                 &budget,
             )?;
             let (mut wan, stream) = Wire::connect_on(

@@ -35,7 +35,8 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
         ..TxCaps::NONE
     };
     for (queues, bulk_per_queue) in [(1, 128), (2, 64), (3, 64), (4, 64), (8, 64)] {
-        let (realm, owners) = capture_tun_realm(1280, queues, caps, &budget).unwrap();
+        let (realm, owners) =
+            capture_tun_realm(1280, queues, caps, CongestionControl::Cubic, &budget).unwrap();
         assert_eq!(realm.owners().len(), queues);
         assert_eq!(owners.len(), queues);
         assert!(!realm.queue_affine());
@@ -76,15 +77,23 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
         drop((realm, owners, first));
         assert_eq!(budget.used(), 0);
         if queues == 1 {
-            let (scope, owner) =
-                capture_scope_with_output(1280, 1, 128, u16::MAX as usize, caps, &budget).unwrap();
+            let (scope, owner) = capture_scope_with_output(
+                1280,
+                1,
+                128,
+                u16::MAX as usize,
+                caps,
+                CongestionControl::Cubic,
+                &budget,
+            )
+            .unwrap();
             let singleton = PacketRealm::singleton(scope).unwrap();
             assert_eq!(budget.used(), required);
             drop((singleton, owner));
         }
         // Keep the negotiated profile fixed; leave its available credit one byte short.
         let held = budget.reserve(CAPTURE_MEMORY - required + 1).unwrap();
-        assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());
+        assert!(capture_tun_realm(1280, queues, caps, CongestionControl::Cubic, &budget).is_err());
         assert_eq!(
             budget.used(),
             held.bytes(),
@@ -93,7 +102,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
         drop(held);
     }
     for queues in [0, honk_netstack::MAX_ACCOUNTED_SHARDS + 1] {
-        assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());
+        assert!(capture_tun_realm(1280, queues, caps, CongestionControl::Cubic, &budget).is_err());
     }
     for workers in [0, 5, 8] {
         assert!(
@@ -106,6 +115,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
                 true,
                 crate::xdp::InterfaceRole::Lan,
                 TxCaps::NONE,
+                CongestionControl::Cubic,
                 &budget
             )
             .is_err()
@@ -119,7 +129,14 @@ async fn tun_shards_keep_tcp_owner_through_time_wait_and_quoted_output() {
     let now = Instant::now();
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     for queues in [1, 2, 3, 8] {
-        let (realm, owners) = capture_tun_realm(1280, queues, TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            queues,
+            TxCaps::NONE,
+            CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let worker = queues - 1;
         let client = client_for(&realm, worker);
         let destination: SocketAddr = "203.0.113.9:443".parse().unwrap();
@@ -205,7 +222,8 @@ async fn tun_shards_keep_tcp_owner_through_time_wait_and_quoted_output() {
 #[test]
 fn tun_shards_enforce_one_half_open_ceiling() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, _owners) = capture_tun_realm(1280, 3, TxCaps::NONE, &budget).unwrap();
+    let (realm, _owners) =
+        capture_tun_realm(1280, 3, TxCaps::NONE, CongestionControl::Cubic, &budget).unwrap();
     let resources: Vec<_> = realm
         .owners()
         .iter()
@@ -248,7 +266,14 @@ fn tun_shards_enforce_one_half_open_ceiling() {
 async fn tun_shards_keep_udp_client_affinity_and_share_pending_bytes() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     for queues in [1, 2, 3, 4, 8] {
-        let (realm, owners) = capture_tun_realm(1280, queues, TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            queues,
+            TxCaps::NONE,
+            CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let foreign: SocketAddr = "203.0.113.9:53".parse().unwrap();
         let sender = realm.datagram_sender(foreign);
         let clients: Vec<_> = (0..queues)
@@ -309,7 +334,8 @@ async fn tun_shards_keep_udp_client_affinity_and_share_pending_bytes() {
 #[tokio::test]
 async fn tun_sharded_write_retries_shared_icmp_and_eagain_keeps_the_record() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = capture_tun_realm(1280, 3, TxCaps::NONE, &budget).unwrap();
+    let (realm, owners) =
+        capture_tun_realm(1280, 3, TxCaps::NONE, CongestionControl::Cubic, &budget).unwrap();
     let now = Instant::now();
     let clock = now + Duration::from_secs(60);
     let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
@@ -454,7 +480,14 @@ async fn slot_index_nonlocal_admission_keeps_peer_with_shared_output() {
 fn slot_index_tun_admission_never_enqueues_local_work() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     for queues in [1, 2] {
-        let (realm, owners) = capture_tun_realm(1280, queues, TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            queues,
+            TxCaps::NONE,
+            CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let scope = realm.owner(0).unwrap();
         let now = Instant::now();
         let client = "10.0.0.2:40000".parse().unwrap();
@@ -1132,6 +1165,7 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
             local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
+            CongestionControl::Cubic,
             &budget,
         )
         .unwrap();
@@ -1198,6 +1232,7 @@ async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner(
             local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
+            CongestionControl::Cubic,
             &budget,
         )
         .unwrap();
@@ -1625,6 +1660,7 @@ async fn check_bulk_ladder(workers: usize, local: bool) {
             local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
+            CongestionControl::Cubic,
             &budget,
         )
         .unwrap();
@@ -1923,6 +1959,7 @@ async fn local_custody_requires_one_eligible_member_not_just_a_directory() {
             local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
+            CongestionControl::Cubic,
             &budget,
         )
         .unwrap();
@@ -1955,6 +1992,7 @@ async fn shared_physical_realms_keep_tcp_on_the_receiving_owner_without_local_cu
             false,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
+            CongestionControl::Cubic,
             &budget,
         )
         .unwrap();

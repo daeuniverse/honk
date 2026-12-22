@@ -3,9 +3,20 @@ use crate::xdp::routing_input::{test_fragments, test_peer};
 use std::time::Duration;
 
 fn physical_scope(budget: &Arc<MemoryBudget>) -> (PacketScope, PacketOwner) {
-    let (mut scopes, mut owners) =
-        realm::capture_partition(1280, 1, 16, 1, 1280, TxCaps::NONE, budget, 1, false, true)
-            .unwrap();
+    let (mut scopes, mut owners) = realm::capture_partition(
+        1280,
+        1,
+        16,
+        1,
+        1280,
+        TxCaps::NONE,
+        CongestionControl::Cubic,
+        budget,
+        1,
+        false,
+        true,
+    )
+    .unwrap();
     (scopes.pop().unwrap(), owners.pop().unwrap())
 }
 

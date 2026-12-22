@@ -1,3 +1,4 @@
+use crate::datapath::TcpCongestionControl;
 use crate::diagnostic::SourceRef;
 use crate::error::DetailedConfigError;
 use crate::node::{
@@ -194,6 +195,17 @@ pub(super) fn parse(
             source,
             |value| parse_wireguard_reserved(&value.replace(' ', "+")),
         )?,
+        tcp_congestion_control: claim(
+            &query,
+            &["tcp_congestion_control", "tcp-congestion-control"],
+            "wg_tcp_congestion_control",
+            source,
+            |value| {
+                TcpCongestionControl::parse_ignore_ascii_case(value.trim())
+                    .ok_or("WireGuard tcp_congestion_control must be cubic or bbr")
+            },
+        )?
+        .unwrap_or_default(),
         ..WireGuardConfig::default()
     };
     if let Some(allowed_ips) = claim(

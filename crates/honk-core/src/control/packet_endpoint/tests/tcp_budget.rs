@@ -354,7 +354,12 @@ async fn physical_worker_dispatch_copy_budget_boundary() {
 async fn auxiliary_pause_cancels_active_tcp_and_dns_and_drains_late_ingress() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let budget = MemoryBudget::new(32 << 20);
-        let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+        let (scope, owner) = crate::control::netstack::auxiliary_scope(
+            1500,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let (mut plane, _health) = local_plane().await;
         let router = plane.pause_routing_for_test();
         let (endpoints, mut supervisor, mut drivers) = PacketEndpoints::start_driven(
@@ -442,7 +447,12 @@ async fn terminal_shutdown_retires_active_auxiliary_tcp_neutrally() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let budget = MemoryBudget::new(32 << 20);
-        let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+        let (scope, owner) = crate::control::netstack::auxiliary_scope(
+            1500,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let id = scope.scope();
         let (mut plane, _health) = local_plane_with(|config| {
             config.experimental.native_api.record_flows = true;

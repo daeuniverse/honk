@@ -76,6 +76,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒數；`0` 關閉 |
 | `wg_reserved` | byte[3]? | null | WARP 用戶端識別碼；驅動程式將它保留在封包標頭第 1–3 位元組；全零視同省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/來源前綴；派生身分前遮罩主機位元、排序並去重；明確空清單會遭拒 |
+| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道內 TCP 壅塞控制：`cubic`（預設，序列化時省略）或 `bbr`（BBRv3，不含 ECN）。僅 WireGuard 支援；其他協定會發出警告並剝離。不參與節點身分派生；熱重新載入變更此欄位會取代使用中隧道，不計為節點失敗。 |
 | `mark` | u32? | `null` | 結構化模型中的出站 `SO_MARK`；不是 dae 分享連結查詢參數。 |
 | `tags` | string[] | `[]` | 分類後設資料；不是 dae 分享連結查詢參數。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 匯入與執行時歸屬後設資料。 |
@@ -305,7 +306,7 @@ XHTTP 身分還包含有效的 TLS/明文安全設定，以及全部已接受的
 
 WebSocket 的非空標準 header map 也參與身分派生。header 名稱大小寫、插入順序與等值別名不改變身分，值不同則改變身分；省略或空 map 保留原有身分。
 
-WireGuard 身分包含規範化後的端點 host/port、解碼後的私鑰/公鑰/預共享金鑰、本機隧道主機位址、reserved 位元組、已遮罩/排序/去重的 allowed IPs，以及有效的 UDP 權限。數字端點寫法與 DNS ASCII 大小寫會規範化；本機隧道位址的 `/長度` 後綴會被捨棄，不遮罩主機位，因此不改變身分。全零 PSK 或 reserved 視同省略。MTU 和 persistent keepalive 只調校同一個已認證 peer，不選擇另一條撥號路徑，因此不參與身分；顯示名稱、tags、mark 與來源中繼資料同樣不參與。其他協定既有的身分規則不變。
+WireGuard 身分包含規範化後的端點 host/port、解碼後的私鑰/公鑰/預共享金鑰、本機隧道主機位址、reserved 位元組、已遮罩/排序/去重的 allowed IPs，以及有效的 UDP 權限。數字端點寫法與 DNS ASCII 大小寫會規範化；本機隧道位址的 `/長度` 後綴會被捨棄，不遮罩主機位，因此不改變身分。全零 PSK 或 reserved 視同省略。MTU、persistent keepalive 與 `wg_tcp_congestion_control` 只調校同一個已認證 peer，不選擇另一條撥號路徑，因此不參與身分；顯示名稱、tags、mark 與來源中繼資料同樣不參與。其他協定既有的身分規則不變。
 
 拼接前，每個原始憑據欄位、撥號形態欄位和有效的 `host` 值都會將 `\` 轉義為 `\\`，將 `|` 轉義為 `\|`。拼接後的指紋不再轉義。通過 `Config::validate` 的節點，不同身分欄位必然產生不同的 hash 輸入。完整設定驗證拒絕的節點不受此保證，即使 `Node::from_share_link` 能為其派生 ID。
 
@@ -353,7 +354,7 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | Trojan | 每個用戶端源使用一條 associate 流承載全部目的地，傳回每個回覆的真實源位址。配合伺服器端可獲得 EIM/EIF 行為。各目的地共享隊頭阻塞，且流故障會影響全部目的地。 |
 | VMess UoT v2 | 帶有目的位址的資料報透過 VMess TCP 串流傳送。與 sing-box 1.12.4 入站的迴路測試涵蓋單跳 VMess 和 SOCKS5 → VMess 鏈。 |
 
-WireGuard 使用相同的 `network` 封包權限：省略、`udp` 或 `tcp,udp` 允許 UDP，`tcp` 關閉 UDP；這不會禁止 TCP。隧道內是三層網路：TCP/UDP 目標依數字位址連線（目標網域只是中繼資料，不會在遠端解析），並且必須落在 `wg_allowed_ips` 內，否則該流遭拒，且不傳送任何封包——TCP 視為目標失敗，UDP 視為 policy 拒絕。目標所屬的 IP 族若沒有設定隧道位址，向該目標發起 TCP 撥號或建立 UDP 關聯也會在交握開始前遭拒，並視為目標失敗。peer 從 `wg_allowed_ips` 之外送來的資料報會被丟棄。隧道內的 RST 或 ICMP 不可達是目標的拒絕；交握未完成，或工作階段過期、隧道在流使用期間遺失，則是節點失敗。認證失敗的資料報被靜默丟棄，不計入節點。每個控制面有一個隧道註冊表，由它的 reload generation 和 DNS fork 共用；沒有 runtime 的撥號使用另一個行程級註冊表。在同一註冊表內，隧道由金鑰對加上端點主機字串與連接埠識別。完整隧道設定（包括 MTU 與 keepalive）相符的 runtime 共享同一條使用中隧道，因為到同一 peer 的相同金鑰對的兩個工作階段會使彼此的交握失效。金鑰對與端點相同但設定不同的節點會替換使用中隧道，並以 runtime 已關閉錯誤關閉其上的流（這不是節點失敗）；因此共享金鑰對與端點的節點必須在所有隧道設定上一致，否則會不斷互相替換。同一金鑰對用於不同端點（WARP 式清單）則是相互獨立的隧道。隧道鍵比較規範化後的主機字串，不解析位址：主機名稱與其解析出的 IP 位址，或同一伺服器的 IPv4 與 IPv6 字面值，是不同的端點，會建立各自獨立的隧道與工作階段。參見 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
+WireGuard 使用相同的 `network` 封包權限：省略、`udp` 或 `tcp,udp` 允許 UDP，`tcp` 關閉 UDP；這不會禁止 TCP。隧道內是三層網路：TCP/UDP 目標依數字位址連線（目標網域只是中繼資料，不會在遠端解析），並且必須落在 `wg_allowed_ips` 內，否則該流遭拒，且不傳送任何封包——TCP 視為目標失敗，UDP 視為 policy 拒絕。目標所屬的 IP 族若沒有設定隧道位址，向該目標發起 TCP 撥號或建立 UDP 關聯也會在交握開始前遭拒，並視為目標失敗。peer 從 `wg_allowed_ips` 之外送來的資料報會被丟棄。隧道內的 RST 或 ICMP 不可達是目標的拒絕；交握未完成，或工作階段過期、隧道在流使用期間遺失，則是節點失敗。認證失敗的資料報被靜默丟棄，不計入節點。每個控制面有一個隧道註冊表，由它的 reload generation 和 DNS fork 共用；沒有 runtime 的撥號使用另一個行程級註冊表。在同一註冊表內，隧道由金鑰對加上端點主機字串與連接埠識別。完整隧道設定（包括 MTU、keepalive 與 `wg_tcp_congestion_control`）相符的 runtime 共享同一條使用中隧道，因為到同一 peer 的相同金鑰對的兩個工作階段會使彼此的交握失效。金鑰對與端點相同但設定不同的節點會替換使用中隧道，並以 runtime 已關閉錯誤關閉其上的流（這不是節點失敗）；因此共享金鑰對與端點的節點必須在所有隧道設定上一致，否則會不斷互相替換。同一金鑰對用於不同端點（WARP 式清單）則是相互獨立的隧道。隧道鍵比較規範化後的主機字串，不解析位址：主機名稱與其解析出的 IP 位址，或同一伺服器的 IPv4 與 IPv6 字面值，是不同的端點，會建立各自獨立的隧道與工作階段。參見 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
 
 一個行程內所有隧道從同一份記憶體預算分配隧道內流的緩衝：有效記憶體（主機與 cgroup 限制中可讀取的較小值）的八分之一，限制在 64 MiB 到 4 GiB 之間（有效記憶體未知時 256 MiB）。每條已接納的 TCP 流預留約 33 KiB。僅按預算計算，64 MiB 下限（有效記憶體不超過 512 MiB）約容納 2,000 條並行內部流，256 MiB（2 GiB）約 8,000 條，1 GiB（8 GiB）約 32,000 條。流超出該保底的視窗也取自同一預算，所以少數高速下載會先於大量閒置流耗盡預算。單條隧道最多承載 4,096 條流，並在一個 CPU 核心上執行。每個註冊表分別按其固定開銷限制活動隧道數（每條 4 MiB，最多 128 條，上限由行程記憶體份額推導）：有效記憶體不超過 512 MiB 時 16 條，2 GiB 時 64 條，4 GiB 及以上 128 條。每個註冊表獨立計數並淘汰自己的隧道，因此同一行程中的多個註冊表各自都能達到該上限。達到上限時，未被使用的隧道會被回收以騰出位置；該註冊表中所有隧道都在使用時，新撥號以本地容量拒絕，這不是節點失敗。
 
@@ -866,6 +867,7 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 | `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
 | `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不分大小寫的 `cubic`（預設，編碼分享連結時省略）或 `bbr` |
 
 WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
 

@@ -6,7 +6,8 @@ use super::app::{Driver, Plan};
 use super::engine::{Host, epoch};
 use super::honk::HonkHost;
 use super::honk_server::source_addr;
-use honk_netstack::wire;
+use honk_netstack::{CongestionControl, wire};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,11 @@ pub fn tcp_flags(packet: &[u8]) -> Option<(u8, usize)> {
 pub struct Fleet {
     pub clients: Vec<Option<HonkHost>>,
     plans: Vec<Plan>,
+    ccs: Vec<CongestionControl>,
+    extra_one_way: Vec<Duration>,
+    rx_delay: Vec<VecDeque<(Instant, Vec<u8>)>>,
+    tx_delay: Vec<VecDeque<(Instant, Vec<u8>)>>,
+    tx_scratch: Vec<u8>,
     stagger: Duration,
     server: IpAddr,
     buffer: usize,
@@ -109,13 +115,62 @@ impl Fleet {
                 ..base.clone()
             })
             .collect();
+        let n = flows.len();
         Fleet {
-            clients: flows.iter().map(|_| None).collect(),
+            clients: (0..n).map(|_| None).collect(),
             plans,
+            ccs: vec![CongestionControl::Cubic; n],
+            extra_one_way: vec![Duration::ZERO; n],
+            rx_delay: vec![VecDeque::new(); n],
+            tx_delay: vec![VecDeque::new(); n],
+            tx_scratch: Vec::new(),
             stagger,
             server,
             buffer,
             next: 0,
+        }
+    }
+
+    /// Configures the congestion-control algorithm per client source.
+    pub fn with_ccs(mut self, ccs: Vec<CongestionControl>) -> Self {
+        assert_eq!(ccs.len(), self.clients.len());
+        self.ccs = ccs;
+        self
+    }
+
+    /// Adds symmetric propagation delay per client source (`extra_rtt[k] / 2` each way) so
+    /// heterogeneous-RTT flows can share one bottleneck link.
+    pub fn with_extra_rtt(mut self, extra_rtt: Vec<Duration>) -> Self {
+        assert_eq!(extra_rtt.len(), self.clients.len());
+        self.extra_one_way = extra_rtt.into_iter().map(|d| d / 2).collect();
+        if self.extra_one_way.iter().any(|d| !d.is_zero()) && self.tx_scratch.is_empty() {
+            self.tx_scratch = vec![0; 2048];
+        }
+        self
+    }
+
+    fn drain_tx_delayed(&mut self, k: usize, now: Instant, min_scratch: usize) {
+        let delay = self.extra_one_way[k];
+        if delay.is_zero() {
+            return;
+        }
+        let target = min_scratch.max(2048);
+        if self.tx_scratch.len() < target {
+            self.tx_scratch.resize(target, 0);
+        }
+        if let Some(c) = &mut self.clients[k] {
+            while let Some(len) = c.poll_transmit(now, &mut self.tx_scratch) {
+                self.tx_delay[k].push_back((now + delay, self.tx_scratch[..len].to_vec()));
+            }
+        }
+    }
+
+    fn deliver_rx_delayed(&mut self, k: usize, now: Instant) {
+        while self.rx_delay[k].front().is_some_and(|&(t, _)| t <= now) {
+            let (_, pkt) = self.rx_delay[k].pop_front().unwrap();
+            if let Some(c) = &mut self.clients[k] {
+                c.receive(now, &pkt);
+            }
         }
     }
 
@@ -148,22 +203,42 @@ impl Host for Fleet {
         };
         let o = a.octets();
         let k = usize::from(o[2]) << 8 | usize::from(o[3]);
-        self.clients[k]
-            .as_mut()
-            .expect("packet for a source that never started")
-            .receive(now, packet);
+        if self.extra_one_way[k].is_zero() {
+            self.clients[k]
+                .as_mut()
+                .expect("packet for a source that never started")
+                .receive(now, packet);
+        } else {
+            self.rx_delay[k].push_back((now + self.extra_one_way[k], packet.to_vec()));
+        }
     }
 
     fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
         let n = self.clients.len();
         for off in 0..n {
             let k = (self.next + off) % n;
-            if let Some(len) = self.clients[k]
-                .as_mut()
-                .and_then(|c| c.poll_transmit(now, out))
-            {
-                self.next = (k + 1) % n;
-                return Some(len);
+            if self.extra_one_way[k].is_zero() {
+                if let Some(len) = self.clients[k]
+                    .as_mut()
+                    .and_then(|c| c.poll_transmit(now, out))
+                {
+                    self.next = (k + 1) % n;
+                    return Some(len);
+                }
+            } else {
+                self.drain_tx_delayed(k, now, out.len());
+                if self.tx_delay[k].front().is_some_and(|&(t, _)| t <= now) {
+                    let (_, pkt) = self.tx_delay[k].pop_front().unwrap();
+                    assert!(
+                        out.len() >= pkt.len(),
+                        "output buffer ({}) smaller than delayed packet ({})",
+                        out.len(),
+                        pkt.len()
+                    );
+                    out[..pkt.len()].copy_from_slice(&pkt);
+                    self.next = (k + 1) % n;
+                    return Some(pkt.len());
+                }
             }
         }
         None
@@ -174,15 +249,24 @@ impl Host for Fleet {
             .filter(|&k| self.clients[k].is_none())
             .map(|k| self.start_of(k))
             .min();
+        let delayed = self
+            .rx_delay
+            .iter()
+            .chain(self.tx_delay.iter())
+            .filter_map(|q| q.front().map(|&(t, _)| t));
         self.live()
             .filter_map(|c| c.poll_timeout())
             .chain(pending)
+            .chain(delayed)
             .min()
     }
 
     fn handle_timeout(&mut self, now: Instant) {
-        for c in self.clients.iter_mut().flatten() {
-            if c.poll_timeout().is_some_and(|t| t <= now) {
+        for k in 0..self.clients.len() {
+            self.deliver_rx_delayed(k, now);
+            if let Some(c) = &mut self.clients[k]
+                && c.poll_timeout().is_some_and(|t| t <= now)
+            {
                 c.handle_timeout(now);
             }
         }
@@ -191,17 +275,20 @@ impl Host for Fleet {
     fn poll_app(&mut self, now: Instant) {
         for k in 0..self.clients.len() {
             if self.clients[k].is_none() && self.start_of(k) <= now {
-                self.clients[k] = Some(HonkHost::at(
+                self.clients[k] = Some(HonkHost::at_with_cc(
                     source_addr(k),
                     self.server,
                     self.buffer,
                     self.plans[k].clone(),
                     now,
+                    self.ccs[k],
                 ));
             }
-        }
-        for c in self.clients.iter_mut().flatten() {
-            c.poll_app(now);
+            self.deliver_rx_delayed(k, now);
+            if let Some(c) = &mut self.clients[k] {
+                c.poll_app(now);
+            }
+            self.drain_tx_delayed(k, now, self.tx_scratch.len());
         }
     }
 }

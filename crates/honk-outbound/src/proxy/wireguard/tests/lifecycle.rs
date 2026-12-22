@@ -125,6 +125,58 @@ async fn a_conflicting_config_replaces_the_tunnel_and_closes_its_flows_without_b
 }
 
 #[tokio::test]
+async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel() {
+    use honk_config::datapath::TcpCongestionControl;
+
+    let fixture = Fixture::new().await;
+    let bbr_node = fixture.variant(|config| {
+        config.tcp_congestion_control = TcpCongestionControl::Bbr;
+    });
+    assert_eq!(fixture.node.derive_id(), bbr_node.derive_id());
+    assert_eq!(fixture.node.id, bbr_node.id);
+
+    let cubic_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    let bbr_cfg = TunnelConfig::from_node(&bbr_node).unwrap();
+    assert_ne!(cubic_cfg, bbr_cfg);
+
+    let old = generation(&fixture.node);
+    let mut first = dial(&old, &fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut first, b"before-cc-change").await;
+    let old_tunnel = old
+        .get(&fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+
+    let new = successor(&old, &bbr_node);
+    let mut fresh = dial(&new, &bbr_node, ECHO).await.unwrap();
+    echo_roundtrip(&mut fresh, b"after-cc-change").await;
+    assert!(old_tunnel.is_dead());
+
+    let new_tunnel = new
+        .get(&bbr_node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    assert!(!old_tunnel.same(&new_tunnel));
+    assert_eq!(
+        new_tunnel.0.cfg.wg.tcp_congestion_control,
+        TcpCongestionControl::Bbr
+    );
+
+    let error = tokio::time::timeout(TIMEOUT, first.stream.read(&mut [0; 8]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(closed_by_runtime(&error), "{error:?}");
+    assert!(!ScoreOutcome::from_io_error(&error).is_node_failure());
+}
+
+#[tokio::test]
 async fn warming_completes_the_handshake_and_release_keeps_live_flows() {
     let fixture = Fixture::new().await;
     let generation = generation(&fixture.node);

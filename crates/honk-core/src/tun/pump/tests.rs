@@ -146,6 +146,7 @@ async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
             64,
             1500,
             TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
             &budget,
         )
         .unwrap();
@@ -400,6 +401,7 @@ impl BarePump {
             64,
             1500,
             TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
             &budget,
         )
         .unwrap();

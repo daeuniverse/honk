@@ -30,7 +30,14 @@ impl Fixture {
     async fn new() -> Self {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let queues = QueueIo::prepare(3, &budget).unwrap();
-        let (realm, owners) = capture_tun_realm(1280, 3, STANDALONE_TX_CAPS, &budget).unwrap();
+        let (realm, owners) = capture_tun_realm(
+            1280,
+            3,
+            STANDALONE_TX_CAPS,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let admission = Arc::new(AtomicBool::new(false));
         realm
             .install_admission_fence(Arc::clone(&admission))

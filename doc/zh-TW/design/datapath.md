@@ -25,7 +25,7 @@
 
 啟動時使用**同一份 RTNL 快照**分類 `LanSpec`（名稱與選用位元）並建立實體配置。合格的乙太網路 LAN 和僅限實體擷取的 WAN 使用 AF_XDP；不合格的乙太網路根介面不會退回 TCX。合格的 `ARPHRD_NONE` LAN 使用 TCX ingress 加私有 TUN，至少需要一個實體根介面。`?` 只允許等待尚不存在的裸 IP LAN，不適用於乙太網路。就緒前 `tcx_aux` 會再次檢查：必要的 `wg0` 在查詢時消失，或掛載時傳回 `ENODEV`，都會拒絕啟動；合格但未啟用的介面可以等待。`wg0?` 可在介面不存在時啟動。就緒後兩種寫法都能在合格裝置重建時重新繫結。
 
-開放 Endpoint 命令迴圈前，只要有輔助 L3 LAN 或 Host 介面通過檢查，後端就會設定 `has_gateway_auxiliary`，不依賴目前的繫結。因此即使只設定 Host、介面仍在等待或 `dns_projection` 為 `false`，重新載入也需要閘道的重新載入控制代碼。`same_device_setup` 將省略後端和明確指定 TC 視為相同。切換後端、修改 TUN 裝置設定、變更有序的 XDP LAN/WAN/Host 清單（含 `?`），或變更 `xsk`、`workers`、`dns_projection` 的生效值都須重新啟動。`poll_mode` 和 `busy_poll` 可以重新載入。
+開放 Endpoint 命令迴圈前，只要有輔助 L3 LAN 或 Host 介面通過檢查，後端就會設定 `has_gateway_auxiliary`，不依賴目前的繫結。因此即使只設定 Host、介面仍在等待或 `dns_projection` 為 `false`，重新載入也需要閘道的重新載入控制代碼。`same_device_setup` 將省略後端和明確指定 TC 視為相同。切換後端、修改 TUN 裝置設定、變更有序的 XDP LAN/WAN/Host 清單（含 `?`），或變更 `xsk`、`workers`、`dns_projection`、`tcp_congestion_control` 的生效值都須重新啟動。`poll_mode` 和 `busy_poll` 可以重新載入。
 
 ## XDP 閘道的 TCP 連線歸屬
 

@@ -105,9 +105,9 @@ Endpoint 模式只支持主动打开：`tcp_connect` 用 RFC 6056 算法 3 选�
 - **丢包检测：** SACK 对端使用 RACK-TLP（RFC 8985）：按发送时间排序检测，对从未重传的描述符用序号游标，对重传使用惰性 FIFO；自适应 reorder 窗口从 min RTT/4 起，随乱序增长并衰减；reorder 定时器；约 2·SRTT 的 tail loss probe（只有一个段在途时再加 200 ms）。不支持 SACK 的对端使用 NewReno（RFC 6582）。恢复期间新发送、恢复结束时仍丢失的数据会开启新的拥塞事件（Linux `tcp_time_to_recover`）。
 - **减窗与撤销：** PRR（RFC 6937，SSRB 变体）；伪恢复通过 DSACK、时间戳回显（Eifel）或 F-RTO 撤销。
 - **RTO：** RFC 6298 估计器，以微秒计，下限 200 ms（与 Linux 相同的有意偏离），上限 120 s，初始 1 s，指数退避，SYN 重传的退避不会带入第一个数据超时。超时保留已 SACK 的数据为已交付，只把其余标记为丢失；仅当队首本身已被 SACK（reneging）时才丢弃全部 SACK 状态，因此 F-RTO 只会撤销“从未 SACK、从未重传的数据被确认”的超时，并在无新数据可发时回退到常规恢复。零窗口下仍有在途数据时，超时重传队首；只有无在途数据时才发送 persist 探测。
-- **拥塞控制：** 定点 CUBIC（RFC 9438），不使用浮点，配合 HyStart++（RFC 9406）。初始窗口 `min(10·MSS, max(2·MSS, 14600))`；从最后一个数据段起空闲超过一个 RTO 后恢复写入时，窗口（及 HyStart++ 状态）重置为初始值。控制器位于 `Cc` 枚举之后；Reno 变体只用于参照测试。
-- **pacing：** 令牌桶，慢启动 2.0 × cwnd/SRTT，之后 1.2 × cwnd/SRTT；通常突发 10 个段，但不超过 2 ms 的流量，且至少 1 个段。TSO 可以增大桶的段数。XDP 发送完整 MSS 的 TCP 新数据时，按约 1 ms 的速率额度选择最多 32 个独立校验的包。两条路径均受 2 ms 上限约束。下一次放行时刻是流的 deadline 之一。
-- **计分板：** 每个已发送段一个描述符（结束序号、发送时间、SACKED/LOST/RETRANS 标志、速率采样字段）。`packets_out`、`sacked`、`lost`、`retrans` 字节计数增量维护，debug 构建下每个 ACK 之后与从头重算的结果断言相等。每个 ACK 按 draft-cheng-iccrg 采样 delivery rate，跟踪 app-limited，并通过 `TcpStats` 报告。
+- **拥塞控制：** 全程定点运算、不使用浮点，通过 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）按栈选择；默认使用 CUBIC（RFC 9438）配合 HyStart++（RFC 9406）。可选 `CongestionControl::Bbr` 实现 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN：Startup、Drain、ProbeBW DOWN/CRUISE/REFILL/UP、ProbeRTT、inflight/带宽丢包边界与 app-limited 门控）。初始窗口 `min(10·MSS, max(2·MSS, 14600))`；从最后一个数据段起空闲超过一个 RTO 后恢复写入时重置为初始值。控制器位于静态 `Cc` 枚举之后（`Cc::Cubic(Cubic)` 内联、`Cc::Bbr(Box<Bbr>)` 按需装箱，使默认 CUBIC 的 `Tcb` 大小与空闲 RSS 零回退）；Reno 变体只用于参照测试。
+- **pacing：** 令牌桶由当前控制器提供速率——CUBIC 为慢启动 2.0 × cwnd/SRTT、之后 1.2 × cwnd/SRTT，BBRv3 为带宽估计 × pacing gain；通常突发 10 个段，但不超过 2 ms 的流量，且至少 1 个段。TSO 可以增大桶的段数。XDP 发送完整 MSS 的 TCP 新数据时，按约 1 ms 的速率额度选择最多 32 个独立校验的包。两条路径均受 2 ms 上限约束。下一次放行时刻是流的 deadline 之一。
+- **计分板与速率采样：** 每个已发送段一个描述符（结束序号、发送时间、SACKED/LOST/RETRANS 标志、速率采样字段）。`packets_out`、`sacked`、`lost`、`retrans` 字节计数增量维护，debug 构建下每个 ACK 之后与从头重算的结果断言相等。统一的每 ACK 交付速率采样器（`tcp/delivery.rs`，draft-cheng-iccrg）跟踪 app-limited，同时向 BBRv3 与 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）提供观测。
 - **发送缓冲。** `tcp_write` 将数据复制到发送环。`tcp_write_chunk` 仅在环尾对齐、缓冲区大小匹配且全部写入时才可交换缓冲区。短写保留未写入的后缀。已接受的字节由栈负责，直到被累计 ACK（SACK 过的数据不会释放，因为对端可能 renege）。记 `chunk = Config::chunk()`，缓冲上限随窗口变化：`min(max(2 × cwnd, 4 × chunk), 限制后的 tcp_snd_buf_max)`，剩余空间至少为 `min(chunk, 上限的一半)` 且池或环尾有空间时报告 `WRITABLE`。Endpoint 默认 16 KiB chunk 下，仍是原来的 64 KiB 下限和 16 KiB 就绪阈值。
 
 零窗口处理（persist 探测）、窗口更新恢复和 `snd_wl1/snd_wl2` 窗口跟踪遵循 RFC 9293。探测间隔翻倍直至 120 s，只在窗口打开时复位；使窗口保持关闭的 ACK 只复位重试计数（连续 15 次无应答的探测仍会使流失败），不复位间隔。与接收窗口有重叠的段即被接受，已记录的 FIN 之后的数据不被接受。
@@ -121,7 +121,7 @@ ACK 取得进展时，同时撤销旧 PTO deadline 与已到期但尚未物化�
 - **进展保底。** 每个已接纳的 TCP 流无论全局压力如何，都有权持有 1 个发送 chunk、1 个接收 chunk 和 16 个描述符槽。保底预先预留：`floor_flows = min(max_flows, memory_limit / 保底大小)`，`memory_limit` 扣除保底后的余量是共享池。没有剩余保底时 `tcp_connect` 返回 `Memory`，达到 `max_flows` 时返回 `FlowLimit`；`max_flows` 同时统计 UDP 关联。保底防止这样的死锁：窗口占满整个池，使 `tcp_write` 没有空间，而对端恰恰在等这个请求。
 - **承诺。** 保底之外的接收窗口空间在通告之前先从共享池*承诺*，而 chunk 在数据到达时惰性分配。因此窗口内的数据不会因缺少内存被丢弃。栈记住曾通告的最大右沿且从不收回；窗口缩放取整只会把线上值向下取整，绝不超过承诺。初始接收目标是 `min(65535, 限制后的 tcp_rcv_buf_max)`，而不是一个 chunk：共享空间足够时，通告窗口会承诺多于保底的空间，即使流已空闲且没有驻留的载荷 chunk。
 - **诚实计账。** 预算按 chunk 容量（和描述符存储）计费，而非逻辑字节。`StackStats.memory_committed` 为已用保底加共享 TCP 承诺；`memory_allocated` 是实际驻留的 chunk 和描述符存储，加上池缓存的空闲 chunk。Endpoint 最多缓存 256 个 chunk，全部归还后最多保留 1 个。透明模式最多缓存 1 MiB（256 × 4 KiB 或 64 × 16 KiB）。最后一条 TCP 流退出或连续 100 ms 没有 chunk 在用时，最多保留 1 个。`poll_timeout` 和 `handle_timeout` 驱动该定时器。描述符扩容时可提前释放缓存，以免超出 `memory_limit`。这两个值只覆盖 TCP 池，不含重组或排队的 UDP；配置共享预算时，`MemoryBudget::used()` 还包括重组、排队的超时引用报文和待发 UDP 数据报的容量计费。
-- **空闲流。** 保底只承诺记账额度；实际驻留内存按需分配。环变空（接收环已读完且没有乱序数据，发送环的数据已全部确认）就把所有 chunk 还给池；没有在途数据时，描述符存储（包括保底部分）也被释放。下一次写入或到达的段再从池缓存取，所以保底总能兑现。乱序区间表、chunk 列表桩和定时器堆在变空或变稀疏时同样收缩。空闲的已建立流保留 `Tcb`（有大小断言，不超过 1 KiB）、slab 槽、流表桶、定时器项和 chunk 列表桩。`tests/idle_footprint.rs` 在 1000 条已建立流重复请求/响应后按分配器取整统计堆占用，要求最多保留一个共享缓存 chunk，且每流不超过 1.5 KiB。紧凑 TIME_WAIT 表项不占 chunk。
+- **空闲流。** 保底只承诺记账额度；实际驻留内存按需分配。环变空（接收环已读完且没有乱序数据，发送环的数据已全部确认）就把所有 chunk 还给池；没有在途数据时，描述符存储（包括保底部分）也被释放。下一次写入或到达的段再从池缓存取，所以保底总能兑现。乱序区间表、chunk 列表桩和定时器堆在变空或变稀疏时同样收缩。空闲的已建立流保留 `Tcb`（有大小断言，不超过 1 KiB）、slab 槽、流表桶、定时器项和 chunk 列表桩；可选 BBR 为每条 TCP 流额外分配一份固定大小的 `Box<Bbr>`（计账栈通过 `Tcb::overhead_bound(cfg.congestion_control)` 计入），不增加默认 CUBIC 的 `Tcb` 大小或 RSS。`tests/idle_footprint.rs` 同时测量 CUBIC 与 BBR 下 1000 条已建立流重复请求/响应后的堆占用，要求最多保留一个共享缓存 chunk 且 CUBIC 无回退。紧凑 TIME_WAIT 表项不占 chunk。
 - **进程共享预算。** `Config::shared_budget`（`Option<Arc<MemoryBudget>>`，`MemoryBudget::new(limit_bytes)`、`limit()`、`used()`）让多个栈在各自 `memory_limit` 之外共用字节上限。发送环写入或借用空间时，将新增共享块和索引扩容合并计费；额度不足时仍接受能支付的前缀。ACK 或借用回滚时合并退还释放的容量。预算耗尽不影响已接纳流的保底；流退休时退还保底，丢弃 `Stack` 时退还剩余额度。预算无锁，不做 I/O。
 - 每流缓冲上限被限制在一个 chunk 到 1 GiB 之间，使序号运算保持模运算安全。
 
@@ -428,6 +428,7 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 
 | `Config` 字段 | 默认值 | 含义 |
 | --- | --- | --- |
+| `congestion_control` | `CongestionControl::Cubic` | 发送端 TCP 拥塞控制（默认 `Cubic`，可选 `Bbr` 启用不含 ECN 的 BBRv3）。 |
 | `mode` | `Mode::Endpoint` | 栈为谁应答。 |
 | `half_open_max` | 1024 | 透明：半开流总数。 |
 | `half_open_per_source` | 128 | 透明：每个客户端地址的半开流数。 |
@@ -477,7 +478,7 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 | 范围 | 限制 |
 | --- | --- |
 | IP | Endpoint 模式：无分片与重组（分片被丢弃，超长 UDP 为 `TooLarge`），不生成 ICMP。透明模式在 `FragmentLimits` 内重组并保留 IP ECN，对 UDP 回复分片，至多 64 KiB。发送不带 IPv4 选项。 |
-| TCP | listen/accept 仅在透明模式，供配置 XDP/TUN 使用；accepted-flow keepalive 可选。无 urgent-data API、TCP Fast Open、ECN 协商或 PLPMTUD，仅 CUBIC；忽略未知 option，畸形长度终止解析。 |
+| TCP | listen/accept 仅在透明模式，供配置 XDP/TUN 使用；accepted-flow keepalive 可选。默认 CUBIC，可选启用 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN）；无 urgent-data API、TCP Fast Open、ECN 协商或 PLPMTUD；忽略未知 option，畸形长度终止解析。 |
 | 接收 | 每流最多 32 个乱序区间；ACK 拉伸受 64 包接收批次限制。 |
 | 规模 | 空闲的已建立流约占 1.4 KiB 堆（无 chunk）。每条隧道允许 4096 个流，每条被接纳的流从进程预算预留约 33 KiB 的 floor。预算份额默认 256 MiB；在 honk 中取内存的八分之一，并限制在 64 MiB..4 GiB。所有隧道的栈共同使用这份预算。64 MiB / 256 MiB / 1 GiB 下仅 floor 约可容纳 2,000 / 8,000 / 32,000 条流。活动隧道数受固定开销限制，为 `share / 4 MiB`，夹在 1..128。`max_flows` 统计 UDP 关联。每条隧道一把锁、一个 owner 任务，因此单条隧道受限于一个核。 |
 | WireGuard | 每条隧道恰好一个 peer；无入站连接；IPv4 与 IPv6 各自需要配置隧道地址。endpoint 域名只在握手尝试超时后的下一次获取时重新解析，已有会话时端点集合不变。每个 control plane 每个（密钥对，端点）只有一条隧道；不带 runtime 的拨号共用一个单独的进程级 registry。每个 registry 的活动隧道最多 `share / 4 MiB` 条（1..128，见规模）。共享密钥对与端点的节点必须所有隧道设置一致，否则互相替换。主机名与 IP 字面量写法的同一端点是不同的隧道。内层 MTU 至多 65472，使外层数据报能装进一个 UDP 载荷。 |

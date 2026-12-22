@@ -545,6 +545,7 @@ fn tun_device_restart_identity_compares_every_setting() {
         ("rule_priority", serde_json::json!(10001)),
         ("host_facts", serde_json::json!(true)),
         ("capture", serde_json::json!(["10.0.0.0/8", "::/0"])),
+        ("tcp_congestion_control", serde_json::json!("bbr")),
     ] {
         let mut value = value.clone();
         value[key] = changed;
@@ -637,4 +638,99 @@ fn tun_structured_interface_presence_and_parse_only_boundary_are_preserved() {
     );
     let xdp = Config::from_json_str(r#"{"datapath":{"xdp":{"lan":[]}}}"#).unwrap();
     assert!(xdp.validate().is_err());
+}
+
+#[test]
+fn tun_tcp_congestion_control_contract() {
+    use honk_config::datapath::TcpCongestionControl::{Bbr, Cubic};
+    use honk_config::parser::parse_dae_config;
+
+    let yaml_tun = |v: &str| {
+        format!(
+            "datapath:\n  tun:\n    name: honk0\n    address4: 198.18.0.1/32\n    address6: fd00:686f:6e6b:100::1/128\n    table: 202\n    rule_priority: 10000\n    capture: [0.0.0.0/0, '::/0']\n    tcp_congestion_control: {v}\n"
+        )
+    };
+    let toml_tun = |v: &str| {
+        format!(
+            "[datapath.tun]\nname = \"honk0\"\naddress4 = \"198.18.0.1/32\"\naddress6 = \"fd00:686f:6e6b:100::1/128\"\ntable = 202\nrule_priority = 10000\ncapture = [\"0.0.0.0/0\", \"::/0\"]\ntcp_congestion_control = \"{v}\"\n"
+        )
+    };
+    let check_json_err = |params: &serde_json::Value| {
+        let src = tun_json(params).to_string();
+        let err =
+            Config::from_json_str_with_detailed_diagnostics(&src, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.diagnostic.setting.to_string(),
+            "datapath.tun.tcp_congestion_control"
+        );
+    };
+
+    let base = tun_parameters();
+    let omitted = parse_dae_config(&tun_source(&base)).unwrap();
+    let omitted_dp = omitted.datapath.as_ref().unwrap();
+    assert_eq!(omitted_dp.tun().unwrap().tcp_congestion_control, Cubic);
+    assert!(
+        serde_json::to_value(&omitted).unwrap()["datapath"]["tun"]
+            .get("tcp_congestion_control")
+            .is_none()
+    );
+
+    for (raw, exp) in [("cubic", Cubic), ("bbr", Bbr)] {
+        let mut params = base.clone();
+        params["tcp_congestion_control"] = serde_json::json!(raw);
+        let dae = parse_dae_config(&tun_source(&params)).unwrap();
+        let fj = Config::from_json_str(&tun_json(&params).to_string()).unwrap();
+        let fy: Config = serde_yaml::from_str(&yaml_tun(raw)).unwrap();
+        let ft: Config = toml::from_str(&toml_tun(raw)).unwrap();
+        for c in [&dae, &fj, &fy, &ft] {
+            c.validate().unwrap();
+        }
+        let dp = dae.datapath.as_ref().unwrap();
+        assert_eq!(dp.tun().unwrap().tcp_congestion_control, exp);
+        let wire = serde_json::to_value(&dae).unwrap()["datapath"]["tun"]
+            .get("tcp_congestion_control")
+            .cloned();
+        assert_eq!(wire, (exp == Bbr).then(|| serde_json::json!("bbr")));
+
+        let rtj = Config::from_json_str(&serde_json::to_string(&dae).unwrap())
+            .unwrap()
+            .datapath
+            .unwrap();
+        let rty = serde_yaml::from_str::<Config>(&serde_yaml::to_string(&dae).unwrap())
+            .unwrap()
+            .datapath
+            .unwrap();
+        let rtt = toml::from_str::<Config>(&toml::to_string(&dae).unwrap())
+            .unwrap()
+            .datapath
+            .unwrap();
+        for other in [
+            fj.datapath.as_ref().unwrap(),
+            fy.datapath.as_ref().unwrap(),
+            ft.datapath.as_ref().unwrap(),
+            &rtj,
+            &rty,
+            &rtt,
+        ] {
+            assert_eq!(other, dp);
+            assert_eq!(omitted_dp.same_device_setup(other), exp == Cubic);
+            assert_eq!(other.same_device_setup(omitted_dp), exp == Cubic);
+        }
+    }
+
+    for bad in ["reno", "bbrv3", "CUBIC", "BBR", ""] {
+        let mut params = base.clone();
+        params["tcp_congestion_control"] = serde_json::json!(bad);
+        assert!(parse_dae_config(&tun_source(&params)).is_err());
+        check_json_err(&params);
+        assert!(serde_yaml::from_str::<Config>(&yaml_tun(&format!("'{bad}'"))).is_err());
+        assert!(toml::from_str::<Config>(&toml_tun(bad)).is_err());
+    }
+    let dup = "datapath { tun { name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n tcp_congestion_control: cubic\n tcp_congestion_control: bbr\n capture { 0.0.0.0/0 } } }";
+    assert!(parse_dae_config(dup).is_err());
+
+    let mut null_params = base.clone();
+    null_params["tcp_congestion_control"] = serde_json::Value::Null;
+    check_json_err(&null_params);
+    assert!(serde_yaml::from_str::<Config>(&yaml_tun("null")).is_err());
 }

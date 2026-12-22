@@ -1,8 +1,9 @@
 use super::{ParseFailure, cursor::Segment, diagnostics::ParserDiagnostics, read};
 use crate::datapath::{
     BusyPollConfig, CalibrationStatus, DatapathConfig, LanInterface, Migration, PollCalibration,
-    PollMode, TcConfig, TunConfig, XdpConfig, XskMode, canonical_tun_capture, default_tun_mtu,
-    default_tun_queues, explicit_interface_name, parse_tun_address4, parse_tun_address6,
+    PollMode, TcConfig, TcpCongestionControl, TunConfig, XdpConfig, XskMode, canonical_tun_capture,
+    default_tun_mtu, default_tun_queues, explicit_interface_name, parse_tun_address4,
+    parse_tun_address6,
 };
 use crate::diagnostic::{SettingPath, Severity};
 use crate::error::{DetailedConfigError, ErrorCategory};
@@ -153,6 +154,12 @@ fn parse_xdp<'d, 'a: 'd>(
                     _ => return Err(invalid("poll_mode must be event or adaptive")),
                 })
             }
+            "tcp_congestion_control" if x.tcp_congestion_control.is_none() => {
+                x.tcp_congestion_control = Some(
+                    TcpCongestionControl::parse_str(v)
+                        .ok_or_else(|| invalid("tcp_congestion_control must be cubic or bbr"))?,
+                );
+            }
             "workers" if x.workers.is_none() => {
                 x.workers = Some(match v.as_bytes() {
                     [digit @ b'1'..=b'4'] => digit - b'0',
@@ -193,8 +200,9 @@ fn parse_tun<'d, 'a: 'd>(
         "rule_priority",
         "host_facts",
         "queues",
+        "tcp_congestion_control",
     ];
-    let mut values = [None; 8];
+    let mut values = [None; 9];
     let mut capture = None;
     for child in children {
         if let Some(header) = read::block_header(&child) {
@@ -270,6 +278,13 @@ fn parse_tun<'d, 'a: 'd>(
             .parse()
             .map_err(|_| invalid("invalid tun rule_priority"))?,
         capture: capture.ok_or_else(|| invalid("tun.capture is required"))?,
+        tcp_congestion_control: values[8]
+            .map(|value| {
+                TcpCongestionControl::parse_str(value)
+                    .ok_or_else(|| invalid("tun.tcp_congestion_control must be cubic or bbr"))
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     config.validate()?;
     Ok(config)
