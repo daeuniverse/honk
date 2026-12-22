@@ -217,7 +217,7 @@ HEAD 沿用 GET 的状态码和响应头，但不返回正文。API 响应带 `C
 | --- | --- |
 | 规范化请求目标 | 4096 |
 | 规范化 header 名称与值合计 | 16384 |
-| 请求体，包括分块传输 | 65536 |
+| 请求体，包括分块传输 | 65536（`POST /config/validate` 为 1048576） |
 
 已认证的 GET/HEAD 请求如果带非空请求体，会被拒绝。普通的观测读取不会触发探测或选择变化；`/dns/query` 是会联网的显式诊断请求。
 
@@ -427,7 +427,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `78629370b1179fad6330e560f47e0e54f28ccbeb61c8e60788c41686c6de3626`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -667,7 +667,7 @@ capability 里的 `runtime_memory.metrics` 列出已经读到的指标：初始�
 
 `GET /config` 返回 `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`。每个来源含 `id`、`path`、`kind`（`main` 或 `include`）、`content_sha256`、`content`、`bytes`、`line_count`、`writable` 与 `loaded_at`。列表项的 `parent_source_id` 指向直接包含该源的来源，主文件为 `null`。只读来源另含 `read_only_reason`；文件模式另含 `absolute_path`。`GET /config/sources/{source_id}` 返回单个来源对象，不含 `parent_source_id`、`writable`、`read_only_reason` 与 `loaded_at`。
 
-geodata 文件是引擎整体加载的运行时资产，只参与 hash 冲突检测，不计入前面说的来源预算。HTTP JSON 正文的 64 KiB 上限仍然独立生效，超限返回 413。所以 capabilities 里的 `config.max_bytes` 是 61440：从 65536 字节的正文上限里扣掉 4096 字节的创建信封，就是单次请求能携带的最大替换或新建内容。
+geodata 文件是引擎整体加载的运行时资产，只参与 hash 冲突检测，不计入前面说的来源预算。HTTP JSON 正文的上限独立生效，超限返回 413：`POST /config/validate` 为 1 MiB（`config_validate.x-honk.max_body_bytes`），其他请求为 64 KiB。所以 capabilities 里的 `config.max_bytes` 是 61440：从 65536 字节的正文上限里扣掉 4096 字节的创建信封，就是单次请求能携带的最大替换或新建内容。
 
 `config_validate.max_bytes` 是 8 MiB 预算，因为完整校验还要算上从磁盘读到的依赖。`resources.config` 里没有 `content` 字段。替换或新建的正文超过 `config.max_bytes` 时，返回 `413 request_too_large`。
 

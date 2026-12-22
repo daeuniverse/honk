@@ -14,7 +14,7 @@ use serde_path_to_error::{Path, Segment};
 
 use super::ApiError;
 
-/// The HTTP boundary already read the whole body within `MAX_BODY_BYTES`, so this cannot fail.
+/// The HTTP boundary already buffered the whole body within its route limit, so this cannot fail.
 pub(crate) async fn buffered(body: Body) -> Bytes {
     axum::body::to_bytes(body, usize::MAX)
         .await

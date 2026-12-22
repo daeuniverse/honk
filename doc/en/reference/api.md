@@ -217,7 +217,7 @@ HEAD follows GET status and headers without a body. API responses use `Cache-Con
 | --- | --- |
 | Normalized request target | 4096 |
 | Normalized header names and values, combined | 16384 |
-| Body, including chunked requests | 65536 |
+| Body, including chunked requests | 65536 (`POST /config/validate`: 1048576) |
 
 Authenticated GET/HEAD requests with a nonempty body are invalid. Observation reads never trigger probes or selection changes. `/dns/query` is explicitly a live diagnostic.
 
@@ -442,7 +442,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `78629370b1179fad6330e560f47e0e54f28ccbeb61c8e60788c41686c6de3626`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -784,7 +784,7 @@ Other missing or invalid dependencies are errors. A full-mode first `path` other
 
 A completed invalid candidate returns HTTP 200 with `valid:false` and safe diagnostics. This offline admission is not a promise that later runtime activation will succeed.
 
-Source and dependency admission allows at most 32 sources and 8 MiB in total. Each dependency materialization counts, including repeated references. Geodata files are runtime assets that the engine loads whole; honk hashes them for conflict detection, but they never count toward this budget. The HTTP JSON body limit is independent and remains 64 KiB, so an 8 MiB body cannot be uploaded.
+Source and dependency admission allows at most 32 sources and 8 MiB in total. Each dependency materialization counts, including repeated references. Geodata files are runtime assets that the engine loads whole; honk hashes them for conflict detection, but they never count toward this budget. The HTTP JSON body limit is independent: 1 MiB for `POST /config/validate` (`config_validate.x-honk.max_body_bytes`) and 64 KiB elsewhere.
 
 | Capability | Limit | Basis |
 | --- | --- | --- |

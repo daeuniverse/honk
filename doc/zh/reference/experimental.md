@@ -222,7 +222,7 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 - 源的 `path` 是相对入口目录的名字，`absolute_path` 给出规范化后的绝对路径。
 - 如果主文件要通过 API 编辑，先在本地把凭据移进一个专用的只读 `include`，然后重启。API 无法修改或迁移 API 凭据和原生设置，这些只能由管理员在本地改完重启。
 
-启用 `config_write` 后，所有已接受的非凭据 `include` 都可写；普通 `include` 的 glob、排序和无匹配语义都不变。已接受的源和依赖共用同一个 admission 额度：32 个来源、8 MiB；同一个依赖被引用多次时，每次引用都各占一份。HTTP JSON 正文仍最多 64 KiB。
+启用 `config_write` 后，所有已接受的非凭据 `include` 都可写；普通 `include` 的 glob、排序和无匹配语义都不变。已接受的源和依赖共用同一个 admission 额度：32 个来源、8 MiB；同一个依赖被引用多次时，每次引用都各占一份。HTTP JSON 正文仍最多 64 KiB，`POST /api/v1/config/validate` 为 1 MiB。
 
 能不能读正文和能不能写入是两件事。含凭据的源可以读，但正文被遮蔽，遮蔽后的正文不能回写。Selector 写入、受限组 PATCH，以及主文件的创建和删除，都走同一套来源写权限。自动策略里的固定成员只在运行时生效，不写回来源。
 

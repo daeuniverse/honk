@@ -542,7 +542,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
                 "runtime_mode": super::mode::capability(state).await,
                 "exit_ip": state.observation.exit_ip.capability(state),
             },
-            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"diff":true,"compatibility":true,"max_compatibility_items":compat_limit}},
+            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"diff":true,"max_body_bytes":super::security::MAX_VALIDATION_BODY_BYTES,"compatibility":true,"max_compatibility_items":compat_limit}},
             "runtime": {"available": true},
             "runtime_memory": {"available":true,"metrics":telemetry.metrics()},
             "runtime_outbounds": {"available":true},

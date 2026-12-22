@@ -217,7 +217,7 @@ HEAD 沿用 GET 的狀態碼與回應 header，但不回傳內容。API 回應�
 | --- | --- |
 | 正規化請求目標 | 4096 |
 | 正規化 header 名稱與值合計 | 16384 |
-| 請求內容，包括分塊傳輸 | 65536 |
+| 請求內容，包括分塊傳輸 | 65536（`POST /config/validate` 為 1048576） |
 
 已認證的 GET/HEAD 請求如果帶非空的請求內容，會被拒絕。一般的觀測讀取不會觸發探測或選擇變化；`/dns/query` 是會連網的明確診斷請求。
 
@@ -427,7 +427,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `46f444f263494b6e6dccd912be875e3ede6f028c0ad082b1cea8bb634477bc39`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `78629370b1179fad6330e560f47e0e54f28ccbeb61c8e60788c41686c6de3626`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -667,7 +667,7 @@ capability 中的 `runtime_memory.metrics` 列出已經讀到的指標：初始�
 
 `GET /config` 回傳 `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`。每個來源含 `id`、`path`、`kind`（`main` 或 `include`）、`content_sha256`、`content`、`bytes`、`line_count`、`writable` 與 `loaded_at`。清單項目的 `parent_source_id` 指向直接引入該檔案的來源，主檔案為 `null`。唯讀來源另含 `read_only_reason`；檔案模式另含 `absolute_path`。`GET /config/sources/{source_id}` 回傳單一來源物件，不含 `parent_source_id`、`writable`、`read_only_reason` 與 `loaded_at`。
 
-geodata 檔案是引擎整體載入的執行時資產，只參與 hash 衝突偵測，不計入前面說的來源預算。HTTP JSON 內容的 64 KiB 上限仍然獨立生效，超限回傳 413。因此 capabilities 中的 `config.max_bytes` 是 61440：從 65536 位元組的內容上限中扣掉 4096 位元組的建立信封，就是單次請求能攜帶的最大替換或新建內容。
+geodata 檔案是引擎整體載入的執行時資產，只參與 hash 衝突偵測，不計入前面說的來源預算。HTTP JSON 內容的上限獨立生效，超限回傳 413：`POST /config/validate` 為 1 MiB（`config_validate.x-honk.max_body_bytes`），其他請求為 64 KiB。因此 capabilities 中的 `config.max_bytes` 是 61440：從 65536 位元組的內容上限中扣掉 4096 位元組的建立信封，就是單次請求能攜帶的最大替換或新建內容。
 
 `config_validate.max_bytes` 是 8 MiB 預算，因為完整驗證還要算上從磁碟讀到的依賴。`resources.config` 中沒有 `content` 欄位。替換或新建的內容超過 `config.max_bytes` 時，回傳 `413 request_too_large`。
 
