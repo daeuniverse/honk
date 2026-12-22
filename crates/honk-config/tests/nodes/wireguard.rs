@@ -382,3 +382,120 @@ fn wireguard_uri_keeps_the_shared_incompatible_plugin_rejection() {
         }
     }
 }
+
+#[test]
+fn wireguard_tcp_congestion_control_contract() {
+    use honk_config::Config;
+    use honk_config::datapath::TcpCongestionControl::{Bbr, Cubic};
+    use honk_config::diagnostic::SafeValue;
+
+    let wire_cc = |n: &Node| {
+        serde_json::to_value(n)
+            .unwrap()
+            .get("wg_tcp_congestion_control")
+            .cloned()
+    };
+    let cc_of = |n: &Node| n.wireguard().unwrap().tcp_congestion_control;
+
+    let def = flat(flat_value()).unwrap();
+    assert_eq!((cc_of(&def), wire_cc(&def)), (Cubic, None));
+    assert!(
+        !def.to_share_link()
+            .unwrap()
+            .contains("tcp_congestion_control")
+    );
+
+    for (raw, exp) in [("cubic", Cubic), ("bbr", Bbr)] {
+        let mut val = flat_value();
+        val["wg_tcp_congestion_control"] = json!(raw);
+        let node = flat(val.clone()).unwrap();
+        assert_eq!((cc_of(&node), node.derive_id()), (exp, def.derive_id()));
+        assert_eq!(node.outbound == def.outbound, exp == Cubic);
+        assert_eq!(node.wireguard() == def.wireguard(), exp == Cubic);
+        assert_eq!(wire_cc(&node), (exp == Bbr).then(|| json!("bbr")));
+
+        if exp == Bbr {
+            let cj = Config::from_json_str(&json!({ "nodes": [val] }).to_string()).unwrap();
+            let cy: Config = serde_yaml::from_str(&serde_yaml::to_string(&cj).unwrap()).unwrap();
+            let ct: Config = toml::from_str(&toml::to_string(&cj).unwrap()).unwrap();
+            assert!(
+                [&cj, &cy, &ct]
+                    .into_iter()
+                    .all(|c| cc_of(&c.nodes[0]) == Bbr)
+            );
+        }
+    }
+
+    let valid_links: &[(&[(&str, &str)], _)] = &[
+        (&[("tcp_congestion_control", " CUBIC ")], Cubic),
+        (&[("tcp_congestion_control", "bbr")], Bbr),
+        (&[("tcp-congestion-control", "BBR")], Bbr),
+        (&[("tcp-congestion-control", "  Bbr  ")], Bbr),
+        (
+            &[
+                ("tcp_congestion_control", "bbr"),
+                ("tcp-congestion-control", "BBR"),
+            ],
+            Bbr,
+        ),
+    ];
+    for &(pairs, exp) in valid_links {
+        let parsed = Node::from_share_link(&link(pairs)).unwrap();
+        assert_eq!((cc_of(&parsed), parsed.id), (exp, def.derive_id()));
+        let enc = parsed.to_share_link().unwrap();
+        assert_eq!(
+            enc.contains("tcp_congestion_control=bbr"),
+            exp == Bbr,
+            "{enc}"
+        );
+        assert_eq!(enc.contains("tcp_congestion_control"), exp == Bbr, "{enc}");
+        assert_eq!(
+            Node::from_share_link(&enc).unwrap().outbound,
+            parsed.outbound
+        );
+    }
+
+    let bad_links: &[&[(&str, &str)]] = &[
+        &[
+            ("tcp_congestion_control", "bbr"),
+            ("tcp-congestion-control", "cubic"),
+        ],
+        &[("tcp_congestion_control", "reno")],
+        &[("tcp-congestion-control", "bbrv3")],
+        &[("tcp_congestion_control", "")],
+    ];
+    for &pairs in bad_links {
+        let err = Node::from_share_link_with_detailed_diagnostics(&link(pairs), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            err.diagnostic.setting.to_string(),
+            "nodes.wg_tcp_congestion_control"
+        );
+    }
+
+    let mut bad = flat_value();
+    bad["wg_tcp_congestion_control"] = json!("reno");
+    let src = json!({ "nodes": [bad] }).to_string();
+    let err = Config::from_json_str_with_detailed_diagnostics(&src, &mut Vec::new()).unwrap_err();
+    assert_eq!(
+        err.diagnostic.setting.to_string(),
+        "nodes[1].wg_tcp_congestion_control"
+    );
+
+    let mut diags = Vec::new();
+    let socks = json!({ "nodes": [{ "name": "socks", "protocol": "socks5", "host": "127.0.0.1", "port": 1080, "address": "127.0.0.1:1080", "wg_tcp_congestion_control": "bbr" }] }).to_string();
+    let cfg = Config::from_json_str_with_detailed_diagnostics(&socks, &mut diags).unwrap();
+    let warn = diags
+        .iter()
+        .find(|d| d.code == "incompatible-node-fields")
+        .unwrap();
+    assert_eq!(
+        (cfg.nodes.len(), warn.setting.to_string().as_str()),
+        (1, "nodes[1]")
+    );
+    assert_eq!(
+        warn.value,
+        SafeValue::Fields(vec!["wg_tcp_congestion_control"])
+    );
+    assert!(wire_cc(&cfg.nodes[0]).is_none());
+}

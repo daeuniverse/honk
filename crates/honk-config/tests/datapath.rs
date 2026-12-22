@@ -1026,6 +1026,122 @@ fn calibration_numbers_and_duplicate_optional_child_are_strict() {
     assert!(serde_json::from_str::<honk_config::datapath::BusyPollConfig>(&duplicate).is_err());
 }
 
+#[test]
+fn xdp_and_tc_tcp_congestion_control_contract() {
+    use honk_config::datapath::TcpCongestionControl::{Bbr, Cubic};
+    use honk_config::parser::parse_dae_config;
+
+    let xdp_json = |v: &str| {
+        format!(r#"{{"datapath":{{"xdp":{{"lan":["eth0"],"tcp_congestion_control":{v}}}}}}}"#)
+    };
+    let xdp_yaml =
+        |v: &str| format!("datapath:\n  xdp:\n    lan: [eth0]\n    tcp_congestion_control: {v}\n");
+    let xdp_toml =
+        |v: &str| format!("[datapath.xdp]\nlan = [\"eth0\"]\ntcp_congestion_control = {v}\n");
+    let check_json_err = |src: &str| {
+        let err =
+            Config::from_json_str_with_detailed_diagnostics(src, &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.diagnostic.setting.to_string(),
+            "datapath.xdp.tcp_congestion_control"
+        );
+    };
+
+    let omitted = xdp("lan: eth0");
+    assert_eq!(omitted.xdp().unwrap().tcp_congestion_control, None);
+    assert_eq!(
+        omitted.xdp().unwrap().effective_tcp_congestion_control(),
+        Cubic
+    );
+    assert!(
+        serde_json::to_value(&omitted).unwrap()["xdp"]
+            .get("tcp_congestion_control")
+            .is_none()
+    );
+
+    for (raw, exp) in [("cubic", Cubic), ("bbr", Bbr)] {
+        let dae = xdp(&format!("lan: eth0\ntcp_congestion_control: {raw}"));
+        assert_eq!(dae.xdp().unwrap().tcp_congestion_control, Some(exp));
+        assert_eq!(dae.xdp().unwrap().effective_tcp_congestion_control(), exp);
+
+        let quoted = format!("\"{raw}\"");
+        let fj = Config::from_json_str(&xdp_json(&quoted)).unwrap();
+        let fy: Config = serde_yaml::from_str(&xdp_yaml(raw)).unwrap();
+        let ft: Config = toml::from_str(&xdp_toml(&quoted)).unwrap();
+        for c in [&fj, &fy, &ft] {
+            c.validate().unwrap();
+        }
+        for dec in [
+            fj.datapath.unwrap(),
+            fy.datapath.unwrap(),
+            ft.datapath.unwrap(),
+            serde_json::from_str(&serde_json::to_string(&dae).unwrap()).unwrap(),
+            serde_yaml::from_str(&serde_yaml::to_string(&dae).unwrap()).unwrap(),
+            toml::from_str(&toml::to_string(&dae).unwrap()).unwrap(),
+        ] {
+            assert_eq!(dec, dae);
+            assert_eq!(omitted.same_device_setup(&dec), exp == Cubic);
+            assert_eq!(dec.same_device_setup(&omitted), exp == Cubic);
+        }
+    }
+
+    let (cubic, bbr) = (
+        xdp("lan: eth0\ntcp_congestion_control: cubic"),
+        xdp("lan: eth0\ntcp_congestion_control: bbr"),
+    );
+    assert!(omitted.same_device_setup(&cubic) && cubic.same_device_setup(&omitted));
+    assert!(!cubic.same_device_setup(&bbr) && !bbr.same_device_setup(&cubic));
+
+    for bad in ["reno", "bbrv3", "CUBIC", "BBR", ""] {
+        let q = format!("\"{bad}\"");
+        assert!(
+            parse_dae_config(&format!(
+                "datapath {{ xdp {{ lan: eth0\ntcp_congestion_control: '{bad}' }} }}"
+            ))
+            .is_err()
+        );
+        check_json_err(&xdp_json(&q));
+        assert!(serde_yaml::from_str::<Config>(&xdp_yaml(&format!("'{bad}'"))).is_err());
+        assert!(toml::from_str::<Config>(&xdp_toml(&q)).is_err());
+    }
+    assert!(parse_dae_config("datapath { xdp { lan: eth0\ntcp_congestion_control: cubic\ntcp_congestion_control: bbr } }").is_err());
+    check_json_err(&xdp_json("null"));
+    assert!(serde_yaml::from_str::<Config>(&xdp_yaml("null")).is_err());
+
+    for (val, json_v, toml_v) in [
+        ("cubic", "\"cubic\"", Some("\"cubic\"")),
+        ("bbr", "\"bbr\"", Some("\"bbr\"")),
+        ("null", "null", None),
+    ] {
+        assert!(
+            parse_dae_config(&format!(
+                "datapath {{ tc {{ tcp_congestion_control: {val} }} }}"
+            ))
+            .is_err()
+        );
+        assert!(
+            Config::from_json_str(&format!(
+                r#"{{"datapath":{{"tc":{{"tcp_congestion_control":{json_v}}}}}}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<Config>(&format!(
+                "datapath:\n  tc:\n    tcp_congestion_control: {val}\n"
+            ))
+            .is_err()
+        );
+        if let Some(tv) = toml_v {
+            assert!(
+                toml::from_str::<Config>(&format!(
+                    "[datapath.tc]\ntcp_congestion_control = {tv}\n"
+                ))
+                .is_err()
+            );
+        }
+    }
+}
+
 #[path = "datapath/tun.rs"]
 mod tun;
 

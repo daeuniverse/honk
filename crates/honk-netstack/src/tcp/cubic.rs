@@ -136,14 +136,12 @@ impl Cubic {
     }
 
     pub fn on_ack(&mut self, ev: &CcAck) {
-        if self.cwnd < self.ssthresh {
-            self.hystart_ack(ev);
-        }
-        if !ev.cwnd_limited || ev.in_recovery || ev.bytes == 0 {
+        self.hystart_ack(ev.snd_una, ev.snd_nxt, ev.path.mss, ev.sample.rtt);
+        if !ev.cwnd_limited || ev.in_recovery() || ev.bytes == 0 {
             return;
         }
         if self.cwnd < self.ssthresh {
-            let mut inc = ev.bytes.min(SLOW_START_LIMIT * ev.mss);
+            let mut inc = ev.bytes.min(SLOW_START_LIMIT * ev.path.mss);
             if self.hystart.css_baseline.is_some() {
                 inc = (inc / CSS_GROWTH_DIVISOR).max(1);
             }
@@ -164,7 +162,7 @@ impl Cubic {
     }
 
     fn congestion_avoidance(&mut self, ev: &CcAck, bytes: u32) {
-        let mss = ev.mss.max(1);
+        let mss = ev.path.mss.max(1);
         let cwnd_seg = (self.cwnd / mss).max(1);
         let epoch = match self.epoch {
             Some(e) => e,
@@ -180,11 +178,11 @@ impl Cubic {
                     self.cwnd_prior = cwnd_seg;
                 }
                 self.w_est = cwnd_seg;
-                self.epoch = Some(ev.now);
-                ev.now
+                self.epoch = Some(ev.path.now);
+                ev.path.now
             }
         };
-        let t = q10(ev.now.saturating_duration_since(epoch)).saturating_add(q10(ev.srtt));
+        let t = q10(ev.path.now.saturating_duration_since(epoch)).saturating_add(q10(ev.srtt));
         let target = self
             .w_cubic(t)
             .clamp(cwnd_seg, cwnd_seg.saturating_add(cwnd_seg / 2));
@@ -212,9 +210,13 @@ impl Cubic {
     }
 
     /// HyStart++ (RFC 9406): leave slow start early when RTT inflation shows a queue building.
-    fn hystart_ack(&mut self, ev: &CcAck) {
+    #[inline]
+    pub(super) fn hystart_ack(&mut self, una: u32, nxt: u32, mss: u32, rtt: Option<Duration>) {
+        if self.cwnd >= self.ssthresh {
+            return;
+        }
         let h = &mut self.hystart;
-        if h.window_end.is_none_or(|end| seq::ge(ev.snd_una, end)) {
+        if h.window_end.is_none_or(|end| seq::ge(una, end)) {
             // A round ends when the data outstanding at its start has been acknowledged.
             if h.window_end.is_some() {
                 h.last_round_min = h.current_min.or(h.last_round_min);
@@ -222,7 +224,7 @@ impl Cubic {
                     h.css_rounds += 1;
                 }
             }
-            h.window_end = Some(ev.snd_nxt);
+            h.window_end = Some(nxt);
             h.current_min = None;
             h.samples = 0;
             if h.css_rounds >= CSS_ROUNDS {
@@ -233,10 +235,7 @@ impl Cubic {
                 return;
             }
         }
-        if let Some(rtt) = ev
-            .rtt
-            .map(|d| d.as_micros().min(u128::from(u32::MAX)) as u32)
-        {
+        if let Some(rtt) = rtt.map(|d| d.as_micros().min(u128::from(u32::MAX)) as u32) {
             h.current_min = Some(h.current_min.map_or(rtt, |m| m.min(rtt)));
             h.samples = h.samples.saturating_add(1);
         }
@@ -250,7 +249,7 @@ impl Cubic {
                 h.css_rounds = 0;
             }
         } else if let Some(last) = h.last_round_min
-            && self.cwnd >= HYSTART_LOW_WINDOW_SEGMENTS * ev.mss
+            && self.cwnd >= HYSTART_LOW_WINDOW_SEGMENTS * mss
         {
             let eta = (last / MIN_RTT_DIVISOR).clamp(MIN_RTT_THRESH_US, MAX_RTT_THRESH_US);
             if cur >= last.saturating_add(eta) {
@@ -291,12 +290,22 @@ mod tests {
 
     fn ack(now: Instant, bytes: u32, rtt: Option<Duration>, una: u32, nxt: u32) -> CcAck {
         CcAck {
-            now,
+            path: crate::tcp::cc::CcEvent {
+                now_ns: 0,
+                delivered: 0,
+                now,
+                mss: MSS,
+                min_rtt: Duration::ZERO,
+                in_flight: nxt.wrapping_sub(una),
+                state: crate::tcp::recovery::State::Open,
+            },
+            sample: crate::tcp::delivery::RateSample {
+                rtt,
+                ..Default::default()
+            },
             bytes,
-            mss: MSS,
             cwnd_limited: true,
-            in_recovery: false,
-            rtt,
+            was_recovery: false,
             srtt: rtt.unwrap_or(Duration::from_millis(50)),
             snd_una: una,
             snd_nxt: nxt,

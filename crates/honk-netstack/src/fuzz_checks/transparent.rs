@@ -214,9 +214,10 @@ fn check_transmit(tx: &Transmit, packet: &[u8]) {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(cc: crate::CongestionControl) -> World {
         let base = Instant::now();
         let mut cfg = Config::new([0x3c; 32]);
+        cfg.congestion_control = cc;
         cfg.mode = Mode::Transparent {
             exclude: ExcludeSet::default(),
         };
@@ -583,16 +584,21 @@ fn fragments(w: &mut World, kind: u8, len: u8, how: u8) {
 }
 
 pub fn check(data: &[u8]) {
-    let mut r = Reader(data);
-    let mut w = World::new();
-    let mut ops = 0;
-    while !r.done() && ops < MAX_OPS {
-        ops += 1;
-        step(&mut w, &mut r);
-        w.adopt();
-        w.stack.check();
+    for cc in [
+        crate::CongestionControl::Cubic,
+        crate::CongestionControl::Bbr,
+    ] {
+        let mut r = Reader(data);
+        let mut w = World::new(cc);
+        let mut ops = 0;
+        while !r.done() && ops < MAX_OPS {
+            ops += 1;
+            step(&mut w, &mut r);
+            w.adopt();
+            w.stack.check();
+        }
+        w.finish();
     }
-    w.finish();
 }
 
 fn step(w: &mut World, r: &mut Reader) {
@@ -985,7 +991,7 @@ mod tests {
     fn control_seed_reaches_ack_fin_and_fragment_timeout_then_resumes_bulk() {
         let seed = &seeds()[8];
         let mut r = Reader(seed);
-        let mut w = World::new();
+        let mut w = World::new(crate::CongestionControl::Cubic);
         while !r.done() {
             step(&mut w, &mut r);
             w.adopt();
@@ -1015,7 +1021,7 @@ mod tests {
     fn seed_walks_gro_tso_uso_and_valid_fragment_reassembly() {
         let seeds = seeds();
         let mut r = Reader(&seeds[7]);
-        let mut w = World::new();
+        let mut w = World::new(crate::CongestionControl::Cubic);
         while !r.done() {
             step(&mut w, &mut r);
             w.adopt();
@@ -1042,7 +1048,7 @@ mod tests {
         let seeds = seeds();
         let run = |seed: &[u8]| {
             let mut r = Reader(seed);
-            let mut w = World::new();
+            let mut w = World::new(crate::CongestionControl::Cubic);
             while !r.done() {
                 step(&mut w, &mut r);
                 w.adopt();

@@ -14,35 +14,40 @@ use crate::wire::{
 /// IP lengths and checksums are repaired first so that the mutation reaches the state machine
 /// instead of dying at the first checksum. `advance` is how many 4 ms pass before delivery.
 pub fn check(data: &[u8]) {
-    let [mode, advance, packet @ ..] = data else {
-        return;
-    };
-    if packet.len() > 2048 {
-        return;
-    }
-    let mut w = populated();
-    w.advance(Duration::from_millis(u64::from(*advance) * 4));
-    w.drain();
-    let mut bytes = packet.to_vec();
-    if mode & 1 == 0 {
-        repair(&mut bytes);
-    }
-    w.stack.receive(w.now, &bytes);
-    w.stack.check();
-    w.drain();
-    // Delayed ACKs, probes, retransmissions and TIME_WAIT run against whatever the packet did.
-    for ms in [50, 500, 5_000, 70_000] {
-        w.advance(Duration::from_millis(ms));
+    for cc in [
+        crate::CongestionControl::Cubic,
+        crate::CongestionControl::Bbr,
+    ] {
+        let [mode, advance, packet @ ..] = data else {
+            return;
+        };
+        if packet.len() > 2048 {
+            return;
+        }
+        let mut w = populated(cc);
+        w.advance(Duration::from_millis(u64::from(*advance) * 4));
         w.drain();
+        let mut bytes = packet.to_vec();
+        if mode & 1 == 0 {
+            repair(&mut bytes);
+        }
+        w.stack.receive(w.now, &bytes);
         w.stack.check();
+        w.drain();
+        // Delayed ACKs, probes, retransmissions and TIME_WAIT run against whatever the packet did.
+        for ms in [50, 500, 5_000, 70_000] {
+            w.advance(Duration::from_millis(ms));
+            w.drain();
+            w.stack.check();
+        }
+        w.finish();
     }
-    w.finish();
 }
 
 /// The flows the packet lands on: SYN_SENT, idle, data in flight, unread plus out-of-order data,
 /// FIN_WAIT_1, CLOSE_WAIT, a compact TIME_WAIT entry and a UDP socket.
-pub(super) fn populated() -> World {
-    let mut w = World::new();
+pub(super) fn populated(cc: crate::CongestionControl) -> World {
+    let mut w = World::new(cc);
     const { assert!(MAX_PEERS >= 7) };
     w.connect(false).expect("SYN_SENT flow");
 
@@ -156,7 +161,7 @@ fn transport(seg: &mut [u8], src: IpAddr, dst: IpAddr, proto: u8) {
 
 /// Valid packets for the populated stack, each in verbatim mode.
 pub fn seeds() -> Vec<Vec<u8>> {
-    let w = populated();
+    let w = populated(crate::CongestionControl::Cubic);
     let mut out = Vec::new();
     let mut add = |bytes: Vec<u8>, mode: u8| {
         let mut v = vec![mode, 0];
@@ -259,7 +264,7 @@ mod tests {
 
     #[test]
     fn populated_flows_sit_in_distinct_states() {
-        let w = populated();
+        let w = populated(crate::CongestionControl::Cubic);
         let states: Vec<_> = w.peers.iter().map(|p| w.stack.tcp_state(p.id)).collect();
         assert_eq!(
             states,

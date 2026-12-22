@@ -183,7 +183,8 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     let wire = query_with_txid("example.com", 1);
     let (controller, _) = test_controller(a_response(&wire, ip), Duration::ZERO);
     let budget = honk_netstack::MemoryBudget::new(8 << 20);
-    let (scope, owner) = auxiliary_scope(1500, &budget).unwrap();
+    let (scope, owner) =
+        auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true).unwrap();
     let work = scope.auxiliary_work().unwrap().unwrap();
@@ -303,8 +304,10 @@ async fn kernel_gateway_auxiliary_drain_fences_queued_fills() {
         .prepare_snapshot_publication()
         .commit(Arc::clone(&snapshot), None);
     let budget = honk_netstack::MemoryBudget::new(32 << 20);
-    let (a, owner_a) = auxiliary_scope(1500, &budget).unwrap();
-    let (b, owner_b) = auxiliary_scope(1500, &budget).unwrap();
+    let (a, owner_a) =
+        auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
+    let (b, owner_b) =
+        auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let bank = GatewayDnsBank::new(&budget, [0; 32], projection.structure()).unwrap();
     assert!(projection.activate_gateway_dns(Some(Arc::clone(&bank)), 1, || true));
     let mut driver_a = owner_a.hand_off();

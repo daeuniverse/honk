@@ -1374,9 +1374,9 @@ budget below stays process-wide, while the tunnel-count cap applies per registry
 routinely reuse one key pair across many endpoints (WARP-style); those are different peers and each gets its own
 tunnel. A runtime acquiring a tunnel gets the live one when the tunnel settings are identical, and otherwise
 replaces it: the incumbent is closed and its flows see `RuntimeClosed`, not a `NodeFailure` (a reload that changes
-only MTU or keepalive keeps the node ID, so the previous generation's draining flows must not be scored against it).
+only MTU, keepalive or `wg_tcp_congestion_control` keeps the node ID, so the previous generation's draining flows must not be scored against it).
 Settings are everything except `network` (which only gates UDP flows): endpoint, keys, addresses, MTU, keepalive,
-reserved bytes and allowed IPs.
+reserved bytes, allowed IPs and TCP congestion control.
 
 This deliberately includes reload successors and DNS-fork runtimes, which otherwise own fresh protocol state: a fork
 opening its own session would invalidate the handshakes of the business runtime's tunnel. The owner task belongs to the registry, not to

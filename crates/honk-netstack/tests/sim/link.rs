@@ -21,6 +21,8 @@ pub struct GilbertElliott {
 pub struct LinkConfig {
     /// Propagation delay (one way).
     pub delay: Duration,
+    /// Coalesce arrivals at the next host ingress tick, without batching TX timers.
+    pub rx_batch_ms: u32,
     /// Extra delay drawn uniformly from `[0, jitter]` per packet. Non-zero jitter reorders.
     pub jitter: Duration,
     /// iid loss probability.
@@ -34,12 +36,17 @@ pub struct LinkConfig {
     pub rate_bps: Option<u64>,
     /// Drop-tail queue size in bytes, counting the packet in service. Only used with `rate_bps`.
     pub queue_bytes: usize,
+    /// Optional scheduled bottleneck rate steps `(offset_from_epoch, rate_bps)` in ascending order.
+    pub rate_schedule: Vec<(Duration, u64)>,
+    /// Opt-in recording of per-packet queueing and transit delays (off by default: zero allocation).
+    pub record_delays: bool,
 }
 
 impl LinkConfig {
     pub fn new(delay: Duration) -> Self {
         LinkConfig {
             delay,
+            rx_batch_ms: 0,
             jitter: Duration::ZERO,
             loss: 0.0,
             burst: None,
@@ -48,12 +55,29 @@ impl LinkConfig {
             duplicate: 0.0,
             rate_bps: None,
             queue_bytes: usize::MAX,
+            rate_schedule: Vec::new(),
+            record_delays: false,
         }
     }
 
     pub fn rate(mut self, bps: u64, queue_bytes: usize) -> Self {
         self.rate_bps = Some(bps);
         self.queue_bytes = queue_bytes;
+        self
+    }
+
+    pub fn with_rate_schedule(mut self, schedule: Vec<(Duration, u64)>) -> Self {
+        assert!(schedule.iter().all(|&(_, bps)| bps > 0));
+        assert!(
+            schedule.windows(2).all(|w| w[0].0 <= w[1].0),
+            "rate_schedule offsets must be non-decreasing"
+        );
+        self.rate_schedule = schedule;
+        self
+    }
+
+    pub fn record_delays(mut self) -> Self {
+        self.record_delays = true;
         self
     }
 
@@ -111,11 +135,18 @@ pub struct Link {
     seq: u64,
     wire: WireTracker,
     pub stats: LinkStats,
+    queue_delays_us: Vec<u32>,
+    transit_delays_us: Vec<u32>,
 }
 
 impl Link {
     pub fn new(cfg: LinkConfig, seed: u64) -> Self {
         assert!(cfg.rate_bps.is_none_or(|bps| bps > 0));
+        assert!(cfg.rate_schedule.iter().all(|&(_, bps)| bps > 0));
+        assert!(
+            cfg.rate_schedule.windows(2).all(|w| w[0].0 <= w[1].0),
+            "rate_schedule offsets must be non-decreasing"
+        );
         Link {
             cfg,
             rng: Rng::new(seed),
@@ -126,6 +157,8 @@ impl Link {
             seq: 0,
             wire: WireTracker::default(),
             stats: LinkStats::default(),
+            queue_delays_us: Vec::new(),
+            transit_delays_us: Vec::new(),
         }
     }
 
@@ -138,6 +171,31 @@ impl Link {
             wire: self.wire.stats,
             ..self.stats
         }
+    }
+
+    /// Recorded per-packet queueing + serialization delays in microseconds (`record_delays`).
+    pub fn queue_delays_us(&self) -> &[u32] {
+        &self.queue_delays_us
+    }
+
+    /// Recorded per-packet total one-way transit delays in microseconds (`record_delays`).
+    pub fn transit_delays_us(&self) -> &[u32] {
+        &self.transit_delays_us
+    }
+
+    fn effective_rate(&self, at: Instant) -> Option<u64> {
+        let mut rate = self.cfg.rate_bps;
+        if !self.cfg.rate_schedule.is_empty() {
+            let elapsed = at.saturating_duration_since(super::engine::epoch());
+            for &(offset, bps) in &self.cfg.rate_schedule {
+                if offset <= elapsed {
+                    rate = Some(bps);
+                } else {
+                    break;
+                }
+            }
+        }
+        rate
     }
 
     /// The sender emitted `pkt` at `now`.
@@ -159,7 +217,7 @@ impl Link {
     }
 
     fn send_copy(&mut self, now: Instant, pkt: &[u8]) {
-        let departure = match self.cfg.rate_bps {
+        let departure = match self.effective_rate(now) {
             None => now,
             Some(bps) => match self.serialize(now, pkt.len(), bps) {
                 Some(t) => t,
@@ -174,6 +232,24 @@ impl Link {
         if self.rng.chance(self.cfg.reorder) {
             arrival += self.cfg.reorder_hold;
             self.stats.reordered += 1;
+        }
+        if self.cfg.rx_batch_ms != 0 {
+            let epoch = super::engine::epoch();
+            let tick = u128::from(self.cfg.rx_batch_ms) * 1_000_000;
+            let ticks = (arrival - epoch).as_nanos().div_ceil(tick);
+            arrival = epoch + Duration::from_nanos((ticks * tick).try_into().unwrap());
+        }
+        if self.cfg.record_delays {
+            let q = departure
+                .saturating_duration_since(now)
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            let t = arrival
+                .saturating_duration_since(now)
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            self.queue_delays_us.push(q);
+            self.transit_delays_us.push(t);
         }
         self.push(arrival, pkt);
     }
@@ -223,8 +299,9 @@ impl Link {
         self.queued_bytes += len;
         self.stats.max_queue_bytes = self.stats.max_queue_bytes.max(self.queued_bytes);
         let start = self.departures.back().map_or(now, |&(t, _)| t.max(now));
+        let rate = self.effective_rate(start).unwrap_or(bps);
         let service =
-            Duration::from_nanos((len as u128 * 8_000_000_000).div_ceil(u128::from(bps)) as u64);
+            Duration::from_nanos((len as u128 * 8_000_000_000).div_ceil(u128::from(rate)) as u64);
         let done = start + service;
         self.departures.push_back((done, len));
         Some(done)

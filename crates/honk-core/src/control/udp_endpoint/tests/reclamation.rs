@@ -169,9 +169,16 @@ async fn bare_udp_private_tun_credit_wait_expires_without_replay() {
     for replied in [false, true] {
         let pool = accounted_pool(1, Some(windows(10, 30)));
         let budget = pool.memory_budget.clone().unwrap();
-        let (scope, owner) =
-            capture_scope_with_output(1500, 1, 1, 1500, honk_netstack::TxCaps::NONE, &budget)
-                .unwrap();
+        let (scope, owner) = capture_scope_with_output(
+            1500,
+            1,
+            1,
+            1500,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
         let client = make_addr("192.0.2.7", 41111);
         let dst = make_addr("198.51.100.1", 123);
         let sender = scope.datagram_sender(dst);
@@ -466,8 +473,16 @@ async fn bare_udp_partial_batch_refreshes_replied_deadline_before_credit_wait() 
     // Configure replied timeout = 3s (< BARE_SHRINK_IDLE 10s) so poll_shrink cannot interfere.
     let pool = accounted_pool(1, Some(windows(10, 3)));
     let budget = pool.memory_budget.clone().unwrap();
-    let (scope, owner) =
-        capture_scope_with_output(1500, 1, 1, 1500, honk_netstack::TxCaps::NONE, &budget).unwrap();
+    let (scope, owner) = capture_scope_with_output(
+        1500,
+        1,
+        1,
+        1500,
+        honk_netstack::TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     let client = make_addr("192.0.2.7", 41222);
     let dst = make_addr("198.51.100.1", 443);
     let sender = scope.datagram_sender(dst);

@@ -598,6 +598,7 @@ datapath {
 | `dns_projection` | `true`（設定了 `lan` 或 `host` 時） | 嚴格布林值 `true` 或 `false`。僅在 `lan` 或 `host` 非空時允許明確設定；純 WAN XDP 拒絕任何明確布林值。見 [XDP Endpoint DNS 投影](#xdp-endpoint-dns-投影)。變更需重新啟動。 |
 | `poll_mode` | `adaptive`（策略） | `event` 或 `adaptive`。二者均從 Event 啟動；僅在符合 `busy_poll` 與 `calibration` 時進入 Busy。**可熱重新載入**（重置本機資格累計，不重置行程配額或債務）。見[有界自適應輪詢](#有界自適應輪詢)。 |
 | `busy_poll { ... }` | 無 | 選用單例區塊，內含 9 個必填無號十進位整數及選用單例 `calibration { ... }` 子區塊。**可熱重新載入。** 見[有界自適應輪詢](#有界自適應輪詢)。 |
+| `tcp_congestion_control` | `cubic` | `cubic` 或 `bbr`（BBRv3，不含 ECN），套用於主 XDP realm 與輔助 L3 LAN / Host scope 的使用者空間 TCP。省略與明確指定 `cubic` 在重新載入時相同；拒絕明確 `null` 及在 `datapath.tc` 中設定。切換生效演算法須重新啟動。低封包遺失區域網路維持 `cubic`，高 BDP、封包遺失或弱 Wi-Fi 連線依需求選用 `bbr`。 |
 
 需要中繼的 Direct TCP/UDP 由 Endpoint 在本機終止，再用新 socket 轉發。選擇 XDP 不會把所有封包都改為中繼。舊版平鋪設定見[遷移說明](../../migration/zh/datapath-v2.md)。
 
@@ -724,6 +725,7 @@ routing {
 | `rule_priority` | 必填，第一優先順序 P；`P >= 1` 且 checked `P+4 < 32766`。五個優先順序 `[P,P+4]` 必須全部空閒。 |
 | `host_facts` | 可省略的嚴格布林值，預設 `false`。`true` 要求 `queues: 1`、包含 `packet-ebpf` 的建置與真實來源擷取。變更需重新啟動。 |
 | `capture { ... }` | 必填，1–64 條已設定位址族內的規範 CIDR 網路。拒絕主機位元與互相包含的冗餘前綴；排序並去重。僅接受裸前綴，不接受鍵值條目或巢狀區塊。 |
+| `tcp_congestion_control` | 可省略，預設 `cubic`（序列化時預設省略）；`cubic` 或 `bbr`（BBRv3，不含 ECN），套用於一般及 `host_facts` TUN scope 的使用者空間 TCP。拒絕明確 `null`，切換生效演算法須重新啟動。低封包遺失本機連線維持 `cubic`，高 BDP、封包遺失或遠端用戶端連線依需求選用 `bbr`。 |
 
 TUN 不接受 XDP 介面、繫結或輪詢設定。dae 的多個分段或 include 可補充同一 `tun` 後端的不同設定，不可重複欄位或 `capture` 區塊。結構化輸入只接受一個 `tun` 物件。
 
@@ -751,7 +753,7 @@ Setup 以 create-new、拒絕符號連結、mode 0600 建立 `<data_dir>/state/t
 
 Direct TCP/UDP 明確使用 Endpoint relay：真實 TUN FD read → scoped Stack → canonical Router → 新建 direct/proxy outbound → 生成回覆 → 所屬分片的 FD。啟用 `host_facts: true` 時，經認證的應用 socket 記錄攜帶原始來源事實進入獨立 Host scope；見證過但沒有歸屬的記錄仍按 plain 處理，尚未證明為 Transit。只有經認證的 Host 來源且名稱存在時，才提供行程名稱；Missing 不匹配正向謂詞，但匹配其否定。兩個 scope 共用一份行程級 capture 預算：有效記憶體不可讀時為 384 MiB，否則取有效記憶體（主機與 cgroup 限制中可讀取的較小值）的八分之一、限制在 384 MiB–4 GiB，並在有效記憶體低於 768 MiB 時進一步縮減（見 [netstack 設計](../design/netstack.md)）。獨立 DNS 與透明 DNS 共用路由事實。來源准入要求真實支援，來源錯誤不能回退 plain；讀取延遲不刷新原始來源有效期。生成回覆不提供原 operation 或 pre-NAT/TTL 等價。
 
-切換後端或改變規範化後的 TUN 裝置設定（包括 `queues` 和 `host_facts`）均需重新啟動。省略時分別等同於 MTU 1500、`queues: 1` 與 `host_facts: false`。policy/group/DNS/訂閱/mode 更新沿用既有 FD 與 scope。`dns.bind` 語義變化仍需重新啟動。正常停止時先撤銷 capture，等待真實 owner 退出，再移除自有 rule/guard 與設定收據，恢復 main 路由。失敗或未確認清理時保留 blackhole、rule 與收據，供停源後核對並精確清理；不自動重開、接管或回退後端。
+切換後端或改變規範化後的 TUN 裝置設定（包括 `queues`、`host_facts` 與 `tcp_congestion_control`）均需重新啟動。省略時分別等同於 MTU 1500、`queues: 1`、`host_facts: false` 與 `tcp_congestion_control: cubic`。policy/group/DNS/訂閱/mode 更新沿用既有 FD 與 scope。`dns.bind` 語義變化仍需重新啟動。正常停止時先撤銷 capture，等待真實 owner 退出，再移除自有 rule/guard 與設定收據，恢復 main 路由。失敗或未確認清理時保留 blackhole、rule 與收據，供停源後核對並精確清理；不自動重開、接管或回退後端。
 
 `/configs.tun` 報告已接受設定（`enable`、`device`、`mtu`、`stack: "honk"`），IPv6 投影由 `address6` 決定；這些欄位不是就緒證明。就緒由 `capture_ready()` 後的 lifecycle Running、`TUN datapath ready` 與 sd_notify 表達；native datapath 可見性為 `partial`（`state` 可為 `unknown`）。
 

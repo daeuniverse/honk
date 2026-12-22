@@ -66,15 +66,20 @@ pub(super) mod op {
 }
 
 pub fn check(data: &[u8]) {
-    let mut r = Reader(data);
-    let mut w = World::new();
-    let mut ops = 0;
-    while !r.done() && ops < MAX_OPS {
-        ops += 1;
-        step(&mut w, &mut r);
-        w.stack.check();
+    for cc in [
+        crate::CongestionControl::Cubic,
+        crate::CongestionControl::Bbr,
+    ] {
+        let mut r = Reader(data);
+        let mut w = World::new(cc);
+        let mut ops = 0;
+        while !r.done() && ops < MAX_OPS {
+            ops += 1;
+            step(&mut w, &mut r);
+            w.stack.check();
+        }
+        w.finish();
     }
-    w.finish();
 }
 
 fn flow(w: &World, r: &mut Reader) -> Option<usize> {
@@ -371,7 +376,7 @@ mod tests {
     fn control_seed_defers_both_bulk_flows_then_resumes_real_payload() {
         let seed = &seeds()[7];
         let mut r = Reader(seed);
-        let mut w = World::new();
+        let mut w = World::new(crate::CongestionControl::Cubic);
         let mut deferred = false;
         while !r.done() {
             step(&mut w, &mut r);
@@ -398,7 +403,7 @@ mod tests {
     fn loss_seed_reaches_sack_recovery_and_timeout() {
         let seed = &seeds()[1];
         let mut r = Reader(seed);
-        let mut w = World::new();
+        let mut w = World::new(crate::CongestionControl::Cubic);
         while !r.done() {
             step(&mut w, &mut r);
             w.stack.check();

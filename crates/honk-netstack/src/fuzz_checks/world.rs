@@ -67,9 +67,10 @@ pub(super) struct World {
 }
 
 impl World {
-    pub fn new() -> World {
+    pub fn new(cc: crate::CongestionControl) -> World {
         let base = Instant::now();
         let mut cfg = Config::new([0x5a; 32]);
+        cfg.congestion_control = cc;
         cfg.mtu = MTU;
         cfg.local_v4 = Some(Ipv4Addr::new(192, 0, 2, 1));
         cfg.local_v6 = Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));

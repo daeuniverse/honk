@@ -13,7 +13,7 @@ use super::sent::{EVER_RETRANS, LOST, Newest, RETRANS, SACKED, Sent};
 use super::{Room, seq};
 
 const FIFO_FLOOR: usize = super::sent::FLOOR_SLOTS;
-type Retransmit = (u32, Instant);
+type Retransmit = (u32, u64);
 
 #[derive(Default)]
 struct Retransmits {
@@ -46,8 +46,9 @@ const DUPTHRESH: u32 = 3;
 #[derive(Default)]
 pub struct Rack {
     /// Transmit time, end sequence and RTT of the newest segment known delivered.
-    newest: Option<(Instant, u32)>,
-    rtt_us: u32,
+    newest: Option<(u64, u32)>,
+    scan_pending: bool,
+    rtt_ns: u64,
     /// Reordering has been observed, so the reorder window stays non-zero.
     reord_seen: bool,
     steps: u8,
@@ -144,7 +145,7 @@ impl Rack {
     /// Feeds the newest delivered segment and reordering evidence of one ACK.
     pub fn on_delivery(
         &mut self,
-        now: Instant,
+        now: u64,
         newest: Option<Newest>,
         reordered: bool,
         dsack: bool,
@@ -157,10 +158,8 @@ impl Rack {
             });
             if newer {
                 self.newest = Some((n.xmit_ts, n.end_seq));
-                self.rtt_us = now
-                    .saturating_duration_since(n.xmit_ts)
-                    .as_micros()
-                    .min(u128::from(u32::MAX)) as u32;
+                self.scan_pending = true;
+                self.rtt_ns = now.saturating_sub(n.xmit_ts);
             }
         }
         self.reord_seen |= reordered;
@@ -203,17 +202,35 @@ impl Rack {
         (min_rtt / 4 * u32::from(self.steps.max(1))).min(srtt)
     }
 
-    fn older(&self, ts: Instant, end: u32) -> bool {
+    fn older(&self, ts: u64, end: u32) -> bool {
         self.newest
             .is_some_and(|(nts, nend)| ts < nts || (ts == nts && seq::lt(end, nend)))
     }
 
+    /// A recovery-exit ACK can advance the frontier without scanning. Retransmissions
+    /// can fall behind even an unchanged frontier on the same tick (end sequence tie-break).
+    pub fn needs_scan(&self, start: u32) -> bool {
+        self.timer.is_some()
+            || seq::le(self.cursor, start)
+            || self.retransmits.is_some()
+            || self.scan_pending
+    }
+
     /// Marks lost everything RACK deems lost at time `at`, and arms the reorder timer for the
     /// earliest segment that is merely overdue-to-be. Returns whether anything was newly marked.
-    pub fn detect(&mut self, sent: &mut Sent, at: Instant, reo_wnd: Duration) -> bool {
+    pub fn detect(
+        &mut self,
+        sent: &mut Sent,
+        epoch: Instant,
+        at: Instant,
+        reo_wnd: Duration,
+        mut notify: impl FnMut(super::sent::Lost<'_>),
+    ) -> bool {
         let mut timer: Option<Instant> = None;
         let mut marked = false;
-        let wait = Duration::from_micros(u64::from(self.rtt_us)) + reo_wnd;
+        let wait = Duration::from_nanos(self.rtt_ns).saturating_add(reo_wnd);
+        let deadline = |ts| epoch.checked_add(Duration::from_nanos(ts).saturating_add(wait));
+        self.scan_pending = false;
         let mut cursor = self.cursor;
         if seq::lt(cursor, sent.start) {
             cursor = sent.start;
@@ -229,13 +246,16 @@ impl Rack {
             if !self.older(d.xmit_ts, d.end_seq) {
                 break;
             }
-            let due = d.xmit_ts + wait;
+            let Some(due) = deadline(d.xmit_ts) else {
+                self.scan_pending = true; // a shorter reorder window may fit next time
+                break;
+            };
             if due > at {
                 timer = Some(due);
                 break;
             }
             cursor = d.end_seq;
-            sent.mark_lost_index(i);
+            sent.mark_lost_index(i, &mut notify);
             marked = true;
             i += 1;
         }
@@ -250,13 +270,13 @@ impl Rack {
             if !self.older(ts, end) {
                 break;
             }
-            let due = ts + wait;
+            let Some(due) = deadline(ts) else { break };
             if due > at {
                 timer = Some(timer.map_or(due, |t| t.min(due)));
                 break;
             }
             self.pop_retransmit();
-            sent.mark_retransmission_lost(i);
+            sent.mark_retransmission_lost(i, &mut notify);
             marked = true;
         }
         self.timer = timer;
@@ -278,7 +298,7 @@ impl Rack {
         self.timer = None;
     }
 
-    pub fn on_retransmit(&mut self, end: u32, now: Instant) {
+    pub fn on_retransmit(&mut self, end: u32, now: u64) {
         self.retransmits
             .get_or_insert_default()
             .push_back((end, now));
@@ -348,7 +368,7 @@ impl Rack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tcp::sent::{Acked, Descriptor, Stamp};
+    use crate::tcp::sent::{Acked, Descriptor};
 
     fn setup(n: u32) -> (Sent, Instant) {
         let t0 = Instant::now();
@@ -356,20 +376,25 @@ mod tests {
         for i in 0..n {
             s.push(Descriptor {
                 end_seq: 1100 + i * 100,
-                xmit_ts: t0 + Duration::from_millis(u64::from(i)),
-                flags: 0,
-                delivered: 0,
-                delivered_ts: t0,
-                first_tx_ts: t0,
+                xmit_ts: u64::from(i) * 1_000_000,
+                ..Descriptor::default()
             });
         }
         (s, t0)
     }
 
-    fn deliver(s: &mut Sent, rack: &mut Rack, left: u32, right: u32, now: Instant) {
+    fn deliver(s: &mut Sent, rack: &mut Rack, left: u32, right: u32, now: u64) {
         let mut a = Acked::new(now, Duration::from_millis(10));
         s.sack(left, right, s.queue.back().unwrap().end_seq, &mut a);
         rack.on_delivery(now, a.newest, a.reordered, false, 1000, 1500);
+    }
+
+    #[test]
+    fn scan_shortcut_requires_a_cursor_ahead_of_start_even_across_wrap() {
+        let rack = Rack::new(u32::MAX);
+        assert!(!rack.needs_scan(u32::MAX - 1));
+        assert!(rack.needs_scan(u32::MAX));
+        assert!(rack.needs_scan(0));
     }
 
     #[test]
@@ -378,8 +403,14 @@ mod tests {
         let mut rack = Rack::new(1000);
         let ms = Duration::from_millis;
         let now = t0 + ms(104);
-        deliver(&mut s, &mut rack, 1400, 1500, now); // segment 4, sent at +4 ms: rack.rtt = 100 ms
-        rack.detect(&mut s, now, ms(10));
+        deliver(
+            &mut s,
+            &mut rack,
+            1400,
+            1500,
+            crate::tcp::elapsed_ns(t0, now),
+        ); // segment 4, sent at +4 ms: rack.rtt = 100 ms
+        rack.detect(&mut s, t0, now, ms(10), |_| {});
         assert_eq!(s.lost, 0, "nothing is overdue inside the reorder window");
         assert_eq!(
             rack.timer,
@@ -387,12 +418,31 @@ mod tests {
             "segment 0: sent + rtt + reo_wnd"
         );
         // The timer is processed late; only what was overdue at its own target time is marked.
-        rack.detect(&mut s, t0 + ms(110), ms(10));
+        rack.detect(&mut s, t0, t0 + ms(110), ms(10), |_| {});
         assert_eq!(s.lost, 100);
         assert_eq!(rack.timer, Some(t0 + ms(111)));
-        rack.detect(&mut s, t0 + ms(500), ms(10));
+        rack.detect(&mut s, t0, t0 + ms(500), ms(10), |_| {});
         assert_eq!(s.lost, 400, "segments 0-3, never the delivered one");
         assert_eq!(rack.timer, None);
+    }
+
+    #[test]
+    fn fractional_microsecond_does_not_eat_the_first_reorder_window() {
+        let (mut s, t0) = setup(2);
+        s.queue[1].xmit_ts = 0;
+        let mut rack = Rack::new(1000);
+        let now = t0 + Duration::from_nanos(1500);
+        deliver(
+            &mut s,
+            &mut rack,
+            1100,
+            1200,
+            crate::tcp::elapsed_ns(t0, now),
+        );
+        let min = Duration::from_micros(1);
+        let reo = rack.reo_wnd(min, min, false, s.sacked, 100);
+        assert!(!rack.detect(&mut s, t0, now, reo, |_| {}));
+        assert_eq!(rack.timer, Some(now + Duration::from_nanos(250)));
     }
 
     #[test]
@@ -400,8 +450,14 @@ mod tests {
         let (mut s, t0) = setup(4);
         let mut rack = Rack::new(1000);
         let now = t0 + Duration::from_millis(103);
-        deliver(&mut s, &mut rack, 1300, 1400, now);
-        rack.detect(&mut s, now, Duration::ZERO);
+        deliver(
+            &mut s,
+            &mut rack,
+            1300,
+            1400,
+            crate::tcp::elapsed_ns(t0, now),
+        );
+        rack.detect(&mut s, t0, now, Duration::ZERO, |_| {});
         assert_eq!((s.lost, s.sacked), (300, 100));
     }
 
@@ -409,30 +465,33 @@ mod tests {
     fn lost_retransmission_is_found_through_the_fifo_and_stale_entries_are_skipped() {
         let (mut s, t0) = setup(3);
         let mut rack = Rack::new(1000);
-        let stamp = Stamp {
-            delivered: 0,
-            delivered_ts: t0,
-            first_tx_ts: t0,
-            app_limited: false,
-        };
-        s.mark_first_lost();
-        let t1 = t0 + Duration::from_millis(50);
-        s.retransmitted(0, t1, &stamp);
+        s.mark_first_lost(|_| {});
+        let t1 = 50_000_000;
+        s.retransmitted(
+            0,
+            &mut Descriptor {
+                xmit_ts: t1,
+                ..Descriptor::default()
+            },
+        );
         rack.on_retransmit(1100, t1);
-        rack.on_retransmit(1100, t0); // stale: older timestamp for the same end
+        rack.on_retransmit(1100, 0); // stale: older timestamp for the same end
         // Later data delivered after the retransmission: the retransmission is overdue.
-        let t2 = t0 + Duration::from_millis(60);
+        let t2 = 60_000_000;
         s.push(Descriptor {
             end_seq: 1400,
             xmit_ts: t2,
-            flags: 0,
-            delivered: 0,
-            delivered_ts: t0,
-            first_tx_ts: t0,
+            ..Descriptor::default()
         });
         let now = t0 + Duration::from_millis(80);
-        deliver(&mut s, &mut rack, 1300, 1400, now);
-        rack.detect(&mut s, now, Duration::ZERO);
+        deliver(
+            &mut s,
+            &mut rack,
+            1300,
+            1400,
+            crate::tcp::elapsed_ns(t0, now),
+        );
+        rack.detect(&mut s, t0, now, Duration::ZERO, |_| {});
         assert_eq!(
             s.retrans, 0,
             "the lost retransmission is no longer in flight"
@@ -444,7 +503,7 @@ mod tests {
     fn reorder_window_grows_on_dsack_once_per_srtt_and_decays_over_recoveries() {
         let mut rack = Rack::new(1000);
         let (min, srtt) = (Duration::from_millis(40), Duration::from_millis(100));
-        let t = Instant::now();
+        let t = 0;
         assert_eq!(
             rack.reo_wnd(min, srtt, false, 0, 100),
             Duration::from_millis(10)
@@ -503,7 +562,7 @@ mod tests {
         );
         assert_eq!(rack.on_tlp_ack(2100, true, false), TlpOutcome::Loss);
         rack.start_tlp(2000, true);
-        rack.on_delivery(Instant::now(), None, false, true, 1000, 1500);
+        rack.on_delivery(0, None, false, true, 1000, 1500);
         assert_eq!(
             rack.on_tlp_ack(2100, true, false),
             TlpOutcome::Done,
@@ -525,7 +584,7 @@ mod tests {
             .with_budget(Some(budget.clone()))
             .with_index_accounting();
         let mut rack = Rack::new(0);
-        let now = Instant::now();
+        let now = 0;
         assert!(matches!(
             rack.ensure_room::<false>(&pool, 2 * FIFO_FLOOR),
             Room::Grew
@@ -552,7 +611,7 @@ mod tests {
             .with_budget(Some(budget.clone()))
             .with_index_accounting();
         let mut rack = Rack::new(1000);
-        let now = Instant::now();
+        let now = 0;
         assert!(matches!(
             rack.ensure_room::<false>(&pool, FIFO_FLOOR),
             Room::Grew

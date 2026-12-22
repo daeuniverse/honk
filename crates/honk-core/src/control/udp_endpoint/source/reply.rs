@@ -183,7 +183,12 @@ async fn send_reply(
 #[tokio::test]
 async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
     let root = honk_netstack::MemoryBudget::new(4 << 20);
-    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &root).unwrap();
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(
+        1500,
+        honk_netstack::CongestionControl::Cubic,
+        &root,
+    )
+    .unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true).unwrap();
     let source = "198.51.100.1:4000".parse().unwrap();

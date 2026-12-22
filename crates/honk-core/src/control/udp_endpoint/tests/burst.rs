@@ -13,7 +13,16 @@ pub fn scope(mtu: u32, bulk: usize, uso: bool) -> (PacketScope, PacketOwner, Arc
         udp_csum4: true,
         ..TxCaps::NONE
     };
-    let (scope, owner) = capture_scope_with_output(mtu, 1, bulk, 65535, caps, &root).unwrap();
+    let (scope, owner) = capture_scope_with_output(
+        mtu,
+        1,
+        bulk,
+        65535,
+        caps,
+        honk_netstack::CongestionControl::Cubic,
+        &root,
+    )
+    .unwrap();
     (scope, owner, root)
 }
 

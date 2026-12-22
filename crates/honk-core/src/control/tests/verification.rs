@@ -506,7 +506,11 @@ async fn verification_udp_debug_reports_auxiliary_pause_without_success_or_error
         }
     }
     let root = honk_netstack::MemoryBudget::new(32 << 20);
-    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &root)?;
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(
+        1500,
+        honk_netstack::CongestionControl::Cubic,
+        &root,
+    )?;
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true)?;
     let entered = Arc::new(tokio::sync::Notify::new());

@@ -24,6 +24,45 @@ pub enum PollMode {
     Adaptive,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TcpCongestionControl {
+    #[default]
+    Cubic,
+    Bbr,
+}
+
+impl TcpCongestionControl {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr => "bbr",
+        }
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        matches!(self, Self::Cubic)
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "cubic" => Some(Self::Cubic),
+            "bbr" => Some(Self::Bbr),
+            _ => None,
+        }
+    }
+
+    pub fn parse_ignore_ascii_case(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("cubic") {
+            Some(Self::Cubic)
+        } else if value.eq_ignore_ascii_case("bbr") {
+            Some(Self::Bbr)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CalibrationStatus {
@@ -193,6 +232,8 @@ pub struct XdpConfig {
     pub poll_mode: Option<PollMode>,
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub busy_poll: Option<BusyPollConfig>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub tcp_congestion_control: Option<TcpCongestionControl>,
 }
 
 pub const MAX_TUN_QUEUES: u8 = 8;
@@ -223,6 +264,8 @@ pub struct TunConfig {
     pub rule_priority: u32,
     #[serde(deserialize_with = "deserialize_capture")]
     pub capture: Vec<IpNet>,
+    #[serde(default, skip_serializing_if = "TcpCongestionControl::is_default")]
+    pub tcp_congestion_control: TcpCongestionControl,
 }
 
 pub(crate) fn default_tun_mtu() -> u16 {
@@ -775,6 +818,10 @@ impl XdpConfig {
         self.poll_mode.unwrap_or_default()
     }
 
+    pub fn effective_tcp_congestion_control(&self) -> TcpCongestionControl {
+        self.tcp_congestion_control.unwrap_or_default()
+    }
+
     pub fn same_device_setup(&self, b: &Self) -> bool {
         self.lan == b.lan
             && self.wan == b.wan
@@ -782,5 +829,6 @@ impl XdpConfig {
             && self.effective_xsk() == b.effective_xsk()
             && self.effective_workers() == b.effective_workers()
             && self.effective_dns_projection() == b.effective_dns_projection()
+            && self.effective_tcp_congestion_control() == b.effective_tcp_congestion_control()
     }
 }

@@ -12,7 +12,7 @@ use super::{
 use crate::control::{ControlPlane, netstack::PacketDriver, packet_endpoint::PacketEndpoints};
 use crate::control::{
     dns_listener::PreparedDnsBind,
-    netstack::{DirectRelayFence, PacketRealm, capture_tun_realm},
+    netstack::{DirectRelayFence, PacketRealm, capture_tun_realm, congestion_control},
 };
 use anyhow::{Context as _, ensure};
 use honk_config::Config;
@@ -229,8 +229,13 @@ pub(super) async fn run(
             .reserve(fixed)
             .context("TUN queue descriptors and task registrations exceed budget")?;
         let queues = QueueIo::prepare(count, &budget)?;
-        let (realm, owners) =
-            capture_tun_realm(u32::from(tun.mtu), count, STANDALONE_TX_CAPS, &budget)?;
+        let (realm, owners) = capture_tun_realm(
+            u32::from(tun.mtu),
+            count,
+            STANDALONE_TX_CAPS,
+            congestion_control(tun.tcp_congestion_control),
+            &budget,
+        )?;
         realm.install_admission_fence(Arc::clone(&admission))?;
         Ok((memory, queues, realm, owners))
     })();

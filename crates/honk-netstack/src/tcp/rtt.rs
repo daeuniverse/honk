@@ -8,11 +8,13 @@ pub const MAX_RTO: Duration = Duration::from_secs(120);
 /// Microseconds in 32 bits (71 minutes of range), 0 meaning "no sample yet": a flow carries this
 /// for its whole life, so it is kept small.
 pub struct Rtt {
-    srtt_us: u32,
+    pub(super) srtt_us: u32,
     rttvar_us: u32,
     min_rtt_us: u32,
     rto_us: u32,
     pub backoff: u8,
+    /// Reusing the SYN sequence number makes its RTT ambiguous, even on simultaneous open.
+    pub(super) synack_ambiguous: bool,
 }
 
 impl Default for Rtt {
@@ -23,6 +25,7 @@ impl Default for Rtt {
             min_rtt_us: 0,
             rto_us: 1_000_000,
             backoff: 0,
+            synack_ambiguous: false,
         }
     }
 }
@@ -59,12 +62,27 @@ impl Rtt {
         self.backoff = self.backoff.saturating_add(1);
     }
 
+    pub fn srtt_us(&self) -> u32 {
+        self.srtt_us
+    }
+
     pub fn srtt(&self) -> Option<Duration> {
         (self.srtt_us != 0).then(|| Duration::from_micros(u64::from(self.srtt_us)))
     }
 
     pub fn min_rtt(&self) -> Option<Duration> {
         (self.min_rtt_us != 0).then(|| Duration::from_micros(u64::from(self.min_rtt_us)))
+    }
+
+    /// Minimum wait for an initial fast retransmission of `snd_una`: one SRTT plus variance
+    /// (at least a quarter SRTT and one delayed-ACK interval).
+    pub fn retrans_wait(&self) -> Option<Duration> {
+        (self.srtt_us != 0).then(|| {
+            let var = (4 * u64::from(self.rttvar_us))
+                .max(u64::from(self.srtt_us) / 4)
+                .max(40_000);
+            Duration::from_micros(u64::from(self.srtt_us) + var).min(MAX_RTO)
+        })
     }
 }
 

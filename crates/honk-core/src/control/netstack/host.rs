@@ -27,7 +27,7 @@ fn exported_udp_fragment_retains_only_its_address_and_protocol_domain() {
         let other = other.parse().unwrap();
         let now = Instant::now();
         let mut stack = Stack::new(
-            auxiliary::config(1280, &MemoryBudget::new(4 << 20)).unwrap(),
+            auxiliary::config(1280, CongestionControl::Cubic, &MemoryBudget::new(4 << 20)).unwrap(),
             now,
         );
         let mut packet = [0; 1280];
@@ -161,7 +161,7 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
     use honk_netstack::wire::PROTO_UDP;
 
     let budget = MemoryBudget::new(4 << 20);
-    let (scope, owner) = auxiliary_scope(1280, &budget).unwrap();
+    let (scope, owner) = auxiliary_scope(1280, CongestionControl::Cubic, &budget).unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1280, || true).unwrap();
     let client: SocketAddr = "192.0.2.1:40000".parse().unwrap();

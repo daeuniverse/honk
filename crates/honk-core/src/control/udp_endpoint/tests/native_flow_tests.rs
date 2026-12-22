@@ -409,7 +409,12 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
 async fn auxiliary_pause_before_udp_ready_commit_preserves_retirement_reason() {
     let api = NativeFlowApi::new().await;
     let budget = honk_netstack::MemoryBudget::new(4 << 20);
-    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(
+        1500,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true).unwrap();
     let pool = Arc::new(UdpEndpointPool::with_capacity_limit(1));

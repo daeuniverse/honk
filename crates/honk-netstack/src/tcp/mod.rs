@@ -1,7 +1,9 @@
 //! TCP protocol state. The stack owns scheduling; each TCB owns its reply obligations.
 
+mod bbr;
 pub(crate) mod cc;
 mod cubic;
+mod delivery;
 mod input;
 pub(crate) use input::{valid_timewait_fin, valid_timewait_old_data};
 pub(crate) mod output;
@@ -20,7 +22,7 @@ use std::io::{self, IoSliceMut};
 use std::time::{Duration, Instant};
 
 use crate::flow::FourTuple;
-use crate::{Config, Ready, StreamError};
+use crate::{Config, CongestionControl, Ready, StreamError};
 use cc::Cc;
 use pacing::Pacer;
 use recovery::Recovery;
@@ -37,6 +39,13 @@ pub const FIN_ACK: u8 = 32;
 
 pub const TIME_WAIT: Duration = Duration::from_secs(60);
 const DELAY_ACK: Duration = Duration::from_millis(40);
+
+/// Never wrap a very old flow's timestamp into an apparently earlier transmission.
+fn elapsed_ns(epoch: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(epoch)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 enum Room {
     Ready,
@@ -61,8 +70,10 @@ pub enum TcpState {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpStats {
     pub srtt: Option<Duration>,
+    pub min_rtt: Option<Duration>,
     pub rto: Duration,
     pub cwnd: u32,
+    /// For BBR, `u32::MAX` before filling the pipe and the current `cwnd` thereafter.
     pub ssthresh: u32,
     pub bytes_in_flight: u32,
     pub outstanding_bytes: u32,
@@ -71,6 +82,8 @@ pub struct TcpStats {
     pub retrans_in_flight: u32,
     pub retrans_bytes: u64,
     pub delivery_rate: u64,
+    pub pacing_rate: Option<u64>,
+    pub estimated_bw: Option<u64>,
     pub retrans_segments: u64,
     pub rto_count: u64,
     pub challenge_acks: u64,
@@ -162,17 +175,16 @@ pub struct Tcb {
     pub rtt: rtt::Rtt,
     pub cc: Cc,
     pub recovery: Recovery,
-    pub cwnd_limited: bool,
+    /// Bytes left to deliver from a flight that filled the window.
+    limited_left: u32,
     pacer: Pacer,
     pacing_deadline: Option<Instant>,
     tlp_deadline: Option<Instant>,
     tlp_due: bool,
-    /// `delivered` at the time the sender ran out of data with window to spare; rate samples whose
-    /// data was sent before it do not measure the path (draft-cheng-iccrg-delivery-rate-estimation).
-    app_limited_until: u64,
+    delivery: delivery::Delivery,
     pub write_blocked: bool,
     pub write_wait_queued: bool,
-    snd_max: usize,
+    snd_max: u32,
     rcv_max: usize,
     rcv_target: usize,
     rcv_mss: usize,
@@ -182,9 +194,6 @@ pub struct Tcb {
     rcv_rtt_time: Instant,
     drs_time: Instant,
     drs_copied: usize,
-    pub delivered: u64,
-    pub delivered_ts: Instant,
-    pub first_tx_ts: Instant,
     /// Last data (new or retransmitted) segment sent; ACKs and probes do not count as activity
     /// for the idle restart (RFC 5681 §4.1).
     last_data_tx: Instant,
@@ -198,8 +207,13 @@ pub struct Tcb {
 }
 
 impl Tcb {
-    pub(crate) fn overhead_bound() -> Option<usize> {
+    pub(crate) fn overhead_bound(cc: CongestionControl) -> Option<usize> {
+        let controller = match cc {
+            CongestionControl::Cubic => 0,
+            CongestionControl::Bbr => std::mem::size_of::<bbr::Bbr>(),
+        };
         std::mem::size_of::<Self>()
+            .checked_add(controller)?
             .checked_add(OooTable::overhead_bound()?)?
             .checked_add(Sent::overhead_bound())?
             .checked_add(Recovery::overhead_bound())?
@@ -286,17 +300,21 @@ impl Tcb {
             persist_probes: 0,
             persist_backoff: 0,
             rtt: rtt::Rtt::default(),
-            cc: Cc::new(u32::from(local_mss)),
+            cc: Cc::new(
+                cfg.congestion_control,
+                u32::from(local_mss),
+                iss ^ ts_offset,
+            ),
             recovery: Recovery::new(iss.wrapping_add(1)),
-            cwnd_limited: false,
+            limited_left: 0,
             pacer: Pacer::new(now),
             pacing_deadline: None,
             tlp_deadline: None,
             tlp_due: false,
-            app_limited_until: 0,
+            delivery: delivery::Delivery::default(),
             write_blocked: false,
             write_wait_queued: false,
-            snd_max: cfg.tcp_snd_buf_max.clamp(chunk, 1 << 30),
+            snd_max: cfg.tcp_snd_buf_max.clamp(chunk, 1 << 30) as u32,
             rcv_max,
             rcv_target: usize::from(u16::MAX).min(rcv_max),
             rcv_mss: usize::from(local_mss.min(536)),
@@ -306,14 +324,23 @@ impl Tcb {
             rcv_rtt_time: now,
             drs_time: now,
             drs_copied: 0,
-            delivered: 0,
-            delivered_ts: now,
-            first_tx_ts: now,
             last_data_tx: now,
             stats: Counters::default(),
             gate: passive::Gate::Open,
             half_open: false,
             ka: None,
+        }
+    }
+
+    fn cc_event(&self, now: Instant, now_ns: u64, mss: u32) -> cc::CcEvent {
+        cc::CcEvent {
+            now,
+            now_ns,
+            delivered: self.delivery.delivered,
+            mss,
+            min_rtt: self.rtt.min_rtt().unwrap_or_default(),
+            in_flight: self.recovery.pipe(&self.sent, self.sack),
+            state: self.recovery.state(),
         }
     }
 
@@ -368,6 +395,17 @@ impl Tcb {
             if seq::gt(floor, self.committed_right) && self.rx.grow(pool, floor) {
                 self.committed_right = floor;
             }
+        }
+    }
+
+    // §4.1.2.4: the stack has no lower-layer queue. Observe the gap before a write,
+    // ACK or timer changes the pipe, not on the last segment of a speculative send.
+    fn check_app_limited(&mut self, pipe: u32) {
+        if self.sent.lost <= self.sent.retrans
+            && self.tx.len() <= self.sent.outstanding as usize
+            && pipe < self.cc.cwnd()
+        {
+            self.delivery.app_limited(pipe);
         }
     }
 
@@ -430,13 +468,14 @@ impl Tcb {
             self.write_blocked = true;
             return Err(StreamError::WouldBlock);
         }
+        self.check_app_limited(self.recovery.pipe(&self.sent, self.sack));
         Ok(requested.min(room))
     }
 
     fn send_limit(&self, chunk: usize) -> usize {
         (2 * self.cc.cwnd() as usize)
             .max(4 * chunk)
-            .min(self.snd_max)
+            .min(self.snd_max as usize)
     }
 
     pub fn write_threshold(&self, pool: &Pool) -> Option<usize> {
@@ -614,6 +653,7 @@ impl Tcb {
     }
 
     pub fn timer(&mut self, now: Instant) {
+        self.check_app_limited(self.recovery.pipe(&self.sent, self.sack));
         if self.delack_deadline.is_some_and(|t| t <= now) {
             self.delack_deadline = None;
             self.ack_due |= DATA;
@@ -637,14 +677,14 @@ impl Tcb {
             self.pacing_deadline = None;
         }
         if self.recovery.reo_deadline().is_some_and(|t| t <= now) {
-            let mss = self.send_mss();
+            let path = self.cc_event(now, elapsed_ns(self.epoch, now), self.send_mss());
             self.recovery.reo_timeout(
                 &mut self.sent,
                 &mut self.cc,
-                now,
+                self.epoch,
                 self.snd_nxt,
-                mss,
-                &self.rtt,
+                path,
+                self.rtt.srtt().unwrap_or_default(),
             );
         }
         if self.rto_deadline.is_some_and(|t| t <= now) {
@@ -687,9 +727,9 @@ impl Tcb {
                 return;
             }
             self.stats.rto_count += 1;
-            let mss = self.send_mss();
+            let path = self.cc_event(now, elapsed_ns(self.epoch, now), self.send_mss());
             self.recovery
-                .rto(&mut self.sent, &mut self.cc, self.snd_nxt, mss);
+                .rto(&mut self.sent, &mut self.cc, self.snd_nxt, path);
             self.rtt.timeout();
             self.tlp_deadline = None;
             self.tlp_due = false;
@@ -777,6 +817,7 @@ impl Tcb {
     pub fn stats(&self, chunk: usize) -> TcpStats {
         TcpStats {
             srtt: self.rtt.srtt(),
+            min_rtt: self.rtt.min_rtt(),
             rto: self.rtt.rto(),
             cwnd: self.cc.cwnd(),
             ssthresh: self.cc.ssthresh(),
@@ -797,6 +838,8 @@ impl Tcb {
             receive_window: self.receive_window(),
             receive_committed: (self.rx.charged() + 1) * chunk,
             delivery_rate: self.stats.delivery_rate,
+            pacing_rate: self.cc.pacing_rate(self.rtt.srtt_us()),
+            estimated_bw: self.cc.estimated_bw(),
             retrans_bytes: self.stats.retrans_bytes,
             retrans_segments: u64::from(self.stats.retrans_segments),
             rto_count: u64::from(self.stats.rto_count),
@@ -818,12 +861,19 @@ impl Tcb {
     #[cfg(feature = "fuzz-checks")]
     pub fn check_invariants(&self) {
         self.sent.check();
+        assert!(self.limited_left <= self.sent.outstanding);
+        for (i, d) in self.sent.queue.iter().enumerate() {
+            assert!(d.tx_in_flight >= d.end_seq.wrapping_sub(self.sent.start_of(i)));
+        }
         self.tx.check_indices();
         self.rx.check_indices();
         assert!(
             self.cc.cwnd() > 0,
             "a zero congestion window stalls the flow"
         );
+        if let Cc::Bbr(b) = &self.cc {
+            b.check(self.recovery.state());
+        }
         assert!(self.rtt.rto() <= rtt::MAX_RTO);
         assert!(
             self.gate == passive::Gate::Open
@@ -833,6 +883,7 @@ impl Tcb {
             "a gated flow has answered or is due to answer"
         );
         assert!(!self.half_open || self.state == TcpState::SynReceived);
+        assert!(!self.rtt.synack_ambiguous || self.syn_sent.is_some());
         assert!(self.ka.is_some() || self.ka_deadline().is_none());
         assert!(self.pmtu >= 68);
         if self.state == TcpState::SynSent {
@@ -911,7 +962,7 @@ mod tests {
         assert_eq!(t.write(&mut pool, &[9; 2000]), Ok(2000));
         let mut out = [0u8; 1500];
         while let output::Output::Sent(_) = t.output(now, &mut out, &mut pool) {}
-        t.sent.mark_first_lost();
+        t.sent.mark_first_lost(|_| {});
         assert!(matches!(
             t.output(now, &mut out, &mut pool),
             output::Output::Sent(_)

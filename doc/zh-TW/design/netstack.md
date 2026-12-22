@@ -92,4 +92,6 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。執行範圍仍決定佇列與緩衝區歸屬，獨立或透明 DNS 都使用控制面共用的路由事實。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。
 
+傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 CUBIC（RFC 9438 + HyStart++），可選用 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN）。`Cc::Bbr(Box<Bbr>)` 僅在啟用 BBR 時為每條 TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），維持預設 CUBIC 的 `Tcb` 大小與閒置 RSS 零回退。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
+
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。

@@ -303,6 +303,169 @@ fn immediate_accept_answers_from_the_original_destination() {
 }
 
 #[test]
+fn passive_first_flight_is_paced_and_waits_for_reordering() {
+    let mut c = established(transparent(), AcceptOpts::default());
+    let rtt = Duration::from_millis(5);
+    let now = c.t0 + rtt;
+    let initial = c.stack.tcp_stats(c.id).unwrap();
+    assert_eq!(initial.srtt, Some(rtt));
+    assert_eq!(initial.reo_wnd, rtt / 4);
+
+    let mss = 1368; // MTU 1420 with timestamps
+    c.stack.tcp_write(c.id, &[0; 10 * 1368]).unwrap();
+    let burst = drain(&mut c.stack, now);
+    assert_eq!(burst.len(), 8, "2 ms at 20 MSS per 5 ms");
+    assert_eq!(c.stack.poll_timeout(), Some(now + rtt / 20));
+
+    // The second segment beats the first. The gap closes inside the reorder window.
+    let mut options = Options {
+        timestamps: Some((c.peer.ts, c.tsval)),
+        ..Options::default()
+    };
+    options
+        .sack
+        .push(c.snd.wrapping_add(mss), c.snd.wrapping_add(2 * mss));
+    let ack = build(
+        c.peer.client,
+        c.peer.dst,
+        c.peer.seq,
+        c.snd,
+        ACK,
+        options,
+        &[],
+    );
+    assert_eq!(c.stack.receive(now + rtt, &ack), Rx::Consumed);
+    let st = c.stack.tcp_stats(c.id).unwrap();
+    assert_eq!((st.sacked_bytes, st.lost_bytes), (mss, 0));
+    c.snd = c.snd.wrapping_add(2 * mss);
+    c.client_seg(now + rtt + rtt / 5, ACK, &[]);
+    assert_eq!(c.stack.tcp_stats(c.id).unwrap().loss_events, 0);
+}
+
+#[test]
+fn passive_bbr_uses_clamped_mss_and_quantum_after_accept() {
+    let mut cfg = transparent();
+    cfg.congestion_control = honk_netstack::CongestionControl::Bbr;
+    let mut c = established(
+        cfg,
+        AcceptOpts {
+            max_mss: Some(1012),
+            ..AcceptOpts::default()
+        },
+    );
+    assert_eq!(c.stack.tcp_stats(c.id).unwrap().cwnd, 10_000);
+    assert_eq!(c.stack.tcp_write(c.id, &[1; 10_000]), Ok(10_000));
+    // 2.77 * IW / 5 ms fills the 2 ms / 10-segment bucket, not CUBIC's eight.
+    let packets = drain(&mut c.stack, c.t0 + ms(5));
+    assert_eq!(packets.len(), 10);
+    assert!(packets.iter().all(|p| p.payload.len() == 1000));
+}
+
+#[test]
+fn passive_delivery_rate_tracks_falling_rtt_after_a_crossed_synack() {
+    let mut now = Instant::now();
+    let mut stack = Stack::new(transparent(), now);
+    let mut peer = Peer::new(CLIENT, DST, 1000);
+    peer.syn(&mut stack, now, 1460);
+    let id = info_of(&mut stack).id;
+    stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+    let synack = drain(&mut stack, now).remove(0).h;
+    let mut snd = synack.seq.wrapping_add(1);
+    now += ms(50);
+    // Only one local SYN-ACK went out, so the peer's SYN-ACK gives a clean RTT.
+    peer.seg(
+        &mut stack,
+        now,
+        snd,
+        SYN | ACK,
+        synack.options.timestamps.unwrap().0,
+        &[],
+    );
+    assert_eq!(stack.tcp_state(id), Some(TcpState::Established));
+    assert_eq!(stack.tcp_stats(id).unwrap().srtt, Some(ms(50)));
+    assert_eq!(drain(&mut stack, now)[0].h.flags, ACK);
+
+    // As the queue drains, every uncompressed ACK sets a new minimum.
+    for rtt in [45, 40, 35] {
+        assert_eq!(stack.tcp_write(id, &[0; 1000]), Ok(1000));
+        let packet = drain(&mut stack, now).remove(0);
+        assert_eq!(packet.payload.len(), 1000);
+        snd = snd.wrapping_add(1000);
+        now += ms(rtt);
+        peer.seg(
+            &mut stack,
+            now,
+            snd,
+            ACK,
+            packet.h.options.timestamps.unwrap().0,
+            &[],
+        );
+        assert_eq!(stack.tcp_stats(id).unwrap().delivery_rate, 1_000_000 / rtt);
+    }
+}
+
+#[test]
+fn duplicate_syn_only_invalidates_passive_rtt_after_a_second_synack_is_sent() {
+    for resend in [false, true] {
+        let t = Instant::now();
+        let mut stack = Stack::new(transparent(), t);
+        let mut peer = Peer::new(CLIENT, DST, 1000);
+        peer.syn(&mut stack, t, 1460);
+        let id = info_of(&mut stack).id;
+        stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+        peer.syn(&mut stack, t, 1460); // coalesced before the first output
+        let first = drain(&mut stack, t).remove(0).h;
+        let now = t + ms(500);
+        peer.syn(&mut stack, now, 1460);
+        if resend {
+            let again = drain(&mut stack, now).remove(0).h;
+            assert_eq!((again.flags, again.seq), (SYN | ACK, first.seq));
+        } else {
+            assert!(stack.poll_transmit(now, &mut [0; 1]).is_none());
+        }
+        peer.seq += 1;
+        peer.seg(
+            &mut stack,
+            now + ms(5),
+            first.seq.wrapping_add(1),
+            ACK,
+            first.options.timestamps.unwrap().0,
+            &[],
+        );
+        assert_eq!(stack.tcp_state(id), Some(TcpState::Established));
+        assert_eq!(
+            stack.tcp_stats(id).unwrap().srtt,
+            (!resend).then_some(ms(505))
+        );
+    }
+}
+
+#[test]
+fn timed_out_synack_gives_no_passive_rtt() {
+    let t = Instant::now();
+    let mut stack = Stack::new(transparent(), t);
+    let mut peer = Peer::new(CLIENT, DST, 1000);
+    peer.syn(&mut stack, t, 1460);
+    let id = info_of(&mut stack).id;
+    stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+    let first = drain(&mut stack, t).remove(0);
+    let due = stack.poll_timeout().unwrap();
+    stack.handle_timeout(due);
+    assert_eq!(drain(&mut stack, due)[0].h.seq, first.h.seq);
+    peer.seq += 1;
+    peer.seg(
+        &mut stack,
+        due + Duration::from_millis(5),
+        first.h.seq.wrapping_add(1),
+        ACK,
+        first.h.options.timestamps.unwrap().0,
+        &[],
+    );
+    assert_eq!(stack.tcp_state(id), Some(TcpState::Established));
+    assert_eq!(stack.tcp_stats(id).unwrap().srtt, None);
+}
+
+#[test]
 fn retransmitted_syns_never_make_a_second_flow_or_report() {
     let t0 = Instant::now();
     let mut stack = Stack::new(transparent(), t0);
@@ -343,6 +506,16 @@ fn retransmitted_syns_never_make_a_second_flow_or_report() {
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].h.flags, SYN | ACK);
     assert_eq!((stack.stats().flows, stack.poll_accept()), (1, None));
+
+    // Peer-driven repeats cannot spend any of the six timeout retries.
+    let mut now = now;
+    for _ in 0..6 {
+        now = stack.poll_timeout().unwrap();
+        stack.handle_timeout(now);
+        assert_eq!(drain(&mut stack, now)[0].h.flags, SYN | ACK);
+    }
+    stack.tcp_abort(info.id);
+    assert_ne!(drain(&mut stack, now)[0].h.flags & RST, 0);
 }
 
 #[test]
@@ -378,8 +551,9 @@ fn deferred_accept_holds_the_syn_ack_until_complete() {
     assert_eq!(out[0].src, addr(DST));
     let snd = out[0].h.seq.wrapping_add(1);
     peer.seq = 1001;
-    peer.seg(&mut stack, later, snd, ACK, 0, &[]);
+    peer.seg(&mut stack, later + ms(5), snd, ACK, 0, &[]);
     assert_eq!(stack.tcp_state(info.id), Some(TcpState::Established));
+    assert_eq!(stack.tcp_stats(info.id).unwrap().srtt, Some(ms(5)));
 }
 
 #[test]
@@ -1235,7 +1409,11 @@ fn a_reopened_tuple_gets_an_iss_beyond_the_old_incarnation() {
     // Send a flight longer than the ISN clock advances in the few milliseconds this test spans,
     // so the clock-based ISS alone would fall below the old incarnation's sequence space.
     assert_eq!(c.stack.tcp_write(c.id, &[1u8; 12_000]), Ok(12_000));
-    let out = drain(&mut c.stack, c.t0 + ms(6));
+    let mut out = drain(&mut c.stack, c.t0 + ms(6));
+    let due = c.stack.poll_timeout().expect("paced tail of first flight");
+    assert!(due < c.t0 + ms(7));
+    c.stack.handle_timeout(due);
+    out.extend(drain(&mut c.stack, due));
     let end = out
         .iter()
         .map(|p| p.h.seq.wrapping_add(p.payload.len() as u32))

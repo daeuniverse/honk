@@ -2,6 +2,7 @@ use crate::sim;
 #[path = "sim_honk/sink.rs"]
 mod sink;
 
+use honk_netstack::CongestionControl;
 use sim::app::Plan;
 use sim::engine::PullBudget;
 use sim::engine::{Outcome, Sim, epoch};
@@ -95,21 +96,31 @@ fn honk_upload_to_smoltcp_over_shallow_queue_beats_smoltcp() {
     );
 }
 
-/// honk uploads to the scripted receiver; returns the finished simulation and its metrics.
+/// Return the finished upload and the most ACKs delivered at one simulator instant.
 fn upload_to_sink(
     cfg: &sim::engine::SimConfig,
     sink: SinkConfig,
+    cc: CongestionControl,
     bytes: usize,
     bound: Duration,
 ) -> (Sim<HonkHost, Sink>, u64) {
     let plan = Plan::upload(bytes);
     let server = Family::V4.address(sim::app::Role::Server).into();
+    let local = Family::V4.address(sim::app::Role::Client).into();
+    let io = sim::honk::HonkTcp::at(local, MIB, epoch(), cc);
     let mut s = Sim::new(
         cfg,
-        HonkHost::new(Family::V4, MIB, plan),
+        HonkHost::connect(io, server, plan, epoch()),
         Sink::new(server, sink),
     );
-    let outcome = s.run(epoch() + bound, |s| s.a.app.finished());
+    let mut arrivals = 0;
+    let mut peak = 0;
+    let outcome = s.run(epoch() + bound, |s| {
+        let count = s.b_to_a.stats().delivered_packets;
+        peak = peak.max(count - arrivals);
+        arrivals = count;
+        s.a.app.finished()
+    });
     let stats = honk_stats(&s);
     assert_eq!(
         outcome,
@@ -121,8 +132,7 @@ fn upload_to_sink(
         s.b.received, bytes as u64,
         "exactly-once, in-order delivery"
     );
-    let retrans = s.a_to_b.stats().wire.tcp_retrans_bytes;
-    (s, retrans)
+    (s, peak)
 }
 
 /// Phase 0 comparison on identical links and server: honk client versus smoltcp client.
@@ -238,7 +248,13 @@ fn honk_repairs_a_receiver_without_sack_or_reassembly_in_seconds() {
         max_ranges: 0,
         drop_ooo: true,
     };
-    let (s, retrans) = upload_to_sink(&cfg, sink, 4 * MIB, Duration::from_secs(60));
+    let (s, _) = upload_to_sink(
+        &cfg,
+        sink,
+        CongestionControl::Cubic,
+        4 * MIB,
+        Duration::from_secs(60),
+    );
     let st = honk_stats(&s);
     assert!(
         s.b.dropped_ooo > 100,
@@ -249,5 +265,49 @@ fn honk_repairs_a_receiver_without_sack_or_reassembly_in_seconds() {
         "{:?}: {st:?}",
         s.elapsed()
     );
+    let retrans = s.a_to_b.stats().wire.tcp_retrans_bytes;
     assert!(retrans < 4 * 4 * MIB as u64, "{retrans} B retransmitted");
+}
+
+#[test]
+fn bbr_loss_recovery_tolerates_batched_ack_delivery() {
+    let bytes = 16 * MIB;
+    let sink = SinkConfig {
+        sack: true,
+        max_ranges: 32,
+        drop_ooo: false,
+    };
+    let [direct, batched] = [0, 4].map(|batch| {
+        let mut cfg = sim::path(SEED, 100_000_000, Duration::from_millis(40), 0.02);
+        cfg.b_to_a.rx_batch_ms = batch;
+        let (s, peak) = upload_to_sink(
+            &cfg,
+            sink,
+            CongestionControl::Bbr,
+            bytes,
+            Duration::from_secs(120),
+        );
+        let st = honk_stats(&s);
+        let link = s.a_to_b.stats();
+        let us = s.elapsed().as_micros();
+        let kbps = bytes as u128 * 8000 / us;
+        let retrans = link.wire.tcp_retrans_bytes;
+        println!(
+            "BBR seed={SEED} Mbps=100 rtt_ms=40 loss_pct=2 rx_batch_ms={batch} \
+             bytes={bytes} elapsed_us={us} goodput_kbps={kbps} peak_rx={peak} \
+             dropped={} queue_drops={} retrans_bytes={retrans} recoveries={} rto={}",
+            link.dropped_loss, link.dropped_queue, st.loss_events, st.rto_count
+        );
+        assert!(link.dropped_loss > 0 && st.loss_events > 0 && retrans > 0);
+        if batch == 0 {
+            assert_eq!(peak, 1);
+        } else {
+            assert!(peak > 1);
+        }
+        kbps
+    });
+    assert!(
+        batched * 4 >= direct * 3,
+        "RX batching collapsed goodput: {direct} -> {batched} kbit/s"
+    );
 }

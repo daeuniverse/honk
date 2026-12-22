@@ -8,7 +8,7 @@ use super::{
 };
 use crate::control::{
     ControlPlane,
-    netstack::{OutputLease, PacketDriver, capture_scope_with_output},
+    netstack::{OutputLease, PacketDriver, capture_scope_with_output, congestion_control},
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints},
 };
 use anyhow::{Context as _, ensure};
@@ -562,6 +562,7 @@ async fn run_owned(
     let mut pairs = Vec::with_capacity(1 + usize::from(tun.host_facts));
     let prepared_scopes = (|| -> anyhow::Result<_> {
         let realms = 1 + usize::from(tun.host_facts);
+        let cc = congestion_control(tun.tcp_congestion_control);
         let pair = capture_scope_with_output(
             u32::from(tun.mtu),
             realms,
@@ -576,6 +577,7 @@ async fn run_owned(
                     ..STANDALONE_TX_CAPS
                 }
             },
+            cc,
             &budget,
         )?;
         let plain_scope = pair.0.scope();
@@ -587,6 +589,7 @@ async fn run_owned(
                 128,
                 u16::MAX as usize,
                 HOST_FACTS_TX_CAPS,
+                cc,
                 &budget,
             )?;
             let scope = pair.0.scope();

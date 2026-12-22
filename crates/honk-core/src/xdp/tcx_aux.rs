@@ -285,6 +285,7 @@ impl PreparedAux {
         optional: bool,
         realm: u32,
         index: usize,
+        cc: honk_netstack::CongestionControl,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         Self::prepare(
@@ -293,6 +294,7 @@ impl PreparedAux {
             Self::device_name(index),
             None,
             optional,
+            cc,
             AuxLinkWatch::new(root)?,
             root,
         )
@@ -304,6 +306,7 @@ impl PreparedAux {
         index: usize,
         capture_interfaces: impl ExactSizeIterator<Item = &'a str>,
         sibling_hosts: impl Iterator<Item = &'a str> + Clone,
+        cc: honk_netstack::CongestionControl,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         ensure!(
@@ -317,17 +320,20 @@ impl PreparedAux {
             Self::host_device_name(index),
             Some(host_count),
             true,
+            cc,
             AuxLinkWatch::new_host(root, capture_interfaces, sibling_hosts)?,
             root,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         name: &str,
         realm: u32,
         inner_name: String,
         host_count: Option<usize>,
         optional: bool,
+        cc: honk_netstack::CongestionControl,
         watch: AuxLinkWatch,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
@@ -335,7 +341,7 @@ impl PreparedAux {
             .and_then(|link| startup_link(link, true, optional))
             .with_context(|| format!("admit auxiliary interface {name}"))?;
         let mtu = link.map_or(1280, |link| link.mtu);
-        let (scope, owner) = auxiliary_scope(mtu, root)?;
+        let (scope, owner) = auxiliary_scope(mtu, cc, root)?;
         let auxiliary_budget = scope
             .auxiliary_budget()
             .context("missing auxiliary slice")?;
@@ -1142,7 +1148,7 @@ mod tests {
         use honk_datapath::buffer::TxClass;
 
         let root = MemoryBudget::new(32 << 20);
-        let (scope, owner) = auxiliary_scope(1500, &root)?;
+        let (scope, owner) = auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &root)?;
         let auxiliary = scope.auxiliary_budget().unwrap();
         let _records = Records::new(auxiliary, "honk-host-0".len() + "up".len())?;
         assert_eq!(root.used(), 4 << 20);

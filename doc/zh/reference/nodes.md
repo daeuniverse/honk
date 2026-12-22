@@ -76,6 +76,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒数；`0` 表示关闭 |
 | `wg_reserved` | byte[3]? | null | WARP 客户端标识；driver 将其保留在报文头第 1–3 字节；全零等同于省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/来源前缀；派生身份前掩码主机位、排序并去重；显式空列表会拒绝 |
+| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道内 TCP 拥塞控制：`cubic`（默认，序列化时省略）或 `bbr`（BBRv3，不含 ECN）。仅 WireGuard 支持；其他协议会告警并剥离。不参与节点身份派生；热重载修改该字段会替换活动隧道且不计为节点失败。 |
 | `mark` | u32? | `null` | 结构化模型中的出站 `SO_MARK`；不是 dae 分享链接查询参数。 |
 | `tags` | string[] | `[]` | 分类元数据；不是 dae 分享链接查询参数。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 导入与运行时归属元数据。 |
@@ -305,7 +306,7 @@ XHTTP 身份还包含有效的 TLS/明文安全配置，以及全部已接受的
 
 WebSocket 的非空规范 header map 也参与身份派生。header 名称大小写、插入顺序与等值别名不改变身份，值不同则改变身份；省略或空 map 保留原有身份。
 
-WireGuard 身份包含规范化的端点 host/port、解码后的私钥/公钥/预共享密钥、本地隧道主机地址、reserved 字节、已掩码/排序/去重的 allowed IPs，以及有效 UDP 权限。数字端点表示和 DNS ASCII 大小写会规范化；本地隧道地址的 `/长度` 后缀会被舍弃，但不会掩码主机位，因此不改变身份。全零 PSK 或 reserved 等同于省略。MTU 和 persistent keepalive 仅调优同一个认证 peer，不选择另一条拨号路径，因此不参与身份；显示名称、tags、mark 和来源元数据同样不参与。其他协议已有的身份规则不变。
+WireGuard 身份包含规范化的端点 host/port、解码后的私钥/公钥/预共享密钥、本地隧道主机地址、reserved 字节、已掩码/排序/去重的 allowed IPs，以及有效 UDP 权限。数字端点表示和 DNS ASCII 大小写会规范化；本地隧道地址的 `/长度` 后缀会被舍弃，但不会掩码主机位，因此不改变身份。全零 PSK 或 reserved 等同于省略。MTU、persistent keepalive 和 `wg_tcp_congestion_control` 仅调优同一个认证 peer，不选择另一条拨号路径，因此不参与身份；显示名称、tags、mark 和来源元数据同样不参与。其他协议已有的身份规则不变。
 
 拼接前，每个原始凭据字段、拨号形态字段和有效的 `host` 值都会将 `\` 转义为 `\\`，将 `|` 转义为 `\|`。拼接后的指纹不再转义。通过 `Config::validate` 的节点，不同身份字段必然产生不同的 hash 输入。完整配置校验拒绝的节点不受此保证，即使 `Node::from_share_link` 能为其派生 ID。
 
@@ -354,7 +355,7 @@ Auto、native、XUDP、Mux.Cool 与关闭 UDP 的节点 ID 不变。直接选择
 | VMess UoT v2 | 带地址的数据报通过 VMess TCP 流传输。与 sing-box 1.12.4 入站的回环测试覆盖单跳 VMess 和 SOCKS5 → VMess 链。 |
 
 
-WireGuard 使用相同的 `network` 数据包权限：省略、`udp` 或 `tcp,udp` 允许 UDP，`tcp` 关闭 UDP；这不会禁止 TCP。隧道内是三层网络：TCP/UDP 目标按数字地址连接（目标域名只是元数据，不会在远端解析），并且必须落在 `wg_allowed_ips` 内，否则该流被拒绝，且不发送任何报文——TCP 视为目标失败，UDP 视为 policy 拒绝。目标所属的 IP 族若没有配置隧道地址，向该目标发起 TCP 拨号或打开 UDP 关联也会在握手开始前被拒绝，并视为目标失败。peer 从 `wg_allowed_ips` 之外发来的数据报会被丢弃。隧道内的 RST 或 ICMP 不可达是目标的拒绝；握手未完成，或会话过期、隧道在流使用期间丢失，则是节点失败。认证失败的数据报被静默丢弃，不计入节点。每个控制面有一个隧道注册表，由它的 reload generation 和 DNS fork 共用；没有 runtime 的拨号使用另一个进程级注册表。在同一注册表内，隧道由密钥对加上端点主机字符串与端口标识。完整隧道设置（包括 MTU 与 keepalive）匹配的 runtime 共享同一条活动隧道，因为到同一 peer 的相同密钥对的两个会话会使彼此的握手失效。密钥对与端点相同但设置不同的节点会替换活动隧道，并以 runtime 已关闭错误关闭其上的流（这不是节点失败）；因此共享密钥对与端点的节点必须在所有隧道设置上一致，否则会不断互相替换。同一密钥对用于不同端点（WARP 式列表）则是相互独立的隧道。隧道键比较规范化后的主机字符串，不解析地址：主机名与其解析出的 IP 地址，或同一服务器的 IPv4 与 IPv6 字面量，是不同的端点，会建立各自独立的隧道与会话。参见 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
+WireGuard 使用相同的 `network` 数据包权限：省略、`udp` 或 `tcp,udp` 允许 UDP，`tcp` 关闭 UDP；这不会禁止 TCP。隧道内是三层网络：TCP/UDP 目标按数字地址连接（目标域名只是元数据，不会在远端解析），并且必须落在 `wg_allowed_ips` 内，否则该流被拒绝，且不发送任何报文——TCP 视为目标失败，UDP 视为 policy 拒绝。目标所属的 IP 族若没有配置隧道地址，向该目标发起 TCP 拨号或打开 UDP 关联也会在握手开始前被拒绝，并视为目标失败。peer 从 `wg_allowed_ips` 之外发来的数据报会被丢弃。隧道内的 RST 或 ICMP 不可达是目标的拒绝；握手未完成，或会话过期、隧道在流使用期间丢失，则是节点失败。认证失败的数据报被静默丢弃，不计入节点。每个控制面有一个隧道注册表，由它的 reload generation 和 DNS fork 共用；没有 runtime 的拨号使用另一个进程级注册表。在同一注册表内，隧道由密钥对加上端点主机字符串与端口标识。完整隧道设置（包括 MTU、keepalive 与 `wg_tcp_congestion_control`）匹配的 runtime 共享同一条活动隧道，因为到同一 peer 的相同密钥对的两个会话会使彼此的握手失效。密钥对与端点相同但设置不同的节点会替换活动隧道，并以 runtime 已关闭错误关闭其上的流（这不是节点失败）；因此共享密钥对与端点的节点必须在所有隧道设置上一致，否则会不断互相替换。同一密钥对用于不同端点（WARP 式列表）则是相互独立的隧道。隧道键比较规范化后的主机字符串，不解析地址：主机名与其解析出的 IP 地址，或同一服务器的 IPv4 与 IPv6 字面量，是不同的端点，会建立各自独立的隧道与会话。参见 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
 
 一个进程内所有隧道从同一份内存预算分配隧道内流的缓冲：有效内存（主机与 cgroup 限制中可读取的较小值）的八分之一，限制在 64 MiB 到 4 GiB 之间（有效内存未知时 256 MiB）。每条已接纳的 TCP 流预留约 33 KiB。仅按预算计算，64 MiB 下限（有效内存不超过 512 MiB）约容纳 2,000 条并发内部流，256 MiB（2 GiB）约 8,000 条，1 GiB（8 GiB）约 32,000 条。流超出该保底的窗口也取自同一预算，所以少数高速下载会先于大量空闲流耗尽预算。单条隧道最多承载 4,096 条流，并运行在一个核上。每个注册表分别按其固定开销限制活动隧道数（每条 4 MiB，最多 128 条，上限由进程内存份额推导）：有效内存不超过 512 MiB 时 16 条，2 GiB 时 64 条，4 GiB 及以上 128 条。每个注册表独立计数并淘汰自己的隧道，因此同一进程中的多个注册表各自都能达到该上限。达到上限时，未被使用的隧道会被回收以腾出位置；该注册表中所有隧道都在使用时，新拨号以本地容量拒绝，这不是节点失败。
 
@@ -867,6 +868,7 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 | `reserved` | `wg_reserved` | `client_id`、`client-id`；三个逗号分隔的十进制字节，或解码后恰好三个字节的 base64 |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗号分隔 IP/CIDR，省略时默认两个全路由前缀 |
 | `udp` | `network` | `1`/`true` 允许，`0`/`false` 关闭；若同时给出数据包 `network` 则必须一致 |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不区分大小写的 `cubic`（默认，编码分享链接时省略）或 `bbr` |
 
 WireGuard query 别名忽略 ASCII 大小写。缺少本地地址时不会编造地址。URI `peers` payload 与 AmneziaWG 线协议混淆参数不受支持，不会静默降级。端点使用既有 Node host/port 字段。Mihomo `peers` 与 sing-box endpoint 映射见[订阅参考](./subscription.md)。
 

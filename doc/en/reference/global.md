@@ -604,6 +604,7 @@ At least one interface across `xdp.lan`, `xdp.wan`, or `xdp.host` is required.
 | `dns_projection` | `true` (when `lan` or `host` is set) | Strict `true` or `false`. Permitted only when `lan` or `host` is non-empty; WAN-only XDP rejects any explicit boolean. See [XDP Endpoint DNS projection](#xdp-endpoint-dns-projection). Restart required. |
 | `poll_mode` | `adaptive` (policy) | `event` or `adaptive`. Both start in Event; Busy activates only with matching `busy_poll` and `calibration`. **Hot-reloadable** (resets local qualification, not process quota or debt). See [Bounded adaptive polling](#bounded-adaptive-polling). |
 | `busy_poll { ... }` | none | Optional singleton block of 9 required unsigned decimal integers + optional singleton `calibration { ... }` child. **Hot-reloadable.** See [Bounded adaptive polling](#bounded-adaptive-polling). |
+| `tcp_congestion_control` | `cubic` | `cubic` or `bbr` (BBRv3, excluding ECN) for userspace TCP across primary XDP realms and auxiliary L3 LAN / Host scopes. Omitted and explicit `cubic` are equivalent on reload; explicit `null` and `datapath.tc` usage are rejected. Changing the effective algorithm requires restart. Keep `cubic` on low-loss LANs; use `bbr` on high-BDP, lossy, or weak wireless links. |
 
 Endpoint terminates relayed Direct TCP/UDP locally and opens new outbound sockets; selecting XDP does not make every packet a relay. See [migrating a flat datapath configuration](../../migration/en/datapath-v2.md).
 
@@ -748,6 +749,7 @@ routing {
 | `rule_priority` | Required first priority P; `P >= 1` and checked `P+4 < 32766`. All five priorities `[P,P+4]` must be unused. |
 | `host_facts` | Optional strict boolean, default `false`. `true` requires `queues: 1`, a `packet-ebpf` build and real source capture. Changes require restart. |
 | `capture { ... }` | Required, 1–64 canonical CIDR networks in configured address families. Host bits and mutually containing redundant prefixes are rejected; entries are sorted and deduplicated. Only bare prefixes are accepted, without keyed entries or nested blocks. |
+| `tcp_congestion_control` | Optional, default `cubic` (omitted when serialized); `cubic` or `bbr` (BBRv3, excluding ECN) for plain and `host_facts` TUN scopes. Explicit `null` is rejected; changing the effective algorithm requires restart. Keep `cubic` on low-loss local links; use `bbr` on high-BDP, lossy, or remote-client links. |
 
 TUN rejects XDP interface, binding and polling settings. Dae includes may extend the same `tun` block with distinct settings; a repeated field or `capture` block is an error. Structured input takes one `tun` object.
 
@@ -824,9 +826,9 @@ it does not fall back to plain on source errors. The original source expiry is n
 refreshed by read delay. Generated replies provide no original operation or
 pre-NAT/TTL equivalence.
 
-Changing the backend or any canonical TUN device setting, including `queues` and
-`host_facts`, requires a restart. Omission is equivalent to MTU 1500,
-`queues: 1` and `host_facts: false`. Policy/group/DNS/subscription/mode updates retain
+Changing the backend or any canonical TUN device setting, including `queues`,
+`host_facts` and `tcp_congestion_control`, requires a restart. Omission is equivalent to MTU 1500,
+`queues: 1`, `host_facts: false` and `tcp_congestion_control: cubic`. Policy/group/DNS/subscription/mode updates retain
 the FDs and scopes. Semantic `dns.bind` changes still require restart. Normal joined stop
 removes capture first, drains actual owners, then removes owned rules/guards and
 the receipt to restore main routing. Failure or unconfirmed cleanup retains

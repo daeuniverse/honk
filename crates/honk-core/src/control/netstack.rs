@@ -24,9 +24,9 @@ use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
 #[cfg(target_os = "linux")]
 use honk_netstack::wire::icmp::Quote;
 use honk_netstack::{
-    AcceptOpts, Config, DropReason, FlowId, MemoryBudget, MemoryReservation, Mode, Ready,
-    ReceiveOptions, Rx, RxMeta, SourceContext, Stack, StackStats, SynInfo, Transmit, TxCaps,
-    UdpError,
+    AcceptOpts, Config, CongestionControl, DropReason, FlowId, MemoryBudget, MemoryReservation,
+    Mode, Ready, ReceiveOptions, Rx, RxMeta, SourceContext, Stack, StackStats, SynInfo, Transmit,
+    TxCaps, UdpError,
 };
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
@@ -63,6 +63,16 @@ pub(crate) use self::{
     physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch, SCOPE_BULK_TIERS},
     realm::{capture_realm_for_workers, capture_tun_realm},
 };
+
+#[cfg(target_os = "linux")]
+pub(crate) fn congestion_control(
+    cc: honk_config::datapath::TcpCongestionControl,
+) -> CongestionControl {
+    match cc {
+        honk_config::datapath::TcpCongestionControl::Cubic => CongestionControl::Cubic,
+        honk_config::datapath::TcpCongestionControl::Bbr => CongestionControl::Bbr,
+    }
+}
 #[cfg(target_os = "linux")]
 use self::{
     fragment_peer::FragmentPeer,
@@ -123,6 +133,7 @@ pub(crate) fn capture_scope(
         bulk_frames,
         usize::try_from(mtu.max(1280))?,
         TxCaps::NONE,
+        CongestionControl::Cubic,
         budget,
     )
 }

@@ -1074,7 +1074,8 @@ fn ordinary_flush_completes_under_the_held_scope_lock() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn auxiliary_flush_waits_for_the_binding_transaction_and_observes_pause() {
-    let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+    let (scope, owner) =
+        auxiliary_scope(1420, CongestionControl::Cubic, &MemoryBudget::new(4 << 20)).unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1420, || true).unwrap();
     let (mut flow, _) = handshake(
@@ -1121,7 +1122,7 @@ fn export_final_ack(scope: &PacketScope, io: &mut FlowIo, now: Instant) -> Outpu
 fn auxiliary_short_connections_share_one_timewait_window() -> anyhow::Result<()> {
     for limit in [CAPTURE_MEMORY, 512 << 20] {
         let root = MemoryBudget::new(limit);
-        let (scope, owner) = auxiliary_scope(1420, &root)?;
+        let (scope, owner) = auxiliary_scope(1420, CongestionControl::Cubic, &root)?;
         let mut driver = owner.hand_off();
         driver.resume_auxiliary(1420, || true)?;
         let now = Instant::now();
@@ -1524,7 +1525,9 @@ fn overflow_retirement_drop_and_completion_wake_auxiliary_pause_drain() {
     // A synchronous reentrant mutex deadlock cannot be interrupted by a Tokio timer.
     let worker = std::thread::spawn(move || {
         for cancel in [false, true] {
-            let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+            let (scope, owner) =
+                auxiliary_scope(1420, CongestionControl::Cubic, &MemoryBudget::new(4 << 20))
+                    .unwrap();
             let mut driver = owner.hand_off();
             driver.resume_auxiliary(1420, || true).unwrap();
             let (flow, _) = handshake(
@@ -1576,7 +1579,8 @@ fn overflow_retirement_drop_and_completion_wake_auxiliary_pause_drain() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stale_primary_retirement_token_survives_slot_reuse_and_rebind() {
-    let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+    let (scope, owner) =
+        auxiliary_scope(1420, CongestionControl::Cubic, &MemoryBudget::new(4 << 20)).unwrap();
     let mut driver = owner.hand_off();
     let client = "192.0.2.4:40000".parse().unwrap();
     driver.resume_auxiliary(1420, || true).unwrap();
@@ -2322,8 +2326,16 @@ async fn mobile_budget_funds_the_configured_stack_share() {
     }
     for (mib, stack_mib, expected_slots, waiters) in [(24, 12, 256, 64), (32, 16, 341, 85)] {
         let budget = MemoryBudget::new(mib << 20);
-        let (scope, owner) = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &budget)
-            .expect("mobile capture must fit without a desktop-sized reservation");
+        let (scope, owner) = capture_scope_with_output(
+            1500,
+            1,
+            64,
+            1500,
+            TxCaps::NONE,
+            CongestionControl::Cubic,
+            &budget,
+        )
+        .expect("mobile capture must fit without a desktop-sized reservation");
         let slots = scope.0.device.configured_slots;
         assert_eq!(
             (slots, scope.0.protocol().unwrap().waiters.len()),
@@ -2354,9 +2366,17 @@ async fn mobile_budget_funds_the_configured_stack_share() {
         assert_eq!(budget.used(), 0);
     }
     let tiny = MemoryBudget::new(128 << 10);
-    let err = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &tiny)
-        .err()
-        .expect("unfunded packet stack accepted");
+    let err = capture_scope_with_output(
+        1500,
+        1,
+        64,
+        1500,
+        TxCaps::NONE,
+        CongestionControl::Cubic,
+        &tiny,
+    )
+    .err()
+    .expect("unfunded packet stack accepted");
     assert_eq!(
         err.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::OutOfMemory
@@ -2400,6 +2420,7 @@ async fn capture_limits_scale_across_realms_and_workers() -> anyhow::Result<()> 
                     true,
                     crate::xdp::InterfaceRole::Lan,
                     TxCaps::NONE,
+                    CongestionControl::Cubic,
                     &budget,
                 )?;
                 let stats = region.change();
@@ -2423,8 +2444,15 @@ async fn capture_limits_scale_across_realms_and_workers() -> anyhow::Result<()> 
                 drop(realm);
                 assert_eq!(budget.used(), 0);
             }
-            let (scope, owner) =
-                capture_scope_with_output(1500, realms, 128, 65535, TxCaps::NONE, &budget)?;
+            let (scope, owner) = capture_scope_with_output(
+                1500,
+                realms,
+                128,
+                65535,
+                TxCaps::NONE,
+                CongestionControl::Cubic,
+                &budget,
+            )?;
             assert_eq!(scope.0.device.configured_slots, slots);
             assert_eq!(scope.0.protocol().unwrap().waiters.len(), waiters);
             owner.shutdown().await;
@@ -2455,7 +2483,7 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
     ] {
         let root = MemoryBudget::new(mib << 20);
         let region = Region::new(&INSTRUMENTED_SYSTEM);
-        let (scope, owner) = auxiliary_scope(1500, &root)?;
+        let (scope, owner) = auxiliary_scope(1500, CongestionControl::Cubic, &root)?;
         let stats = region.change();
         let idle = stats.bytes_allocated - stats.bytes_deallocated;
         let child = scope.auxiliary_budget().unwrap();
@@ -2470,7 +2498,7 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
         let mut driver = owner.hand_off();
         for mtu in [1500, 1280, 1420, 9000] {
             driver.resume_auxiliary(mtu, || true)?;
-            let mut cfg = auxiliary::config(mtu, child)?;
+            let mut cfg = auxiliary::config(mtu, CongestionControl::Cubic, child)?;
             assert_eq!(cfg.max_flows as usize, live);
             assert_eq!(cfg.memory_limit, pool_kib << 10);
             let charged = child.used();
@@ -2498,6 +2526,162 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
         owner.shutdown().await;
         drop(scope);
         assert_eq!(root.used(), 0);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tun_xdp_and_auxiliary_wire_congestion_control_across_budgets_rebinds_and_live_tcp()
+-> anyhow::Result<()> {
+    use CongestionControl::{Bbr, Cubic};
+    use tokio::io::AsyncWriteExt as _;
+    fn overhead(scope: &PacketScope) -> usize {
+        let p = scope.0.protocol().unwrap();
+        p.stack.as_ref().unwrap().overhead_reserved()
+    }
+    fn budgets(bytes: usize) -> (Arc<MemoryBudget>, Arc<MemoryBudget>) {
+        (MemoryBudget::new(bytes), MemoryBudget::new(bytes))
+    }
+    async fn shutdown_all(owners: Vec<PacketOwner>) {
+        for owner in owners {
+            owner.shutdown().await;
+        }
+    }
+    async fn assert_live_cc(scope: &PacketScope, bbr: bool) {
+        let now = Instant::now();
+        let client: SocketAddr = "192.0.2.42:51000".parse().unwrap();
+        let (mut io, server_seq) = handshake(scope, now, client, 1_000);
+        let flow = io.flow_id();
+        io.write_all(&[0xab; 4096]).await.unwrap();
+        let t1 = now + Duration::from_millis(10);
+        scope.drive(t1);
+        let mut ack_seq = server_seq;
+        while let Poll::Ready(Some(pkt)) = scope.poll_output(&mut context()) {
+            let ip = wire::parse_ip(pkt.packet()).unwrap();
+            assert_eq!(ip.proto, wire::PROTO_TCP);
+            let tcp_bytes = &pkt.packet()[ip.payload];
+            let (hdr, off) = tcp::parse(tcp_bytes).unwrap();
+            ack_seq = ack_seq.max(hdr.seq.wrapping_add((tcp_bytes.len() - off) as u32));
+            pkt.release();
+        }
+        assert_ne!(ack_seq, server_seq, "expected transmitted TCP payload");
+        let ack = segment(client, 1_001, ack_seq, tcp::ACK, &[]);
+        assert_eq!(
+            scope.receive(&ack, t1 + Duration::from_millis(20)),
+            Rx::Consumed
+        );
+        let p = scope.0.protocol().unwrap();
+        let stats = p.stack.as_ref().unwrap().tcp_stats(flow).unwrap();
+        drop((p, io));
+        assert_eq!(stats.estimated_bw.is_some(), bbr, "{stats:?}");
+        if bbr {
+            assert!(stats.estimated_bw.is_some_and(|bw| bw > 0), "{stats:?}");
+            assert!(stats.pacing_rate.is_some_and(|r| r > 0) && stats.ssthresh == u32::MAX);
+        }
+    }
+    // 1. TUN multi-queue (capture_tun_realm): 64..=1024 MiB x 1..=8 queues + live TCP.
+    for mib in [64usize, 128, 256, 384, 1024] {
+        for queues in [1, 2, 4, 8] {
+            let (cb, bb) = budgets(mib << 20);
+            let (cr, co) = capture_tun_realm(1500, queues, TxCaps::ALL, Cubic, &cb)?;
+            let (br, bo) = capture_tun_realm(1500, queues, TxCaps::ALL, Bbr, &bb)?;
+            for (cs, bs) in cr.owners().iter().zip(br.owners()) {
+                assert!(overhead(bs) > overhead(cs), "TUN {mib} MiB {queues}q");
+            }
+            drop((cr, co, br, bo));
+            assert_eq!((cb.used(), bb.used()), (0, 0));
+        }
+    }
+    let b = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, owners) = capture_tun_realm(1500, 2, TxCaps::NONE, Bbr, &b)?;
+    assert_live_cc(realm.owner(0).unwrap(), true).await;
+    shutdown_all(owners).await;
+    drop(realm);
+    assert_eq!(b.used(), 0);
+    // 2. TUN single-queue / host_facts (capture_scope_with_output): overhead + live TCP.
+    let single = |caps, cc, b: &Arc<MemoryBudget>| {
+        capture_scope_with_output(1500, 2, 128, u16::MAX as usize, caps, cc, b)
+    };
+    for caps in [TxCaps::ALL, TxCaps::NONE] {
+        let (cb, bb) = budgets(CAPTURE_MEMORY);
+        let (cs, co) = single(caps, Cubic, &cb)?;
+        let (bs, bo) = single(caps, Bbr, &bb)?;
+        assert!(overhead(&bs) > overhead(&cs));
+        if caps == TxCaps::NONE {
+            assert_live_cc(&cs, false).await;
+            assert_live_cc(&bs, true).await;
+        }
+        shutdown_all(vec![co, bo]).await;
+        drop((cs, bs));
+        assert_eq!((cb.used(), bb.used()), (0, 0));
+    }
+    // 3. XDP primary realm (capture_realm_for_workers) across 1..=4 workers + live TCP.
+    let role = crate::xdp::InterfaceRole::Lan;
+    for workers in [1, 2, 4] {
+        let (cb, bb) = budgets(CAPTURE_MEMORY);
+        let (cr, co) = capture_realm_for_workers(
+            1500,
+            1,
+            256,
+            workers,
+            1,
+            true,
+            role,
+            TxCaps::NONE,
+            Cubic,
+            &cb,
+        )?;
+        let (br, bo) = capture_realm_for_workers(
+            1500,
+            1,
+            256,
+            workers,
+            1,
+            true,
+            role,
+            TxCaps::NONE,
+            Bbr,
+            &bb,
+        )?;
+        for (cs, bs) in cr.owners().iter().zip(br.owners()) {
+            assert!(overhead(bs) > overhead(cs), "XDP {workers}w");
+        }
+        if workers == 1 {
+            assert_live_cc(cr.owner(0).unwrap(), false).await;
+            assert_live_cc(br.owner(0).unwrap(), true).await;
+        }
+        shutdown_all(co).await;
+        shutdown_all(bo).await;
+        drop((cr, br));
+        assert_eq!((cb.used(), bb.used()), (0, 0));
+    }
+    // 4. XDP auxiliary scope (L3 LAN & Host) across 32..=4096 MiB + MTU rebind + live TCP.
+    for mib in [32usize, 384, 512, 2048, 4096] {
+        let (cr, br) = budgets(mib << 20);
+        let (cs, co) = auxiliary_scope(1500, Cubic, &cr)?;
+        let (bs, bo) = auxiliary_scope(1500, Bbr, &br)?;
+        let (mut cd, mut bd) = (co.hand_off(), bo.hand_off());
+        for mtu in [1500u32, 1280, 1420, 9000] {
+            cd.resume_auxiliary(mtu, || true)?;
+            bd.resume_auxiliary(mtu, || true)?;
+            assert!(overhead(&bs) > overhead(&cs), "aux {mib} MiB mtu={mtu}");
+            if mib == 32 && mtu == 1420 {
+                assert_live_cc(&cs, false).await;
+                assert_live_cc(&bs, true).await;
+            }
+            for d in [&mut cd, &mut bd] {
+                d.begin_auxiliary_pause()?;
+                d.drain_auxiliary().await?;
+            }
+        }
+        drop((cd, bd));
+        for o in [co, bo] {
+            o.reclaim().await;
+            o.shutdown().await;
+        }
+        drop((cs, bs));
+        assert_eq!((cr.used(), br.used()), (0, 0));
     }
     Ok(())
 }

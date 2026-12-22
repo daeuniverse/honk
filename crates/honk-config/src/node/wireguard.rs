@@ -6,6 +6,8 @@ use base64::Engine as _;
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::datapath::TcpCongestionControl;
+
 /// A decoded WireGuard key. Debug output never exposes credential bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WireGuardKey([u8; 32]);
@@ -64,6 +66,7 @@ pub struct WireGuardConfig {
     pub reserved: Option<[u8; 3]>,
     pub allowed_ips: Vec<IpNet>,
     pub network: Option<String>,
+    pub tcp_congestion_control: TcpCongestionControl,
 }
 
 impl Default for WireGuardConfig {
@@ -82,6 +85,7 @@ impl Default for WireGuardConfig {
                 "::/0".parse().expect("constant IPv6 network"),
             ],
             network: None,
+            tcp_congestion_control: TcpCongestionControl::Cubic,
         }
     }
 }
@@ -180,7 +184,7 @@ impl WireGuardConfig {
     }
 
     pub(crate) fn identity_fingerprint(&self) -> String {
-        // MTU and keepalive tune this peer; they do not select another authenticated path.
+        // MTU, keepalive and TCP congestion control tune this peer; they do not select another authenticated path.
         serde_json::to_string(&(
             &self.private_key,
             &self.public_key,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::validation::{ValidationFailure, semantic_error};
 use super::xhttp::deserialize_xhttp;
+use crate::datapath::TcpCongestionControl;
 use crate::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath, SourceRef,
     report_detailed_diagnostics,
@@ -157,6 +158,7 @@ flat_node_wire! { 'a;
     #[serde(default)] wg_keepalive: Option<u16> => #[serde(skip_serializing_if = "Option::is_none")] Option<u16>,
     #[serde(default)] wg_reserved: Option<[u8; 3]> => #[serde(skip_serializing_if = "Option::is_none")] Option<[u8; 3]>,
     #[serde(default)] wg_allowed_ips: Option<Vec<ipnet::IpNet>> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a [ipnet::IpNet]>,
+    #[serde(default)] wg_tcp_congestion_control: Option<TcpCongestionControl> => #[serde(skip_serializing_if = "Option::is_none")] Option<TcpCongestionControl>,
     #[serde(default, rename = "peers", alias = "wg_peers", deserialize_with = "raw_presence")] wg_peers: bool,
     #[serde(default)] hops: Vec<String> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a [String]>,
     #[serde(default)] mark: Option<u32> => Option<u32>,
@@ -458,6 +460,10 @@ impl FlatNode {
         strip!(self.wg_keepalive.is_some() && !wireguard, wg_keepalive);
         strip!(self.wg_reserved.is_some() && !wireguard, wg_reserved);
         strip!(self.wg_allowed_ips.is_some() && !wireguard, wg_allowed_ips);
+        strip!(
+            self.wg_tcp_congestion_control.is_some() && !wireguard,
+            wg_tcp_congestion_control
+        );
 
         if !dropped.is_empty() {
             diagnostics.push(DetailedDiagnostic::warning(
@@ -689,6 +695,7 @@ impl FlatNode {
                     persistent_keepalive: flat.wg_keepalive,
                     reserved: flat.wg_reserved,
                     network: flat.network.take(),
+                    tcp_congestion_control: flat.wg_tcp_congestion_control.unwrap_or_default(),
                     ..WireGuardConfig::default()
                 };
                 if let Some(allowed_ips) = flat.wg_allowed_ips.take() {
@@ -871,6 +878,9 @@ impl<'a> WireOptions<'a> {
                 wire.wg_keepalive = config.persistent_keepalive;
                 wire.wg_reserved = config.reserved;
                 wire.wg_allowed_ips = Some(&config.allowed_ips);
+                wire.wg_tcp_congestion_control = (config.tcp_congestion_control
+                    != TcpCongestionControl::Cubic)
+                    .then_some(config.tcp_congestion_control);
                 wire.network = config.network.as_deref();
             }
             OutboundConfig::Chain(config) => wire.hops = Some(&config.hops),

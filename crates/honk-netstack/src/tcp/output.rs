@@ -9,9 +9,11 @@ use crate::wire::{
     tcp::{self as wire_tcp, ACK, FIN, Header, Options, PSH, RST, SYN},
 };
 
+use super::bbr::Bbr;
+use super::cc::Cc;
 use super::pacing::Pacer;
 use super::ring::Pool;
-use super::sent::{APP_LIMITED, Descriptor, FIN as SENT_FIN, Stamp};
+use super::sent::{Descriptor, FIN as SENT_FIN};
 use super::{Room, Tcb, TcpState};
 
 pub enum Output {
@@ -56,12 +58,10 @@ struct Selection {
     pacer: Option<Pacer>,
     pacing_deadline: Option<Instant>,
     retrans_cursor: u32,
-    cwnd_limited: bool,
     tlp_due: bool,
     refused: bool,
     probe: bool,
     pipe: u32,
-    unsent_left: usize,
 }
 
 impl Selection {
@@ -71,12 +71,10 @@ impl Selection {
             // Even an overdue data wakeup must survive a control-only pull.
             pacing_deadline: t.pacing_deadline.filter(|_| !request.payload_allowed),
             retrans_cursor: t.sent.retrans_cursor,
-            cwnd_limited: t.cwnd_limited,
             tlp_due: t.tlp_due,
             refused: false,
             probe: false,
             pipe: 0,
-            unsent_left: 0,
         }
     }
 
@@ -86,7 +84,6 @@ impl Selection {
         }
         t.pacing_deadline = self.pacing_deadline;
         t.sent.retrans_cursor = self.retrans_cursor;
-        t.cwnd_limited = self.cwnd_limited;
         t.tlp_due = self.tlp_due;
     }
 
@@ -112,7 +109,10 @@ impl Selection {
         rate: Option<u64>,
     ) -> bool {
         let deadline = rate.and_then(|rate| {
-            let burst = (4 * tso_max as u64).max(super::pacing::BURST_SEGMENTS);
+            let mut burst = (4 * tso_max as u64).max(super::pacing::BURST_SEGMENTS);
+            if matches!(t.cc, Cc::Bbr(_)) {
+                burst = burst.max(u64::from(Bbr::send_quantum(rate, mss) / mss));
+            }
             self.pacer
                 .get_or_insert(t.pacer)
                 .check(now, bytes, rate, mss, burst)
@@ -147,6 +147,30 @@ pub(crate) struct NewBurst {
 }
 
 impl Tcb {
+    // RTO can empty the pipe without retiring a single outstanding byte.
+    fn send_limits(&self, now: Instant) -> (u32, Option<u64>) {
+        if self.sent.outstanding == 0
+            && self.delivery.is_app_limited()
+            && let Cc::Bbr(b) = &self.cc
+        {
+            let (cwnd, rate) = b.idle_limits(super::elapsed_ns(self.epoch, now));
+            return (cwnd, Some(rate));
+        }
+        (self.cc.cwnd(), self.cc.pacing_rate(self.rtt.srtt_us))
+    }
+
+    #[inline]
+    fn send_stamp(&mut self, now: Instant, pipe: u32) -> Descriptor {
+        let ns = super::elapsed_ns(self.epoch, now);
+        if self.sent.outstanding == 0
+            && self.delivery.is_app_limited()
+            && let Cc::Bbr(b) = &mut self.cc
+        {
+            b.restart_idle(ns, self.delivery.delivered);
+        }
+        self.delivery.stamp(ns, pipe, self.sent.total_lost)
+    }
+
     fn burst_credit(
         &self,
         now: Instant,
@@ -167,7 +191,8 @@ impl Tcb {
             || self.ooo_acks != 0
             || self.write_blocked
             || (self.sent.outstanding == 0
-                && now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto())
+                && now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto()
+                && !matches!(self.cc, Cc::Bbr(_)))
         {
             return None;
         }
@@ -183,18 +208,17 @@ impl Tcb {
             .saturating_sub(flight)
             .min((self.snd_wnd as usize).saturating_sub(flight));
         let pipe = self.recovery.pipe(&self.sent, self.sack);
-        let budget = self.recovery.budget(pipe, self.cc.cwnd()) as usize;
+        let (cwnd, rate) = self.send_limits(now);
+        let budget = self.recovery.budget(pipe, cwnd) as usize;
         let mut count = max.min(available / cap).min(budget.div_ceil(cap));
         if count == 0 {
             return None;
         }
         let mss = self.send_mss();
         let mut pacer = self.pacer;
-        if let Some(rate) = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain()) {
+        if let Some(rate) = rate {
             let by_size = rate / 1000 / cap as u64;
-            let burst_cap = (max as u64)
-                .min(by_size.max(super::pacing::BURST_SEGMENTS))
-                .max(super::pacing::BURST_SEGMENTS);
+            let burst_cap = (max as u64).min(by_size).max(super::pacing::BURST_SEGMENTS);
             if pacer
                 .check(now, (cap as u32).min(mss), rate, mss, burst_cap)
                 .is_some()
@@ -284,11 +308,13 @@ impl Tcb {
             self.last_ack_sent = self.rcv_nxt;
             self.full_segments = 0;
         }
-        self.record_new(now, plan.cap, false, 1, plan.cap, false, left);
+        let pipe = self.recovery.pipe(&self.sent, self.sack);
+        self.record_new(now, plan.cap, false, 1, plan.cap, false, pipe);
         plan.remaining -= 1;
         Some(size)
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn record_new(
         &mut self,
@@ -298,65 +324,40 @@ impl Tcb {
         segs: usize,
         seg_size: usize,
         probe: bool,
-        unsent_left: usize,
+        pipe: u32,
     ) {
         let first = self.snd_nxt;
         if self.sent.outstanding == 0 {
             if now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto() {
-                self.cc.restart_idle(self.send_mss());
+                self.cc.restart_after_rto(self.send_mss());
             }
-            // Nothing in flight: a new delivery-rate interval starts here, and a probe
-            // from an earlier burst can no longer be judged by this one's ACKs.
-            self.first_tx_ts = now;
-            self.delivered_ts = now;
+            // A probe from an earlier burst cannot be judged by this one's ACKs.
             self.recovery.rack.tlp = None;
         }
         if fin {
             self.fin_seq = Some(self.snd_nxt.wrapping_add(data as u32));
         }
         self.snd_nxt = self.snd_nxt.wrapping_add(data as u32 + u32::from(fin));
-        // Less than a segment left to send and room in the window: the sender, not the
-        // path, limits this sample (draft-cheng-iccrg-delivery-rate-estimation §3.4).
-        let mss = self.send_mss();
-        let flight = self.recovery.pipe(&self.sent, self.sack) + data as u32;
-        if !probe
-            && !fin
-            && unsent_left < mss as usize
-            && flight + mss <= self.cc.cwnd()
-            && self.sent.lost == 0
-        {
-            self.app_limited_until = (self.delivered + u64::from(flight)).max(1);
-        }
-        for k in 1..=segs {
-            // The last segment ends at the FIN too, which takes one sequence number.
-            let end = if k == segs {
-                first.wrapping_add(data as u32 + u32::from(fin))
-            } else {
-                first.wrapping_add((k * seg_size) as u32)
-            };
+        let flight = pipe + data as u32;
+        let stamp = self.send_stamp(now, pipe);
+        for k in 1..segs {
+            let bytes = (k * seg_size) as u32;
             self.sent.push(Descriptor {
-                end_seq: end,
-                xmit_ts: now,
-                flags: if fin && k == segs { SENT_FIN } else { 0 }
-                    | if self.app_limited_until != 0 {
-                        APP_LIMITED
-                    } else {
-                        0
-                    },
-                delivered: self.delivered,
-                delivered_ts: self.delivered_ts,
-                first_tx_ts: self.first_tx_ts,
+                end_seq: first.wrapping_add(bytes),
+                tx_in_flight: pipe + bytes,
+                ..stamp
             });
         }
+        // The last (usually only) segment includes the FIN sequence slot.
+        self.sent.push(Descriptor {
+            end_seq: self.snd_nxt,
+            flags: stamp.flags | if fin { SENT_FIN } else { 0 },
+            tx_in_flight: flight + u32::from(fin),
+            ..stamp
+        });
         self.pacer.sent(data as u32);
-        let ts = self.timestamp(now);
-        self.recovery.sent_bytes(data as u32, false, ts);
-        if !probe {
-            let pipe = self.recovery.pipe(&self.sent, self.sack);
-            if pipe + self.send_mss() > self.cc.cwnd() {
-                self.cwnd_limited = true;
-            }
-        } else {
+        self.recovery.sent_bytes(data as u32, None);
+        if probe {
             self.recovery.rack.start_tlp(self.snd_nxt, false);
         }
         self.last_data_tx = now;
@@ -589,12 +590,7 @@ impl Tcb {
         if IOV {
             selection.apply(self);
         }
-        let Selection {
-            probe,
-            pipe,
-            unsent_left,
-            ..
-        } = selection;
+        let Selection { probe, pipe, .. } = selection;
         if flags & (ACK | SYN) != 0 && flags & RST == 0 {
             let right = self.wire_right(flags & SYN != 0);
             self.max_adv_right = super::seq::max(self.max_adv_right, right);
@@ -604,6 +600,7 @@ impl Tcb {
             Kind::Reset => self.rst_pending = false,
             Kind::Syn => {
                 self.syn_due = false;
+                self.rtt.synack_ambiguous |= self.syn_sent.is_some();
                 self.syn_sent.get_or_insert(now);
                 self.snd_nxt = self.iss.wrapping_add(1);
                 if self.rto_deadline.is_none() {
@@ -613,7 +610,7 @@ impl Tcb {
             Kind::Ack => {}
             Kind::Probe => self.probe_due = false,
             Kind::New { data, fin, .. } => {
-                self.record_new(now, data, fin, segs, seg_size, probe, unsent_left);
+                self.record_new(now, data, fin, segs, seg_size, probe, pipe);
                 if !probe {
                     self.rearm_pto(now);
                 }
@@ -625,37 +622,42 @@ impl Tcb {
                 fin,
                 ..
             } => {
-                if pipe == 0 {
-                    self.first_tx_ts = now;
-                    self.delivered_ts = now;
-                }
                 let end = start.wrapping_add(data as u32 + u32::from(fin));
                 if segs == 1 {
                     self.sent.split(index, end);
                 }
-                let stamp = Stamp {
-                    delivered: self.delivered,
-                    delivered_ts: self.delivered_ts,
-                    first_tx_ts: self.first_tx_ts,
-                    app_limited: self.app_limited_until != 0,
-                };
+                let first_head_retrans = !probe
+                    && start == self.snd_una
+                    && self.sent.queue[index].flags & super::sent::EVER_RETRANS == 0;
+                let mut stamp = self.send_stamp(now, pipe);
                 for i in index..index + segs {
-                    self.sent.retransmitted(i, now, &stamp);
+                    self.sent.retransmitted(i, &mut stamp);
                     if self.sack {
                         self.recovery
                             .rack
-                            .on_retransmit(self.sent.queue[i].end_seq, now);
+                            .on_retransmit(self.sent.queue[i].end_seq, stamp.xmit_ts);
                     }
                 }
                 self.pacer.sent(data as u32);
                 let ts = self.timestamp(now);
                 self.recovery
-                    .sent_bytes(data as u32 + u32::from(fin), true, ts);
+                    .sent_bytes(data as u32 + u32::from(fin), Some(ts));
                 self.stats.retrans_bytes += data as u64;
                 self.stats.retrans_segments += segs as u32;
                 if probe {
                     self.recovery.rack.start_tlp(self.snd_nxt, true);
                 } else {
+                    // On high-RTT paths (e.g. SRTT > RTO/2), the original lost packet's RTO can
+                    // expire less than one RTT after its first fast retransmit. Give that repair
+                    // one RTT + variance margin without moving an already-longer deadline.
+                    if first_head_retrans
+                        && self.recovery.state() == super::recovery::State::Recovery
+                        && !self.recovery.partial_seen()
+                        && let Some(cur) = self.rto_deadline
+                        && let Some(wait) = self.rtt.retrans_wait()
+                    {
+                        self.rto_deadline = Some(cur.max(now + wait));
+                    }
                     self.rearm_pto(now);
                 }
                 self.last_data_tx = now;
@@ -696,7 +698,8 @@ impl Tcb {
         let cap = self.payload_cap(options);
         let mss = self.send_mss();
         sel.pipe = self.recovery.pipe(&self.sent, self.sack);
-        let budget = self.recovery.budget(sel.pipe, self.cc.cwnd()) as usize;
+        let (cwnd, rate) = self.send_limits(now);
+        let budget = self.recovery.budget(sel.pipe, cwnd) as usize;
         let can_send_new = self.may_send_new();
         let flight = self.snd_nxt.wrapping_sub(self.snd_una);
         let unsent = self.tx.len().saturating_sub(flight as usize);
@@ -714,7 +717,9 @@ impl Tcb {
                 .max(1)
         };
 
-        if self.tlp_due {
+        // A PTO can expire before a SACK-driven repair is pulled. Recovery
+        // supersedes the probe even if it began after the PTO fired.
+        if self.tlp_due && self.recovery.state() == super::recovery::State::Open {
             let new = if can_send_new && payload_allowed {
                 unsent.min(cap).min(rwnd)
             } else {
@@ -740,27 +745,25 @@ impl Tcb {
                 && (data != 0 || fin)
                 && (data as u32 + u32::from(fin) == len
                     || sel.room::<IOV>(self.sent.ensure_room(pool, 1))?)
+                && sel.pace_ok(self, now, (data as u32).min(mss), mss, tso_max, rate)
             {
-                let rate = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain());
-                if sel.pace_ok(self, now, (data as u32).min(mss), mss, tso_max, rate) {
-                    let (mut data, mut segs) = (data, 1);
-                    // A run of lost whole segments goes out as one TSO packet.
-                    if tso_max >= 2 && !fin && data == cap && data as u32 == len {
-                        let n = sel.tso_segs(cap, tso_max, budget, rate);
-                        if n > 1 {
-                            let (count, end) = self.sent.lost_run(i, cap as u32, n);
-                            segs = count;
-                            data = end.wrapping_sub(start) as usize;
-                        }
+                let (mut data, mut segs) = (data, 1);
+                // A run of lost whole segments goes out as one TSO packet.
+                if tso_max >= 2 && !fin && data == cap && data as u32 == len {
+                    let n = sel.tso_segs(cap, tso_max, budget, rate);
+                    if n > 1 {
+                        let (count, end) = self.sent.lost_run(i, cap as u32, n);
+                        segs = count;
+                        data = end.wrapping_sub(start) as usize;
                     }
-                    return Ok(Some(Kind::Retransmit {
-                        index: i,
-                        start,
-                        data,
-                        fin,
-                        segs,
-                    }));
                 }
+                return Ok(Some(Kind::Retransmit {
+                    index: i,
+                    start,
+                    data,
+                    fin,
+                    segs,
+                }));
             }
         }
         if can_send_new && (payload_allowed || unsent == 0) {
@@ -770,16 +773,10 @@ impl Tcb {
                 && data == unsent
                 && rwnd > data
                 && budget > 0;
-            if unsent == 0 {
-                sel.cwnd_limited = false;
-            } else if data != 0 && budget == 0 {
-                sel.cwnd_limited = true;
-            }
             if budget > 0
                 && (data != 0 || fin)
                 && sel.room::<IOV>(self.sent.ensure_room(pool, 2))?
             {
-                let rate = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain());
                 // Don't wait for two segments unless both fit in a full bucket.
                 // The first packet, a closing stream and short windows must progress.
                 let coalesce = tso_max >= 2
@@ -810,7 +807,6 @@ impl Tcb {
                                 && rwnd > data;
                         }
                     }
-                    sel.unsent_left = unsent - data;
                     return Ok(Some(Kind::New { data, fin, segs }));
                 }
             }
@@ -840,7 +836,6 @@ impl Tcb {
         }
         if selection.pacing_deadline != self.pacing_deadline
             || selection.retrans_cursor != self.sent.retrans_cursor
-            || selection.cwnd_limited != self.cwnd_limited
             || selection.tlp_due != self.tlp_due
             || selection.pacer.is_some_and(|p| p != self.pacer)
         {

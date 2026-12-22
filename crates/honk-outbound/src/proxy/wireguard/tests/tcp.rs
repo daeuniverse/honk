@@ -297,3 +297,56 @@ async fn a_tcp_target_in_a_family_without_a_tunnel_address_is_refused_before_the
         "refused locally: no handshake for a flow that cannot be sent"
     );
 }
+
+#[tokio::test]
+async fn bbr_wireguard_tunnel_runs_bbr_end_to_end_while_cubic_default_keeps_cubic() {
+    use honk_config::datapath::TcpCongestionControl;
+
+    // Default CUBIC tunnel: TCP transfer succeeds and reports no BBR bandwidth estimate.
+    let cubic_fixture = Fixture::new().await;
+    let cubic_gen = generation(&cubic_fixture.node);
+    let mut cubic_stream = dial(&cubic_gen, &cubic_fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut cubic_stream, &vec![0x5a; 32 * 1024]).await;
+    let cubic_tunnel = cubic_gen
+        .get(&cubic_fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    {
+        let inner = cubic_tunnel.0.inner.lock();
+        let (&flow, _) = inner.flows.iter().next().expect("active CUBIC flow");
+        let stats = inner.stack.tcp_stats(flow).expect("CUBIC TcpStats");
+        assert_eq!(stats.estimated_bw, None);
+    }
+
+    // Opt-in BBR tunnel: TCP transfer succeeds and reports active BBR bandwidth + pacing estimates.
+    let bbr_fixture = Fixture::with(None, |config| {
+        config.tcp_congestion_control = TcpCongestionControl::Bbr;
+    })
+    .await;
+    let bbr_gen = generation(&bbr_fixture.node);
+    let mut bbr_stream = dial(&bbr_gen, &bbr_fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut bbr_stream, &vec![0xa5; 64 * 1024]).await;
+    let bbr_tunnel = bbr_gen
+        .get(&bbr_fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    {
+        let inner = bbr_tunnel.0.inner.lock();
+        let (&flow, _) = inner.flows.iter().next().expect("active BBR flow");
+        let stats = inner.stack.tcp_stats(flow).expect("BBR TcpStats");
+        assert!(
+            stats.estimated_bw.is_some_and(|bw| bw > 0),
+            "expected active BBR bandwidth estimate, got {stats:?}"
+        );
+        assert!(
+            stats.pacing_rate.is_some_and(|rate| rate > 0),
+            "expected active BBR pacing rate, got {stats:?}"
+        );
+    }
+}

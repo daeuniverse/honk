@@ -1,7 +1,7 @@
 //! Ordered send descriptors and incremental scoreboard counters.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Room, seq};
 
@@ -13,15 +13,36 @@ pub const EVER_RETRANS: u8 = 16;
 /// The delivery-rate sample taken from this segment is app-limited (draft-cheng-iccrg §3.3).
 pub const APP_LIMITED: u8 = 32;
 
-#[derive(Clone, Debug)]
+/// All three timestamps count nanoseconds from the stack epoch, including zero.
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Descriptor {
     pub end_seq: u32,
-    pub xmit_ts: Instant,
+    pub xmit_ts: u64,
     pub flags: u8,
     pub delivered: u64,
-    pub delivered_ts: Instant,
-    pub first_tx_ts: Instant,
+    pub delivered_ts: u64,
+    pub first_tx_ts: u64,
+    /// Pipe immediately after this wire segment, even inside a TSO run.
+    pub tx_in_flight: u32,
+    pub lost: u32,
+}
+
+/// Snapshot at the instant a transmission leaves the pipe, before a retransmit
+/// replaces its delivery history. `lost` includes this mark, not the rest of the scan.
+pub struct Lost<'a> {
+    pub packet: &'a Descriptor,
+    pub size: u32,
+    pub lost: u32,
+}
+
+fn record_loss(total: &mut u32, packet: &Descriptor, size: u32, mut notify: impl FnMut(Lost<'_>)) {
+    *total = total.wrapping_add(size);
+    notify(Lost {
+        packet,
+        size,
+        lost: total.wrapping_sub(packet.lost),
+    });
 }
 
 pub const FLOOR_SLOTS: usize = 16;
@@ -30,13 +51,13 @@ pub const FLOOR_BYTES: usize = FLOOR_SLOTS * std::mem::size_of::<Descriptor>();
 /// What a single ACK delivered, gathered across the cumulative ACK and every SACK block.
 #[derive(Debug)]
 pub struct Acked {
-    now: Instant,
-    min_rtt: Duration,
+    pub now: u64,
+    pub min_rtt: Duration,
     /// Newly delivered bytes (cumulative plus SACK).
     pub delivered: u32,
-    rtt_xmit_ts: Option<Instant>,
+    rtt_xmit_ts: Option<u64>,
     /// Rate-sample source: the newly delivered segment sent last.
-    pub sample: Option<RateSource>,
+    pub sample: Option<Descriptor>,
     /// The most recently transmitted newly delivered segment that RACK may trust.
     pub newest: Option<Newest>,
     /// End of the newest never-retransmitted segment delivered (F-RTO step 3).
@@ -46,22 +67,19 @@ pub struct Acked {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct RateSource {
-    pub prior_delivered: u64,
-    pub delivered_ts: Instant,
-    pub first_tx_ts: Instant,
-    pub xmit_ts: Instant,
-    pub app_limited: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
 pub struct Newest {
-    pub xmit_ts: Instant,
+    pub xmit_ts: u64,
     pub end_seq: u32,
 }
 
+impl Descriptor {
+    fn newer_than(&self, ts: u64, end: u32) -> bool {
+        self.xmit_ts > ts || (self.xmit_ts == ts && seq::gt(self.end_seq, end))
+    }
+}
+
 impl Acked {
-    pub fn new(now: Instant, min_rtt: Duration) -> Acked {
+    pub fn new(now: u64, min_rtt: Duration) -> Acked {
         Acked {
             now,
             min_rtt,
@@ -79,7 +97,7 @@ impl Acked {
         self.rtt_xmit_ts.map(|ts| {
             #[cfg(test)]
             tests::RTT_SUBTRACTIONS.set(tests::RTT_SUBTRACTIONS.get() + 1);
-            self.now.saturating_duration_since(ts)
+            Duration::from_nanos(self.now.saturating_sub(ts))
         })
     }
 
@@ -93,37 +111,36 @@ impl Acked {
         cum: bool,
     ) {
         self.delivered += n;
+        // A partial ACK delivers bytes too, but cannot advance RACK or give an RTT.
+        if self
+            .sample
+            .as_ref()
+            .is_none_or(|v| d.newer_than(v.xmit_ts, v.end_seq))
+        {
+            self.sample = Some(*d);
+        }
         if !complete {
             return;
         }
         let retransmitted = d.flags & EVER_RETRANS != 0;
         if !retransmitted {
-            self.orig_end = Some(self.orig_end.map_or(d.end_seq, |e| seq::max(e, d.end_seq)));
             self.reordered |= below_highest_sack;
             if cum {
+                self.orig_end = Some(self.orig_end.map_or(d.end_seq, |e| seq::max(e, d.end_seq)));
                 self.rtt_xmit_ts = Some(d.xmit_ts);
             }
         }
         // A retransmission acknowledged sooner than the minimum RTT answers the original.
-        let ambiguous =
-            retransmitted && self.now.saturating_duration_since(d.xmit_ts) < self.min_rtt;
+        let ambiguous = retransmitted
+            && Duration::from_nanos(self.now.saturating_sub(d.xmit_ts)) < self.min_rtt;
         if !ambiguous
-            && self.newest.is_none_or(|v| {
-                d.xmit_ts > v.xmit_ts || (d.xmit_ts == v.xmit_ts && seq::gt(d.end_seq, v.end_seq))
-            })
+            && self
+                .newest
+                .is_none_or(|v| d.newer_than(v.xmit_ts, v.end_seq))
         {
             self.newest = Some(Newest {
                 xmit_ts: d.xmit_ts,
                 end_seq: d.end_seq,
-            });
-        }
-        if self.sample.is_none_or(|v| d.delivered >= v.prior_delivered) {
-            self.sample = Some(RateSource {
-                prior_delivered: d.delivered,
-                delivered_ts: d.delivered_ts,
-                first_tx_ts: d.first_tx_ts,
-                xmit_ts: d.xmit_ts,
-                app_limited: d.flags & APP_LIMITED != 0,
             });
         }
     }
@@ -149,6 +166,8 @@ pub struct Sent {
     pub outstanding: u32,
     pub sacked: u32,
     pub lost: u32,
+    /// Cumulative bytes declared lost, modulo 2^32. Unlike `lost`, ACK and undo never debit it.
+    pub total_lost: u32,
     pub retrans: u32,
     pub highest_sacked: u32,
     pub(super) retrans_cursor: u32,
@@ -168,6 +187,7 @@ impl Sent {
             outstanding: 0,
             sacked: 0,
             lost: 0,
+            total_lost: 0,
             retrans: 0,
             highest_sacked: start,
             retrans_cursor: start,
@@ -225,6 +245,7 @@ impl Sent {
             .saturating_add(self.retrans)
     }
 
+    #[inline]
     pub fn push(&mut self, d: Descriptor) {
         let prev = self.queue.back().map_or(self.start, |d| d.end_seq);
         self.outstanding += d.end_seq.wrapping_sub(prev);
@@ -381,23 +402,34 @@ impl Sent {
         self.check();
     }
 
-    pub fn mark_lost_index(&mut self, i: usize) {
+    pub fn mark_lost_index(&mut self, i: usize, notify: impl FnMut(Lost<'_>)) {
         let start = self.start_of(i);
         let d = &mut self.queue[i];
         if d.flags & (SACKED | LOST) == 0 {
-            self.lost += d.end_seq.wrapping_sub(start);
+            let n = d.end_seq.wrapping_sub(start);
+            record_loss(&mut self.total_lost, d, n, notify);
+            self.lost += n;
             d.flags |= LOST;
             self.retrans_cursor = seq::min(self.retrans_cursor, start);
         }
     }
 
     /// A retransmission is presumed lost: it must be sent again.
-    pub fn mark_retransmission_lost(&mut self, i: usize) {
+    pub fn mark_retransmission_lost(&mut self, i: usize, notify: impl FnMut(Lost<'_>)) {
         let start = self.start_of(i);
         let d = &mut self.queue[i];
         debug_assert!(d.flags & (RETRANS | SACKED) == RETRANS);
         let n = d.end_seq.wrapping_sub(start);
-        self.retrans -= n;
+        record_loss(&mut self.total_lost, d, n, notify);
+        self.requeue(i, start, n);
+    }
+
+    // A repair may be needed without a congestion signal (e.g. a smaller PMTU).
+    fn requeue(&mut self, i: usize, start: u32, n: u32) {
+        let d = &mut self.queue[i];
+        if d.flags & RETRANS != 0 {
+            self.retrans -= n;
+        }
         if d.flags & LOST == 0 {
             self.lost += n;
         }
@@ -405,9 +437,9 @@ impl Sent {
         self.retrans_cursor = seq::min(self.retrans_cursor, start);
     }
 
-    pub fn mark_first_lost(&mut self) {
+    pub fn mark_first_lost(&mut self, notify: impl FnMut(Lost<'_>)) {
         if !self.queue.is_empty() {
-            self.mark_lost_index(0);
+            self.mark_lost_index(0, notify);
         }
         self.check();
     }
@@ -415,7 +447,7 @@ impl Sent {
     /// Retransmission timeout: every unSACKed segment is lost. SACKed data stays delivered (Linux
     /// `tcp_timeout_mark_lost`) unless the head is SACKed yet unacknowledged: that is reneging, and
     /// then no SACK state is trusted.
-    pub fn mark_all_lost(&mut self) {
+    pub fn mark_all_lost(&mut self, mut notify: impl FnMut(Lost<'_>)) {
         let renege = self.queue.front().is_some_and(|d| d.flags & SACKED != 0);
         self.lost = 0;
         self.retrans = 0;
@@ -425,8 +457,12 @@ impl Sent {
                 d.flags &= !SACKED;
             }
             if d.flags & SACKED == 0 {
+                let n = d.end_seq.wrapping_sub(start);
+                if d.flags & (LOST | RETRANS) != LOST {
+                    record_loss(&mut self.total_lost, d, n, &mut notify);
+                }
                 d.flags = (d.flags & !RETRANS) | LOST;
-                self.lost += d.end_seq.wrapping_sub(start);
+                self.lost += n;
             }
             start = d.end_seq;
         }
@@ -448,19 +484,17 @@ impl Sent {
         self.check();
     }
 
-    /// The path MTU shrank: every segment now too big is presumed dropped, including one that was
-    /// already retransmitted at the old size.
+    /// Re-segment oversized originals and retransmissions, not SACKed data.
     pub fn pmtu_changed(&mut self, cap: u32) {
         let mut start = self.start;
         for i in 0..self.queue.len() {
-            if self.queue[i].end_seq.wrapping_sub(start) > cap {
-                if self.queue[i].flags & (SACKED | RETRANS) == RETRANS {
-                    self.mark_retransmission_lost(i);
-                } else {
-                    self.mark_lost_index(i);
-                }
+            let d = &self.queue[i];
+            let end = d.end_seq;
+            let len = end.wrapping_sub(start);
+            if len > cap && d.flags & SACKED == 0 {
+                self.requeue(i, start, len);
             }
-            start = self.queue[i].end_seq;
+            start = end;
         }
         self.check();
     }
@@ -544,27 +578,26 @@ impl Sent {
         if d.end_seq == at {
             return;
         }
-        let tail = d.clone();
+        let tail = *d;
         d.end_seq = at;
         d.flags &= !FIN;
         self.queue.insert(i + 1, tail);
         self.check();
     }
 
-    /// `d` was sent again at `now` with the connection's current delivery state.
-    pub fn retransmitted(&mut self, i: usize, now: Instant, stamp: &Stamp) {
+    /// Refresh the entire delivery snapshot, not the original send's app-limited flag.
+    pub fn retransmitted(&mut self, i: usize, stamp: &mut Descriptor) {
         let start = self.start_of(i);
         let d = &mut self.queue[i];
         debug_assert!(d.flags & (RETRANS | SACKED) == 0);
-        d.flags = (d.flags | RETRANS | EVER_RETRANS) & !APP_LIMITED;
-        if stamp.app_limited {
-            d.flags |= APP_LIMITED;
-        }
-        d.xmit_ts = now;
-        d.delivered = stamp.delivered;
-        d.delivered_ts = stamp.delivered_ts;
-        d.first_tx_ts = stamp.first_tx_ts;
-        self.retrans += d.end_seq.wrapping_sub(start);
+        let n = d.end_seq.wrapping_sub(start);
+        stamp.tx_in_flight += n;
+        *d = Descriptor {
+            end_seq: d.end_seq,
+            flags: (d.flags & !APP_LIMITED) | stamp.flags | RETRANS | EVER_RETRANS,
+            ..*stamp
+        };
+        self.retrans += n;
         self.retrans_cursor = seq::max(self.retrans_cursor, d.end_seq);
         self.check();
     }
@@ -639,15 +672,6 @@ impl Sent {
     }
 }
 
-/// Connection delivery state copied into a descriptor when it is (re)transmitted.
-#[derive(Clone, Copy)]
-pub struct Stamp {
-    pub delivered: u64,
-    pub delivered_ts: Instant,
-    pub first_tx_ts: Instant,
-    pub app_limited: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,32 +680,30 @@ mod tests {
         pub(super) static RTT_SUBTRACTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
-    fn sent(n: usize) -> (Sent, Instant) {
-        let now = Instant::now();
+    #[test]
+    fn descriptor_stays_compact() {
+        assert!(std::mem::size_of::<Descriptor>() <= 48);
+    }
+
+    fn sent(n: usize) -> (Sent, u64) {
         let mut s = Sent::new(1000);
         for i in 0..n {
             s.push(Descriptor {
                 end_seq: 1000 + (i as u32 + 1) * 100,
-                xmit_ts: now,
-                flags: 0,
-                delivered: 0,
-                delivered_ts: now,
-                first_tx_ts: now,
+                ..Descriptor::default()
             });
         }
-        (s, now)
+        (s, 0)
     }
 
-    fn acked(now: Instant) -> Acked {
+    fn acked(now: u64) -> Acked {
         Acked::new(now, Duration::ZERO)
     }
 
-    fn stamp(now: Instant) -> Stamp {
-        Stamp {
-            delivered: 0,
-            delivered_ts: now,
-            first_tx_ts: now,
-            app_limited: false,
+    fn stamp(now: u64) -> Descriptor {
+        Descriptor {
+            xmit_ts: now,
+            ..Descriptor::default()
         }
     }
 
@@ -692,7 +714,7 @@ mod tests {
         s.sack(1150, 1400, 1500, &mut a);
         assert_eq!(a.delivered, 200, "partial descriptor is not sacked");
         assert_eq!((s.outstanding, s.sacked, s.pipe()), (500, 200, 300));
-        let mut a = acked(now + Duration::from_millis(50));
+        let mut a = acked(now + 50_000_000);
         s.ack(1050, &mut a);
         assert_eq!(a.delivered, 50);
         assert_eq!(
@@ -701,7 +723,7 @@ mod tests {
             "a partially acknowledged segment gives no RTT"
         );
         assert_eq!(s.outstanding, 450);
-        let mut a = acked(now + Duration::from_millis(60));
+        let mut a = acked(now + 60_000_000);
         s.ack(1400, &mut a);
         assert_eq!(a.delivered, 150, "SACKed bytes are not delivered twice");
         assert_eq!((s.outstanding, s.sacked, s.lost, s.retrans), (100, 0, 0, 0));
@@ -710,18 +732,18 @@ mod tests {
     #[test]
     fn retransmission_split_preserves_counters() {
         let (mut s, now) = sent(3);
-        s.mark_first_lost();
+        s.mark_first_lost(|_| {});
         assert_eq!(s.next_retransmit(true), Some((0, 1000, 100, false)));
         s.split(0, 1040);
-        s.retransmitted(0, now, &stamp(now));
+        s.retransmitted(0, &mut stamp(now));
         assert_eq!(
             (s.outstanding, s.lost, s.retrans, s.pipe()),
             (300, 100, 40, 240)
         );
         assert_eq!(s.next_retransmit(true), Some((1, 1040, 60, false)));
-        s.retransmitted(1, now, &stamp(now));
+        s.retransmitted(1, &mut stamp(now));
         assert!(s.next_retransmit(true).is_none());
-        let mut a = acked(now + Duration::from_secs(1));
+        let mut a = acked(now + 1_000_000_000);
         s.ack(1100, &mut a);
         assert_eq!((s.outstanding, s.lost, s.retrans), (200, 0, 0));
         assert_eq!(a.rtt(), None, "Karn: no RTT from a retransmitted segment");
@@ -731,11 +753,11 @@ mod tests {
     fn sack_never_frees_descriptors_and_rto_keeps_sacked_data_delivered() {
         let (mut s, now) = sent(6);
         s.sack(1300, 1600, 1600, &mut acked(now));
-        s.mark_lost_index(0);
-        s.mark_lost_index(1);
+        s.mark_lost_index(0, |_| {});
+        s.mark_lost_index(1, |_| {});
         assert_eq!((s.lost, s.sacked, s.pipe()), (200, 300, 100));
         assert_eq!(s.queue.len(), 6, "SACK never frees data descriptors");
-        s.mark_all_lost();
+        s.mark_all_lost(|_| {});
         assert_eq!(
             (s.lost, s.sacked, s.pipe()),
             (300, 300, 0),
@@ -752,7 +774,7 @@ mod tests {
         let (mut s, now) = sent(6);
         s.sack(1000, 1100, 1600, &mut acked(now));
         s.sack(1300, 1600, 1600, &mut acked(now));
-        s.mark_all_lost();
+        s.mark_all_lost(|_| {});
         assert_eq!((s.lost, s.sacked), (600, 0));
         assert_eq!(s.highest_sacked, s.start);
     }
@@ -776,11 +798,7 @@ mod tests {
         for i in 0..10 {
             s.push(Descriptor {
                 end_seq: end + (i + 1) * 100,
-                xmit_ts: now,
-                flags: 0,
-                delivered: 0,
-                delivered_ts: now,
-                first_tx_ts: now,
+                ..stamp(now)
             });
         }
         s.sack(1100, end + 1000, end + 1000, &mut acked(now));
@@ -795,14 +813,16 @@ mod tests {
     #[test]
     fn pmtu_drop_makes_an_already_retransmitted_oversize_segment_sendable() {
         let (mut s, now) = sent(3);
-        s.mark_first_lost();
+        s.mark_first_lost(|_| {});
         let (i, ..) = s.next_retransmit(true).unwrap();
-        s.retransmitted(i, now, &stamp(now));
+        s.retransmitted(i, &mut stamp(now));
         assert!(
             s.next_retransmit(true).is_none(),
             "in flight at the old size"
         );
+        let lost = s.total_lost;
         s.pmtu_changed(60);
+        assert_eq!(s.total_lost, lost, "MTU resegmentation is not congestion");
         assert_eq!(s.next_retransmit(true), Some((0, 1000, 100, false)));
         assert_eq!((s.retrans, s.lost), (0, 300));
     }
@@ -816,9 +836,9 @@ mod tests {
         let mut a = acked(now);
         s.sack(1100, 1200, 1500, &mut a);
         assert!(a.reordered, "a lower segment arriving later is reordering");
-        s.mark_lost_index(0);
-        s.retransmitted(0, now, &stamp(now));
-        let mut a = acked(now + Duration::from_millis(5));
+        s.mark_lost_index(0, |_| {});
+        s.retransmitted(0, &mut stamp(now));
+        let mut a = acked(now + 5_000_000);
         s.sack(1000, 1100, 1500, &mut a);
         assert!(
             !a.reordered,
@@ -833,14 +853,11 @@ mod tests {
         s.queue[0].delivered = 0;
         s.queue[1].delivered = 100;
         s.queue[2].delivered = 200;
-        s.queue[2].xmit_ts = now + Duration::from_millis(7);
-        let mut a = acked(now + Duration::from_millis(50));
+        s.queue[2].xmit_ts = now + 7_000_000;
+        let mut a = acked(now + 50_000_000);
         s.ack(1300, &mut a);
         let src = a.sample.unwrap();
-        assert_eq!(
-            (src.prior_delivered, src.xmit_ts),
-            (200, now + Duration::from_millis(7))
-        );
+        assert_eq!((src.delivered, src.xmit_ts), (200, now + 7_000_000));
         assert_eq!(a.rtt(), Some(Duration::from_millis(43)));
     }
 
@@ -850,10 +867,10 @@ mod tests {
             let (mut s, now) = sent(count);
             if staggered {
                 for (i, d) in s.queue.iter_mut().enumerate() {
-                    d.xmit_ts = now + Duration::from_millis((i % 7) as u64);
+                    d.xmit_ts = now + (i % 7) as u64 * 1_000_000;
                 }
             }
-            let mut a = acked(now + Duration::from_millis(50));
+            let mut a = acked(now + 50_000_000);
             RTT_SUBTRACTIONS.set(0);
             s.ack(1000 + count as u32 * 100, &mut a);
             let sample = a.rtt();
@@ -877,13 +894,13 @@ mod tests {
     #[test]
     fn sack_and_retransmission_do_not_replace_the_cumulative_rtt() {
         let (mut s, now) = sent(4);
-        let mut sack = acked(now + Duration::from_millis(10));
+        let mut sack = acked(now + 10_000_000);
         s.sack(1100, 1200, 1400, &mut sack);
         assert_eq!(sack.rtt(), None);
-        s.queue[2].xmit_ts = now + Duration::from_millis(5);
-        s.mark_lost_index(3);
-        s.retransmitted(3, now + Duration::from_millis(20), &stamp(now));
-        let mut a = acked(now + Duration::from_millis(50));
+        s.queue[2].xmit_ts = now + 5_000_000;
+        s.mark_lost_index(3, |_| {});
+        s.retransmitted(3, &mut stamp(now + 20_000_000));
+        let mut a = acked(now + 50_000_000);
         s.ack(1400, &mut a);
         assert_eq!(a.rtt(), Some(Duration::from_millis(45)));
     }
@@ -933,11 +950,7 @@ mod tests {
         let (mut s, now) = sent(2);
         s.push(Descriptor {
             end_seq: 1150,
-            xmit_ts: now,
-            flags: 0,
-            delivered: 0,
-            delivered_ts: now,
-            first_tx_ts: now,
+            ..stamp(now)
         });
     }
 
@@ -969,11 +982,7 @@ mod tests {
                     end += 100 * (1 + next(3));
                     s.push(Descriptor {
                         end_seq: end,
-                        xmit_ts: now,
-                        flags: 0,
-                        delivered: 0,
-                        delivered_ts: now,
-                        first_tx_ts: now,
+                        ..stamp(now)
                     });
                 }
                 2 => {
@@ -986,7 +995,9 @@ mod tests {
                         s.ack(to, &mut a);
                     }
                 }
-                4 if !s.queue.is_empty() => s.mark_lost_index(next(s.queue.len() as u32) as usize),
+                4 if !s.queue.is_empty() => {
+                    s.mark_lost_index(next(s.queue.len() as u32) as usize, |_| {})
+                }
                 5 => {
                     // The first descriptor that is lost and neither SACKed nor in flight again.
                     let mut left = s.start;
@@ -1003,16 +1014,16 @@ mod tests {
                     );
                     if let Some((i, start, len, _)) = got {
                         s.split(i, start + len.min(1 + next(len)));
-                        s.retransmitted(i, now, &stamp(now));
+                        s.retransmitted(i, &mut stamp(now));
                     }
                 }
-                6 if next(40) == 0 => s.mark_all_lost(),
+                6 if next(40) == 0 => s.mark_all_lost(|_| {}),
                 7 if next(10) == 0 => s.unmark_lost(),
                 9 if next(20) == 0 => s.pmtu_changed(50 + 50 * next(3)),
                 8 if !s.queue.is_empty() => {
                     let i = next(s.queue.len() as u32) as usize;
                     if s.queue[i].flags & (SACKED | RETRANS) == RETRANS {
-                        s.mark_retransmission_lost(i);
+                        s.mark_retransmission_lost(i, |_| {});
                     }
                 }
                 _ => {}
@@ -1032,15 +1043,11 @@ mod tests {
         let mut s = Sent::new(1000);
         assert!(matches!(s.ensure_room(&mut pool, 2), Room::Grew));
         assert_eq!(pool.allocated_bytes(), FLOOR_BYTES);
-        let now = Instant::now();
+        let now = 0;
         for i in 0..FLOOR_SLOTS - 1 {
             s.push(Descriptor {
                 end_seq: 1001 + i as u32,
-                xmit_ts: now,
-                flags: 0,
-                delivered: 0,
-                delivered_ts: now,
-                first_tx_ts: now,
+                ..stamp(now)
             });
         }
         assert!(
