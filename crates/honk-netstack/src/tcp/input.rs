@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crate::wire::tcp::{ACK, FIN, Header, RST, SYN};
 use crate::{Ready, StreamError};
 
-use super::cc::CcAck;
+use super::cc::{Cc, CcAck};
 use super::passive::Gate;
 use super::recovery;
 use super::ring::Pool;
@@ -273,7 +273,7 @@ impl Tcb {
         }
         self.sack = h.options.sack_permitted;
         self.timestamps = h.options.timestamps.is_some();
-        self.cc = super::cc::Cc::new(self.send_mss());
+        self.cc.reinit_mss(self.send_mss());
         self.rcv_mss = self.send_mss().min(536) as usize;
         if let Some((ts, _)) = h.options.timestamps {
             self.ts_recent = Some((ts, now));
@@ -286,11 +286,6 @@ impl Tcb {
         let mut accepted = true;
         if h.flags & ACK != 0 {
             self.snd_una = h.ack;
-            if self.syn_retries == 0
-                && let Some(sent) = self.syn_sent
-            {
-                self.rtt.sample(now.saturating_duration_since(sent));
-            }
             self.established(now);
             self.ack_due |= DATA;
             if !data.is_empty() || h.flags & FIN != 0 {
@@ -310,6 +305,19 @@ impl Tcb {
     }
 
     fn established(&mut self, now: Instant) {
+        if self.syn_retries == 0
+            && !self.rtt.synack_ambiguous
+            && let Some(sent) = self.syn_sent
+        {
+            self.rtt.sample(now.saturating_duration_since(sent));
+        }
+        if let Cc::Bbr(b) = &mut self.cc {
+            b.established(
+                super::elapsed_ns(self.epoch, now),
+                self.rtt.srtt(),
+                self.sack,
+            );
+        }
         self.state = TcpState::Established;
         self.ka_activity(now);
         self.arm_keepalive(now);
@@ -382,8 +390,18 @@ impl Tcb {
         }
         let acked = h.ack.wrapping_sub(self.snd_una);
         let flight_before = self.sent.outstanding;
+        let prior_in_flight = self.recovery.pipe(&self.sent, self.sack);
+        if flight_before != 0 {
+            self.check_app_limited(prior_in_flight);
+        }
+        let lost_before = self.sent.total_lost;
         let was_recovery = self.recovery.in_recovery();
-        let mut info = Acked::new(now, self.rtt.min_rtt().unwrap_or_default());
+        let now_ns = if flight_before == 0 {
+            0
+        } else {
+            super::elapsed_ns(self.epoch, now)
+        };
+        let mut info = Acked::new(now_ns, self.rtt.min_rtt().unwrap_or_default());
         if acked != 0 {
             let data_acked = (acked as usize).min(self.tx.len());
             self.tx.consume(pool, data_acked);
@@ -396,12 +414,7 @@ impl Tcb {
         } else {
             0
         };
-        self.delivered += u64::from(info.delivered);
-        if info.delivered != 0 {
-            self.sample_rate(now, &info);
-            self.delivered_ts = now;
-        }
-        let rtt = info.rtt();
+        let mut rtt = info.rtt();
         if acked != 0 {
             if let Some(sample) = rtt {
                 self.rtt.sample(sample);
@@ -410,10 +423,23 @@ impl Tcb {
             {
                 let delta = self.timestamp(now).wrapping_sub(echo);
                 if echo != 0 && delta < 120_000 {
-                    self.rtt
-                        .sample(Duration::from_millis(u64::from(delta.max(1))));
+                    let sample = Duration::from_millis(u64::from(delta.max(1)));
+                    self.rtt.sample(sample);
+                    // Preserve HyStart++'s original-transmission-only RTT series.
+                    if matches!(self.cc, Cc::Bbr(_)) {
+                        rtt = Some(sample);
+                    }
                 }
             }
+        }
+        // A later, fully SACKed original can give BBR a shorter RTT than the
+        // cumulative ACK. RACK's time alone is insufficient: it may be a retransmit.
+        if matches!(self.cc, Cc::Bbr(_))
+            && let (Some(p), Some(n)) = (&info.sample, info.newest)
+            && p.end_seq == n.end_seq
+            && p.flags & super::sent::EVER_RETRANS == 0
+        {
+            rtt = Some(Duration::from_nanos(now_ns.saturating_sub(p.xmit_ts)));
         }
         let mss = self.send_mss();
         // Eifel (RFC 3522): an ACK echoing a timestamp older than the first retransmission
@@ -428,15 +454,21 @@ impl Tcb {
                         .is_some_and(|st| seq::lt(echo, st))
             });
         let srtt = self.rtt.srtt().unwrap_or_default();
+        let min_rtt = self.rtt.min_rtt().unwrap_or_default();
         self.recovery.ack(
             &mut self.sent,
             &mut self.cc,
             &recovery::AckCtx {
+                epoch: self.epoch,
                 now,
                 ack: h.ack,
                 acked,
                 dup: acked == 0 && duplicate_candidate,
                 info: &info,
+                delivered: self
+                    .delivery
+                    .delivered
+                    .saturating_add(u64::from(info.delivered)),
                 dsack,
                 eifel,
                 snd_nxt: self.snd_nxt,
@@ -444,12 +476,38 @@ impl Tcb {
                 flight_before,
                 sack: self.sack,
                 srtt,
-                min_rtt: self.rtt.min_rtt().unwrap_or(srtt),
+                min_rtt,
             },
         );
-        if acked != 0 || info.delivered != 0 {
-            // New data left the network: the timer measures the next one. After a NewReno partial
-            // ACK it keeps running (RFC 6582 "impatient"), see `Recovery::keep_rto`.
+        self.frto_gate();
+        if acked == 0 {
+            // Even an ACK without delivery can close a HyStart++ round. There is no
+            // RTT sample for it, nor any need to build a full congestion event.
+            if let Cc::Cubic(c) = &mut self.cc {
+                c.hystart_ack(self.snd_una, self.snd_nxt, mss, None);
+            }
+            if info.delivered == 0 {
+                return;
+            }
+        }
+        let sample = self.delivery.sample(
+            &info,
+            prior_in_flight,
+            lost_before,
+            self.sent.total_lost,
+            rtt,
+            min_rtt,
+        );
+        debug_assert!(sample.prior_in_flight <= flight_before.saturating_mul(2));
+        debug_assert!(sample.newly_lost <= flight_before);
+        if let Some(rate) = sample.delivery_rate()
+            && (!sample.is_app_limited || rate > self.stats.delivery_rate)
+        {
+            self.stats.delivery_rate = rate;
+        }
+        // SACK delivers bytes to CC but does not advance the oldest unacknowledged
+        // sequence. Only a cumulative ACK restarts its timers (RFC 6298 §5.3).
+        if acked != 0 {
             if self.sent.outstanding == 0 {
                 self.rto_deadline = None;
             } else if !self.recovery.keep_rto() || self.rto_deadline.is_none() {
@@ -457,20 +515,42 @@ impl Tcb {
             }
             self.rearm_pto(now);
         }
-        self.frto_gate();
-        let limited =
-            self.cwnd_limited || (self.cc.in_slow_start() && 2 * flight_before >= self.cc.cwnd());
-        self.cc.on_ack(&CcAck {
-            now,
-            bytes: acked,
-            mss,
-            cwnd_limited: limited,
-            in_recovery: was_recovery || self.recovery.in_recovery(),
-            rtt,
-            srtt,
-            snd_una: self.snd_una,
-            snd_nxt: self.snd_nxt,
-        });
+        // A paced flight may fill cwnd across many pulls. Count that evidence through
+        // its ACKs, not through an arbitrary number of later backlogged flights.
+        let cwnd = self.cc.cwnd();
+        let skip_limited = if matches!(self.cc, Cc::Bbr(_)) {
+            self.recovery.state() == recovery::State::Loss
+        } else {
+            was_recovery || self.recovery.state() != recovery::State::Open
+        };
+        let limited = if skip_limited {
+            0
+        } else if prior_in_flight >= cwnd {
+            prior_in_flight
+        } else if self.snd_wnd < cwnd {
+            0
+        } else {
+            self.limited_left.min(prior_in_flight)
+        };
+        self.limited_left = limited
+            .saturating_sub(sample.acked_sacked)
+            .min(self.sent.outstanding);
+        if (acked != 0 || matches!(self.cc, Cc::Bbr(_)))
+            && self.cc.on_ack(&CcAck {
+                path: self.cc_event(now, now_ns, mss),
+                sample,
+                bytes: acked,
+                cwnd_limited: limited != 0
+                    || (self.cc.in_slow_start() && 2 * flight_before >= cwnd),
+                was_recovery,
+                srtt,
+                snd_una: self.snd_una,
+                snd_nxt: self.snd_nxt,
+            })
+        {
+            self.delivery
+                .app_limited(self.recovery.pipe(&self.sent, self.sack));
+        }
         if let Some(fin) = self.fin_seq
             && seq::gt(h.ack, fin)
         {
@@ -523,30 +603,6 @@ impl Tcb {
             self.sent.sack(left, right, self.snd_nxt, info);
         }
         dsack
-    }
-
-    /// Delivery-rate sample (draft-cheng-iccrg-delivery-rate-estimation §3.3).
-    fn sample_rate(&mut self, now: Instant, info: &Acked) {
-        let Some(src) = info.sample else { return };
-        self.first_tx_ts = src.xmit_ts;
-        let interval = now
-            .saturating_duration_since(src.delivered_ts)
-            .max(src.xmit_ts.saturating_duration_since(src.first_tx_ts));
-        // Shorter than the path RTT means ACK compression, not a measurement.
-        if !interval.is_zero() && interval >= self.rtt.min_rtt().unwrap_or_default() {
-            let rate = self
-                .delivered
-                .saturating_sub(src.prior_delivered)
-                .saturating_mul(1_000_000)
-                / (interval.as_micros().min(u128::from(u64::MAX)) as u64).max(1);
-            // An app-limited sample can only raise the estimate.
-            if !src.app_limited || rate > self.stats.delivery_rate {
-                self.stats.delivery_rate = rate;
-            }
-        }
-        if self.app_limited_until != 0 && self.delivered > self.app_limited_until {
-            self.app_limited_until = 0;
-        }
     }
 
     /// `gso` is the segment size of a received super-packet (`0`: an ordinary segment). The data

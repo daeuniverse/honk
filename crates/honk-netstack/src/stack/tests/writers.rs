@@ -89,12 +89,15 @@ fn ack_grows_room(s: &mut Stack, id: FlowId, budget_hog: Option<&mut Pool>) {
     assert_eq!(s.tcp_write(id, &[8]), Err(StreamError::WouldBlock));
     assert!(s.writers.is_empty());
     let mut out = [0; MSS as usize + 40];
-    assert_eq!(s.poll_transmit(s.now, &mut out), Some(out.len()));
-    let Some(Flow::Tcp(t)) = s.table.get_mut(id) else {
+    // Fill the window, then free just one segment. Only cwnd growth puts the
+    // writer across the one-chunk threshold.
+    for _ in 0..cwnd.div_ceil(u32::from(MSS)) {
+        assert_eq!(s.poll_transmit(s.now, &mut out), Some(out.len()));
+    }
+    let Some(Flow::Tcp(t)) = s.table.get(id) else {
         unreachable!()
     };
-    t.cwnd_limited = true;
-    let ack = t.snd_nxt;
+    let ack = t.snd_una.wrapping_add(u32::from(MSS));
     if let Some(hog) = budget_hog {
         assert!(hog.reserve_bytes(s.cfg.shared_budget.as_ref().unwrap().available()));
     }

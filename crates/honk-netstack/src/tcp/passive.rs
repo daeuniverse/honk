@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use super::cc::Cc;
 use super::ring::Pool;
 use super::{Tcb, TcpState};
 use crate::accept::{AcceptOpts, AcceptWhen, Keepalive, MAX_DEFERRED};
@@ -63,7 +62,7 @@ impl Tcb {
         t.sack = syn.options.sack_permitted;
         t.timestamps = syn.options.timestamps.is_some();
         t.ts_recent = syn.options.timestamps.map(|(ts, _)| (ts, now));
-        t.cc = Cc::new(t.send_mss());
+        t.cc.reinit_mss(t.send_mss());
         t.rcv_mss = t.send_mss().min(536) as usize;
         t.snd_wnd = syn.window.into();
         t.snd_wnd_max = t.snd_wnd;
@@ -80,7 +79,7 @@ impl Tcb {
             let max = max.max(48);
             self.local_mss = self.local_mss.min(max);
             self.peer_mss = self.peer_mss.min(max);
-            self.cc = Cc::new(self.send_mss());
+            self.cc.reinit_mss(self.send_mss());
             self.rcv_mss = self.send_mss().min(536) as usize;
         }
         self.ka = opts.keepalive.map(|cfg| {

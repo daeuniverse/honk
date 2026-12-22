@@ -12,14 +12,14 @@ fn assert_accounted_heap(budget: &MemoryBudget) {
     );
 }
 
-pub(super) fn stress() {
+pub(super) fn stress(cc: CongestionControl) {
     let budget = MemoryBudget::new(32 * 1024 * 1024);
     LIVE_BYTES.set(0);
     UNFUNDED_HEAP.set(None);
     HEAP_BUDGET.with(|tracked| *tracked.borrow_mut() = Some(budget.clone()));
     HEAP_COUNTING.set(true);
     {
-        let mut f = Flow::configured(Some(budget.clone()));
+        let mut f = Flow::configured(cc, Some(budget.clone()));
         assert_accounted_heap(&budget);
         f.grow(256);
         assert_accounted_heap(&budget);
@@ -101,6 +101,7 @@ pub(super) fn stress() {
         assert_accounted_heap(&budget);
 
         let mut cfg = Config::new([0x59; 32]);
+        cfg.congestion_control = cc;
         cfg.mode = Mode::Transparent {
             exclude: ExcludeSet::default(),
         };

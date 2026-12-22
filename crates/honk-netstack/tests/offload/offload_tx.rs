@@ -118,7 +118,6 @@ fn pump(c: &mut Conn, total: usize, rtt: Duration) -> Bulk {
             );
             let segs = check_packet(&t, &p);
             b.packets += 1;
-            // The first flight leaves before any RTT sample exists and so is not paced.
             if let Some(srtt) = stats.srtt {
                 // Two milliseconds at no more than twice cwnd/srtt, and never below two segments.
                 let rate = u128::from(stats.cwnd) * 2 * 1_000_000_000 / srtt.as_nanos().max(1);
@@ -398,7 +397,8 @@ fn the_first_flight_is_the_same_bytes_with_and_without_tso() {
         plain, tso,
         "TSO changes packaging, not what the windows allow"
     );
-    assert!(plain_packets >= 10 && tso_packets < plain_packets);
+    // At the handshake RTT of 5 ms the first bucket holds 8 MSS, in two 1 ms runs.
+    assert_eq!((plain, plain_packets, tso_packets), (8 * 1368, 8, 2));
 }
 
 #[test]
@@ -439,7 +439,8 @@ fn the_pacing_burst_is_two_milliseconds_at_the_pacing_rate() {
 
 #[test]
 fn partial_acks_and_sack_see_one_descriptor_per_segment() {
-    let mut c = Conn::new(transparent());
+    // A short handshake RTT fits the entire flight in one paced TSO packet.
+    let mut c = Conn::with_opts(transparent(), Default::default(), ms(1));
     c.caps = TCP_TSO;
     let start = c.snd;
     c.stack
@@ -782,7 +783,7 @@ fn max_mss_caps_each_segment_not_the_super_packet() {
         max_mss: Some(600),
         ..Default::default()
     };
-    let mut c = Conn::with_opts(transparent(), opts);
+    let mut c = Conn::with_opts(transparent(), opts, ms(1));
     c.caps = TCP_TSO;
     c.stack.tcp_write(c.id, &pattern(6000, 3)).unwrap();
     let out = c.drain();

@@ -260,14 +260,20 @@ impl Conn {
     }
 
     pub fn with_addrs(cfg: Config, client: &str, dst: &str) -> Conn {
-        Self::with_addrs_opts(cfg, client, dst, AcceptOpts::default())
+        Self::with_addrs_opts(cfg, client, dst, AcceptOpts::default(), ms(5))
     }
 
-    pub fn with_opts(cfg: Config, opts: AcceptOpts) -> Conn {
-        Self::with_addrs_opts(cfg, CLIENT, DST, opts)
+    pub fn with_opts(cfg: Config, opts: AcceptOpts, rtt: Duration) -> Conn {
+        Self::with_addrs_opts(cfg, CLIENT, DST, opts, rtt)
     }
 
-    fn with_addrs_opts(cfg: Config, client: &str, dst: &str, opts: AcceptOpts) -> Conn {
+    fn with_addrs_opts(
+        cfg: Config,
+        client: &str,
+        dst: &str,
+        opts: AcceptOpts,
+        rtt: Duration,
+    ) -> Conn {
         let t0 = Instant::now();
         let mut stack = Stack::new(cfg, t0);
         let (client, dst) = (addr(client), addr(dst));
@@ -285,7 +291,7 @@ impl Conn {
             id: info.id,
             client,
             dst,
-            now: t0 + ms(5),
+            now: t0 + rtt,
             seq: 1001,
             ts: 5000,
             snd: synack.h.seq.wrapping_add(1),

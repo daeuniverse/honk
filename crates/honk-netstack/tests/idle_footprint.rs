@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
-use honk_netstack::{Config, FlowId, Rx, Stack, TcpState};
+use honk_netstack::{Config, CongestionControl, FlowId, Rx, Stack, TcpState};
 
 thread_local! {
     // Only the test thread counts: the libtest harness thread allocates on its own schedule.
@@ -80,8 +80,9 @@ struct World {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(cc: CongestionControl) -> World {
         let mut cfg = Config::new([0x37; 32]);
+        cfg.congestion_control = cc;
         cfg.local_v4 = Some("192.0.2.1".parse().unwrap());
         let now = Instant::now();
         World {
@@ -200,7 +201,14 @@ impl World {
 
 #[test]
 fn idle_established_flows_hold_no_chunks_or_descriptors() {
-    let mut w = World::new();
+    let cubic = idle_heap(CongestionControl::Cubic);
+    let bbr = idle_heap(CongestionControl::Bbr);
+    assert!(cubic <= 1536 * FLOWS as isize);
+    assert!(bbr > cubic && bbr - cubic <= resident(256) * FLOWS as isize);
+}
+
+fn idle_heap(cc: CongestionControl) -> isize {
+    let mut w = World::new(cc);
     let baseline = HEAP.get();
     w.connect_all();
     w.exchange();
@@ -209,11 +217,12 @@ fn idle_established_flows_hold_no_chunks_or_descriptors() {
     w.exchange();
     w.idle();
 
-    let per_flow = (HEAP.get() - baseline) as f64 / FLOWS as f64;
+    let heap = HEAP.get() - baseline;
+    let per_flow = (heap + FLOWS as isize / 2) / FLOWS as isize;
     let stats = w.stack.stats();
     println!(
-        "idle established flows: {FLOWS}, heap {:.0} B/flow, memory_allocated {} B",
-        per_flow, stats.memory_allocated
+        "{cc:?} idle established flows: {FLOWS}, heap {per_flow} B/flow, memory_allocated {} B",
+        stats.memory_allocated
     );
     // Cached free chunks are shared, not per flow; nothing else is allowed to be resident.
     assert!(
@@ -221,9 +230,5 @@ fn idle_established_flows_hold_no_chunks_or_descriptors() {
         "drained rings must not keep chunks or descriptors: {} B allocated",
         stats.memory_allocated
     );
-    // Protocol state and retained shared backing must fit the idle-flow budget.
-    assert!(
-        per_flow <= 1536.0,
-        "idle flow footprint {per_flow:.0} B exceeds 1.5 KiB"
-    );
+    heap
 }

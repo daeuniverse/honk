@@ -42,13 +42,13 @@ struct Snapshot {
     ooo_acks: u16,
     dsack: Option<(u32, u32)>,
     sent: ([u32; 6], usize, Vec<Descriptor>),
-    rack: Option<(usize, Vec<(u32, Instant)>)>,
+    rack: Option<(usize, Vec<(u32, u64)>)>,
     tlp: (bool, Option<(u32, bool)>, u32),
     pacer: Pacer,
     deadlines: [Option<Instant>; 4],
-    congestion: (u32, u32, bool),
+    congestion: (u32, u32, u32),
     recovery: (crate::tcp::recovery::State, u32, Option<u32>, u64, u32),
-    stamps: (Instant, Instant, Instant, u64),
+    stamps: (crate::tcp::delivery::Delivery, Instant),
     control: (bool, bool, bool, Option<Instant>, bool),
 }
 
@@ -158,7 +158,7 @@ impl Rig {
                 t.tlp_deadline,
                 t.pacing_deadline,
             ],
-            congestion: (t.cc.cwnd(), t.cc.ssthresh(), t.cwnd_limited),
+            congestion: (t.cc.cwnd(), t.cc.ssthresh(), t.limited_left),
             recovery: (
                 r.state(),
                 r.budget(r.pipe(s, t.sack), t.cc.cwnd()),
@@ -166,12 +166,7 @@ impl Rig {
                 t.stats.retrans_bytes,
                 t.stats.retrans_segments,
             ),
-            stamps: (
-                t.first_tx_ts,
-                t.delivered_ts,
-                t.last_data_tx,
-                t.app_limited_until,
-            ),
+            stamps: (t.delivery, t.last_data_tx),
             control: (t.syn_due, t.rst_pending, t.probe_due, t.syn_sent, t.persist),
         }
     }
@@ -366,7 +361,7 @@ fn refused_descriptor_growth_does_not_spend_credit_or_consume_the_tail_probe() {
         rig.t.snd_una,
         rig.t.snd_nxt,
         rig.t.snd_nxt,
-        &mut Acked::new(rig.now, Duration::ZERO),
+        &mut Acked::new(0, Duration::ZERO),
     );
     rig.t.tlp_due = true;
     let other = rig.budget.reserve(rig.budget.available()).unwrap();
@@ -401,13 +396,14 @@ fn split_retransmit_preserves_cursor_and_rack_on_refused_credit_and_sink_errors(
     rig.t.pmtu(400);
     let mss = rig.t.send_mss();
     let t = &mut rig.t;
-    t.recovery.rto(&mut t.sent, &mut t.cc, t.snd_nxt, mss);
+    let path = t.cc_event(rig.now, crate::tcp::elapsed_ns(t.epoch, rig.now), mss);
+    t.recovery.rto(&mut t.sent, &mut t.cc, t.snd_nxt, path);
     let start = t.snd_una + 40;
     t.sent.sack(
         t.snd_una,
         start,
         t.snd_nxt,
-        &mut Acked::new(rig.now, Duration::ZERO),
+        &mut Acked::new(0, Duration::ZERO),
     );
     t.rtt.sample(Duration::from_millis(10));
     rig.now += Duration::from_millis(10);
@@ -416,7 +412,9 @@ fn split_retransmit_preserves_cursor_and_rack_on_refused_credit_and_sink_errors(
         Room::Grew
     ));
     for _ in 0..FLOOR_SLOTS {
-        t.recovery.rack.on_retransmit(start, rig.now);
+        t.recovery
+            .rack
+            .on_retransmit(start, crate::tcp::elapsed_ns(t.epoch, rig.now));
     }
     assert_eq!(t.sent.retrans_cursor, t.snd_una);
     let other = rig.budget.reserve(rig.budget.available()).unwrap();
@@ -443,10 +441,13 @@ fn split_retransmit_preserves_cursor_and_rack_on_refused_credit_and_sink_errors(
     assert_eq!(rig.t.sent.queue.len(), 3);
     assert_eq!(rig.t.sent.queue[1].end_seq, start + mss);
     assert_eq!(rig.t.sent.queue[1].flags & RETRANS, RETRANS);
+    assert_eq!(rig.t.sent.queue[1].tx_in_flight, mss);
+    // Only the 40-byte head was congestion loss; PMTU requeued the oversized tail.
+    assert_eq!(rig.t.sent.queue[1].lost, 40);
     assert_eq!(rig.t.sent.retrans_cursor, start + mss);
     assert_eq!(
         rig.t.recovery.rack.retransmit_entries().unwrap().back(),
-        Some(&(start + mss, rig.now))
+        Some(&(start + mss, crate::tcp::elapsed_ns(rig.t.epoch, rig.now)))
     );
     assert_eq!(
         rig.t.recovery.retrans_stamp(),
@@ -592,7 +593,7 @@ fn software_burst_uses_rate_and_stays_inside_two_milliseconds() {
         rig.t.snd_wnd = 125_000;
         rig.t.pmtu = 1500;
         rig.t.rtt.sample(Duration::from_micros(rtt_us));
-        let rate = Pacer::rate(rig.t.cc.cwnd(), rig.t.rtt.srtt(), rig.t.cc.pacing_gain()).unwrap();
+        let rate = rig.t.cc.pacing_rate(rig.t.rtt.srtt_us).unwrap();
         assert_eq!(rate * 8, mbps * 1_000_000);
         let mss = rig.t.send_mss() as usize;
         rig.write(&vec![0x5a; 40 * mss]);
@@ -643,6 +644,9 @@ fn tso_bursts_span_packets_but_stop_at_two_milliseconds() {
             packets.push((len - 52) / mss);
         }
         assert_eq!(packets, expected);
+        for (i, d) in rig.t.sent.queue.iter().enumerate() {
+            assert_eq!(d.tx_in_flight as usize, (i + 1) * mss);
+        }
         if caps == TxCaps::ALL {
             // 80 MB/s: 720 bytes left, another 2176 needed for two full segments.
             assert_eq!(rig.t.pacer.tokens(), 720);
@@ -689,9 +693,9 @@ fn paced_loss(dupacks: bool) {
             );
         }
     } else {
-        t.sent.mark_first_lost();
+        t.sent.mark_first_lost(|_| {});
     }
-    let rate = Pacer::rate(t.cc.cwnd(), t.rtt.srtt(), t.cc.pacing_gain()).unwrap();
+    let rate = t.cc.pacing_rate(t.rtt.srtt_us).unwrap();
     let wake = rig.now + Duration::from_nanos((u64::from(mss) * 1_000_000_000).div_ceil(rate));
     let first = t.snd_una;
     t.pacing_deadline = Some(rig.now);
@@ -711,4 +715,82 @@ fn paced_retransmission_precedes_new_tso_data() {
     for duplicate_acks in [false, true] {
         paced_loss(duplicate_acks);
     }
+}
+
+#[test]
+fn bbr_pacer_two_ms_bucket_sustains_rate_under_coarse_wakeups() {
+    let mut rig = Rig::established();
+    rig.t.pmtu = 1500;
+    rig.t.rtt.sample(Duration::from_millis(40));
+    let mss = rig.t.send_mss() as usize;
+    assert_eq!(mss, 1448);
+    let rate = 6_250_000u64;
+    let mut bbr = crate::tcp::bbr::Bbr::new(mss as u32, 1);
+    bbr.cwnd = 400_000;
+    bbr.pacing_rate = rate;
+    rig.t.cc = Cc::Bbr(Box::new(bbr));
+    rig.t.snd_wnd = 400_000;
+    rig.write(&vec![0x5a; 160 * mss]);
+    assert_eq!(rig.t.burst_demand(rig.now, 32, rig.pool.chunk()), 8);
+    let mut out = [0; MAX_LEN];
+    let mut pull_tick = |rig: &mut Rig| -> usize {
+        rig.t.timer(rig.now);
+        let mut bytes = 0;
+        loop {
+            let mut tx = IDENTITY;
+            match rig.t.output_with::<false>(
+                rig.now,
+                &mut out,
+                &mut rig.pool,
+                TxCaps::ALL,
+                &mut tx,
+                true,
+            ) {
+                Output::Sent(len) => {
+                    let payload = len - 52;
+                    let segs = payload / mss;
+                    assert!(
+                        (1..=4).contains(&segs),
+                        "single TSO packet exceeded 1 ms: {segs}"
+                    );
+                    bytes += payload;
+                }
+                Output::None => break,
+                _ => panic!("unexpected output status"),
+            }
+        }
+        bytes
+    };
+    assert_eq!(pull_tick(&mut rig), 8 * mss);
+    let mut sent = 0usize;
+    let ticks = 20u64;
+    let step = Duration::from_micros(1500);
+    for _ in 0..ticks {
+        rig.now += step;
+        sent += pull_tick(&mut rig);
+    }
+    let expected = (rate * ticks * 1500 / 1_000_000) as usize;
+    assert!(
+        sent * 10 >= expected * 9,
+        "coarse 1.5 ms wakeups delivered {sent}/{expected} B (< 90%)"
+    );
+
+    let mut hi = Rig::established();
+    hi.t.pmtu = 1500;
+    hi.t.rtt.sample(Duration::from_millis(1));
+    let mut bbr = crate::tcp::bbr::Bbr::new(mss as u32, 1);
+    bbr.cwnd = 200_000;
+    bbr.pacing_rate = 125_000_000;
+    hi.t.cc = Cc::Bbr(Box::new(bbr));
+    hi.t.snd_wnd = 200_000;
+    hi.write(&vec![0x5a; 60 * mss]);
+    let mut segs = 0usize;
+    let mut tx = IDENTITY;
+    while let Output::Sent(len) =
+        hi.t.output_with::<false>(hi.now, &mut out, &mut hi.pool, TxCaps::NONE, &mut tx, true)
+    {
+        assert_eq!(len - 52, mss);
+        segs += 1;
+    }
+    assert_eq!(segs, 45);
 }
