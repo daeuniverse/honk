@@ -754,7 +754,7 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             assert_eq!(greeting, [5, 1, 0]);
             Ok::<_, anyhow::Error>(peer)
         });
-        assert!(result?.is_none());
+        assert!(result?.0.is_none());
         let mut peer = peer?;
         assert_eq!(peer.read(&mut [0]).await?, 0);
         let flow = fixture.flow("observed").await?;
@@ -850,7 +850,7 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
                 &observation,
             )
             .await;
-        assert!(result?.is_none(), "a route over an absent exit fails");
+        assert!(result?.0.is_none(), "a route over an absent exit fails");
         let flow = fixture.flow("observed").await?;
         let attempts = leaf_attempts(&flow);
         assert_eq!(attempts.len(), 2);

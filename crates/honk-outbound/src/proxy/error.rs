@@ -146,7 +146,7 @@ pub struct TunnelUnsupported(pub &'static str);
 #[error("No handler for protocol {0:?}")]
 pub struct MissingProtocolHandler(pub honk_config::types::NodeProtocol);
 
-fn next_cause<'a>(
+pub(crate) fn next_cause<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a (dyn std::error::Error + 'static)> {
     if let Some(error) = error.downcast_ref::<io::Error>()
@@ -164,6 +164,16 @@ fn next_cause<'a>(
         return Some(source);
     }
     error.source()
+}
+
+pub(crate) fn nonphysical_hop(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<IntermediateTargetFailure>()
+        || error
+            .downcast_ref::<ChainHopFailure>()
+            .is_some_and(|f| f.hop > 0)
+        || error
+            .downcast_ref::<HopIoFailure>()
+            .is_some_and(|f| f.hop > 0)
 }
 
 pub(crate) fn find_cause<'a, T: std::error::Error + 'static>(
@@ -340,6 +350,15 @@ pub(crate) fn retain_typed_io_error(error: &io::Error) -> Option<io::Error> {
         }
         if let Some(refusal) = source.downcast_ref::<crate::fault::LocalRefusal>() {
             return Some(io::Error::new(kind, *refusal));
+        }
+        if source
+            .downcast_ref::<crate::util::ProtectionError>()
+            .is_some()
+        {
+            return Some(io::Error::new(
+                kind,
+                crate::fault::LocalRefusal::SocketProtection,
+            ));
         }
         source = next_cause(source)?;
     }
@@ -732,5 +751,44 @@ mod quic_attribution {
             C::LocallyClosed,
         )));
         assert!(!io_node_failure(&local_close_io));
+    }
+
+    #[tokio::test]
+    async fn anytls_and_socks5_udp_refused_report_hop0_scope() {
+        use crate::proxy::{
+            PacketOutbound, TcpOutbound, anytls::AnyTlsHandler, socks5::Socks5Handler,
+        };
+        use honk_config::node::Node;
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+        let target: std::net::SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let timeout = Duration::from_secs(2);
+
+        let anytls = Node::from_share_link(&format!("anytls://pw@{closed}")).unwrap();
+        let anytls_err = AnyTlsHandler::new()
+            .dial(&anytls, target, None, timeout)
+            .await
+            .expect_err("refused AnyTLS connect");
+        assert_eq!(
+            dial_failure_scope(anytls_err.as_ref()),
+            DialFailureScope::Hop(0),
+            "AnyTLS connect must report Hop(0): {anytls_err:#}"
+        );
+
+        let socks5 = Node::from_share_link(&format!("socks5://{closed}")).unwrap();
+        let Err(socks5_err) = Socks5Handler::new()
+            .dial_udp_transport(&socks5, target, None, timeout)
+            .await
+        else {
+            panic!("refused SOCKS5 UDP control connect");
+        };
+        assert_eq!(
+            dial_failure_scope(socks5_err.as_ref()),
+            DialFailureScope::Hop(0),
+            "SOCKS5 UDP control connect must report Hop(0): {socks5_err:#}"
+        );
     }
 }

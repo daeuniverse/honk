@@ -14,8 +14,6 @@ use parking_lot::Mutex;
 use honk_dns::executor::DnsOutcome;
 use honk_dns::query::{DnsQueryFact, IngressProfile};
 use honk_dns::response::presentation::{self, DnsQuestion};
-#[cfg(any(test, feature = "native-api"))]
-use std::collections::VecDeque;
 
 #[cfg(any(test, feature = "native-api"))]
 pub(crate) mod management;
@@ -46,7 +44,7 @@ trait RetainedRows: Send + Sync {
         bytes: usize,
     );
     #[cfg(any(test, feature = "native-api"))]
-    fn view(&mut self) -> &mut VecDeque<management::Entry>;
+    fn view(&mut self) -> &mut std::collections::VecDeque<management::Entry>;
 }
 
 struct Ring {

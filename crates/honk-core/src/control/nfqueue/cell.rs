@@ -164,6 +164,12 @@ pub(super) enum CellState {
 }
 
 impl CellState {
+    pub(super) fn dead() -> Self {
+        Self::Dead {
+            expires_at: Instant::now() + TERMINAL_GRACE,
+        }
+    }
+
     pub(super) fn terminal_expiry(&self) -> Option<Instant> {
         match self {
             Self::Pending { .. } => None,
@@ -231,6 +237,19 @@ pub(super) enum CleanupRequest {
     Token { key: FlowKey, decision_token: u32 },
 }
 
+impl CleanupRequest {
+    pub(super) fn retire_request(self) -> crate::ebpf::RetireRequest<'static> {
+        let (key, token, incarnation) = match self {
+            Self::Flow(id) => (id.tuples(), id.owner.token, id.owner.incarnation()),
+            Self::Token {
+                key,
+                decision_token,
+            } => (key.tuples(), decision_token, None),
+        };
+        crate::ebpf::RetireRequest::pending_udp(key, token, incarnation)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RetainedState {
     Pending,
@@ -260,6 +279,18 @@ pub(super) struct AdmissionState {
 pub(super) struct AdmissionGate {
     pub(super) state: Mutex<AdmissionState>,
     quiesced: Notify,
+}
+
+pub(super) async fn wait_notify(notify: &Notify, mut done: impl FnMut() -> bool) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if done() {
+            return;
+        }
+        notified.await;
+    }
 }
 
 impl AdmissionGate {
@@ -319,13 +350,7 @@ impl AdmissionGate {
                     .expect("NFQUEUE admission epoch overflow");
             }
         }
-        loop {
-            let notified = self.quiesced.notified();
-            if self.state.lock().in_flight == 0 {
-                return;
-            }
-            notified.await;
-        }
+        wait_notify(&self.quiesced, || self.state.lock().in_flight == 0).await;
     }
 }
 

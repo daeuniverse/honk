@@ -24,23 +24,13 @@ mod tests {
     #[test]
     fn changing_the_reader_of_the_same_bytes_changes_only_the_source_revision() {
         let path = PathBuf::from("/private/main.dae");
-        let mut update = SourceUpdate {
-            sources: parse_dae_sources(
-                &[(path, Arc::<str>::from("routing { fallback: direct }"))],
-                SourceLimits::DEFAULT,
-                &mut Vec::new(),
-            )
-            .unwrap()
-            .sources,
-            dependencies: vec![DependencySnapshot {
-                path: "shared-data".into(),
-                sha256: crate::configuration::digest(b"same"),
-                bytes: 4,
-                asset: false,
-                readers: Vec::new(),
-            }],
-            geo_sources: None,
-        };
+        let sources = parse_dae_sources(
+            &[(path, Arc::<str>::from("routing { fallback: direct }"))],
+            SourceLimits::DEFAULT,
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .sources;
         let service = AcceptedSources::default();
         assert!(!service.available());
         let mut previous = None;
@@ -50,7 +40,17 @@ mod tests {
             DependencyReader::Subscription(0),
             DependencyReader::Geo("geosite"),
         ] {
-            update.dependencies[0].readers = vec![reader];
+            let update = SourceUpdate::new(
+                sources.clone(),
+                vec![DependencySnapshot {
+                    path: "shared-data".into(),
+                    sha256: crate::configuration::digest(b"same"),
+                    bytes: 4,
+                    asset: false,
+                    readers: vec![reader],
+                }],
+                None,
+            );
             assert!(service.accept(service.prepare_accept(&update), 1));
             assert!(service.available());
             let current = service.revision();

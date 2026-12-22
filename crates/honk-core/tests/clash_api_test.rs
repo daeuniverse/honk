@@ -2594,3 +2594,58 @@ async fn stats_exposes_udp_metrics() {
     assert_eq!(warm["sessions"]["juicity"], 0);
     assert_eq!(warm["sessions"]["hysteria2"], 0);
 }
+
+#[tokio::test]
+async fn group_delay_uses_the_manual_width_clamped_by_generation_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (limit, width) in [(64, 32), (3, 3)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.global.max_concurrent_dials = limit;
+        for n in 0..=width {
+            let mut node = make_node(&format!("member-{n}"));
+            node.port = listener.local_addr().unwrap().port();
+            node.id = node.derive_id();
+            cfg.nodes.push(node);
+        }
+        cfg.groups.push(Group {
+            name: "batch".into(),
+            policy: GroupPolicy::Selector,
+            nodes: cfg.nodes.iter().map(|n| n.id).collect(),
+            ..Default::default()
+        });
+        let app = spawn_app_with_config(cfg, "", "").await;
+        let request = http_client()
+            .get(app.url("/group/batch/delay?url=http://127.0.0.1:80/&timeout=5000"))
+            .send();
+        let serve = async {
+            let mut held = Vec::new();
+            for _ in 0..width {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 5);
+                held.push(stream);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(75), listener.accept())
+                    .await
+                    .is_err()
+            );
+            // One finished measurement releases exactly one waiting member.
+            held.pop().unwrap().write_all(&[5, 0xff]).await.unwrap();
+            let (mut last, _) = listener.accept().await.unwrap();
+            assert_eq!(last.read_u8().await.unwrap(), 5);
+            drop((last, held));
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(request, serve)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({})
+        );
+    }
+}

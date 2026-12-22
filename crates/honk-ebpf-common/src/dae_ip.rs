@@ -1,13 +1,11 @@
 use core::net::Ipv6Addr;
 
-use aya_ebpf_bindings::bindings::{__be16, __be32, __u8};
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union In6Addr {
-    pub u6_addr8: [__u8; 16],
-    pub u6_addr16: [__be16; 8],
-    pub u6_addr32: [__be32; 4],
+    pub u6_addr8: [u8; 16],
+    pub u6_addr16: [u16; 8],
+    pub u6_addr32: [u32; 4],
     pub u6_addr64: [u64; 2],
 }
 
@@ -15,9 +13,9 @@ pub union In6Addr {
 const _: () = {
     use core::mem::size_of;
     assert!(size_of::<In6Addr>() == 16);
-    assert!(size_of::<[__u8; 16]>() == size_of::<In6Addr>());
-    assert!(size_of::<[__be16; 8]>() == size_of::<In6Addr>());
-    assert!(size_of::<[__be32; 4]>() == size_of::<In6Addr>());
+    assert!(size_of::<[u8; 16]>() == size_of::<In6Addr>());
+    assert!(size_of::<[u16; 8]>() == size_of::<In6Addr>());
+    assert!(size_of::<[u32; 4]>() == size_of::<In6Addr>());
     assert!(size_of::<[u64; 2]>() == size_of::<In6Addr>());
 };
 
@@ -35,7 +33,7 @@ impl In6Addr {
     /// The IPv4 bytes are stored in network byte order inside the union so that
     /// `as_bytes()` matches the wire format and LPM trie keys pushed by
     /// userspace.
-    pub const fn from_ipv4_mapped(ipv4_be: __be32) -> Self {
+    pub const fn from_ipv4_mapped(ipv4_be: u32) -> Self {
         Self {
             u6_addr32: [
                 0,
@@ -47,7 +45,7 @@ impl In6Addr {
     }
 
     /// Build from a 4-byte array (big-endian bytes, e.g. `[192, 168, 1, 1]`).
-    pub const fn from_ipv4_bytes(octets: [__u8; 4]) -> Self {
+    pub const fn from_ipv4_bytes(octets: [u8; 4]) -> Self {
         Self::from_ipv4_mapped(u32::from_be_bytes(octets))
     }
 
@@ -74,7 +72,7 @@ impl In6Addr {
     }
 
     /// Get a reference to the 16-byte array without requiring `unsafe` on the caller's side.
-    pub fn as_bytes(&self) -> &[__u8; 16] {
+    pub fn as_bytes(&self) -> &[u8; 16] {
         // Valid: all union variants cover the same memory, and [u8; 16] is the
         // underlying memory representation of the union.
         unsafe { &self.u6_addr8 }

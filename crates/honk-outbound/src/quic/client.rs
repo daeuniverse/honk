@@ -209,7 +209,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
 
                 let raced = crate::address_race::race_resolved_addrs(
             &addrs,
-            crate::util::has_socket_protection_error,
+            |e: &anyhow::Error| crate::util::socket_protection_terminal(e.as_ref()),
             |server_addr| {
                 let ipv6 = server_addr.is_ipv6();
                 let dial_config = self.config.clone();

@@ -646,4 +646,4 @@ CLI 和 Clash API 共用构建时确定的版本号。发布构建用 GitHub 标
 
 - [全局配置参考](./global.md)
 - [Experimental 配置参考](./experimental.md)
-- [Clash API 参考](./api.md)
+- [API 参考（原生与 Clash）](./api.md)

@@ -270,29 +270,32 @@ pub(super) fn standalone_group_reference<'d, 'a>(text: Text<'d, 'a>) -> Option<V
     Some(args.split(",").collect())
 }
 
+pub(super) fn policy_parts<'d>(policy: Text<'d, '_>) -> (&'d str, bool) {
+    let policy = policy.trim();
+    match policy.find("(") {
+        Some(i) => (
+            policy.sub(0, i).raw().trim(),
+            !policy.raw()[i + 1..]
+                .trim_end_matches(')')
+                .trim()
+                .is_empty(),
+        ),
+        None => (policy.raw(), false),
+    }
+}
+
 fn parse_group_policy(
     policy: Text<'_, '_>,
     group_name: &str,
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<GroupPolicy, ConfigError> {
-    let policy = policy.trim();
-    let raw = policy.raw();
-    let base = policy
-        .find("(")
-        .map(|offset| policy.sub(0, offset).raw())
-        .unwrap_or(raw)
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "select" | "selector" | "fixed" => Ok(GroupPolicy::Selector),
-        "urltest" | "min_moving_avg" | "min_avg10" | "min_last_delay" => Ok(GroupPolicy::URLTest),
-        "roundrobin" | "round_robin" | "loadbalance" | "balance" => Ok(GroupPolicy::LoadBalance),
-        "fallback" => Ok(GroupPolicy::Fallback),
-        "score" => Ok(GroupPolicy::Score),
-        "honk" => Err(ConfigError::UnsupportedPolicy(
+    let (base, _) = policy_parts(policy);
+    match recognized_policy(base) {
+        Some(result) => Ok(result),
+        None if base.eq_ignore_ascii_case("honk") => Err(ConfigError::UnsupportedPolicy(
             "group policy 'honk' was renamed to 'score'".into(),
         )),
-        _ => {
+        None => {
             diagnostics.at_text(policy);
             diagnostics.push(ConfigDiagnostic {
                 setting: format!("group.{group_name}.policy"),
@@ -301,6 +304,17 @@ fn parse_group_policy(
             });
             Ok(GroupPolicy::Selector)
         }
+    }
+}
+
+pub(super) fn recognized_policy(base: &str) -> Option<GroupPolicy> {
+    match base.to_ascii_lowercase().as_str() {
+        "select" | "selector" | "fixed" => Some(GroupPolicy::Selector),
+        "urltest" | "min_moving_avg" | "min_avg10" | "min_last_delay" => Some(GroupPolicy::URLTest),
+        "roundrobin" | "round_robin" | "loadbalance" | "balance" => Some(GroupPolicy::LoadBalance),
+        "fallback" => Some(GroupPolicy::Fallback),
+        "score" => Some(GroupPolicy::Score),
+        _ => None,
     }
 }
 
@@ -429,6 +443,40 @@ impl GroupFilterTerm {
         };
         if self.negated { !matched } else { matched }
     }
+}
+
+/// Compare the predicates consumed by group resolution, not their source spelling.
+pub fn group_filters_equivalent(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            if a == b {
+                return true;
+            }
+            let (left, lg, _) = parse_runtime_filter(a);
+            let (right, rg, _) = parse_runtime_filter(b);
+            lg == rg
+                && match (left, right) {
+                    (Some(left), Some(right)) => {
+                        left.len() == right.len()
+                            && left.iter().zip(&right).all(|(a, b)| {
+                                a.negated == b.negated
+                                    && match (&a.matcher, &b.matcher) {
+                                        (
+                                            GroupFilterMatcher::Name(a, an),
+                                            GroupFilterMatcher::Name(b, bn),
+                                        ) => a.as_str() == b.as_str() && an == bn,
+                                        (
+                                            GroupFilterMatcher::SubscriptionTag(a),
+                                            GroupFilterMatcher::SubscriptionTag(b),
+                                        ) => a.as_str() == b.as_str(),
+                                        _ => false,
+                                    }
+                            })
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
 }
 
 fn parse_runtime_filter(

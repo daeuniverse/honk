@@ -63,6 +63,35 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) static AUTONOMOUS_TURNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(crate) fn autonomous_turn() {
+        AUTONOMOUS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn counting_waker() -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::task::Waker,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&count))));
+        (count, waker)
+    }
+
     pub(crate) const VALID_ECH_CONFIG_B64: &str =
         "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
     #[global_allocator]
@@ -870,7 +899,12 @@ async fn build_policy_plane(
     let dns_geo = routing::GeoRequirements::for_dns(&config.dns);
     let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
     let mut shared = routing::SharedMatchers::default();
-    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
+    let router = routing::Router::from_config_sharing(
+        &config.routing,
+        &geo_sources,
+        &mut shared,
+        DatapathProfile::for_capture(host.embedded()),
+    )?;
     info!("Router ready with {} compiled routes", router.route_count());
     if report_pname {
         ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);

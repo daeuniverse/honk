@@ -11,11 +11,11 @@ use super::netstack::{
 };
 use super::task_registry::TaskRegistry;
 use super::udp_endpoint::{
-    DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplySocketFd,
+    DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplyIdle, ReplySocketFd,
     UdpEndpointPool, UdpInitLease, UdpReplySocketFactory,
 };
 use super::{ControlPlane, TcpAdmissionGuard};
-#[cfg(all(packet_datapath, feature = "embedded"))]
+#[cfg(all(feature = "embedded", packet_datapath))]
 pub use crate::tun::admission::validate_embedded_tun_config;
 #[cfg(packet_datapath)]
 pub use crate::tun::pump::TunPump;
@@ -51,11 +51,19 @@ fn enqueue_bound_datagram<'a>(
     bound: super::udp_endpoint::BoundPacket<'_>,
     payload: DatagramPayload<'a>,
     raw_route: Option<RawDnsRoute<&str>>,
+    initializing_epoch: Option<u64>,
     now: u32,
     stats: &crate::stats::StatsManager,
     auxiliary: Option<&AuxiliaryWork>,
 ) -> Result<(EndpointReservation, bool), DatagramPayload<'a>> {
-    let result = bound.enqueue(payload, raw_route, now, stats, None, auxiliary);
+    let result = bound.enqueue(
+        payload,
+        raw_route,
+        now,
+        stats,
+        initializing_epoch,
+        auxiliary,
+    );
     match &result {
         Ok((EndpointReservation::Enqueued | EndpointReservation::QueueFull, _)) => {
             stats.record_udp_endpoint_hit()
@@ -66,11 +74,12 @@ fn enqueue_bound_datagram<'a>(
     result
 }
 
-fn report_tcp_completion(result: Result<(), tokio::task::JoinError>) {
+pub(crate) fn report_tcp_completion(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result
         && !error.is_cancelled()
     {
-        tracing::error!(%error, "packet TCP connection task panicked");
+        tracing::error!(parent: &tracing::error_span!("packet_tcp", %error),
+            reason = "tcp_task_panic", message = "Packet endpoint worker failed");
     }
 }
 
@@ -90,14 +99,17 @@ async fn run_direct_completions(mut receiver: mpsc::UnboundedReceiver<DirectComp
             },
             Some(result) = active.next() => {
                 if result.is_err() {
-                    tracing::error!("packet Direct completion panicked");
+                    tracing::error!(reason = "direct_completion_panic", message = "Packet endpoint worker failed");
                 }
             }
         }
     }
     while let Some(result) = active.next().await {
         if result.is_err() {
-            tracing::error!("packet Direct completion panicked");
+            tracing::error!(
+                reason = "direct_completion_panic",
+                message = "Packet endpoint worker failed"
+            );
         }
     }
 }
@@ -239,10 +251,12 @@ struct Shared {
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
     stats: Arc<crate::stats::StatsManager>,
+    bare: bool,
     admission: AtomicU8,
     shutdown: Arc<super::ShutdownIntent>,
-    #[cfg(all(feature = "embedded", packet_datapath))]
     reversible: bool,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    virtual_dns_ips: Arc<[std::net::IpAddr]>,
     capture_ready: AtomicBool,
     changed: Notify,
     closed: Arc<crate::connection_tracker::CloseSignal>,
@@ -253,21 +267,26 @@ struct Shared {
 }
 
 impl Shared {
-    fn reversible(&self) -> bool {
+    fn is_virtual_dns_ip(&self, ip: std::net::IpAddr) -> bool {
         #[cfg(all(feature = "embedded", packet_datapath))]
         {
-            self.reversible
+            super::connection::is_virtual_dns_ip(&self.virtual_dns_ips, ip)
         }
         #[cfg(not(all(feature = "embedded", packet_datapath)))]
         {
+            let _ = ip;
             false
         }
+    }
+
+    fn reversible(&self) -> bool {
+        self.reversible
     }
     fn is_closing(&self) -> bool {
         self.admission.load(Ordering::Acquire) == CLOSING
     }
 
-    fn auxiliary_admission_open(&self) -> bool {
+    fn admission_open(&self) -> bool {
         self.admission.load(Ordering::Acquire) == READY && !self.shutdown.requested()
     }
 
@@ -405,6 +424,8 @@ async fn run_driven_scope(
     owner.run().await;
 }
 
+type BareUdpConfig = (ReplyIdle, Arc<[std::net::IpAddr]>);
+
 impl PacketEndpoints {
     /// Claim-retirement ownership, including source-wide controller DNS work.
     /// Use `retained_transport` when deciding whether a packet already owns execution.
@@ -532,7 +553,7 @@ impl PacketEndpoints {
         let (endpoints, mut owner, _) = Self::start(
             &mut Some(plane),
             scopes,
-            udp_capacity,
+            (udp_capacity, None),
             false,
             None,
             ScopeId::HOST,
@@ -579,7 +600,7 @@ impl PacketEndpoints {
         let started = Self::start(
             &mut plane,
             scopes,
-            udp_capacity,
+            (udp_capacity, None),
             true,
             prepared_dns_addresses,
             standalone_dns_scope,
@@ -592,16 +613,25 @@ impl PacketEndpoints {
     pub(crate) async fn start_bare(
         plane: &mut Option<ControlPlane>,
         scope: (PacketScope, PacketOwner),
-        udp_capacity: usize,
+        (capacity, idle): (usize, ReplyIdle),
+        virtual_dns_ips: Arc<[std::net::IpAddr]>,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
         let id = scope.0.scope();
-        Self::start(plane, vec![scope], udp_capacity, true, None, id).await
+        Self::start(
+            plane,
+            vec![scope],
+            (capacity, Some((idle, virtual_dns_ips))),
+            true,
+            None,
+            id,
+        )
+        .await
     }
 
     async fn start<P: Into<PacketRealmPlan>>(
         plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
-        udp_capacity: usize,
+        udp: (usize, Option<BareUdpConfig>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -651,7 +681,7 @@ impl PacketEndpoints {
             plane,
             &mut scopes,
             realms,
-            udp_capacity,
+            udp,
             driven,
             prepared_dns_addresses,
             standalone_dns_scope,
@@ -671,11 +701,15 @@ impl PacketEndpoints {
         owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
-        udp_capacity: usize,
+        (udp_capacity, bare): (usize, Option<BareUdpConfig>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
+        let (bare_idle, _virtual_dns_ips) = match bare {
+            Some((idle, ips)) => (Some(idle), ips),
+            None => (None, Arc::from([])),
+        };
         let plane = owner_plane.as_ref().expect("packet control plane");
         let scopes = &*pending_scopes;
         anyhow::ensure!(
@@ -688,7 +722,8 @@ impl PacketEndpoints {
         );
         anyhow::ensure!(
             udp_capacity != 0 && udp_capacity <= plane.resource_budget.udp_endpoints,
-            "invalid shared UDP endpoint capacity"
+            "requested {udp_capacity} UDP endpoints; FD/resource budget permits 1..={}",
+            plane.resource_budget.udp_endpoints
         );
         let budget = scopes[0].0.budget();
         for (index, realm) in realms.iter().enumerate() {
@@ -727,7 +762,7 @@ impl PacketEndpoints {
         let mut tcp_capacity = 0usize;
         for (scope, _) in scopes {
             tcp_capacity = tcp_capacity
-                .checked_add(scope.prepare_endpoint()?)
+                .checked_add(scope.prepare_endpoint(bare_idle.map(|_| Arc::clone(&plane.stats)))?)
                 .ok_or_else(|| anyhow::anyhow!("packet flow capacity overflow"))?;
         }
         tracing::debug!(
@@ -744,6 +779,10 @@ impl PacketEndpoints {
                 scopes.len()
             )
         })?;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if bare_idle.is_some() {
+            tcp_capacity = tcp_capacity.min(scopes[0].0.live_tcp_limit());
+        }
         let tcp_task_slots = tcp_capacity.min(plane.resource_budget.elastic_tcp_flows(0, 0));
         let tcp_tasks = TaskRegistry::accounted(tcp_task_slots, &budget).map_err(|error| {
             anyhow::anyhow!(
@@ -771,22 +810,26 @@ impl PacketEndpoints {
             .ok_or_else(|| anyhow::anyhow!("packet ingress memory capacity"))?;
         let scopes: Arc<[PacketScope]> = scopes.iter().map(|(scope, _)| scope.clone()).collect();
         let realms: Arc<[PacketRealm]> = realms.into();
-        let udp_capacity = udp_capacity
-            .min(plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used()));
-        let udp_pool = Arc::new(
-            UdpEndpointPool::with_packet_reply_factory(
-                udp_capacity,
-                Arc::new(Replies(Arc::clone(&realms))),
-                Arc::clone(&budget),
+        // Bare TUN requests an exact size. PoolMemory debits its full price or fails.
+        let udp_capacity = if bare_idle.is_some() {
+            udp_capacity
+        } else {
+            udp_capacity
+                .min(plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used()))
+        };
+        let udp_pool = UdpEndpointPool::with_packet_reply_factory(
+            (udp_capacity, bare_idle),
+            Arc::new(Replies(Arc::clone(&realms))),
+            Arc::clone(&budget),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "packet UDP endpoint pool ({udp_capacity} endpoints, budget {}/{}): {error}",
+                budget.used(),
+                budget.limit()
             )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "packet UDP endpoint pool ({udp_capacity} endpoints, budget {}/{}): {error}",
-                    budget.used(),
-                    budget.limit()
-                )
-            })?,
-        );
+        })?;
+        let udp_pool = Arc::new(udp_pool);
         let reversible = plane.reversible_capture();
         let shared = Arc::new(Shared {
             scopes,
@@ -798,14 +841,16 @@ impl PacketEndpoints {
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
             stats: Arc::clone(&plane.stats),
+            bare: bare_idle.is_some(),
             admission: AtomicU8::new(STARTING),
             shutdown: if reversible {
                 Arc::default()
             } else {
                 plane.shutdown_intent()
             },
-            #[cfg(all(feature = "embedded", packet_datapath))]
             reversible,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            virtual_dns_ips: _virtual_dns_ips,
             capture_ready: AtomicBool::new(false),
             changed: Notify::new(),
             closed: crate::connection_tracker::CloseSignal::new(),
@@ -1085,7 +1130,7 @@ impl PacketEndpoints {
             ));
         }
         let auxiliary = scope.auxiliary_work()?;
-        if auxiliary.is_some() && !self.shared.auxiliary_admission_open() {
+        if auxiliary.is_some() && !self.shared.admission_open() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 DatagramAdmissionClosed,
@@ -1177,7 +1222,7 @@ impl PacketEndpoints {
                 admission.take(),
                 source,
                 auxiliary,
-                |_| Some(DatagramPayload::Borrowed(bytes)),
+                |_, _| Some(DatagramPayload::Borrowed(bytes)),
             )
         };
         let result = match rx {
@@ -1186,7 +1231,46 @@ impl PacketEndpoints {
                 dst,
                 dscp,
                 payload,
-            } => borrowed(src, dst, dscp, &packet[payload], completion),
+            } => {
+                // A reassembly or split run has no unique original header per datagram.
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                if self.shared.bare && dst.port() != 53 {
+                    let source = host
+                        .zip(received.source_context)
+                        .map(|(ingress, context)| PacketSource::Captured {
+                            context,
+                            facts: &ingress.facts,
+                        })
+                        .or_else(|| PacketSource::completed(completion));
+                    self.queue_datagram(
+                        scope,
+                        src,
+                        dst,
+                        dscp,
+                        admission.take(),
+                        source,
+                        auxiliary,
+                        |budget, needs_bare| {
+                            if needs_bare {
+                                FundedDatagram::copy_bare(
+                                    &self.shared.shutdown,
+                                    scope,
+                                    packet,
+                                    payload.clone(),
+                                    budget,
+                                )
+                                .map(DatagramPayload::Funded)
+                            } else {
+                                Some(DatagramPayload::Borrowed(&packet[payload.clone()]))
+                            }
+                        },
+                    )
+                } else {
+                    borrowed(src, dst, dscp, &packet[payload], completion)
+                }
+                #[cfg(not(all(feature = "embedded", packet_datapath)))]
+                borrowed(src, dst, dscp, &packet[payload], completion)
+            }
             Rx::TransparentOwned {
                 src,
                 dst,
@@ -1199,6 +1283,7 @@ impl PacketEndpoints {
                         "Host reassembly completion lost its source owner",
                     ));
                 }
+                let mut owned = Some((packet, payload));
                 self.queue_datagram(
                     scope,
                     src,
@@ -1207,7 +1292,8 @@ impl PacketEndpoints {
                     admission.take(),
                     PacketSource::completed(completion),
                     auxiliary,
-                    |budget| {
+                    move |budget, _| {
+                        let (packet, payload) = owned.take()?;
                         FundedDatagram::from_packet(packet, payload, budget)
                             .map(DatagramPayload::Funded)
                     },
@@ -1257,7 +1343,7 @@ impl PacketEndpoints {
         routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
-        make: impl FnOnce(&Arc<MemoryBudget>) -> Option<DatagramPayload<'a>>,
+        mut make: impl FnMut(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
     ) -> io::Result<(bool, bool)> {
         if self.shared.is_closing() {
             return Err(io::Error::new(
@@ -1284,22 +1370,28 @@ impl PacketEndpoints {
             Some(work) => work.hold(scope),
             None => scope.hold_udp_source(source),
         };
-        if destination.port() != 53 {
+        if destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip()) {
             let pool = &self.shared.udp_pool;
             let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            let needs_bare =
+                !self.shared.bare || bound.needs_initialization() || bound.is_bare_direct();
+            #[cfg(not(all(feature = "embedded", packet_datapath)))]
+            let needs_bare = true;
             // Only a miss or an Initializing follower can continue to slow admission.
             let (_cold_work, bytes) = if bound.needs_initialization() {
                 (
                     Some(reserve_work()?),
-                    DatagramPayload::Funded(fund(make(budget))?),
+                    DatagramPayload::Funded(fund(make(budget, true))?),
                 )
             } else {
-                (None, make(budget).ok_or_else(capacity)?)
+                (None, make(budget, needs_bare).ok_or_else(capacity)?)
             };
             let now = super::udp_endpoint::queue_now();
             let payload = match enqueue_bound_datagram(
                 bound,
                 bytes,
+                None,
                 None,
                 now,
                 &self.shared.stats,
@@ -1310,7 +1402,16 @@ impl PacketEndpoints {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((enqueued, enqueued));
                 }
-                Err(payload) => payload,
+                Err(payload) => {
+                    if needs_bare || !matches!(payload, DatagramPayload::Borrowed(_)) {
+                        payload
+                    } else {
+                        // Ready-to-Retiring race: materialize BarePacket from the still-borrowed
+                        // ingress slice before falling through to cold initialization / refusal.
+                        drop(payload);
+                        DatagramPayload::Funded(fund(make(budget, true))?)
+                    }
+                }
             };
             let initializer = self.initializers.try_reserve().map_err(|_| {
                 io::Error::new(
@@ -1370,7 +1471,7 @@ impl PacketEndpoints {
             };
         }
         let permit = reserve_work()?;
-        let bytes = fund(make(budget))?;
+        let bytes = fund(make(budget, true))?;
         let source_work = hold_source()?;
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         let source_work = {
@@ -1443,18 +1544,36 @@ impl PacketEndpoints {
         }
         let saturated = scope.tcp_capacity_saturated();
         if !scope.has_pending_accept() {
-            clear_saturation(saturated);
+            if !self.shared.bare || self.shared.tcp_slots.available_permits() != 0 {
+                clear_saturation(saturated);
+            }
             return;
         }
         for _ in 0..INGRESS_CAPACITY {
             let Some((slot, permit)) =
                 self.accept_permits(saturated, || scope.has_pending_accept(), auxiliary)
             else {
+                if self.shared.bare
+                    && let Some((_, mut flow)) = scope.poll_accept()
+                {
+                    flow.drop_syn(
+                        self.shared.admission_open()
+                            && !self.sender.is_closed()
+                            && !self.shared.tcp_slots.is_closed(),
+                    );
+                    if scope.has_pending_accept() {
+                        continue;
+                    }
+                }
                 break;
             };
-            let Some((_, flow)) = scope.poll_accept() else {
+            let Some((_, mut flow)) = scope.poll_accept() else {
                 break;
             };
+            if self.shared.bare && flow.fund_bare(&self.shared.shutdown).is_none() {
+                flow.drop_syn(self.shared.admission_open());
+                continue;
+            }
             permit.send(Work::Tcp(flow, slot, auxiliary.cloned()));
         }
     }
@@ -1731,7 +1850,7 @@ impl EndpointRuntime {
             }
         }
         let fallback_fatal = (!self.owners.is_empty()).then(|| fatal.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let mut buffered_tun_scope = None;
         let (configured_packet, egress_mark, mut authorizations, endpoint) =
             if failure.is_none() && !self.shared.is_closing() {
@@ -1772,10 +1891,14 @@ impl EndpointRuntime {
                             "TUN requires its plain scope and configured Host scope"
                         ));
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     if failure.is_none() && self.driven && !host_facts {
                         buffered_tun_scope = Some(self.standalone_dns_scope);
                     }
+                }
+                #[cfg(packet_datapath)]
+                if failure.is_none() && self.driven && self.shared.bare {
+                    buffered_tun_scope = Some(self.standalone_dns_scope);
                 }
                 let egress_mark = config.required_socket_mark();
                 let initial =
@@ -1862,15 +1985,12 @@ impl EndpointRuntime {
                 Err(error) => failure = Some(error),
             }
         }
-        let mut maintenance = if failure.is_none() && !self.shared.is_closing() {
-            if self.shared.reversible() {
-                super::lifecycle::OwnedTasks(vec![self.plane.udp_pool.spawn_janitor()])
-            } else {
+        let mut maintenance =
+            if failure.is_none() && !self.shared.is_closing() && !self.shared.reversible() {
                 maintenance::start(&mut self.plane).await
-            }
-        } else {
-            Default::default()
-        };
+            } else {
+                Default::default()
+            };
         #[cfg(test)]
         for scope in self.shared.scopes.iter() {
             scope.startup_checkpoint().await;
@@ -1881,12 +2001,14 @@ impl EndpointRuntime {
                 .take()
                 .expect("unstarted packet control receiver"),
         );
-        let handle = self.plane.spawn_handle();
-        #[cfg(any(target_os = "linux", all(feature = "embedded", packet_datapath)))]
-        let mut handle = handle;
-        #[cfg(target_os = "linux")]
+        let mut handle = self.plane.spawn_handle();
+        #[cfg(packet_datapath)]
         {
             handle.buffered_tun_scope = buffered_tun_scope;
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        {
+            handle.virtual_dns_ips = Arc::clone(&self.shared.virtual_dns_ips);
         }
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
@@ -1912,7 +2034,7 @@ impl EndpointRuntime {
                 .compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            if !configured_packet {
+            if !configured_packet && !self.shared.reversible() {
                 self.plane.publish_phase(super::EnginePhase::Running);
                 running_published = true;
             }
@@ -1925,6 +2047,18 @@ impl EndpointRuntime {
                 break;
             }
             if !running_published && self.shared.capture_ready.load(Ordering::Acquire) {
+                if self.shared.reversible() {
+                    self.plane.autonomous_plane = true;
+                    self.plane.alive_set.set_auto_probe_enabled(true).await;
+                    self.plane.notify_network_change_consumers(true);
+                    if let Some(subscriptions) = &self.plane.subscriptions
+                        && let Err(error) = subscriptions.set_active(true).await
+                    {
+                        failure = Some(error);
+                        break;
+                    }
+                    maintenance = self.plane.start_userspace_maintenance().await;
+                }
                 let router = self.plane.published.load().router.clone();
                 let backend = self.plane.ebpf.read().await;
                 crate::ebpf::record_pname_routing(&router, &**backend, &self.plane.degradations);
@@ -1942,28 +2076,30 @@ impl EndpointRuntime {
                             }
                             break;
                         }
-                        #[cfg(all(feature="embedded",packet_datapath))]
+                        #[cfg(all(feature = "embedded", packet_datapath))]
                         let refresh_uid = matches!(command, super::ControlCommand::Embedded(super::embedded::Command::SetUid(..)));
                         if self.handle_command(command, authorizations.as_mut(), &mut commands).await == maintenance::CommandAction::Shutdown { break; }
-                        #[cfg(all(feature="embedded",packet_datapath))]
+                        #[cfg(all(feature = "embedded", packet_datapath))]
                         if refresh_uid { handle.uid = self.plane.uid_worker.as_ref().and_then(|w|w.admission.clone()); }
                     }
                     None => break,
                 },
                 result = self.scope_tasks.join_next(), if !self.scope_tasks.is_empty() => {
                     if !self.shared.is_closing() || !matches!(result, Some(Ok(()))) {
+                        tracing::error!(reason = "scope_owner_exit", message = "Packet endpoint worker failed");
                         failure = Some(anyhow::anyhow!("packet scope owner exited before shutdown: {result:?}"));
                     }
                     break;
                 }
                 error = failures.recv() => {
+                    tracing::error!(reason = "retirement_worker_failed", message = "Packet endpoint worker failed");
                     failure = Some(error.unwrap_or_else(|| anyhow::anyhow!("packet retirement worker stopped")));
                     break;
                 }
                 Some(result) = self.tcp_tasks.join_next(), if !self.tcp_tasks.is_empty() => {
                     report_tcp_completion(result);
                 }
-                Some(initializer) = self.initializers.recv() => self.dispatch_lease(&handle, initializer),
+                Some(initializer) = self.initializers.recv() => Self::dispatch_lease(&self.shared, &self.plane.drain_tracker, &handle, initializer),
                 work = self.receiver.recv() => match work {
                     Some(Work::Tcp(flow, permit, auxiliary)) => {
                         if auxiliary.as_ref().is_some_and(|binding| !binding.is_active()) {
@@ -1980,15 +2116,16 @@ impl EndpointRuntime {
                             pair
                         } else { (flow, permit) };
                         let mut auxiliary = auxiliary;
+                        let bare = flow.bare.is_some();
                         let owner = flow.direct_relay_runtime()
-                            .filter(|_| auxiliary.is_none())
+                            .filter(|_| !bare && auxiliary.is_none())
                             .and_then(|owner| owner.with_completion_credit(&self.shared.budget));
                         let mut connection = Some((flow, permit));
                         let mut admit = || {
                             let (flow, permit) = connection.take().unwrap();
                             (handle.clone(), TcpAdmissionGuard::new(permit, &self.plane), flow)
                         };
-                        let buffers = crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY;
+                        let buffers = if bare { 0 } else { crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY };
                         let scoped = owner.map(|owner_handle| {
                             self.tcp_tasks.spawn_scoped_with(
                                 |registration| {
@@ -2020,7 +2157,7 @@ impl EndpointRuntime {
                                             async move {
                                                 let _admission = admission;
                                                 if let Err(error) = handle
-                                                    .serve_packet_connection(flow, Some((&auxiliary, registration)))
+                                                    .serve_packet_connection(flow, Some((&auxiliary, registration)), None)
                                                     .await
                                                 {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
@@ -2034,10 +2171,13 @@ impl EndpointRuntime {
                                 self.tcp_tasks
                                     .spawn_with(
                                         || {
-                                            let (handle, admission, flow) = admit();
+                                            let (handle, mut admission, mut flow) = admit();
                                             async move {
-                                                let _admission = admission;
-                                                if let Err(error) = handle.serve_packet_connection(flow, None).await {
+                                                let bare_buffers = if bare {
+                                                    let Some(pair) = flow.prepare_bare(&mut admission) else { return };
+                                                    Some(pair)
+                                                } else { None };
+                                                if let Err(error) = handle.serve_packet_connection(flow, None, bare_buffers).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
                                                 }
                                             }
@@ -2052,7 +2192,11 @@ impl EndpointRuntime {
                             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() && auxiliary.as_ref().is_none_or(AuxiliaryWork::is_active) {
                                 self.shared.stats.record_tcp_capacity_rejection();
                             }
-                            flow.abort();
+                            if bare {
+                                flow.drop_syn(error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open());
+                            } else {
+                                flow.abort();
+                            }
                             tracing::debug!(%error, "packet TCP task admission refused");
                         }
                     }
@@ -2072,6 +2216,20 @@ impl EndpointRuntime {
             super::EnginePhase::Draining
         });
         if self.shared.reversible() {
+            self.plane.autonomous_plane = false;
+            self.plane.alive_set.set_auto_probe_enabled(false).await;
+            if let Some(subscriptions) = &self.plane.subscriptions
+                && let Err(error) = subscriptions.set_active(false).await
+            {
+                failure.get_or_insert(error);
+            }
+            let udp = self.plane.stop_udp_warm_coordinator().await;
+            let selector = self.plane.stop_selector_warm_coordinator().await;
+            if !udp || !selector {
+                failure.get_or_insert_with(|| anyhow::anyhow!("packet warmer cleanup failed"));
+            }
+            let registry = self.plane.published.load().runtime_registry.clone();
+            registry.stop_background_dials().await;
             self.plane.command_rx = commands.take();
         } else if let Some(mut commands) = commands.take() {
             commands.close();
@@ -2136,6 +2294,7 @@ impl EndpointRuntime {
             if !shutdown.graceful {
                 failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
             }
+            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
             return (self.plane, failure.map_or(Ok(()), Err));
         }
         let result = maintenance::shutdown(&mut self.plane, failure, Some(shutdown)).await;
@@ -2154,28 +2313,47 @@ impl EndpointRuntime {
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
-            let completion = stream.worker_completion_credit().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
-            })?;
-            // Reserve the ordinary copy path before transferring the dialed socket.
-            let copy = stream.reserve_memory(if plain {
-                crate::relay::COPY_BUFFER_MEMORY
+            let credits = if stream.bare.is_some() {
+                None
             } else {
-                crate::control::netstack::remote::LOOKAHEAD_MEMORY
-            })?;
-            #[cfg(all(test, target_os = "linux"))]
-            worker_copy_tests::observe(&copy);
+                let completion = stream.worker_completion_credit().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
+                })?;
+                // Reserve the ordinary copy path before transferring the dialed socket.
+                let copy = stream.reserve_memory(if plain {
+                    crate::relay::COPY_BUFFER_MEMORY
+                } else {
+                    crate::control::netstack::remote::LOOKAHEAD_MEMORY
+                })?;
+                #[cfg(all(test, target_os = "linux"))]
+                worker_copy_tests::observe(&copy);
+                Some((completion, copy))
+            };
+            let sniff = if plain && credits.is_some() {
+                crate::sniffing::SNIFF_MEMORY
+            } else {
+                0
+            };
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {
-                    let (flow, permit) = pending.take().unwrap();
+                    let (mut flow, permit) = pending.take().unwrap();
                     let completions = self.direct_completions.clone();
-                    let admission = TcpAdmissionGuard::new(permit, &self.plane);
+                    let mut admission = TcpAdmissionGuard::new(permit, &self.plane);
                     let handle = handle.clone();
                     async move {
+                        let (completion, copy, sniff) = match credits {
+                            Some((completion, copy)) => (Some(completion), copy, None),
+                            None => {
+                                let Some((copy, sniff)) = flow.prepare_bare(&mut admission) else {
+                                    return;
+                                };
+                                (None, copy, Some(sniff))
+                            }
+                        };
                         if let Err(error) = handle
                             .serve_worker_packet_connection(
                                 flow,
-                                (completion, copy),
+                                (completion, copy, sniff),
                                 registration,
                                 completions,
                                 admission,
@@ -2186,11 +2364,7 @@ impl EndpointRuntime {
                         }
                     }
                 },
-                if plain {
-                    crate::sniffing::SNIFF_MEMORY
-                } else {
-                    0
-                },
+                sniff,
             )
         })();
         if let Err(error) = result {
@@ -2200,13 +2374,38 @@ impl EndpointRuntime {
             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() {
                 self.shared.stats.record_tcp_capacity_rejection();
             }
-            pending.as_mut().unwrap().0.abort();
+            let flow = &mut pending.as_mut().unwrap().0;
+            if flow.bare.is_some() {
+                flow.drop_syn(false);
+            } else {
+                flow.abort();
+            }
             tracing::debug!(%error,"packet TCP task admission refused");
         }
         None
     }
 
     async fn dispatch_datagram(&self, handle: &ControlPlaneHandle, datagram: Datagram) {
+        // UID latency must not serialize the supervisor's TCP, UDP and command queues.
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if self.shared.bare {
+            let shared = self.shared.clone();
+            let drain = self.plane.drain_tracker.clone();
+            let handle = handle.clone();
+            self.shared.udp_pool.spawn_slow_path(async move {
+                Self::route_datagram(&shared, &drain, &handle, datagram).await;
+            });
+            return;
+        }
+        Self::route_datagram(&self.shared, &self.plane.drain_tracker, handle, datagram).await;
+    }
+
+    async fn route_datagram(
+        shared: &Shared,
+        drain: &Arc<super::DrainTracker>,
+        handle: &ControlPlaneHandle,
+        datagram: Datagram,
+    ) {
         if datagram
             .auxiliary
             .as_ref()
@@ -2226,7 +2425,7 @@ impl EndpointRuntime {
             #[cfg(target_os = "linux")]
             query,
         } = datagram;
-        let pool = &self.plane.udp_pool;
+        let pool = &handle.udp_pool;
         let packet_source = Some(&source_work);
         let input = super::udp_ingress::IngressDatagram {
             source,
@@ -2237,8 +2436,92 @@ impl EndpointRuntime {
         let epoch = pool.initialization_epoch();
         let mut captured = routing.map(EndpointAdmission::into_snapshot);
         let mut prepared = None;
-        let (raw_route, mut evidence) = if destination.port() == 53 {
-            let mut observation = input.observe(handle, Some(&self.shared.budget));
+        let lineage = packet_source
+            .and_then(SourceWork::optional_context)
+            .map(|source| source.lineage);
+        let intercept = destination.port() == 53;
+        // Port 53 still checks each HonkPolicy payload and its route. Only a cold
+        // tuple needs a new owner; no shard guard may cross the DNS await.
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let (decision, app_owner) = if !shared.bare {
+            (None, None)
+        } else if let Some(existing) = pool
+            .bound_packet(scope, source, destination, lineage)
+            .app()
+            .cloned()
+        {
+            (Some(existing), None)
+        } else {
+            let Some(credit) = shared.budget.reserve(super::uid::app::FLOW_BYTES) else {
+                return;
+            };
+            let routes = &handle.connection_tracker.app_routes;
+            let app = tokio::select! {biased;
+                () = shared.shutdown.wait() => return,
+                app = routes.admit(handle.uid.as_ref(), (17, source, destination)) => app,
+            };
+            (Some(app.decision.clone()), Some((app, credit)))
+        };
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(app_decision) = decision.as_ref().filter(|a| a.direct())
+            && shared.is_virtual_dns_ip(destination.ip())
+        {
+            if destination.port() != 53 {
+                if let Some((orig_scope, binding, network, original)) = bytes.bare_original() {
+                    source_work.owner().udp_refuse(
+                        orig_scope,
+                        binding,
+                        network,
+                        original,
+                        honk_netstack::UdpRefuse::PortUnreachable,
+                        || !shared.is_closing() && !shared.shutdown.requested(),
+                    );
+                }
+                return;
+            }
+            if input.validate_dns().is_none() {
+                return;
+            }
+            let Some(udp_permit) = handle.dns_controller.try_acquire_udp_permit() else {
+                handle.stats.record_udp_slow_permit_rejected();
+                return;
+            };
+            let Some(response_memory) = shared.budget.reserve(65_536) else {
+                return;
+            };
+            let sender = match source_work
+                .owner()
+                .datagram_sender_for(destination, source_work.clone())
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    tracing::debug!(%error, "AppDirect virtual DNS reply source refused");
+                    return;
+                }
+            };
+            handle.stats.record_udp_slow_permit_accepted();
+            let guard = ConnectionGuard::new(Arc::clone(drain));
+            let app_decision = app_decision.clone();
+            pool.spawn_slow_path(async move {
+                let (_app_owner, _guard, _udp_permit, _response_memory, _source) =
+                    (app_owner, guard, udp_permit, response_memory, source_work);
+                let _ = app_decision
+                    .run(async {
+                        let reply = super::dns_control::forward_app_direct_dns(&bytes, false).await;
+                        let _ = sender.send_to(&reply, source).await;
+                    })
+                    .await;
+            });
+            return;
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let intercept = intercept && !decision.as_ref().is_some_and(|a| a.direct());
+        let (raw_route, mut evidence) = if intercept {
+            let mut observation = input.observe(handle, Some(&shared.budget));
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            if let Some(decision) = &decision {
+                decision.attribute(observation.flow());
+            }
             if let Some((process, mark)) = input.packet_source.and_then(SourceWork::packet_input) {
                 observation.packet_facts(process, dscp, mark);
             }
@@ -2254,7 +2537,7 @@ impl EndpointRuntime {
                         dscp,
                         packet_source,
                         None,
-                        (observation.is_recording(), Some(&self.shared.budget)),
+                        (observation.is_recording(), Some(&shared.budget)),
                     );
                     match run_until_auxiliary_pause(auxiliary.as_ref(), prepare).await {
                         Some(Ok(snapshot)) => prepared.insert(snapshot),
@@ -2307,8 +2590,8 @@ impl EndpointRuntime {
                         return;
                     }
                 };
-                let dns = Arc::clone(&self.plane.dns_controller);
-                let Some(response_memory) = self.shared.budget.reserve(65_536) else {
+                let dns = Arc::clone(&handle.dns_controller);
+                let Some(response_memory) = shared.budget.reserve(65_536) else {
                     if let Some(flow) = &flow {
                         flow.finish(
                             crate::observe::vocab::ConnectionState::Failed,
@@ -2337,7 +2620,7 @@ impl EndpointRuntime {
                             if let Some(audit) = audit {
                                 audit.discard();
                             }
-                            self.plane.stats.record_udp_slow_permit_rejected();
+                            handle.stats.record_udp_slow_permit_rejected();
                             if let Some(flow) = &flow {
                                 flow.finish(
                                     crate::observe::vocab::ConnectionState::Failed,
@@ -2348,9 +2631,11 @@ impl EndpointRuntime {
                         }
                     },
                 };
-                self.plane.stats.record_udp_slow_permit_accepted();
-                let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
+                handle.stats.record_udp_slow_permit_accepted();
+                let guard = ConnectionGuard::new(Arc::clone(drain));
                 pool.spawn_slow_path(async move {
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    let _app_owner = app_owner;
                     let binding = auxiliary.as_ref();
                     let operation = async move {
                         let (_guard, _response, _source) = (guard, response_memory, source_work);
@@ -2444,10 +2729,14 @@ impl EndpointRuntime {
                             }
                         }
                     };
-                    finish_packet_dns(
-                        flow.as_ref(),
-                        run_until_auxiliary_pause(binding, operation).await,
-                    );
+                    let operation = std::pin::pin!(operation);
+                    let reply = std::pin::pin!(run_until_auxiliary_pause(binding, operation));
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    if let Some(decision) = decision {
+                        finish_packet_dns(flow.as_ref(), decision.run(reply).await.flatten());
+                        return;
+                    }
+                    finish_packet_dns(flow.as_ref(), reply.await);
                 });
                 return;
             }
@@ -2470,15 +2759,20 @@ impl EndpointRuntime {
             (None, None)
         };
         let raw_route = raw_route.as_ref().map(RawDnsRoute::as_ref);
-        let lineage = packet_source
-            .and_then(SourceWork::optional_context)
-            .map(|source| source.lineage);
+        let bound = pool.bound_packet(scope, source, destination, lineage);
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let (Some(old), None) = (&decision, &app_owner)
+            && !bound.app().is_some_and(|current| Arc::ptr_eq(old, current))
+        {
+            return; // A delayed packet cannot create or join a replacement incarnation.
+        }
         let payload = match enqueue_bound_datagram(
-            pool.bound_packet(scope, source, destination, lineage),
+            bound,
             DatagramPayload::Funded(bytes),
             raw_route,
+            shared.bare.then_some(epoch),
             super::udp_endpoint::queue_now(),
-            &self.plane.stats,
+            &handle.stats,
             auxiliary.as_ref(),
         ) {
             Ok(_) => {
@@ -2499,10 +2793,9 @@ impl EndpointRuntime {
             }
             Err(payload) => payload,
         };
-        let Some(permit) = super::udp_ingress::try_admit_udp_slow_path(
-            &self.plane.stats,
-            &self.plane.udp_concurrency_limit,
-        ) else {
+        let Some(permit) =
+            super::udp_ingress::try_admit_udp_slow_path(&handle.stats, &shared.udp_slots)
+        else {
             return;
         };
         if let EndpointReservation::Initializing(mut lease) = pool.reserve_payload_or_enqueue_at(
@@ -2515,12 +2808,12 @@ impl EndpointRuntime {
             epoch,
             permit,
             super::udp_endpoint::queue_now(),
-            &self.plane.stats,
+            &handle.stats,
             Some(source_work),
         ) {
             let observation = evidence.take().map(|(o, _)| o);
             lease.packet_routing = match prepared {
-                Some(snapshot) => match EndpointAdmission::new(snapshot, &self.shared.budget) {
+                Some(snapshot) => match EndpointAdmission::new(snapshot, &shared.budget) {
                     Ok(admission) => Some(admission.into_snapshot()),
                     Err(error) => {
                         tracing::debug!(%error, "packet UDP routing snapshot admission refused");
@@ -2531,7 +2824,18 @@ impl EndpointRuntime {
             };
             lease.packet_dscp = Some(dscp);
             lease.packet_observation = observation;
-            self.dispatch_lease(handle, QueuedInitializer { lease, auxiliary });
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            if let Some((app, _credit)) = app_owner
+                && !lease.bind_app(app)
+            {
+                return;
+            }
+            Self::dispatch_lease(
+                shared,
+                drain,
+                handle,
+                QueuedInitializer { lease, auxiliary },
+            );
         } else if auxiliary.as_ref().is_some_and(|b| !b.is_active())
             && let Some((observation, _)) = evidence
         {
@@ -2539,7 +2843,12 @@ impl EndpointRuntime {
         }
     }
 
-    fn dispatch_lease(&self, handle: &ControlPlaneHandle, initializer: QueuedInitializer) {
+    fn dispatch_lease(
+        shared: &Shared,
+        drain: &Arc<super::DrainTracker>,
+        handle: &ControlPlaneHandle,
+        initializer: QueuedInitializer,
+    ) {
         if initializer
             .auxiliary
             .as_ref()
@@ -2552,10 +2861,30 @@ impl EndpointRuntime {
         }
         let QueuedInitializer { auxiliary, lease } = initializer;
         let handle = handle.clone();
-        let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
-        self.plane.udp_pool.spawn_slow_path(async move {
+        let guard = ConnectionGuard::new(Arc::clone(drain));
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let bare = shared.bare;
+        shared.udp_pool.spawn_slow_path(async move {
             let _binding = auxiliary;
             let _guard = guard;
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            if bare {
+                if lease.app().is_none() {
+                    let tuple = (17, lease.client_addr(), lease.original_dst());
+                    let app = tokio::select! {biased;
+                        () = lease.wait_cancellation() => return,
+                        app = handle.connection_tracker.app_routes.admit(handle.uid.as_ref(), tuple) => app,
+                    };
+                    if !lease.bind_app(app) {
+                        return;
+                    }
+                }
+                if lease.app().is_some_and(|a| a.direct())
+                    && super::connection::is_virtual_dns_ip(&handle.virtual_dns_ips, lease.original_dst().ip())
+                {
+                    return;
+                }
+            }
             if let Err(error) = handle.serve_udp_connection(lease).await {
                 tracing::debug!(%error, "packet UDP endpoint ended");
             }

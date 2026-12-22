@@ -3,12 +3,11 @@
 use dashmap::DashMap;
 use honk_ebpf_common::OutboundStats;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub(crate) mod dns;
-#[cfg(test)]
-pub(crate) use dns::dns_snapshot;
 pub(crate) use dns::{DnsStatEvent, record_dns_event};
+pub use dns::{DnsStatsSnapshot, dns_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundKind {
@@ -54,7 +53,7 @@ impl OutboundTracker {
 
     pub fn increment_connections(&self) {
         self.total_connections.fetch_add(1, Ordering::Relaxed);
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.active_connections.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn decrement_connections(&self) {
@@ -176,6 +175,45 @@ struct TcpStats {
     active_flows: AtomicU64,
     /// Admission-loop attempts that found all TCP permits occupied.
     capacity_rejections: AtomicU64,
+    pre_accept_capacity_drops: AtomicU64,
+    post_accept_budget_aborts: AtomicU64,
+}
+
+fn count_failure(counter: &AtomicU64) {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.saturating_add(1)
+    });
+}
+
+#[cfg(packet_datapath)]
+static TUN_WRITE_PRESSURE_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(packet_datapath)]
+pub(crate) fn record_tun_write_pressure_drop() {
+    count_failure(&TUN_WRITE_PRESSURE_DROPS);
+}
+
+/// Process-wide TUN records discarded on ENOBUFS or ENOMEM, one per rejected write.
+#[cfg(packet_datapath)]
+pub fn tun_write_pressure_drops() -> u64 {
+    TUN_WRITE_PRESSURE_DROPS.load(Ordering::Relaxed)
+}
+
+#[cfg(all(test, packet_datapath))]
+static TUN_WRITE_PRESSURE_DROPS_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, packet_datapath))]
+pub(crate) async fn lock_tun_write_pressure_drops_for_test() -> tokio::sync::MutexGuard<'static, ()>
+{
+    TUN_WRITE_PRESSURE_DROPS_TEST_LOCK.lock().await
+}
+
+/// Terminal bare TUN TCP admission failures since plane creation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpAdmissionSnapshot {
+    pub pre_accept_capacity_drops: u64,
+    pub post_accept_budget_aborts: u64,
 }
 
 #[cfg(any(feature = "clash-api", test))]
@@ -684,7 +722,6 @@ pub(crate) mod xdp {
             self.notrack_observed.store(true, Ordering::Relaxed);
         }
 
-        #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
         pub(crate) fn notrack_observed(&self) -> bool {
             self.notrack_observed.load(Ordering::Relaxed)
         }
@@ -1283,15 +1320,14 @@ pub(crate) mod xdp {
     }
 }
 
-#[cfg(any(test, feature = "native-api", feature = "clash-api"))]
-pub(crate) mod read {
+pub mod read {
     #[cfg(target_os = "linux")]
     mod xdp;
     #[cfg(target_os = "linux")]
-    pub(crate) use xdp::XdpWire;
+    pub use xdp::XdpWire;
     #[cfg(target_os = "linux")]
     impl super::StatsManager {
-        pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
+        pub fn xdp_json(&self, full: bool) -> Option<XdpWire> {
             self.xdp
                 .read()
                 .as_ref()
@@ -1299,10 +1335,10 @@ pub(crate) mod read {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    pub(crate) type XdpWire = ();
+    pub type XdpWire = ();
     #[cfg(not(target_os = "linux"))]
     impl super::StatsManager {
-        pub(crate) fn xdp_json(&self, _: bool) -> Option<XdpWire> {
+        pub fn xdp_json(&self, _: bool) -> Option<XdpWire> {
             None
         }
     }
@@ -1320,6 +1356,10 @@ impl AsRef<std::time::SystemTime> for OutboundCounters {
     }
 }
 
+pub(crate) trait SocketErrorSink: std::fmt::Debug + Send + Sync {
+    fn report(&self, fact: honk_outbound::socket_error::PhysicalSocketError);
+}
+
 /// Statistics manager that tracks per-outbound metrics.
 #[derive(Debug)]
 pub struct StatsManager {
@@ -1328,9 +1368,12 @@ pub struct StatsManager {
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
+    pub(crate) socket_errors: std::sync::OnceLock<std::sync::Weak<dyn SocketErrorSink>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
+    transport_quality_parked: AtomicBool,
+    transport_quality_work: Arc<tokio::sync::Notify>,
 }
 
 /// Why a node's warm resources were established. Several reasons can mark
@@ -1406,7 +1449,25 @@ impl StatsManager {
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
+            socket_errors: Default::default(),
             warm_marks: DashMap::new(),
+            transport_quality_parked: AtomicBool::new(false),
+            transport_quality_work: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
+        if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
+            self.report_physical_failure(fact);
+        }
+    }
+
+    pub(crate) fn report_physical_failure(
+        &self,
+        fact: honk_outbound::socket_error::PhysicalSocketError,
+    ) {
+        if let Some(emitter) = self.socket_errors.get().and_then(std::sync::Weak::upgrade) {
+            emitter.report(fact);
         }
     }
 
@@ -1448,6 +1509,21 @@ impl StatsManager {
         TcpFlowGuard {
             stats: Arc::clone(self),
         }
+    }
+
+    pub fn tcp_admission(&self) -> TcpAdmissionSnapshot {
+        TcpAdmissionSnapshot {
+            pre_accept_capacity_drops: self.tcp.pre_accept_capacity_drops.load(Ordering::Relaxed),
+            post_accept_budget_aborts: self.tcp.post_accept_budget_aborts.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_pre_accept_drop(&self) {
+        count_failure(&self.tcp.pre_accept_capacity_drops);
+    }
+
+    pub(crate) fn record_post_accept_abort(&self) {
+        count_failure(&self.tcp.post_accept_budget_aborts);
     }
 
     pub(crate) fn record_tcp_capacity_rejection(&self) {
@@ -1540,9 +1616,34 @@ impl StatsManager {
         trackers.entry(outbound.to_owned()).or_default().clone()
     }
 
+    /// Whether any outbound currently holds an active connection.
+    pub fn has_active_connections(&self) -> bool {
+        self.counters.by_kind.iter().any(|trackers| {
+            trackers
+                .iter()
+                .any(|entry| entry.active_connections.load(Ordering::SeqCst) != 0)
+        })
+    }
+
+    pub(crate) fn set_transport_quality_parked(&self, parked: bool) {
+        self.transport_quality_parked
+            .store(parked, Ordering::SeqCst);
+    }
+
+    /// Wake signal notified when outbound connections become active or a bound
+    /// carrier reports new transport-quality pressure.
+    pub fn transport_quality_work(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.transport_quality_work)
+    }
+
     /// Track one connection using an already-resolved tracker.
     pub fn track_outbound(&self, tracker: Arc<OutboundTracker>) -> ActiveConnectionGuard {
         tracker.increment_connections();
+        if self.transport_quality_parked.load(Ordering::SeqCst)
+            && self.transport_quality_parked.swap(false, Ordering::AcqRel)
+        {
+            self.transport_quality_work.notify_one();
+        }
         ActiveConnectionGuard { tracker }
     }
 
@@ -1870,6 +1971,20 @@ impl StatsManager {
             .add_bytes(tx, rx);
     }
 
+    pub fn connection_totals(&self) -> Option<u64> {
+        self.counters
+            .by_kind
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+            .try_fold(0u64, |sum, tracker| {
+                sum.checked_add(tracker.total_connections.load(Ordering::Relaxed))
+            })
+    }
+
+    pub fn counter_since(&self) -> std::time::SystemTime {
+        self.counters.since
+    }
+
     /// Record an error on an outbound.
     pub fn record_error(&self, outbound: &str, kind: OutboundKind) {
         let trackers = &self.counters.by_kind[kind as usize];
@@ -1926,6 +2041,18 @@ impl Default for StatsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    impl StatsManager {
+        pub(crate) fn seed_tcp_admission(&self) {
+            self.tcp
+                .pre_accept_capacity_drops
+                .store(1 << 53, Ordering::Relaxed);
+            self.tcp
+                .post_accept_budget_aborts
+                .store(u64::MAX - 1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn test_outbound_tracker() {

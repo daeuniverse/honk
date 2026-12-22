@@ -113,7 +113,7 @@ impl GroupManager {
 }
 impl ScoreRoute {
     pub fn is_current(&self) -> bool {
-        self.path.owner.0.load(Ordering::Acquire)
+        self.path.owner.active.load(Ordering::Acquire)
     }
     pub fn context(&self) -> &ScoreSelectionContext {
         &self.context
@@ -172,6 +172,7 @@ impl ScoreRoute {
                     incarnation: member.incarnation,
                     tenure: s.tenure,
                     calibration: None,
+                    trial_settled: AtomicBool::new(false),
                     lease: None,
                     canary: None,
                 })
@@ -205,9 +206,10 @@ impl ScoreRoute {
                 return Err(PacketRejection::Cancelled);
             }
             s.settle_expired_canary(now);
-            // Relay tickets belong to the sole, direct root scope, never an ancestor.
+            // Selector ancestors add no Score scope. A ticket requires exactly one.
             let mut calibration = None;
             if let PoolBinding::Relay(token) = scope.binding
+                && self.path.scopes.len() == 1
                 && !self.admission.rebound
             {
                 if let Some(token) = token {
@@ -228,6 +230,7 @@ impl ScoreRoute {
                 incarnation: s.members[&node].incarnation,
                 tenure: s.tenure,
                 calibration,
+                trial_settled: AtomicBool::new(false),
                 lease: lease.map(|id| (id, s.lease_epoch)),
                 canary,
             });
@@ -268,6 +271,23 @@ pub(super) struct Admitted {
     pub(super) canary: Option<u64>,
     pub(super) tenure: u64,
     pub(super) calibration: Option<model::Calibration>,
+    trial_settled: AtomicBool,
+}
+
+impl Admitted {
+    fn current(&self, s: &Score) -> bool {
+        !s.retired
+            && s.members
+                .get(&self.node)
+                .is_some_and(|m| m.incarnation == self.incarnation)
+    }
+
+    // Reply, transfer and close may all have a verdict for the same admission.
+    pub(super) fn settle_trial(&self, s: &mut Score, outcome: model::TrialOutcome) {
+        if !self.trial_settled.swap(true, Ordering::Relaxed) {
+            s.record_trial(outcome);
+        }
+    }
 }
 
 /// Dropping a speculative attempt publishes no business evidence.
@@ -340,11 +360,7 @@ impl ScoreFlow {
     fn each(&self, mut f: impl FnMut(&mut Score, Uuid, &Admitted)) {
         for scope in &self.scopes {
             let mut s = scope.shard.lock();
-            if !s.retired
-                && s.members
-                    .get(&scope.node)
-                    .is_some_and(|m| m.incarnation == scope.incarnation)
-            {
+            if scope.current(&s) {
                 f(&mut s, scope.node, scope);
             }
         }
@@ -375,9 +391,19 @@ impl ScoreFlow {
         self.scopes.first().is_some_and(|a| a.calibration.is_some())
     }
     pub fn rate(&self, sample: [Option<u64>; 2], distinct: bool, now: Instant) {
+        let host = self
+            .route
+            .context
+            .target
+            .as_ref()
+            .map(ScoreTarget::host_key);
         self.live(|s, id, a| match a.calibration {
-            Some(c) if distinct => s.compare_rate(id, c, sample, now),
-            None => s.transfer(id, sample, distinct, now),
+            Some(c) if distinct => {
+                if let Some(result) = s.compare_rate(id, c, sample, now) {
+                    a.settle_trial(s, result);
+                }
+            }
+            None => s.transfer_with_host(id, sample, distinct, host, now),
             _ => (),
         });
     }
@@ -412,26 +438,49 @@ impl ScoreFlow {
         };
         self.complete(outcome, false, now);
     }
+    fn retain_leases(&mut self) {
+        self.scopes.retain(|scope| {
+            if scope.calibration.is_some() && !scope.trial_settled.load(Ordering::Relaxed) {
+                scope.settle_trial(&mut scope.shard.lock(), model::TrialOutcome::Cancelled);
+            }
+            scope.lease.is_some()
+        });
+    }
     fn complete(&mut self, outcome: ScoreOutcome, empty: bool, now: Instant) {
         if outcome == ScoreOutcome::Shutdown {
-            self.scopes.retain(|s| s.lease.is_some());
+            self.retain_leases();
         }
-        self.each(|s, _, scope| {
-            s.settle(
-                scope,
-                &self.route.context,
-                (outcome, empty),
-                self.started,
-                now,
-            )
-        });
-        self.scopes.clear();
+        let mut wake_recovery = false;
+        for scope in self.scopes.drain(..) {
+            let mut s = scope.shard.lock();
+            if scope.current(&s) {
+                let udp_was_closed = s.network == SelectionNetwork::Udp
+                    && s.members
+                        .get(&scope.node)
+                        .is_some_and(model::Member::closed);
+                s.settle(
+                    &scope,
+                    &self.route.context,
+                    (outcome, empty),
+                    self.started,
+                    now,
+                );
+                wake_recovery |=
+                    udp_was_closed && s.members.get(&scope.node).is_some_and(|m| !m.closed());
+            } else if scope.calibration.is_some() {
+                // A stale admission still owns its trial, never the new member's health.
+                scope.settle_trial(&mut s, model::TrialOutcome::Cancelled);
+            }
+        }
+        if wake_recovery {
+            self.route.path.owner.notify_health_changed();
+        }
     }
 }
 
 impl Drop for ScoreFlow {
     fn drop(&mut self) {
-        self.scopes.retain(|scope| scope.lease.is_some());
+        self.retain_leases();
         if !self.scopes.is_empty() {
             self.complete(
                 ScoreOutcome::Cancelled,

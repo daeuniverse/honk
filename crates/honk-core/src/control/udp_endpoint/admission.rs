@@ -78,8 +78,50 @@ impl EndpointKey {
 /// acquires them before copying; owned ingress transfers its allocation only
 /// after the same bounded admission succeeds.
 pub(in crate::control) struct QueuedDatagram {
-    pub(super) data: Bytes,
+    pub(super) data: DatagramData,
     accounting: DatagramAccounting,
+}
+
+// Bytes has a spare discriminant. Only a verified, single bare packet needs a
+// range and ingress identity; keep the prepaid queue cell the size of Bytes.
+#[derive(Clone)]
+pub(super) enum DatagramData {
+    Payload(Bytes),
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Bare(Arc<BarePacket>),
+}
+
+const _: () = assert!(size_of::<DatagramData>() == size_of::<Bytes>());
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(super) struct BarePacket {
+    pub original: Bytes,
+    pub shutdown: Arc<crate::control::ShutdownIntent>,
+    pub start: usize,
+    pub network: honk_outbound::util::NetworkEpoch,
+    pub scope: ScopeId,
+    pub binding: u64,
+}
+
+impl std::ops::Deref for DatagramData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Payload(bytes) => bytes,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Bare(p) => &p.original[p.start..],
+        }
+    }
+}
+
+impl DatagramData {
+    fn into_payload(self) -> Bytes {
+        match self {
+            Self::Payload(bytes) => bytes,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Bare(p) => p.original.slice(p.start..),
+        }
+    }
 }
 
 struct DatagramAccounting {
@@ -121,7 +163,7 @@ impl AsRef<[u8]> for FundedPacket {
 
 #[cfg_attr(not(test), derive(Clone))]
 pub(in crate::control) struct FundedDatagram {
-    data: Bytes,
+    data: DatagramData,
     budget: Arc<honk_netstack::MemoryBudget>,
 }
 
@@ -149,10 +191,48 @@ impl FundedDatagram {
     ) -> Option<Self> {
         let memory = budget.reserve(data.len().checked_add(size_of::<FundedPayload>() + 64)?)?;
         Some(Self {
-            data: Bytes::from_owner(FundedPayload {
+            data: DatagramData::Payload(Bytes::from_owner(FundedPayload {
                 bytes: data.into(),
                 _memory: memory,
-            }),
+            })),
+            budget: Arc::clone(budget),
+        })
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn bare_original(
+        &self,
+    ) -> Option<(ScopeId, u64, honk_outbound::util::NetworkEpoch, &[u8])> {
+        match &self.data {
+            DatagramData::Bare(p) => Some((p.scope, p.binding, p.network, &p.original)),
+            DatagramData::Payload(_) => None,
+        }
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn copy_bare(
+        shutdown: &Arc<crate::control::ShutdownIntent>,
+        scope: &crate::control::netstack::PacketScope,
+        packet: &[u8],
+        payload: std::ops::Range<usize>,
+        budget: &Arc<honk_netstack::MemoryBudget>,
+    ) -> Option<Self> {
+        let bytes = packet.get(..payload.end)?;
+        let memory = budget.reserve(bytes.len().checked_add(
+            size_of::<FundedPayload>() + 64 + size_of::<BarePacket>() + 2 * size_of::<usize>(),
+        )?)?;
+        Some(Self {
+            data: DatagramData::Bare(Arc::new(BarePacket {
+                original: Bytes::from_owner(FundedPayload {
+                    bytes: bytes.into(),
+                    _memory: memory,
+                }),
+                start: payload.start,
+                shutdown: shutdown.clone(),
+                network: honk_outbound::util::current_network_epoch(),
+                scope: scope.scope(),
+                binding: scope.binding(),
+            })),
             budget: Arc::clone(budget),
         })
     }
@@ -167,11 +247,11 @@ impl FundedDatagram {
         }
         let memory = budget.reserve(size_of::<FundedPacket>() + 64)?;
         Some(Self {
-            data: Bytes::from_owner(FundedPacket {
+            data: DatagramData::Payload(Bytes::from_owner(FundedPacket {
                 packet,
                 payload,
                 _memory: memory,
-            }),
+            })),
             budget: Arc::clone(budget),
         })
     }
@@ -247,7 +327,7 @@ impl DatagramPayload<'_> {
             Self::Borrowed(data) => Bytes::copy_from_slice(data),
             #[cfg(any(feature = "legacy-tc", test))]
             Self::Owned(data) => data,
-            Self::Funded(data) => data.data,
+            Self::Funded(data) => data.data.into_payload(),
         }
     }
 }
@@ -471,6 +551,56 @@ pub(in crate::control) struct UdpInitLease {
 
 const _: () = assert!(size_of::<UdpInitLease>() <= 544);
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+impl UdpInitLease {
+    pub(in crate::control) fn bind_bare_direct(
+        &self,
+        endpoint: &mut UdpEndpoint,
+        published: &crate::control::PublishedGenerationHandle,
+        snapshot: &crate::control::connection::routing::PacketRoutingSnapshot,
+        mode: Option<&crate::mode::SharedModeState>,
+        network: honk_outbound::util::NetworkEpoch,
+    ) {
+        if self.pool.bare_idle.is_none() || endpoint.is_source() || endpoint.target_is_domain {
+            return;
+        }
+        let Some(memory) = &self.initializer.memory else {
+            return;
+        };
+        endpoint.bare_direct = Some(Box::new(BareDirect {
+            published: published.clone(),
+            policy: snapshot.published.weak_routing_identity(),
+            mode: mode
+                .zip(snapshot.mode_state.as_ref())
+                .map(|(shared, pinned)| (shared.clone(), pinned.revision())),
+            network,
+            memory: Arc::downgrade(memory),
+            pool: Arc::downgrade(&self.pool),
+        }));
+    }
+
+    pub(in crate::control) fn bind_app(&self, app: crate::control::uid::app::AppFlow) -> bool {
+        let Some(memory) = &self.initializer.memory else {
+            return false;
+        };
+        app.decision
+            .bind_udp(crate::connection_tracker::CloseAction::Udp {
+                pool: Arc::downgrade(&self.pool),
+                scope: self.scope(),
+                client: self.client_addr(),
+                destination: self.original_dst(),
+                token: self.decision_token(),
+                generation: self.generation,
+                packet_lineage: self.key.packet_lineage,
+            });
+        memory.app.set(app).is_ok() && self.still_initializing()
+    }
+
+    pub(in crate::control) fn app(&self) -> Option<&Arc<crate::control::uid::app::Decision>> {
+        Some(&self.initializer.memory.as_ref()?.app.get()?.decision)
+    }
+}
+
 impl UdpInitLease {
     pub(in crate::control) fn packet_source(&self) -> Option<&SourceWork> {
         self.initializer.packet_source.as_ref()
@@ -504,15 +634,13 @@ impl UdpInitLease {
         let flow = flow?;
         #[cfg(target_os = "linux")]
         let packet_budget = self.pool.memory_budget.as_ref().filter(|_| {
-            self.packet_source()
-                .is_some_and(|source| source.owner().is_local())
+            self.pool.bare_idle.is_some()
+                || self
+                    .packet_source()
+                    .is_some_and(|source| source.owner().is_local())
         });
         #[cfg(all(packet_datapath, not(target_os = "linux")))]
-        let packet_budget = self
-            .pool
-            .memory_budget
-            .as_ref()
-            .filter(|_| self.packet_source().is_some());
+        let packet_budget = self.pool.memory_budget.as_ref();
         let terminal = self.initializer.native_terminal.get_or_init(
             &flow,
             &self.pool,
@@ -673,6 +801,7 @@ impl UdpInitLease {
             .expect("uncommitted UDP lease must retain its first datagram")
             .data
             .clone()
+            .into_payload()
     }
 
     pub(in crate::control) fn take_first(&mut self) -> Option<QueuedDatagram> {
@@ -835,6 +964,24 @@ pub(in crate::control) struct BoundPacket<'a> {
 }
 
 impl BoundPacket<'_> {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn app(&self) -> Option<&Arc<crate::control::uid::app::Decision>> {
+        let memory = match self.entry.as_deref()? {
+            EndpointEntry::Initializing(init) => &init.memory,
+            EndpointEntry::Ready(ready) => &ready.memory,
+            EndpointEntry::Retiring { .. } => return None,
+        };
+        Some(&memory.as_ref()?.app.get()?.decision)
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn is_bare_direct(&self) -> bool {
+        matches!(
+            self.entry.as_deref(),
+            Some(EndpointEntry::Ready(ready)) if ready.endpoint.bare_direct.is_some()
+        )
+    }
+
     pub(in crate::control) fn needs_initialization(&self) -> bool {
         matches!(
             self.entry.as_deref(),
@@ -1015,7 +1162,7 @@ impl UdpEndpointPool {
     ) -> Option<QueuedDatagram> {
         let data = match &self.memory_budget {
             Some(budget) => data.fund(budget)?.data,
-            None => data.into_bytes(),
+            None => DatagramData::Payload(data.into_bytes()),
         };
         Some(QueuedDatagram { data, accounting })
     }
@@ -1103,24 +1250,34 @@ impl UdpEndpointPool {
         let cancellation = self.cancel_epoch.subscribe();
         let initializer_guard = UdpInitializerGuard::new(Arc::clone(self));
         drop(epoch_gate);
-        let endpoint_permit = match self.endpoint_slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let name_bytes = raw_dns_route.as_ref().map_or(0, |route| match route {
+            RawDnsRoute::Group(name) | RawDnsRoute::FallbackGroup(name) => name.len(),
+            RawDnsRoute::Direct(_) | RawDnsRoute::FallbackDirect(_) => 0,
+        });
+        let admission = self
+            .endpoint_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
+            .and_then(|slot| {
+                self.reserve_entry_memory(name_bytes)
+                    .map(|memory| (slot, memory))
+            });
+        let (endpoint_permit, memory) = match admission {
+            Ok(pair) => pair,
+            Err(error) => {
+                drop(vacant);
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+                ) && data.as_slice().len() <= self.global_payload_bytes.available_permits()
+                {
+                    self.evict_idle(reservation_epoch, name_bytes);
+                }
                 stats.record_udp_capacity_rejection();
                 return EndpointReservation::CapacityRejected;
             }
         };
-        let memory =
-            match self.reserve_entry_memory(raw_dns_route.as_ref().map_or(0, |route| match route {
-                RawDnsRoute::Group(name) | RawDnsRoute::FallbackGroup(name) => name.len(),
-                RawDnsRoute::Direct(_) | RawDnsRoute::FallbackDirect(_) => 0,
-            })) {
-                Ok(memory) => memory,
-                Err(_) => {
-                    stats.record_udp_capacity_rejection();
-                    return EndpointReservation::CapacityRejected;
-                }
-            };
         let flow_slots = Arc::new(Semaphore::new(FLOW_QUEUE_CAPACITY));
         let accounting =
             match self.packet_accounting(data.as_slice().len(), &flow_slots, enqueued_at) {
@@ -1184,6 +1341,7 @@ impl UdpEndpointPool {
         let key = *vacant.key();
         vacant.insert(EndpointEntry::Initializing(Arc::clone(&initializer)));
         drop(epoch_gate);
+        self.foreign_replies.janitor_work.notify_one();
         #[cfg(test)]
         self.pause_after_reservation_publication();
         EndpointReservation::Initializing(UdpInitLease {
@@ -1752,7 +1910,11 @@ impl UdpEndpointPool {
         if tasks.closed {
             return false;
         }
-        tasks.spawn(future, 0).is_ok()
+        let admitted = tasks.spawn(future, 0).is_ok();
+        if admitted {
+            self.foreign_replies.janitor_work.notify_one();
+        }
+        admitted
     }
 
     pub(in crate::control) async fn cancel_initializers_and_wait(&self) -> bool {

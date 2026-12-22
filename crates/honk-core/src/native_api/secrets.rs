@@ -2,9 +2,109 @@
 
 use honk_config::{
     Config,
+    node::Node,
     parser::{SourceSnapshot, source_edit::visit_listener_secret_values},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+pub(super) const MAX_DISPLAY_NAME_BYTES: usize = 128;
+
+/// Bounded Aho-Corasick credential matcher; fails closed (`is_match == true`) if construction fails.
+pub(super) struct CredentialMatcher(Option<aho_corasick::AhoCorasick>);
+
+impl CredentialMatcher {
+    pub(super) fn from_values<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Self {
+        let set: HashSet<_> = values
+            .into_iter()
+            .filter(|v| !v.is_empty() && v.len() <= MAX_DISPLAY_NAME_BYTES)
+            .collect();
+        Self(aho_corasick::AhoCorasick::new(set.iter().map(|v| v.as_bytes())).ok())
+    }
+
+    pub(super) fn from_configs(configs: &[&Config]) -> Self {
+        let mut set = HashSet::<Cow<'_, str>>::new();
+        for c in configs {
+            set.extend(
+                c.subscriptions
+                    .iter()
+                    .map(|s| Cow::Borrowed(s.url.as_str())),
+            );
+            set.extend(
+                c.dns
+                    .upstream
+                    .iter()
+                    .map(|u| Cow::Borrowed(u.address.as_str())),
+            );
+            for node in &c.nodes {
+                visit_node_credentials(node, |v| {
+                    set.insert(v);
+                });
+            }
+        }
+        Self::from_values(set)
+    }
+
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_none_or(|matcher| matcher.is_match(text))
+    }
+}
+
+/// Credential spellings that must never be copied into a display name, even from another node.
+pub(super) fn visit_node_credentials<'a>(node: &'a Node, mut visit: impl FnMut(Cow<'a, str>)) {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    };
+    use honk_config::node::OutboundConfig;
+    let pair = match &node.outbound {
+        OutboundConfig::Shadowsocks(o) => [o.password.as_deref(), None],
+        OutboundConfig::Trojan(o) => [o.password.as_deref(), None],
+        OutboundConfig::Vmess(o) => [o.uuid.as_deref(), None],
+        OutboundConfig::Vless(o) => [
+            o.uuid.as_deref(),
+            o.encryption.as_deref().filter(|_| o.is_encrypted()),
+        ],
+        OutboundConfig::Socks5(o) => [o.username.as_deref(), o.password.as_deref()],
+        OutboundConfig::Hysteria2(o) => [o.auth.as_deref(), o.obfs.as_deref()],
+        OutboundConfig::Tuic(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::Juicity(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::AnyTls(o) => [o.password.as_deref(), None],
+        OutboundConfig::WireGuard(o) => {
+            for key in [&o.private_key, &o.public_key, &o.preshared_key]
+                .into_iter()
+                .flatten()
+            {
+                // An unpadded spelling also matches the padded form.
+                let text = STANDARD_NO_PAD.encode(key.as_bytes());
+                if text.contains(['+', '/']) {
+                    visit(Cow::Owned(URL_SAFE_NO_PAD.encode(key.as_bytes())));
+                }
+                visit(Cow::Owned(text));
+            }
+            [None, None]
+        }
+        OutboundConfig::Direct | OutboundConfig::Block | OutboundConfig::Chain(_) => [None, None],
+    };
+    for value in pair
+        .into_iter()
+        .chain(node.tls().into_iter().flat_map(|tls| {
+            [
+                tls.reality_public_key.as_deref(),
+                tls.reality_short_id
+                    .as_deref()
+                    .filter(|s| s.len() >= MIN_MASKED_SECRET),
+                tls.ech_config.as_deref(),
+                tls.pin_sha256.as_deref(),
+            ]
+        }))
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        visit(Cow::Borrowed(value));
+    }
+}
 
 /// Shorter secrets are not masked: a one-byte value would erase every
 /// occurrence of that byte from every response.

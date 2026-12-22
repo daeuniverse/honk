@@ -3,6 +3,7 @@ use super::*;
 impl AdmissionProfile {
     pub(crate) fn configure_listener(self, config: &mut Config) {
         if self.in_process() {
+            config.apply_embedded_tun_defaults();
             let listener = &mut config.experimental.native_api;
             listener.enabled = false;
             listener.config_write = false;
@@ -55,6 +56,44 @@ impl AdmissionProfile {
     }
 }
 
+// Never expose matcher text, paths or the raw compiler error. On overflow the
+// parser's source ordinal survives deduplication and execution-priority sorting.
+fn routing_error(sources: &[SourceSnapshot], cause: anyhow::Error) -> DetailedConfigError {
+    let source = &sources[0].source;
+    let Some(limit) = cause.downcast_ref::<crate::routing::DomainLimit>() else {
+        return error(
+            source,
+            "routing",
+            "invalid-routing-config",
+            "routing configuration cannot be compiled",
+        );
+    };
+    let mut error = DetailedConfigError::new(
+        ErrorCategory::Validation,
+        "invalid-routing-config",
+        source.clone(),
+        SettingPath::new("routing").field("rules").index(limit.rule),
+        if limit.limit == honk_ebpf_common::ROUTING_FACT_CAPACITY {
+            "routing rule exceeds the limit of 256 distinct domain predicates"
+        } else {
+            "routing rule exceeds the limit of 4096 distinct domain predicates"
+        },
+    );
+    let diagnostic = &mut error.diagnostic;
+    diagnostic.entry_index = Some(limit.rule);
+    if let Ok(index) = honk_config::parser::source_edit::SourceIndex::build(sources)
+        && let Some(row) = index.routing.rules.get(limit.rule - 1)
+    {
+        let location = row.location;
+        diagnostic.source = sources[location.source_index].source.clone();
+        diagnostic.span = Some(row.byte_span.clone());
+        diagnostic.line = Some(location.span.start_line);
+        diagnostic.byte_column = Some(location.span.start_column);
+        diagnostic.span_end = Some((location.span.end_line, location.span.end_column));
+    }
+    error
+}
+
 impl CapturedConfig {
     /// Drops the captured asset bytes that [`Self::with_geo`] replaces, so a
     /// geodata update does not hold the loaded files beside the downloads.
@@ -102,22 +141,14 @@ impl CapturedConfig {
         let hosts = hosts
             .parse()
             .map_err(|cause| dependency_error(source, "dns", cause))?;
-        let router = Router::from_config_with_geo_sources(&config.routing, &geo).map_err(|_| {
-            error(
-                source,
-                "routing",
-                "invalid-routing-config",
-                "routing configuration cannot be compiled",
-            )
-        })?;
-        ControlPlane::compile_routing_plan(&config, &router).map_err(|_| {
-            error(
-                source,
-                "routing",
-                "invalid-routing-config",
-                "routing configuration cannot be compiled",
-            )
-        })?;
+        Router::from_config_sharing(
+            &config.routing,
+            &geo,
+            &mut Default::default(),
+            crate::DatapathProfile::for_capture(profile.in_process()),
+        )
+        .and_then(|router| ControlPlane::compile_routing_plan(&config, &router))
+        .map_err(|cause| routing_error(&sources, cause))?;
         honk_dns::compiler::compile(
             &config.dns,
             &geo.assets(&dns_requirements),
@@ -240,6 +271,124 @@ mod tests {
     "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn embedded_nfqueue_defaults_respect_both_explicit_spellings() {
+        let profile = AdmissionProfile::EmbeddedBareTun;
+        let source = DiagnosticSources::new(None).root();
+        for (settings, implicit, rejected) in [
+            ("", true, false),
+            ("global { nfqueue_enable: false }", false, false),
+            ("global { nfqueue_enable: true }", false, true),
+            (
+                "experimental { udp_nfqueue { enabled: true } }",
+                false,
+                true,
+            ),
+            (
+                "global { nfqueue_enable: false }\nexperimental { udp_nfqueue { enabled: true } }",
+                false,
+                true,
+            ),
+            (
+                "experimental { udp_nfqueue { enabled: false } }",
+                true,
+                false,
+            ),
+        ] {
+            let mut notices = Vec::new();
+            let config = honk_config::parser::parse_dae_config(&format!(
+                "{settings}\nrouting {{ fallback: direct }}"
+            ))
+            .unwrap();
+            if settings.is_empty() {
+                assert!(config.global.nfqueue_enable);
+            }
+            let admission = profile.admit_operator(config, source.clone(), &mut notices);
+            if rejected {
+                let err = admission.unwrap_err();
+                assert_eq!(
+                    err.diagnostic.code, "unsupported-embedded-tun-setting",
+                    "{settings}"
+                );
+                assert_eq!(err.diagnostic.setting.to_string(), "global.nfqueue_enable");
+            } else {
+                let cfg = admission.unwrap();
+                assert!(!cfg.global.nfqueue_enable);
+                cfg.append_diagnostics(source.clone(), &mut notices);
+            }
+            let infos: Vec<_> = notices
+                .iter()
+                .filter(|d| d.code == "datapath-nfqueue-auto-disabled")
+                .collect();
+            assert_eq!(infos.len(), usize::from(implicit), "{settings}");
+            assert!(
+                infos
+                    .iter()
+                    .all(|d| d.severity == honk_config::diagnostic::Severity::Info)
+            );
+        }
+    }
+
+    #[test]
+    fn domain_limit_diagnostic_tracks_the_source_rule_not_the_distinct_id() {
+        use crate::routing::tests::domain_rules;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.dae");
+        for (profile, datapath, limit) in [
+            (AdmissionProfile::Daemon, "", 256),
+            (
+                AdmissionProfile::Daemon,
+                "datapath { xdp { lan: eth0 } }",
+                256,
+            ),
+            (AdmissionProfile::EmbeddedBareTun, "", 4096),
+        ] {
+            // The second predicate repeats the first, so overflow is at rule limit+2.
+            let rules = domain_rules(if limit == 256 { 300 } else { 4097 }).replacen(
+                "routing {",
+                "routing {\n domain(full:predicate1.test) -> direct",
+                1,
+            );
+            let text = format!("{datapath}\n{rules}");
+            std::fs::write(&path, &text).unwrap();
+            let mut diagnostics = Vec::new();
+            let loaded = Config::from_dae_file_with_sources(
+                &path,
+                &Default::default(),
+                SourceLimits::DEFAULT,
+                &mut diagnostics,
+            )
+            .unwrap();
+            let active = loaded.config.clone();
+            let err = validate_for_coordinator(
+                profile,
+                loaded,
+                Some(dir.path()),
+                &active,
+                dir.path(),
+                SourceLimits::DEFAULT,
+                &mut diagnostics,
+                &[],
+                None,
+                &[],
+            )
+            .err()
+            .expect("capacity must reject");
+            let rule = limit + 2;
+            assert_eq!(
+                err.diagnostic.setting.to_string(),
+                format!("routing.rules[{rule}]"),
+                "{err}"
+            );
+            assert!(err.diagnostic.message.contains(&limit.to_string()));
+            assert_eq!(err.diagnostic.line, Some(rule + 2));
+            assert!(
+                text[err.diagnostic.span.unwrap()]
+                    .contains(&format!("predicate{}.test", limit + 1))
+            );
+        }
     }
 
     #[test]

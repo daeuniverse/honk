@@ -267,7 +267,9 @@ copy pump 在读取新输入之前，先 flush 嗅探或协议设置阶段已经
 该方向此后改用 65,535 字节缓冲区，让满载 read 正好装下一个最大的 AnyTLS frame，
 不会拆成多次 8 KiB write，也不留下单字节的尾帧，只有首帧较小。扩容方向在待发字节
 刷空且无新读取 60–120 秒后原地缩回 8 KiB（再次读满时重新扩容），并在 EOF 排空前
-释放缓冲区；空闲和小流量连接稳定在 16 KiB，而非 128 KiB。应用不必再发一个
+释放缓冲区；空闲和小流量连接稳定在 16 KiB，而非 128 KiB。嵌入式裸 TUN 预先计费
+`COPY_BUFFER_BASE = 24 KiB`，并按需向 `MemoryBudget` 增量申请 `Buffer`（8 KiB → 65,535 B）与
+`TlsBatch`（2 个基础槽位之后按 chunk 申请）扩容，内存不足时留在 8 KiB 或已有槽位并在空闲收缩时退还额度。应用不必再发一个
 请求，也不必关闭连接，才能把当前请求送出去。
 
 用户态复制中继从任一源首次返回 EOF 时启动 30 秒空闲计时，涵盖最后一次刷新和写端半关闭。中继每 100 毫秒采样复制进度，但用单调时钟计算空闲时长。如果任务直到期限过后才再次获得调度，这次轮询就结束排空，除非观察到新的非空读取或目的端新接受的字节。这两种进展都会续期；传输层在刷新过程中自行发送数据不会续期。到期时只统计目的端已接受的字节，清理不再等待正常关闭。原生 `splice` 在半关闭后用同一时钟计时，只有仍在传输的方向向目的套接字成功写入新字节才会续期。
@@ -292,7 +294,7 @@ TLS 或协议封装的流走 `relay_auto` 的用户态复制路径；进入 Dire
 
 ## Reload 与运行时 generation
 
-`NetworkChanged` 在 ECS 探测前使已捕获池的 bootstrap 地址失效，在 reload 锁内再次使现役池失效，覆盖重试和拒绝重配，但不清业务答案。嵌入式网络刷新先失效再等待出站退役。传输排空也在等待构建任务与空闲前失效。递增池内代号即可在 O(1) 时间同时隔离正地址和在途解析，旧表由数据路径回收。新池不继承旧租约的结果。
+`NetworkChanged` 在 ECS 探测前使已捕获池的 bootstrap 地址失效，在 reload 锁内再次使现役池失效，覆盖重试和拒绝重配，同时重置 Score v2 退避并使宿主 `NetworkResolver` 的 30 秒 TTL 缓存失效，但不清业务答案。嵌入式网络刷新先失效再等待出站退役。传输排空也在等待构建任务与空闲前失效。递增池内代号即可在 O(1) 时间同时隔离正地址和在途解析，旧表由数据路径回收。新池不继承旧租约的结果。
 
 SIGHUP 为每次尝试单独收集诊断。不管加载和配置校验成功与否，warning 都只报一次；被拒绝的尝试会另外报一次脱敏后的原因，不进入运行时发布流程。报告这次的诊断不会替换当前运行时状态，也不会新增最近失败尝试的缓存。
 
@@ -308,10 +310,10 @@ SIGHUP 为每次尝试单独收集诊断。不管加载和配置校验成功与�
    `EbpfBackend::publish_routing_plan(&plan, learned_domains)`。后端起用
    inactive slot，暂存这个 generation 持有的 IP/source/MAC/domain 事实 map，使用
    完整的 256 位谓词值，把生成函数挂到每个相关 target，最后切换
-   `ROUTING_POLICY_ROOT`。调用成功后，原生显式激活会用自己的 backend 重置 mode；
+   `ROUTING_POLICY_ROOT`。调用成功后，原生显式激活会用已持有的 backend 按目标 ID 重新绑定模式；
    用户态接着在同一串行边界内发布替代的 outbound registry、DNS runtime pointer、
    Router、配置、组和 projection snapshot。节点的健康检查登记、组的空闲探测注册表和自定义检查 URL 在发布 guard 内与运行时注册表一起发布。
-   root 已提交后，mode reset 失败会把新 generation 标为 degraded 并保持 admission fence。
+   root 已提交后，模式发布失败会把新 generation 标为 degraded 并保持 admission fence。
    释放发布锁后，先唤醒新固定的探测目标，再退役旧 generation 并替换 UDP 与 Selector warm coordinator。
    已提交的 degraded generation 也会走完这些步骤，只是 admission 继续 fence。停止 warm coordinator 会取消可能依
    赖另一个 coordinator 的 retention-reconciliation 等待；coordinator 退出之前，
@@ -320,7 +322,7 @@ SIGHUP 为每次尝试单独收集诊断。不管加载和配置校验成功与�
    取得 client。
 5. 开放 pending admission，最后重开 NFQUEUE。规则派生 feature bit 存在 policy descriptor 中，不再单独发布到静态 flag map。
 
-`control/reload/transaction.rs` 在候选准备和提交之外持有 `reload_lock`。新 generation 发布时，依次取得 `router` → `config` → `datapath_flags.publication()`，这一项只在原生显式源激活时取，然后是 `ebpf`；随后是 DNS projection-publication guard → `group_manager` → `outbound_id_map` → `active_routing_plan` → `runtime_registry`。在这些 guard 内，provider 的 DNS publication guard 会等到 backend staging 完成后再取，紧挨着 registry 权限替换之前，并一直持有到原来的 DNS pointer 提交点。所以 backend staging 不再占着 provider admission 锁，而 registry 转移、回调安装和 Score 权限发布仍会阻止新的旧 generation DNS admission。原生 no-op 激活取 `config` → flags publication → `ebpf`，不替换 Router。`mode.rs` 的独立 mode/fence 更新按 flags mutex → `ebpf` 取锁；`reset_for_activation` 不会重新取这两个锁，也不 await。NFQUEUE fence/reopen 在 router/config 发布 guard 之外运行。这里只记录现有的锁边，不授予新增锁边的许可；改动仍要遵守 CONTRIBUTING §2/§11 和人工审查。
+`control/reload/transaction.rs` 在候选准备和提交之外持有 `reload_lock`。新 generation 发布时，依次取得 `router` → `config` → `datapath_flags.publication()`，这一项只在原生显式源激活时取，然后是 `ebpf`；随后是 DNS projection-publication guard → `group_manager` → `outbound_id_map` → `active_routing_plan` → `runtime_registry`。在这些 guard 内，provider 的 DNS publication guard 会等到 backend staging 完成后再取，紧挨着 registry 权限替换之前，并一直持有到原来的 DNS pointer 提交点。所以 backend staging 不再占着 provider admission 锁，而 registry 转移、回调安装和 Score 权限发布仍会阻止新的旧 generation DNS admission。原生 no-op 激活取 `config` → flags publication → `ebpf`，不替换 Router。`mode.rs` 的独立 mode/fence 更新按 flags mutex → `ebpf` 取锁；`rebind_for_activation` 不会重新取这两个锁，也不 await。NFQUEUE fence/reopen 在 router/config 发布 guard 之外运行。这里只记录现有的锁边，不授予新增锁边的许可；改动仍要遵守 CONTRIBUTING §2/§11 和人工审查。
 
 已发布或待发布的组只要含有 `exit`，Rust 接口 `reload_group_manager()` 就会拒绝单独重建。请把候选配置直接传给 `reload_runtime_config`，或使用 SIGHUP，不要先覆盖运行中的配置。完整事务同时发布组健康状态与 DNS；已接纳的 DNS 查询继续使用原来的一代。
 
@@ -436,7 +438,7 @@ Selector 在 reload guard 内捕获发布 revision、选择结果和精确连接
 
 激活执行只产生一份类型化完成结果，分别投影到 operation、管理响应和 SIGHUP 日志。协调器接受下一项修改前，创建响应保留已提交的资源表示。源元数据在取得 config 写锁前准备，发布时复核捕获的 revision/generation。Rename 前的依赖复查将逻辑读取方绑定到规范化目标及字节：有序 hosts/ECH 引用、订阅声明位置与 geodata 类型。复查重新发现 source/glob 和依赖选择，但不重复编译未变化的已通过 admission 的候选；交换两个读取方的文件目标仍会冲突。
 
-Probe worker 拥有有界准备/排队/执行/清理，DNS 诊断使用真实 generation 与精确缓存 owner，provider refresh 由 SubscriptionSupervisor 拉取并等待 revision-fenced publication；GET 不伪造这些 producer。Routing trace 只模拟当前 compiled predicate，不 DNS/探测/选组；当前规则字典只在 parser 来源可用时提供脱敏 source location。Runtime settings 由一个 owner 先校验全量 merge 再发布，native+Clash mode 共用 `DatapathFlagsHandle`。Native 启用时模式不恢复/持久化；显式接受配置激活（含 no-op）重置 Rule 与 settings，provider/network refresh 不重置。
+Probe worker 拥有有界准备/排队/执行/清理，DNS 诊断使用真实 generation 与精确缓存 owner，provider refresh 由 SubscriptionSupervisor 拉取并等待 revision-fenced publication；GET 不伪造这些 producer。Routing trace 只模拟当前 compiled predicate，不 DNS/探测/选组；当前规则字典只在 parser 来源可用时提供脱敏 source location。Runtime settings 由一个 owner 先校验全量 merge 再发布，native+Clash mode 共用 `DatapathFlagsHandle`。Native 启用时模式不恢复/持久化；显式配置激活（含 no-op）重置 settings 但保留模式；若 Global 目标 ID 已不存在，则清除目标并回退至 Rule。provider 或网络刷新不重置模式和 settings。
 
 `native_api/settings.rs` 分别管理各类自动诊断采集需求：成功的 flow GET 或显式 flow-event kind/`flow_id` 开启 flows，logs stream 开启 logs，成功的 DNS-log GET 开启 DNS log。普通 events 只维持自己的 attachment，不开启这三个 recorder。admission 失败及普通 API/validation 请求不增加诊断需求。每个 stream lease 只释放自己取得的集合；每类 recorder 独立保有最后需求释放后的六十秒 grace，不由其他读取/stream 续期。配置 permission 与显式 runtime On/Off 仍有优先权；显式激活重置 override，provider/network refresh 保留。
 
@@ -444,7 +446,7 @@ Probe 准备阶段将捕获的计划消费为具体地址的可执行尝试或�
 
 Native cold/warm HTTP probe 与 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange；native 保留总 deadline 且不写 Score，传统调用方保留分阶段预算。临时 runtime 的 joined cleanup 返回类型化结果：私有 child panic 令 operation 失败并阻止之后成功确认暂停，但保留已完成的测量证据；主动取消不伪造不健康样本。
 
-显式激活已提交 routing/config 后，若 backend mode 重置失败，保留先前 mode/source，但设置已恢复配置值。事务报告 committed-degraded 并关闭 admission，operation 失败。这不表示 mode 已重置为 Rule，也不表示旧配置仍 active。
+显式激活已提交 routing/config 后，若后端发布模式失败，保留先前 mode/source，但设置已恢复配置值。事务报告 committed-degraded 并关闭 admission，operation 失败。旧配置不再生效。
 
 原生 `GET/PUT /api/v1/x-honk/runtime/mode` 通过共享的 `DatapathFlagsHandle` 读写 `rule`/`direct`/`global` 与带类型目标（含无 `clash-api` 构建），并明确返回 `404`/`409`/`422`/`503` 失败状态。
 

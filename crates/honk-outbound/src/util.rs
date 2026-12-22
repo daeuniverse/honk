@@ -3,16 +3,17 @@
 mod network;
 #[cfg(all(test, feature = "socket-protect"))]
 pub(crate) mod protect_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod receive_limits;
 #[cfg(target_os = "linux")]
 mod receive_window;
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
-    open_outbound_socket, socket_protection_refused,
+    open_outbound_socket, socket_protection_refused, socket_protection_terminal,
 };
 #[cfg(feature = "socket-protect")]
 pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 
 use std::io;
 use std::net::SocketAddr;
@@ -198,20 +199,27 @@ pub async fn connect_marked_addr(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    connect_marked_addr_observed(addr, mark, connect_timeout, false).await
+    connect_marked_addr_observed(addr, mark, connect_timeout, TcpPeer::Direct).await
 }
 
-async fn connect_marked_addr_observed(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpPeer {
+    Direct,
+    Proxy,
+    Resolver,
+}
+
+pub(crate) async fn connect_marked_addr_observed(
     addr: SocketAddr,
     mark: Option<u32>,
     connect_timeout: Duration,
-    proxy: bool,
+    peer: TcpPeer,
 ) -> io::Result<TcpStream> {
     use crate::runtime::flow_observation::{
         ResolutionLocation, TransportAttempt, TransportError, TransportStatus,
     };
     let mut attempt = TransportAttempt::start(Some(addr), ResolutionLocation::Unknown);
-    let result = connect_marked_addr_inner(addr, mark, connect_timeout, proxy).await;
+    let result = connect_marked_addr_inner(addr, mark, connect_timeout, peer).await;
     if let Some(attempt) = &mut attempt {
         attempt.finish(
             if result.is_ok() {
@@ -229,29 +237,85 @@ async fn connect_marked_addr_observed(
     result
 }
 
+/// A target failure reported by connect(2) or SO_ERROR, not by socket setup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectConnectFailure {
+    Unreachable,
+    Refused,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+struct DirectConnectNote {
+    target: SocketAddr,
+    failure: DirectConnectFailure,
+    source: io::Error,
+}
+
+impl DirectConnectFailure {
+    /// Only for the direct socket's connect result, never bind, protection or readiness.
+    pub fn annotate(target: SocketAddr, error: io::Error) -> io::Error {
+        let errno = error.raw_os_error();
+        let source = crate::socket_error::PhysicalSocketError::annotate(target.ip(), error);
+        let failure = match errno {
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN) => {
+                Self::Unreachable
+            }
+            Some(libc::ECONNREFUSED) => Self::Refused,
+            _ => return source,
+        };
+        io::Error::new(
+            source.kind(),
+            DirectConnectNote {
+                target,
+                failure,
+                source,
+            },
+        )
+    }
+
+    pub fn extract(target: SocketAddr, error: &anyhow::Error) -> Option<Self> {
+        if has_socket_protection_error(error) {
+            return None;
+        }
+        let note = crate::proxy::find_cause::<DirectConnectNote>(error.as_ref())?;
+        (note.target == target).then_some(note.failure)
+    }
+}
+
+fn tcp_connect_error(peer: TcpPeer, addr: SocketAddr, error: io::Error) -> io::Error {
+    if peer == TcpPeer::Direct {
+        return DirectConnectFailure::annotate(addr, error);
+    }
+    let error = if peer == TcpPeer::Resolver {
+        error
+    } else {
+        crate::socket_error::PhysicalSocketError::annotate(addr.ip(), error)
+    };
+    if peer == TcpPeer::Proxy
+        && matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+        )
+    {
+        io::Error::new(error.kind(), ProxyConnectFailure(error))
+    } else {
+        error
+    }
+}
+
 async fn connect_marked_addr_inner(
     addr: SocketAddr,
     mark: Option<u32>,
     connect_timeout: Duration,
-    proxy: bool,
+    peer: TcpPeer,
 ) -> io::Result<TcpStream> {
     let (socket, admission) = new_tcp_socket(&addr, mark).await?;
-    let connect_error = |error: io::Error| {
-        if proxy
-            && matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-            )
-        {
-            io::Error::new(error.kind(), ProxyConnectFailure(error))
-        } else {
-            error
-        }
-    };
+    let connect_error = |error| tcp_connect_error(peer, addr, error);
     #[cfg(target_os = "linux")]
     let prepared = receive_window::prepare(&socket, addr.ip());
     let stream = match socket.connect(&addr.into()) {
@@ -319,15 +383,24 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(&addrs, socket_protection_refused, |addr| {
-        let selection = &selection;
-        async move {
-            if let Some(selection) = selection {
-                selection.selected_ip(addr.ip());
+    crate::address_race::race_resolved_addrs(
+        &addrs,
+        |e| socket_protection_terminal(e),
+        |addr| {
+            let selection = &selection;
+            async move {
+                if let Some(selection) = selection {
+                    selection.selected_ip(addr.ip());
+                }
+                let peer = if proxy {
+                    TcpPeer::Proxy
+                } else {
+                    TcpPeer::Direct
+                };
+                connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
             }
-            connect_marked_addr_observed(addr, mark, connect_timeout, proxy).await
-        }
-    })
+        },
+    )
     .await
     .unwrap_or_else(|| {
         Err(io::Error::new(
@@ -344,9 +417,11 @@ pub async fn connect_marked_resolved(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    crate::address_race::race_resolved_addrs(addrs, socket_protection_refused, |addr| {
-        connect_marked_addr(addr, mark, connect_timeout)
-    })
+    crate::address_race::race_resolved_addrs(
+        addrs,
+        |e| socket_protection_terminal(e),
+        |addr| connect_marked_addr(addr, mark, connect_timeout),
+    )
     .await
     .unwrap_or_else(|| {
         Err(io::Error::new(
@@ -371,7 +446,7 @@ pub(crate) async fn connect_proxy_addr(
     addr: SocketAddr,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    connect_marked_addr_observed(addr, Some(bypass_mark()), connect_timeout, true).await
+    connect_marked_addr_observed(addr, Some(bypass_mark()), connect_timeout, TcpPeer::Proxy).await
 }
 
 /// Bind a UDP socket with `SO_MARK` set so the local eBPF datapath treats it
@@ -388,11 +463,8 @@ pub(crate) async fn marked_udp_socket_with_dual_stack(
     bind_addr: SocketAddr,
     dual_stack: bool,
 ) -> io::Result<std::net::UdpSocket> {
-    Ok(
-        bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack)
-            .await?
-            .0,
-    )
+    let (socket, _) = bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack).await?;
+    Ok(socket)
 }
 
 pub(crate) async fn marked_udp_socket_with_mark(
@@ -452,11 +524,22 @@ pub async fn udp_bind_for_peer(
     bind: SocketAddr,
     peer: SocketAddr,
 ) -> io::Result<std::net::UdpSocket> {
-    Ok(
-        marked_udp_socket_with_mark(bind, Some(peer.ip()), bypass_mark())
-            .await?
-            .0,
-    )
+    let (socket, _) = bind_marked_udp_socket(bind, Some(peer.ip()), bypass_mark(), false).await?;
+    Ok(socket)
+}
+
+pub async fn udp_bind_tokio_for_peer(
+    peer: SocketAddr,
+    epoch: NetworkEpoch,
+) -> io::Result<tokio::net::UdpSocket> {
+    epoch.check()?;
+    let bind: SocketAddr = match peer {
+        SocketAddr::V4(_) => ([0; 4], 0).into(),
+        SocketAddr::V6(_) => ([0u16; 8], 0).into(),
+    };
+    let socket = tokio::net::UdpSocket::from_std(udp_bind_for_peer(bind, peer).await?)?;
+    epoch.check()?;
+    Ok(socket)
 }
 
 /// [`marked_udp_socket`] as a tokio socket.
@@ -467,6 +550,54 @@ pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::Ud
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_connect_failure_requires_the_original_syscall_and_target() {
+        use DirectConnectFailure::{Refused, Unreachable};
+        let dst = SocketAddr::from(([192, 0, 2, 8], 443));
+        for (errno, expected) in [
+            (libc::ENETUNREACH, Some(Unreachable)),
+            (libc::EHOSTUNREACH, Some(Unreachable)),
+            (libc::ENETDOWN, Some(Unreachable)),
+            (libc::EHOSTDOWN, Some(Unreachable)),
+            (libc::ECONNREFUSED, Some(Refused)),
+            (libc::EACCES, None),
+            (libc::EPERM, None),
+            (libc::EINVAL, None),
+            (libc::EADDRNOTAVAIL, None),
+            (libc::EAFNOSUPPORT, None),
+            (libc::EMSGSIZE, None),
+            (libc::ETIMEDOUT, None),
+            (libc::EMFILE, None),
+            (libc::ENOMEM, None),
+        ] {
+            let raw = || io::Error::from_raw_os_error(errno);
+            let extract =
+                |e| DirectConnectFailure::extract(dst, &anyhow::Error::new(e).context("dial"));
+            let error = tcp_connect_error(TcpPeer::Direct, dst, raw());
+            assert_eq!(error.kind(), raw().kind());
+            assert_eq!(error.to_string(), raw().to_string());
+            assert_eq!(
+                crate::socket_error::PhysicalSocketError::extract(&error),
+                crate::socket_error::PhysicalSocketError::from_syscall(dst.ip(), &raw())
+            );
+            assert_eq!(extract(error), expected);
+            assert_eq!(extract(raw()), None);
+            assert_eq!(extract(tcp_connect_error(TcpPeer::Proxy, dst, raw())), None);
+            assert_eq!(
+                extract(tcp_connect_error(TcpPeer::Resolver, dst, raw())),
+                None
+            );
+            assert_eq!(
+                extract(tcp_connect_error(
+                    TcpPeer::Direct,
+                    SocketAddr::new(dst.ip(), 80),
+                    raw()
+                )),
+                None
+            );
+        }
+    }
 
     #[test]
     fn udp_bind_keeps_ipv6_only_unless_dual_stack_is_requested() {

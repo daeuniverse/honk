@@ -384,7 +384,7 @@ pub async fn relay_splice(
     progress: super::OptionalRelayProgress,
 ) -> anyhow::Result<RelayStats> {
     if !splice_available() {
-        return relay_auto(client, upstream, client_addr, target_addr, progress).await;
+        return relay_auto(client, upstream, client_addr, target_addr, progress, None).await;
     }
 
     let start = tokio::time::Instant::now();
@@ -412,7 +412,7 @@ pub async fn relay_splice(
             Ok(stats)
         }
         Err(error) => match error.into_fallback() {
-            Ok(()) => relay_auto(client, upstream, client_addr, target_addr, progress).await,
+            Ok(()) => relay_auto(client, upstream, client_addr, target_addr, progress, None).await,
             Err(e) => {
                 shutdown_write(client);
                 shutdown_write(&upstream);
@@ -435,6 +435,7 @@ pub async fn relay_auto<S1, S2>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: super::OptionalRelayProgress,
+    budget: Option<&std::sync::Arc<honk_netstack::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats>
 where
     S1: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
@@ -443,7 +444,7 @@ where
     use futures::FutureExt;
     use tokio::io::AsyncWriteExt;
     let start = tokio::time::Instant::now();
-    let result = super::copy_phase(&mut client, &mut proxy, None, progress.as_ref()).await;
+    let result = super::copy_phase(&mut client, &mut proxy, None, progress.as_ref(), budget).await;
     // Poll borrowed sockets once even when the codec's shutdown is backpressured.
     let _ = client.shutdown().now_or_never();
     let _ = proxy.shutdown().now_or_never();

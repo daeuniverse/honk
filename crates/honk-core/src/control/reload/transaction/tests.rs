@@ -134,25 +134,27 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     let path = directory.path().join("geosite.dat");
     let old = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08old.test";
     let new = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08new.test";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geosite",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geosite",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let initial = update(old);
     let replacement = update(new);
@@ -278,25 +280,27 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
     // `lab` holds 198.51.100.0/24, then 203.0.113.0/24.
     let old = b"\x0a\x0f\x0a\x03lab\x12\x08\x0a\x04\xc6\x33\x64\x00\x10\x18";
     let new = b"\x0a\x0f\x0a\x03lab\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geoip",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geoip",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let (initial, replacement) = (update(old), update(new));
     let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
@@ -433,25 +437,27 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     // `lab` holds the domain `old.test`, then `new.test`.
     let old = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08old.test";
     let new = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08new.test";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geosite",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geosite",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let (initial, replacement) = (update(old), update(new));
     let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
@@ -571,4 +577,133 @@ fn dns_geo_requirements_include_node_responses_and_branch_accept() {
         want.add_geoip(c);
     }
     assert_eq!(needed, want);
+}
+
+#[tokio::test]
+async fn native_activation_preserves_mode_and_rebinds_only_the_selected_identity() {
+    use crate::control::client::NativeModeTarget;
+    use crate::mode::{ModeState, ModeTarget, Selection};
+    use honk_ebpf_common::{
+        DATAPATH_FLAG_OFFLOAD_ALL as ALL, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT as RULE, OutboundIndex,
+    };
+    let mut cp = crate::control::reload_tests::test_cp().await;
+    let native = crate::observe::test_support::attach(&mut cp).await;
+    let flags = cp.datapath_flags.get().unwrap();
+    *cp.mode_state.as_ref().unwrap().write() = ModeState::native();
+    let drain = DrainTracker::new();
+    let mut config = (*cp.published.load().config).clone();
+    let reload = async |config: Config| {
+        cp.apply_runtime_config(config, Default::default(), &drain)
+            .await
+    };
+    let bits = async || {
+        cp.ebpf
+            .read()
+            .await
+            .datapath_flags_write_log()
+            .last()
+            .copied()
+            .unwrap()
+            & (ALL | RULE)
+    };
+    config.ensure_builtin_nodes();
+    let node = crate::control::tests::support::canonical_socks5("edge", "127.0.0.1", 19876, None);
+    config.nodes.push(node.clone());
+    for name in ["first", "second"] {
+        config.groups.push(honk_config::group::Group {
+            name: name.into(),
+            nodes: vec![node.id],
+            ..Default::default()
+        });
+    }
+    let direct = flags
+        .set_native_mode("direct", None, &config, &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Committed { .. }
+    ));
+    assert_eq!(flags.snapshot(), direct, "changed activation lost Direct");
+    assert_eq!(bits().await, ALL);
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Noop { .. }
+    ));
+    assert_eq!(flags.snapshot(), direct, "no-op activation lost Direct");
+    assert_eq!(bits().await, ALL);
+    let groups = native.catalog.snapshot();
+    let id = groups.groups["second"].clone();
+    let pinned = flags
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Group { id: id.clone() }),
+            &config,
+            &groups.groups,
+        )
+        .await
+        .unwrap();
+    config.groups.swap(0, 1);
+    cp.ebpf
+        .write()
+        .await
+        .inject_routing_fault(crate::ebpf::RoutingPushPhase::Root, 1)
+        .unwrap();
+    assert_eq!(reload(config.clone()).await, ReloadOutcome::Rejected);
+    assert_eq!(flags.snapshot(), pinned);
+    assert_eq!(bits().await, 0);
+    assert!(reload(config.clone()).await.accepted());
+    assert_eq!(flags.snapshot(), pinned);
+    assert_eq!(native.catalog.snapshot().groups["second"], id);
+    assert_eq!(
+        cp.active_routing_plan
+            .read()
+            .plan
+            .group_name(OutboundIndex::UserBase as u8),
+        Some("second")
+    );
+    assert_eq!(bits().await, 0);
+    flags
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Node {
+                id: node.id.to_string(),
+            }),
+            &config,
+            &native.catalog.snapshot().groups,
+        )
+        .await
+        .unwrap();
+    config
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == node.id)
+        .unwrap()
+        .name = "renamed".into();
+    assert!(reload(config.clone()).await.accepted());
+    let renamed = flags.snapshot();
+    assert!(renamed.is_global());
+    assert!(
+        matches!(&renamed.selection,Selection::Target(Some(ModeTarget::Node{id,name})) if *id==node.id && name=="renamed")
+    );
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Noop { .. }
+    ));
+    assert_eq!(flags.snapshot(), renamed);
+    config.groups.clear();
+    config.nodes.retain(|n| n.id != node.id);
+    config
+        .nodes
+        .push(crate::control::tests::support::canonical_socks5(
+            "renamed",
+            "127.0.0.1",
+            19877,
+            None,
+        ));
+    assert!(reload(config).await.accepted());
+    let fallback = flags.snapshot();
+    assert!(fallback.is_rule() && fallback.revision() > renamed.revision());
+    assert_eq!(fallback.selection, Selection::Target(None));
+    assert_eq!(bits().await, RULE);
 }

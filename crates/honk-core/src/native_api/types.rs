@@ -29,6 +29,7 @@ pub enum ErrorCode {
     PreconditionRequired,
     RateLimited,
     TemporarilyUnavailable,
+    ServiceUnavailable,
     SetupRequired,
     SetupAlreadyCompleted,
     InvalidCredentials,
@@ -57,6 +58,7 @@ impl ErrorCode {
             Self::PreconditionRequired => "precondition_required",
             Self::RateLimited => "rate_limited",
             Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::ServiceUnavailable => "service_unavailable",
             Self::SetupRequired => "setup_required",
             Self::SetupAlreadyCompleted => "setup_already_completed",
             Self::InvalidCredentials => "invalid_credentials",
@@ -457,9 +459,13 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
                 "config_revisions": "/api/v1/x-honk/config/revisions",
                 "config_revision": "/api/v1/x-honk/config/revisions/{number}",
                 "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
+                "node_link_preview": super::nodes_preview::PATH,
                 "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
+                "dns_stats": "/api/v1/x-honk/dns/stats",
+                "dns_upstreams": "/api/v1/x-honk/dns/upstreams",
                 "runtime_usage": "/api/v1/x-honk/runtime/usage",
                 "runtime_mode": "/api/v1/x-honk/runtime/mode",
+                "exit_ip": super::exit_ip::PATH,
             },
         },
         "auth": {
@@ -492,21 +498,15 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     };
     let (mut providers, dns_rules) = {
         let active_config = &current.config;
-        let mut providers = state
+        let providers = state
             .observation
             .providers
-            .capability(&active_config.assets);
-        if let Some(ua) = providers
-            .pointer_mut("/create_options/user_agent")
-            .and_then(|value| value.as_str().map(str::to_owned))
-        {
-            let secrets = config.secrets_with(active_config);
-            providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
-        }
+            .capability(&active_config.assets, &config.secrets_with(active_config));
         let dns_rules = super::dns::rules_capability(&active_config.dns);
         (providers, dns_rules)
     };
-    providers["can_manage"] = json!(config.can_manage());
+    let can_manage = config.can_manage();
+    providers["can_manage"] = json!(can_manage);
     providers["create_unfetched"] = json!(true);
     let (routing_trace, rules) = {
         let router = &current.router;
@@ -516,6 +516,8 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
         )
     };
     let revisions = config.revisions_capability();
+    let store = config.store_value();
+    let compat_limit = honk_config::parser::source_edit::compat::MAX_COMPAT_ITEMS;
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -525,28 +527,32 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "max_json_body_bytes": super::security::MAX_BODY_BYTES,
         },
         "resources": {
-            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"store":config.store_value()["kind"]}},
+            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":can_manage,"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit}},
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
                 "config_revisions": revisions,
                 "config_revision": {"available": revisions["available"], "can_rename": revisions["can_activate"]},
                 "node_share_link": {"available": true},
+                "node_link_preview": {"available":true,"max_bytes":super::security::MAX_BODY_BYTES,"max_lines":super::nodes_preview::MAX_PREVIEW_LINES},
                 "provider_edit": {"available": config.can_manage()},
+                "dns_stats": {"available": true},
+                "dns_upstreams": {"available": true},
                 "runtime_usage": {"available": state.usage.is_some(), "retention_days": super::usage::RETENTION_DAYS},
                 "runtime_mode": super::mode::capability(state).await,
+                "exit_ip": state.observation.exit_ip.capability(state),
             },
-            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},
+            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"diff":true,"compatibility":true,"max_compatibility_items":compat_limit}},
             "runtime": {"available": true},
             "runtime_memory": {"available":true,"metrics":telemetry.metrics()},
             "runtime_outbounds": {"available":true},
             "traffic_history": {"available":telemetry.record_traffic(),"max_window_seconds":super::telemetry::TRAFFIC_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
             "memory_history": {"available":telemetry.record_memory(),"max_window_seconds":super::telemetry::MEMORY_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
             "datapath": super::datapath::capability(),
-            "nodes": {"available": true, "can_manage":config.can_manage()},
+            "nodes": {"available": true, "can_manage":can_manage},
             "providers": providers,
             "geodata": geodata,
-            "groups": {"available": true, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
+            "groups": {"available": true, "can_create":can_manage, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
             "probes": state.observation.probes.capability(),
             "connections": {
                 "available": true,

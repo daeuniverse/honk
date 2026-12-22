@@ -309,7 +309,7 @@ impl Score {
         {
             Some(c.previous)
         } else {
-            self.winner
+            self.winner.filter(|id| self.members[id].closed())
         }
     }
     pub(in crate::group) fn settle_expired_canary(&mut self, now: Instant) {
@@ -326,6 +326,7 @@ impl Score {
             return;
         }
         if c.kind.wins() && self.members[&c.candidate].closed() {
+            self.record_trial(TrialOutcome::Success);
             self.demote(c.previous, Ttfb, now);
             self.live.live_verified_winner = Some(c.candidate);
             if now < c.opened + CANARY {
@@ -333,6 +334,7 @@ impl Score {
                 self.canary = Some(c);
             }
         } else {
+            self.record_trial(TrialOutcome::Failure);
             self.hold(now);
             if self.contains(c.previous) && self.members[&c.previous].closed() {
                 self.rollback(*c, now, false);
@@ -382,7 +384,9 @@ impl Score {
         let key = target.endpoint_key(f);
         let ms = ttfb.as_millis() as u32;
         if let Some(c) = scope.calibration {
-            self.compare_reply(id, c, i, ms, now);
+            if let Some(result) = self.compare_reply(id, c, i, ms, now) {
+                scope.settle_trial(self, result);
+            }
             return;
         }
         if self.winner != Some(id) {
@@ -527,7 +531,7 @@ impl Score {
             self.live.live_verified_winner = Some(id);
         }
     }
-    fn recover_reply(&mut self, id: Uuid, i: usize, now: Instant) {
+    fn recover_reply(&mut self, id: Uuid, i: usize, now: Instant) -> bool {
         let m = self.members.get_mut(&id).unwrap();
         if matches!(m.demoted, Some(Reliability | Pressure))
             || m.demoted == Some(ExitFault) && i == 0
@@ -536,7 +540,9 @@ impl Score {
             if m.recovery_ok >= 3 {
                 self.recover(id, now);
             }
+            return true;
         }
+        false
     }
     fn challenge(&mut self, id: Uuid, reason: LiveDemotionReason, win: bool, now: Instant) {
         if win {
@@ -558,15 +564,23 @@ impl Score {
             && m.promotable(now)
             && (m.demoted, m.round_live) == (c.reason, c.round)
     }
-    fn compare_reply(&mut self, id: Uuid, c: Calibration, i: usize, ms: u32, now: Instant) {
+    fn compare_reply(
+        &mut self,
+        id: Uuid,
+        c: Calibration,
+        i: usize,
+        ms: u32,
+        now: Instant,
+    ) -> Option<TrialOutcome> {
         if !self.valid_pair(id, c, now) {
-            return;
+            return None;
         }
         if !matches!(c.reason, None | Some(Ttfb)) {
-            self.recover_reply(id, i, now);
-            return;
+            return self
+                .recover_reply(id, i, now)
+                .then_some(TrialOutcome::Success);
         }
-        let Some(base) = c.baseline else { return };
+        let base = c.baseline?;
         let slots = &mut self.live.tcp.as_mut().unwrap().slots;
         slots.retain(|p| now < p.at + FRESH);
         let same = |p: &Pairing| p.id == id && p.family == i;
@@ -591,12 +605,17 @@ impl Score {
             let win = better(old, new, 70, 80);
             if win || c.reason.is_none() {
                 self.challenge(id, Ttfb, win, now);
+                if !win {
+                    return Some(TrialOutcome::Failure);
+                }
             } else if new * 100 <= old * 105 {
                 self.recover(id, now);
             } else {
                 self.demote(id, Ttfb, now);
+                return Some(TrialOutcome::Failure);
             }
         }
+        Some(TrialOutcome::Success)
     }
     pub(in crate::group::score) fn compare_rate(
         &mut self,
@@ -604,10 +623,10 @@ impl Score {
         c: Calibration,
         rate: [Option<u64>; 2],
         now: Instant,
-    ) {
-        let Some(w) = self.winner else { return };
+    ) -> Option<TrialOutcome> {
+        let w = self.winner?;
         if !self.valid_pair(id, c, now) {
-            return;
+            return None;
         }
         let mut wins = 0;
         let mut loses = false;
@@ -634,12 +653,22 @@ impl Score {
                 self.recover(id, now);
             } else if failed & dirs != 0 {
                 self.demote(id, Slow { dirs: remaining }, now);
+                return Some(TrialOutcome::Failure);
             } else {
                 self.members.get_mut(&id).unwrap().demoted = Some(Slow { dirs: remaining });
+                if remaining == dirs {
+                    return None;
+                }
             }
         } else if c.reason.is_none() && (wins != 0 || loses) {
             self.challenge(id, Slow { dirs: wins }, wins != 0, now);
+            if wins == 0 {
+                return Some(TrialOutcome::Failure);
+            }
+        } else {
+            return None;
         }
+        Some(TrialOutcome::Success)
     }
     pub(super) fn peak(&self, d: usize, now: Instant) -> f64 {
         self.live.peak[d].map_or(0., |(v, at)| {
@@ -647,12 +676,13 @@ impl Score {
         })
     }
     pub(super) fn escape_alt(&self, id: Uuid, now: Instant) -> Option<Uuid> {
-        self.alternatives(Some(id), now)
-            .filter(|(r, _)| {
-                *r < Duration::MAX || self.dial_only && self.network == SelectionNetwork::Tcp
-            })
-            .min()
-            .map(|(_, id)| id)
+        let candidates = self.alternatives(Some(id), now).filter(|(r, _)| {
+            *r < Duration::MAX || self.dial_only && self.network == SelectionNetwork::Tcp
+        });
+        let Some(cluster) = self.cluster(id) else {
+            return candidates.min().map(|(_, id)| id);
+        };
+        self.pick_alternative(candidates, Some(cluster))
     }
 }
 

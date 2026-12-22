@@ -1,51 +1,95 @@
 # DNS 設定參考
 
-`dns { ... }` 用 dae 語法設定 DNS，涵蓋命名上游、request 和 response 路由、hosts、EDNS Client Subnet、快取和可選的獨立 listener。
+`dns { ... }` 用 dae 語法設定 DNS，涵蓋命名上游、平鋪路由與解析器管線、節點網域路由、hosts 快照、EDNS Client Subnet、快取策略和可選的獨立 listener。
 
-## 範例
+> **建議：** 新設定請使用新版 DNS（Tier 2）：平鋪 `routing {}`、`cache {}`，以及按需使用的 `resolver {}` 和 `node_host {}`。舊版 Tier 0 語法（`routing { request {} response {} }` 與 `optimistic_cache*`）仍保留相容（見[舊版 DNS 語法（Tier 0）](#舊版-dns-語法tier-0)），但新舊寫法不能混用。
+
+## 快速開始
+
+### 極簡分流 DNS
+
+直接用平鋪 `routing {}` 與 `cache {}` 實作境內直連、海外走代理 DoH。只要任意上游使用了網域名稱（例如 `dns.google`），請同時設定 `global { bootstrap_resolver: '223.5.5.5:53' }`：
 
 ```dae
 dns {
-    # 省略 bind 可保持獨立 listener 關閉。
-    # bind: 'tcp+udp://:1053'
-    use_host: true
-    ipversion_prefer: 4
-
+    cache {}
     upstream {
-        default: 'udp://223.5.5.5:53'
-        cloudflare_dot: 'tls://1.1.1.1:853?tls_server_name=cloudflare-dns.com'
-        google_doh: 'https://dns.google/dns-query' -> proxy
+        alidns: 'udp://223.5.5.5:53' -> direct
+        googledns: 'https://dns.google/dns-query' -> proxy
     }
-
     routing {
-        request {
-            sip(192.168.50.0/24, 100.64.0.0/10) -> google_doh
-            qname(geosite: category-ads-all) -> reject
-            qname(suffix: cn) -> default
-            qtype(https) -> reject
-            fallback: default
-        }
-        response {
-            upstream(google_doh) -> accept
-            ip(geoip: private) && !qname(geosite: cn) -> google_doh
-            fallback: accept
-        }
-    }
-
-    optimistic_cache: true
-    optimistic_cache_ttl: 600
-    max_cache_size: 10000
-    fixed_domain_ttl {
-        ddns.example.org: 10
-        nocache.test: 0
+        qname(geosite: cn) -> alidns
+        fallback: googledns
     }
 }
 ```
 
+### 推薦防汙染分流 DNS
+
+此設定啟用本機 `/etc/hosts`、IPv4 偏好、雙上游對沖解析器（`cn_direct`）、基於 `accept: resp_ip(geoip: cn)` 的防汙染回退（`smart_cn`）、屏蔽 `HTTPS`/`SVCB` 與廣告網域，並附帶可選的訂閱節點網域規則 `node_host {}`。建議搭配 `global { bootstrap_resolver: '223.5.5.5:53' }`：
+
+```dae
+dns {
+    use_host: true
+    ipversion_prefer: 4
+    cache {
+        size: 10000
+    }
+
+    upstream {
+        # 直連上游（IP 字面量無需 bootstrap 解析）
+        alidns: 'udp://223.5.5.5:53' -> direct
+        dnspod: 'udp://119.29.29.29:53' -> direct
+        # 經代理群組存取的可信遠端上游
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+
+    resolver {
+        cn_direct {
+            upstream: fallback(alidns, dnspod, wait: 150ms)
+            ttl: 60..600
+        }
+        smart_cn: fallback(cn_direct, googledns, accept: resp_ip(geoip: cn))
+    }
+
+    node_host {
+        # 可選：直連解析符合訂閱條件的節點伺服器網域
+        subtag(MyAirport) -> alidns
+    }
+
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        qname(geosite: category-ads-all) -> reject(nxdomain)
+        qname(geosite: cn) -> cn_direct
+        qname(geosite: geolocation-!cn) -> googledns
+        fallback: smart_cn
+    }
+}
+```
+
+## 從舊版 DNS 或 dae 遷移
+
+完整升級步驟見[快速遷移指南](../../migration/zh/quick-migration.md)。從舊版 Tier 0 或上游 `dae` 遷移到新版 Tier 2 的關鍵對應關係：
+
+| 舊版 DNS / `dae` | 新版 DNS（Tier 2） | 注意事項與常見坑 |
+| --- | --- | --- |
+| `routing { request { ... } response { ... } }` | 平鋪 `routing { ... }` + 解析器 `accept:` 或 `response { ... }` | 即使跨 `include` 也禁止混用平鋪與舊版路由（`mixed-dns-routing`）。 |
+| 舊版 `routing.response` 中的 `ip(...)` | `accept:` 與管線 `response { ... }` 中的 `resp_ip(...)` | 管線中寫 `ip(...)` 會被拒絕（`invalid-dns-pipeline`）。 |
+| `optimistic_cache*`、`max_cache_size` | `cache {}`（`size`、`ttl` 等） | 禁止與舊版快取純量混用（`mixed-dns-cache`）。**預設 `ttl` 從 `600` 秒改為 `0`（遵循上游封包 TTL）**，且 **`cache { size: 0 }` 會直接報錯**（`invalid-dns-cache`），不會像舊版那樣鉗位到 `1`。 |
+| `routing.request` 中的 `subtag(...)` | 獨立 `node_host { subtag(...) -> ... }` | 禁止混用 `node_host` 與舊請求 `subtag()`（`mixed-dns-node-host`）；平鋪 `routing` 拒絕 `subtag()`。 |
+| `default: <target>` | `fallback: <target>` | `default:` **僅限**舊版 `request`/`response`；平鋪 `routing`、`node_host` 和管線 `response` 只認 `fallback:`。 |
+| `dns.hosts_file` | 可重複的 `dns.use_host` | `hosts_file` 已移除並報錯 `removed-dns-hosts-file`；改用 `use_host: true`（`/etc/hosts`）或規則檔案路徑。 |
+| `global.fallback_resolver` | `global.bootstrap_resolver` | `fallback_resolver` 在執行時會被忽略；請將 `global.bootstrap_resolver` 設為數字 `IP:port`、`udp://IP:port` 或 `tcp://IP:port`。 |
 
 ## 解析器管線
 
-Tier 0 保留舊的 `routing.request` 和 `routing.response`。Tier 1 保留這兩張表，並加入可供請求規則和其他解析器參照的具名解析器。Tier 2 用扁平的用戶端 `routing` 規則替換這兩張表，節點網域另走 `node_host`。即使跨 include，也不能混用新舊路由、舊快取純量與 `cache {}`，或舊請求 `subtag()` 與 `node_host`。
+`dns { ... }` 支援三個層級，並統一編譯為同一套執行模型：
+
+- **Tier 2（推薦）：** 平鋪用戶端 `routing { ... }`、`cache { ... }`，以及按需設定的 `resolver { ... }` 與 `node_host { ... }`。
+- **Tier 1（過渡）：** 保留舊的 `routing.request` 和 `routing.response` 表，並加入可供 `request` 規則和其他解析器參照的具名 `resolver { ... }`（舊版 `response` 不可呼叫解析器）。
+- **Tier 0（舊版）：** `routing.request`、`routing.response` 與舊版快取純量（`optimistic_cache*`、`max_cache_size`）。
+
+即使跨 `include` 檔案，也不能混寫平鋪路由與舊版路由（`mixed-dns-routing`）、舊版快取純量與 `cache {}`（`mixed-dns-cache`），或舊請求 `subtag()` 與 `node_host`（`mixed-dns-node-host`）。
 
 ```dae
 dns {
@@ -56,7 +100,7 @@ dns {
     }
     resolver {
         local {
-            upstream: fallback(primary, backup, wait: 150ms)
+            upstream: fallback(primary, backup, wait: 500ms)
             ttl: 60..300
         }
         local_v4: local -> prefer(ipv4)
@@ -70,13 +114,45 @@ dns {
 }
 ```
 
-解析器和上游共用一個 ASCII 小寫命名空間。解析器名稱是只含 ASCII 字母、數字、`_`、`-` 和 `.` 的識別碼；不能是 `default`、已宣告的上游名稱、另一個解析器名稱，或保留關鍵字（`asis`、`hosts`、`reject`、`reply`、`accept`、`direct`、`fallback`、`parallel`、`forward`、`cache`、`prefer`、`project`、`ttl`、`ecs`、`drop_qtype`、`response`）。解析器名稱衝突會回報 `dns-name-conflict`。
+解析器和上游共用一個 ASCII 小寫命名空間（`[a-z0-9_.-]`）。只要啟用了任意管線特性（`resolver`、`node_host`、平鋪 `routing` 或 `cache {}`），**無論是解析器名稱還是上游名稱**，都不能使用保留關鍵字（`asis`、`hosts`、`reject`、`reply`、`accept`、`direct`、`fallback`、`parallel`、`forward`、`cache`、`prefer`、`project`、`ttl`、`ecs`、`drop_qtype`、`response`），也不能重複宣告（`dns-name-conflict`）。解析器名稱此外也不能命名為 `default`。
 
-解析器可以寫成 `key: value` 設定區塊，也可以寫成階段鏈，如上例中的 `local` 和 `local_v4`。
+解析器可以寫成 `key: value` 設定區塊，也可以寫成階段鏈，如上例中的 `local` 和 `local_v4`。設定區塊欄位有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必須指定解析器或上游名稱、`asis`、`hosts`，或由它們組成的 `fallback`/`parallel` 組合。`forward(name[, timeout: <duration>])` 在鏈中指定目標，並可附加逾時。
 
-續行從下一行帶空白的 `->` 開頭；允許只有註解的行，空行會中斷鏈。設定區塊欄位有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必須指定解析器或上游名稱、`asis`、`hosts`，或由它們組成的 `fallback`/`parallel` 組合。`forward(name[, timeout: <duration>])` 在鏈中指定目標，並可附加逾時。
+### 續行規則、階段執行順序與 `accept:`
 
-一條鏈必須正好有一個目標階段，其他每種階段最多一個；重複階段會被拒絕。解析器參照不可形成循環。每條路徑上的解析器參照、組合分支和 `response` 表共用 8 層深度上限。組合包含 2 到 4 個分支；一條鏈的分支合計最多 4 個並行葉端。`parallel` 不能包含另一個 `parallel`。
+- **行首連接符續行：** 階段鏈跨行書寫時，必須將帶空白的 `->` 或 `|>` 放在**下一行行首**。將 `->` 或 `|>` 留在行尾會被拒絕（`invalid-dns-pipeline`）。續行之間允許只有 `#` 註解的行，但空行會中斷該鏈。平鋪規則中條件與第一個目標階段之間必須用 `->`，後續階段連接允許使用帶空白的 `->` 或 `|>`。解析器設定區塊裡的 `key: value` 欄位不支援以階段連接符續行。
+- **自動正規化階段執行順序：** 一條鏈必須正好有一個目標階段，其他每種階段最多一個；重複階段會被拒絕。無論在區塊或鏈中以何種順序書寫，各階段一律會依正規順序編譯與執行：
+  1. `cache(off)`
+  2. `drop_qtype(...)`
+  3. `ecs(...)`
+  4. 目標階段（`forward` / 上游 / 解析器 / `asis` / `hosts` / `accept` / `reject` / `reply` / `fallback` / `parallel`）
+  5. `timeout(...)`
+  6. `response { ... }`
+  7. `ttl(...)`
+  8. `prefer(...)`
+  9. `project(...)`
+  多層解析器巢狀參照時：離上游最近的 `ecs` 生效（被遮蔽會回報 `shadowed-ecs-policy`）；最小的 `timeout` 生效；最外層的 `ttl` 生效並覆寫 `fixed_domain_ttl`（被遮蔽會回報 `shadowed-ttl-policy`）；`drop_qtype` 丟棄了 `prefer` 所偏好的位址族時會回報 `drop-preferred-qtype`。
+- **組合條件 `accept: <conditions>`：** `fallback(...)` 和 `parallel(...)` 支援可選的 `accept:` 引數，可填入 response 側條件運算式（以 `&&` 連接、可 `!` 取反的 response 述詞，例如 `resp_ip(...)`、`rcode(...)`、`has_wanted_ans`、`cname(...)`、`qname(...)`）。分支應答必須符合 `accept:` 才會被採納，否則 `fallback` 轉入下一個分支（`parallel` 等待其他分支）。用它可以簡潔表達防汙染分流，不必再套一層 `response {}`：
+
+```dae
+dns {
+    cache {}
+    upstream {
+        cn_udp: 'udp://223.5.5.5:53' -> direct
+        overseas: 'https://dns.google/dns-query' -> proxy
+    }
+    resolver {
+        smart_split: fallback(cn_udp, overseas, accept: resp_ip(geoip: cn))
+            -> ttl(60..)
+            -> prefer(ipv4)
+    }
+    routing {
+        fallback: smart_split
+    }
+}
+```
+
+- **圖上限與診斷提示：** 解析器參照不可形成循環。每條路徑上的解析器參照、組合分支和 `response` 表共用 8 層深度上限。組合包含 2 到 4 個分支；一條鏈的分支合計最多 4 個並行葉端。`parallel` 不能包含另一個 `parallel`。當 `fallback` 或 `parallel` 的次級分支（`index > 0`）指向 `tcp://` 或 `tls://` 上游且 `wait` 小於 `500ms` 時，honk 會發出 `short-dns-secondary-wait` 警告，提示過短的等待時間可能在 TCP/TLS 交握完成前逾時。
 
 ### 階段
 
@@ -88,21 +164,21 @@ dns {
 | `hosts` | | 用 `use_host` 快照回答 IN A/AAAA；未命中時繼續下一條規則或分支，沒有下一條時傳回不匹配。 |
 | `reject` 或 `reject(nodata\|nxdomain\|refused)` | 可選 RCODE | 傳回該 RCODE 的本機應答；裸 `reject` 是 `nodata`。 |
 | `reply(IP, ..., [ttl: <seconds>])` | 一個或多個字面 IP；可選正 TTL，預設 `60` | 傳回合成的 NOERROR 應答，帶上匹配的 A/AAAA 記錄；其他 QTYPE 得到 NODATA。`reply` 預設不發布路由事實；設定 `project(on)` 後，只有符合條件且非 loopback、非未指定的字面位址才會發布。 |
-| `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 依序啟動分支。前一個分支失敗或傳回不可用應答時啟動下一個分支；設定 `wait` 時，等待到期也會啟動下一個分支；任何分支傳回 `Closed` 或 `BudgetExceeded`，或第一個分支發生拒絕、過載或終止型上游錯誤，都會結束整組；`primary_timeout` 限制第一個分支。 |
-| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 符合推測執行資格的分支同時啟動；不符合資格的分支會等待，直到取得主分支資格。`primary_timeout` 限制第一個分支的執行時間。可以設定 `wait`，但它只在 `fallback` 中錯開分支啟動時間。 |
-| `accept` | | 僅用於 response 表：保留目前應答。 |
+| `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 依序啟動分支。前一個分支失敗、傳回不可用應答或不符合 `accept:`（若有設定）時啟動下一個分支；設定 `wait` 時，等待到期也會啟動下一個分支；任何分支傳回 `Closed` 或 `BudgetExceeded`，或第一個分支發生拒絕、過載或終止型上游錯誤，都會結束整組；`primary_timeout` 限制第一個分支。 |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 符合推測執行資格的分支同時啟動；不符合資格的分支會等待，直到取得主分支資格。設定 `accept:` 時僅符合條件的應答勝出。`primary_timeout` 限制第一個分支的執行時間。可以設定 `wait`，但它只在 `fallback` 中錯開分支啟動時間。 |
+| `accept` | | 僅用於 response 表：保留目前應答並結束該表。 |
 | `cache(off\|false)` | | 該路徑略過快取讀寫；一般階段鏈可直接使用，`fallback` 或 `parallel` 內則要放在整個組合上，不能放在分支內。 |
 | `drop_qtype(type, ...)` | QTYPE 名稱或數字碼 | 在交換前對匹配的 QTYPE 傳回 NODATA，不快取也不產生路由投影。 |
 | `ecs(strip\|auto\|auto(IPv4)\|IPv4\|IPv4/prefix)` | | 覆寫該路徑的 ECS：停用 honk 注入的 ECS 並原樣轉送原始查詢、自動推斷或設定字首。離上游最近的策略優先。 |
 | `prefer(ipv4\|ipv6\|off\|none)` | | 覆寫該路徑渲染時的位址族偏好。 |
 | `project(on\|true\|off\|false)` | | 啟用或禁止該路徑的路由投影。 |
-| `ttl(<n> \| <min>..<max> \| min: <n>, max: <n>)` | 正的 `u32` 邊界 | 將正應答的所選 TTL 限制在閉區間內。單一值同時設定上下界。 |
+| `ttl(<n> \| <min>..<max> \| <min>.. \| ..<max> \| min: <n> \| max: <n> \| min: <n>, max: <n>)` | 正的 `u32` 邊界（`min <= max`） | 將正應答的所選 TTL 限制在閉區間內。單一值同時設定上下界；單邊開放寫法（`ttl(60..)`、`ttl(..300)`、`ttl(min: 60)`、`ttl(max: 300)`）只限制下界或上界。 |
 | `timeout(<duration>)` | 正時長 | 限制該路徑的交換；最小的邊界生效。 |
-| `response { ... }` | response 規則表 | 判斷傳回的應答。每個 `response` 階段在每個新的上游應答上依書寫順序執行。 |
+| `response { ... }` | response 規則表 | 判斷傳回的應答。每個 `response` 階段在每個新的上游應答上依書寫順序執行（Tier 2 中包含 NXDOMAIN、SERVFAIL 和 NODATA）。 |
 
 時長接受 `ms` 或 `s` 後綴，例如 `150ms`、`2s`，也可以是不帶單位的毫秒數。請求鏈中的裸 `accept` 會被拒絕。`reject`、`reply` 和 `drop_qtype` 不讀取也不寫入快取。`hosts` 位址條目不讀取也不寫入快取；`hosts` 別名會為目標名稱重新選擇請求計畫，該計畫可以使用快取或查詢上游，合成應答不快取。
 
-`response` 表使用相同的規則語法和下文列出的 response 述詞。`upstream(name)` 匹配產生該應答的葉端上游，不是解析器名稱。response 規則可以查詢上游或解析器、accept、reject，或結束該表。
+Tier 2 的平鋪 `routing`、`node_host` 和 `response` 表只接受 `fallback:`，不接受舊版別名 `default:`。平鋪 `routing` 中，除非宣告了名為 `default` 的上游，否則必須明確寫出 `fallback:`。`response` 表使用相同的規則語法和下文列出的 response 述詞；`upstream(name)` 匹配產生該應答的葉端上游，不是解析器名稱。命中的 response 規則可以保留目前應答（`accept`）、傳回合成應答（`reject` 或 `reply`），或轉查其他上游或解析器（單次走訪最多 3 個上游）。
 
 ### 管線條件
 
@@ -118,7 +194,7 @@ dns {
 | `ingress(transparent, bind, internal, api)` | Request、`node_host` | 匹配查詢來源。 |
 | `subtag(tag, ...)` | 僅 `node_host` | 匹配訂閱 tag：精確值、`keyword:` 或 `regex:`，區分大小寫。 |
 | `upstream(name, ...)` | Response | 匹配產生應答的葉端上游；名稱按 ASCII 轉小寫。 |
-| `resp_ip(IP, CIDR, geoip: name, ...)` | Response | 匹配屬於某個 CIDR 或 GeoIP 集的任一應答 IP。 |
+| `resp_ip(IP, CIDR, geoip: name, ...)` | Response | 匹配屬於某個 CIDR 或 GeoIP 集的任一應答 IP。管線 `response {}` 與 `accept:` 中請使用 `resp_ip(...)`（舊版 `ip(...)` 在此處會被拒絕）。 |
 | `rcode(noerror, formerr, servfail, nxdomain, notimp, refused, ...)` | Response | 依名稱或數字值匹配回應碼。 |
 | `has_resp` | Response | 存在應答封包時匹配。 |
 | `has_wanted_ans` | Response | 應答中存在所查詢 QTYPE 的記錄時匹配。 |
@@ -127,45 +203,49 @@ dns {
 
 ### 快取區塊
 
-`cache {}` 設定平鋪快取策略，不能與舊版快取純量同時宣告，也不能宣告兩次。預設值：`size: 10000`、`ttl: 0`、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。修改有效容量必須重新啟動。
+`cache {}` 設定新版平鋪快取策略，不能與舊版快取純量同時宣告（`mixed-dns-cache`），也不能宣告兩次。預設值：`size: 10000`、`ttl: 0`、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。與舊版 `optimistic_cache_ttl`（預設 `600` 秒）不同，`cache {}` 預設 `ttl: 0`（遵循上游封包 TTL）；與 `max_cache_size: 0`（鉗位到 `1`）不同，`cache { size: 0 }` 會直接報錯（`invalid-dns-cache`）。修改鉗位後的有效容量必須重新啟動。
 
 | 欄位 | 意義 |
 | --- | --- |
-| `size` | 最大應答條目數；必須為正，並遵循 [`max_cache_size`](#max_cache_size) 的分片與位元組預算規則。 |
-| `ttl` | 帶記錄的正 NOERROR 應答的快取和回覆 TTL（秒）；`0` 使用非 OPT 封包的最小 TTL。解析器 `ttl` 階段會改為限制應答 TTL；否則由 `fixed_domain_ttl` 覆寫此值。 |
+| `size` | 最大應答條目數；必須為正（`> 0`，否則報 `invalid-dns-cache`），並遵循 [`max_cache_size`](#max_cache_size) 的分片與位元組預算規則。**修改需重啟。** |
+| `ttl` | 帶記錄的正 NOERROR 應答的快取和回覆 TTL（秒）；`0`（預設）使用非 OPT 封包的最小 TTL。解析器 `ttl` 階段會改為限制應答 TTL；否則由 `fixed_domain_ttl` 覆寫此值。 |
 | `neg_ttl` | NXDOMAIN、SERVFAIL 和 NODATA 生命週期的上限。 |
 | `stale_ttl` | 寫入 serve-stale 正應答的 TTL；`0` 保留快取裡的封包 TTL。 |
 | `stale_retention` | 過期的正應答或 NODATA 仍可用於 serve-stale 的秒數。 |
-| `persist` | 正快取寫入是否通知 [`store_dns`](./experimental.md) 持久化。 |
+| `persist` | 嚴格布林值（僅接受 `true` 或 `false`）：正快取寫入是否通知 [`store_dns`](./experimental.md) 持久化。 |
 
 沒有 `cache {}` 區塊時，使用舊版快取預設值，包括 600 秒固定 TTL。`cache(off)` 略過重用；`project(off)` 獨立禁止路由更新。僅 `prefer` 或 `project` 不同的包裝器共用快取條目；不同解析鏈不共用。Tier 2 `reject` 和 `drop_qtype` 不快取也不清除路由事實。舊版 response `reject` 會發布合成應答，但快取資格仍依原始上游應答判斷；例如上游 `REFUSED` 被渲染為空 `NOERROR` 後仍不快取。`reply` 預設不投影，也不清除位址族。
 
 ## 欄位
 
-| Key | 預設值 | 意義 |
-| --- | --- | --- |
-| `bind` | `省略`（`""`） | 可選的獨立 DNS listener；空值只關閉這個 listener。見 [`bind`](#獨立-listenerbind)。 |
-| `use_host` | `省略`（`false`） | 可重複設定的 hosts 來源：`true` 或路徑 `/etc/hosts` 按標準 hosts 語法讀取，其他路徑按 OxiDNS 相容的規則檔案讀取。見 [`use_host`](#hosts-快照use_host)。 |
-| `client_subnet` | `省略`（`""`） | 命名上游使用的可選 EDNS Client Subnet 預設值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。見 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
-| `upstream { ... }` | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游伺服器，即 Clash 設定中的 `nameserver`；第一個明確 `upstream` 區塊會替換內建條目。見 [上游](#上游)。 |
-| `routing { ... }` | `省略`（無規則；request fallback 為 `default`；response fallback 為 `accept`） | Tier 0 的有序 `request` 和 `response` 表，或 Tier 2 的平鋪用戶端規則；第一條匹配的規則生效。見 [DNS 路由](#dns-路由) 和 [解析器管線](#解析器管線)。 |
-| `resolver { ... }` | `省略` | 具名解析器管線，可用於請求路由、Tier 2 規則和其他解析器。見[解析器管線](#解析器管線)。 |
-| `node_host { ... }` | `省略` | 訂閱節點網域使用的節點網域規則表。見[節點伺服器網域](#節點伺服器網域)。 |
-| `cache { ... }` | `省略` | 平鋪快取策略；不能與舊版快取純量組合。見[快取區塊](#快取區塊)。 |
-| `ipversion_prefer` | `省略`（`both`） | 位址族偏好；honk 解析不了的值保持 `both`，並輸出診斷。見 [`ipversion_prefer`](#ipversion_prefer)。 |
-| `optimistic_cache` | `省略`（`true`） | 啟用正、負快取的讀取和寫入。見 [`optimistic_cache`](#optimistic_cache)。 |
-| `optimistic_cache_ttl` | `省略`（`600` 秒） | 可快取且帶記錄的正 NOERROR 應答的固定快取和訊息 TTL；`0` 使用上游的最小 TTL。NXDOMAIN、SERVFAIL、NODATA 及其他回應碼不使用它。見 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
-| `optimistic_stale_reply_ttl` | `省略`（`30` 秒） | serve-stale 正應答使用的 TTL；非零值替換每個非 OPT RR 的 TTL，寫 `0` 保留快取裡已按策略改寫的 wire TTL。見 [`optimistic_stale_reply_ttl`](#optimistic_stale_reply_ttl)。 |
-| `max_cache_size` | `省略`（`10000`） | 快取條目數上限，最大 100,000；它也決定分片位元組預算。見 [`max_cache_size`](#max_cache_size)。 |
-| `fixed_domain_ttl { domain: seconds }` | `省略`（空） | 按網域覆寫正應答和 NODATA 的 TTL；寫 `0` 時，除帶解析器 `ttl` 階段的正應答外，所有回應碼的應答都不快取。見 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
+| Key | 語法層級 | 預設值 | 意義 |
+| --- | --- | --- | --- |
+| `bind` | 新版 / 舊版 | `省略`（`""`） | 可選的獨立 DNS listener；空值只關閉這個 listener。**修改需重啟。**見 [`bind`](#獨立-listenerbind)。 |
+| `use_host` | 新版 / 舊版 | `省略`（`false`） | 可重複設定的 hosts 來源：`true` 或路徑 `/etc/hosts` 按標準 hosts 語法讀取，其他路徑按 OxiDNS 相容的規則檔案讀取。見 [`use_host`](#hosts-快照use_host)。 |
+| `client_subnet` | 新版 / 舊版 | `省略`（`""`） | 命名上游使用的可選 EDNS Client Subnet 預設值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。見 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
+| `upstream { ... }` | 新版 / 舊版 | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游伺服器，即 Clash 設定中的 `nameserver`；第一個明確 `upstream` 區塊會替換內建條目。見[上游](#上游)。 |
+| `routing { ... }` | 新版 / 舊版 | `省略`（無規則；request fallback 為 `default`；response fallback 為 `accept`） | 新版 Tier 2 平鋪用戶端規則，或舊版 Tier 0/1 `request` 和 `response` 表；第一條匹配的規則生效。見[解析器管線](#解析器管線)和[DNS 路由](#dns-路由)。 |
+| `resolver { ... }` | **新版** | `省略` | 具名解析器管線，可用於 Tier 2 規則、Tier 1 請求路由和其他解析器。見[解析器管線](#解析器管線)。 |
+| `node_host { ... }` | **新版** | `省略` | 專用於訂閱節點與實體節點網域的規則表。見[節點伺服器網域](#節點伺服器網域)。 |
+| `cache { ... }` | **新版** | `省略` | 平鋪快取策略（預設 `ttl: 0` 封包 TTL）；不能與舊版快取純量組合。有效 `size` **修改需重啟。**見[快取區塊](#快取區塊)。 |
+| `ipversion_prefer` | 新版 / 舊版 | `省略`（`both`） | 位址族偏好；honk 解析不了的值保持 `both`，並輸出診斷。見 [`ipversion_prefer`](#ipversion_prefer)。 |
+| `fixed_domain_ttl { domain: seconds }` | 新版 / 舊版 | `省略`（空） | 按網域覆寫正應答和 NODATA 的 TTL；寫 `0` 時，除帶解析器 `ttl` 階段的正應答外，所有回應碼的應答都不快取。見 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
+| `optimistic_cache` | 舊版 | `省略`（`true`） | 啟用正、負快取的讀取和寫入。新設定請優先用 `cache {}`。見 [`optimistic_cache`](#optimistic_cache)。 |
+| `optimistic_cache_ttl` | 舊版 | `省略`（`600` 秒） | 可快取且帶記錄的正 NOERROR 應答的固定快取和訊息 TTL；`0` 使用上游的最小 TTL。新設定請優先用 `cache { ttl: ... }`。見 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
+| `optimistic_stale_reply_ttl` | 舊版 | `省略`（`30` 秒） | serve-stale 正應答使用的 TTL；`0` 保留快取裡已按策略改寫的 wire TTL。新設定請優先用 `cache { stale_ttl: ... }`。見 [`optimistic_stale_reply_ttl`](#optimistic_stale_reply_ttl)。 |
+| `max_cache_size` | 舊版 | `省略`（`10000`） | 快取條目數上限，鉗位到 `1..=100,000`；同時決定分片位元組預算。鉗位後的有效容量**修改需重啟。**新設定請優先用 `cache { size: ... }`。見 [`max_cache_size`](#max_cache_size)。 |
 
 所有 key 都是可選的。預設值欄寫 `省略`，表示該 key 可以省略，括號裡是它的預設值或等效寫法。純量的延伸範圍、註釋規則和布林取值見[解析規則](#解析規則)。
 
-SIGHUP reload 會把 `bind` 的主機、埠或傳輸集合變化當作需重啟項並拒絕；見 [`bind`](#獨立-listenerbind)。
+**需重新啟動才生效的 DNS 相關設定（SIGHUP reload 會拒絕）：**
+
+- `dns.bind` 的主機、埠或傳輸集合變化（見 [`bind`](#獨立-listenerbind)）。
+- 鉗位後的有效快取容量（`cache.size` 或 `max_cache_size`）。
+- 位於 `global {}` 中的 DNS syslog 稽核設定（`syslog_addr`、`syslog_dns_enabled`、`syslog_cee_enabled`、`syslog_hostname`、`syslog_app_name`）——即使目前關閉，修改這 5 項仍需重啟；啟用 `syslog_dns_enabled` 還要求二進位檔編譯時開啟預設關閉的 Cargo feature `dns-syslog`（見 [DNS syslog 設計](../design/dns-syslog.md) 與 [`global.syslog_dns_enabled`](./global.md#syslog_dns_enabled)）。
 
 ## 獨立 listener（`bind`）
 
-獨立 listener 用主機網路名稱空間裡的普通 socket，不設定 bypass mark。關閉它不影響透明 TCP/UDP 53 埠攔截；透明路徑遵循[流量規則所有權](./routing.md#出站目標與-must)。
+獨立監聽使用普通 host-netns socket。TUN 與啟用 Host 出口的 XDP 在 bind/listen 前必須設定並回讀有效的 `global.so_mark_from_dae`，accepted TCP 會繼承它；兩者都在擷取前預先準備已啟用的監聽位址。獨立 TUN DNS 一律在 plain 域學習，包括 loopback 用戶端。XDP Host 的 loopback 用戶端使用活動出口共享的 Host 事實域，其他用戶端使用獨立監聽域。所有 Host 出口離線時，loopback 查詢仍有應答，但不發布 Host 事實。持久 TCP 會逐幀重新檢查准入。其他 XDP 設定、TC 與一般嵌入保留原先不打 mark 的獨立監聽路徑。
 
 | 值 | 結果 |
 | --- | --- |
@@ -181,7 +261,7 @@ SIGHUP reload 會把 `bind` 的主機、埠或傳輸集合變化當作需重啟�
 
 listener 歸行程所有。SIGHUP reload 接受語義等價的不同寫法；但主機、埠或傳輸集合只要變了，就算需重啟項，SIGHUP 會拒絕。通配繫結或綁在 LAN 側會暴露一個無認證的遞迴解析器，必須用主機防火牆限制來源，絕不能暴露到不可信網路。
 
-監聽 `:53` 不會搶在 LAN 流量策略之前收到查詢。即使 dnsmasq 或 `dns.bind` 佔著這個 socket，不帶 `must` 的 LAN TCP/UDP53 查詢仍然進入 honk 透明 DNS。主機 loopback 上的查詢，以及明確原生 `direct(must)` 交付的查詢，仍能到達這個普通 listener；見[listener 矩陣](../design/dns.md#dns-所有權狀態機)。
+在 TC 上監聽 `:53` 不會搶先於 LAN 流量策略接收查詢：即使 dnsmasq 或 `dns.bind` 佔用 socket，不帶 `must` 的 LAN TCP/UDP53 查詢仍會進入 honk 透明 DNS。主機 loopback 與明確原生 `direct(must)` 交付仍可到達這個普通 listener；見[listener 矩陣](../design/dns.md#dns-所有權狀態機)。TUN 的標準本機 RPDB 規則會在擷取前處理本機目的位址；被擷取的 Direct 使用 Endpoint 中繼，而不是 TC 原生交付。
 
 ```dae
 dns {
@@ -271,7 +351,7 @@ upstream {
 
 啟動和 reload 時，完整設定驗證會檢查生效的請求規則、應答規則，以及 `fallback` 引用的每個上游名稱。只解析設定的 API 不做這項驗證。第一個明確 `upstream` 區塊會替換內建條目，所以必須保留名為 `default` 的宣告，或者選一個已宣告的回退上游，或者把請求 `fallback` 設為 `reject`、`asis`。即使請求規則覆蓋了所有查詢，`fallback` 驗證也免不掉。
 
-後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。沒有解析器管線時，重複名稱使用最後一條宣告。使用 `resolver`、`node_host`、平鋪 `routing` 或 `cache {}` 時，重複的上游或解析器名稱是 `dns-name-conflict` 錯誤。
+後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。沒有解析器管線時，重複名稱使用最後一條宣告。使用 `resolver`、`node_host`、平鋪 `routing` 或 `cache {}` 時，重複的上游或解析器名稱，以及與管線保留關鍵字同名的上游名稱，都是 `dns-name-conflict` 錯誤。
 
 ### URI scheme 與預設值
 
@@ -318,7 +398,7 @@ upstream {
 
 流量路由把上游當作 honk 自己發起的流量。輸入有上游主機名、解析出的 IP 和埠、來源 `0.0.0.0:0`，還有 `l4proto`；上游主機名只在寫明了的時候才有。`l4proto` 的取值是：UDP、DoQ 和 DoH3 為 `udp`，TCP、DoT 和 DoH 為 `tcp`。即使選中的代理用 TCP-DNS 承載，UDP 上游仍按 `udp` 路由。
 
-只有引號外的 `->` 和 `outbound:` 字尾才選出站。它們寫在 URI 引號裡仍算資料；如果這種寫法與舊版的拆分結果不同，會產生 `legacy-upstream-separator` warning。引號外的詞法單元開頭出現 `#`，就開始行尾註釋，行為有變化時會產生 `legacy-upstream-comment`。註釋和出站字尾都應寫在 URI 引號外。
+只有引號外帶空白的 `->`（此處寫 `|>` 會報 `invalid-dns-detour`）和 `outbound:` 字尾才選出站。它們寫在 URI 引號裡仍算資料；如果這種寫法與舊版的拆分結果不同，會產生 `legacy-upstream-separator` warning。上游宣告行尾的行內 `#` 註釋會產生 `legacy-upstream-comment` warning；請把 `#` 註釋單獨寫在上一行，並把出站字尾寫在 URI 引號外。
 
 | 協定 | 經過選定的節點或群組 |
 | --- | --- |
@@ -334,6 +414,8 @@ upstream {
 ## DNS 路由
 
 舊版 Tier 0/1 表位於 `routing.request` 和 `routing.response`。Tier 2 用直接寫在 `routing` 下的平鋪規則替換它們；其述詞和階段見[解析器管線](#解析器管線)。第一條匹配的規則生效。同一個條件裡的引數按 OR 組合；用 `&&` 連起來的條件按 AND 組合。條件前加 `!` 表示取反。
+
+若要以路由規則拒絕 AAAA，可在 `dns.routing.request` 使用 `qtype(aaaa) -> reject`。嵌入端也可為單次通道設定 `TunnelConfig.disable_ipv6: true`：用戶端的 AAAA 查詢會收到不快取的 NOERROR/NODATA，即使 hosts 中有位址亦然。傳入 `false` 即保留正常雙協定 DNS。這不會關閉 IPv6 通訊端、變更 IPv6 字面位址連線，也不會過濾 SVCB（64）或 HTTPS（65）記錄。節點網域和原生 API 診斷仍依設定解析。
 
 在 `request` 和 `response` 規則裡，matcher 引數內的單引號或雙引號可以保護 `,`、`)`、`&&`、`->`、`#` 和 `//`。只有引號外、詞法單元開頭的 `#` 才開始註釋，前面的空格或 Tab 可以留。緊貼前文的 `#` 仍是資料。`//` 不是註釋：行尾寫斜線註釋會讓規則無效，產生 `legacy-slash-comment` warning，整條規則被省略；應改用 `#`。`qtype('a,aaaa')` 仍然選中兩種型別，並產生 `legacy-quoted-list` warning；建議裸寫，或者逐項加引號。
 
@@ -354,7 +436,7 @@ upstream {
 | `sip(192.168.50.1, 100.64.0.0/10, 2001:db8::/32)` | 僅 request | 把邏輯用戶端來源和列出的任一個 IP 主機位址或 CIDR 匹配。 |
 | `subtag(MyAirport, keyword: Air, regex: ^Paid)` | 僅 request | 匹配[節點伺服器網域](#節點伺服器網域)查詢所屬訂閱的 tag：精確值、`keyword:` 或 `regex:`，區分大小寫。 |
 | `upstream(name, ...)` | 僅 response | 匹配產生目前應答的葉端上游。名稱和宣告一樣按 ASCII 轉小寫。 |
-| `ip(192.0.2.0/24, geoip: private, ...)` | 僅 response | 任一應答 IP 屬於所列 CIDR 或 GeoIP 集時匹配。 |
+| `ip(192.0.2.0/24, geoip: private, ...)` | 僅舊版 response | 任一應答 IP 屬於所列 CIDR 或 GeoIP 集時匹配。Tier 2 的 `response {}` 與 `accept:` 須改用 `resp_ip(...)`。 |
 
 `qname` 用去掉末尾點的小寫查詢名稱匹配。`full:` 和 `suffix:` 的模式會轉成小寫，但模式裡的末尾點會保留，所以帶末尾點的模式永遠匹配不上。`keyword:` 和 `regex:` 模式區分大小寫；應寫小寫，或者加 `(?i)`。
 
@@ -383,7 +465,30 @@ DNS 的 `sip()` 和 `ip()` 共用同一個 IP/CIDR 解碼器。裸 IPv4 和 IPv6
 
 ### 節點伺服器網域
 
-在 Tier 0/1，含 `subtag(...)` 的請求規則可接管符合訂閱條件的節點伺服器網域，包含 XHTTP 下載網域：
+在新版 Tier 2 設定中，請將節點網域規則寫入獨立的 `node_host { ... }` 區塊，使其與用戶端 DNS 路由隔離：
+
+```dae
+global {
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+dns {
+    upstream {
+        alidns: 'udp://223.5.5.5:53' -> direct
+        providerdoh: 'https://doh.provider.example/dns-query' -> direct
+    }
+    node_host {
+        subtag(MyAirport) && qname(suffix: private.provider.example) -> providerdoh
+    }
+    routing {
+        fallback: alidns
+    }
+}
+```
+
+當 `node_host` 規則指向網域名稱形式的上游（如上例中的 `doh.provider.example`）且未設定 `global.bootstrap_resolver` 時，honk 會發出 `node-host-needs-bootstrap` 警告；請設定 `global.bootstrap_resolver` 或改用 IP 字面量上游。若 `node_host` 中的 `fallback`/`parallel` 組合在次級分支使用 TCP/TLS 上游且 `wait < 500ms`，honk 會發出 `short-dns-secondary-wait` 警告。
+
+在舊版 Tier 0/1，含 `subtag(...)` 的請求規則可接管符合訂閱條件的節點伺服器網域，包含 XHTTP 下載網域：
 
 ```dae
 dns {
@@ -422,7 +527,7 @@ dns {
 | 上游名 | 查詢該命名上游。 |
 | `fallback: reject\|asis\|<upstream>` | 沒有 request 規則匹配時使用的動作；預設用上游 `default`。 |
 
-兩個路由區塊都接受 `default:` 作為 `fallback:` 的舊版別名。
+舊版 `routing.request` 和 `routing.response` 區塊都接受 `default:` 作為 `fallback:` 的舊版別名。Tier 2 平鋪 `routing`、`node_host` 和管線 `response` 表只接受 `fallback:`。
 
 帶用戶端來源的查詢沒有攔截到的 DNS 伺服器目的位址。一般查詢需要 `asis` 時會失敗。只有嗅探網域名稱驗證能補查實際缺少目的位址的 A 或 AAAA 子查詢，而且請求 `fallback` 必須能為該類型選到具名上游。補查略過共用快取，不發布路由資訊，不使用 bootstrap DNS，也不會預設選取第一個上游。
 
@@ -444,6 +549,48 @@ dns {
 `NXDOMAIN` 和 `SERVFAIL` 略過應答規則和回退動作。對可快取的查詢，如果上游交換失敗或返回 `SERVFAIL`，而[過期應答](#快取與固定-ttl)還在，honk 就改為返回它；本機封包拒絕不會觸發這一行為。
 
 一輪 response 最多查三個上游，初始上游也算在內；第四次交換 honk 會拒絕。重新查詢形成環路時，honk 同樣拒絕。
+
+## 舊版 DNS 語法（Tier 0）
+
+使用 `routing { request {} response {} }` 和 `optimistic_cache*` 純量的舊版 Tier 0 語法仍保留支援，方便既有 `dae` 與早期 `honk` 設定繼續執行（升級到 Tier 2 見[從舊版 DNS 或 dae 遷移](#從舊版-dns-或-dae-遷移)）：
+
+```dae
+dns {
+    # 省略 bind 可保持獨立 listener 關閉。
+    # bind: 'tcp+udp://:1053'
+    use_host: true
+    ipversion_prefer: 4
+
+    upstream {
+        default: 'udp://223.5.5.5:53'
+        cloudflare_dot: 'tls://1.1.1.1:853?tls_server_name=cloudflare-dns.com'
+        google_doh: 'https://dns.google/dns-query' -> proxy
+    }
+
+    routing {
+        request {
+            sip(192.168.50.0/24, 100.64.0.0/10) -> google_doh
+            qname(geosite: category-ads-all) -> reject
+            qname(suffix: cn) -> default
+            qtype(https) -> reject
+            fallback: default
+        }
+        response {
+            upstream(google_doh) -> accept
+            ip(geoip: private) && !qname(geosite: cn) -> google_doh
+            fallback: accept
+        }
+    }
+
+    optimistic_cache: true
+    optimistic_cache_ttl: 600
+    max_cache_size: 10000
+    fixed_domain_ttl {
+        ddns.example.org: 10
+        nocache.test: 0
+    }
+}
+```
 
 ## 位址族策略
 
@@ -477,6 +624,8 @@ dns {
 同一策略也決定上游主機名經 bootstrap 解析後的撥號順序。`both` 和 `preferipv4` 先撥 IPv4，`preferipv6` 先撥 IPv6。TCP、DoT、DoH、DoQ、DoH3 以及經代理承載的 DNS，在撥號失敗後會繼續試後面的位址。直連 UDP 把那唯一一次重試優先給另一個位址族，再考慮同族的其他位址，並重用連線成功的 socket。`ipv4only` 和 `ipv6only` 只在相容格式裡可用，會把上游撥號候選限制在對應位址族。
 
 ## 快取與固定 TTL
+
+`optimistic_cache`、`optimistic_cache_ttl`、`optimistic_stale_reply_ttl` 和 `max_cache_size` 屬於舊版快取純量；新設定請優先使用 [`cache {}`](#快取區塊)（兩者不可混用）。`fixed_domain_ttl` 同時適用於新版與舊版設定。
 
 ### optimistic_cache
 
@@ -579,9 +728,11 @@ NXDOMAIN 的快取時間是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒，`neg_ttl`
 
 對 `optimistic_cache`，布林簡寫 `t`、`y`、`f`、`n` 仍表示假，但會產生 `legacy-bool-shorthand` warning；應改用 `true` 或 `false`。
 
+在 `cache {}` 中，`persist` 是嚴格布林值，只接受 `true` 或 `false`。
+
 ### 未知 key 與已移除的 key
 
-`dns` 裡的未知 key、區塊和語句會產生 `unknown-key`、`unknown-block` 或 `unknown-statement` warning，honk 直接忽略。`dns.routing` 只接受 `request` 和 `response` 區塊。
+`dns` 裡的未知 key、區塊和語句會產生 `unknown-key`、`unknown-block` 或 `unknown-statement` warning，honk 直接忽略。`dns.routing` 接受新版 Tier 2 直接寫在 `routing { ... }` 內的平鋪規則，或是舊版 `request` 和 `response` 子區塊，但兩者不能混用（`mixed-dns-routing`）；在舊版 `routing` 中，其他區塊或語句會產生 `unknown-block` 或 `unknown-statement` warning。
 
 `hosts_file` 已移除，改用 `use_host` 路徑；設定裡仍寫著它時，honk 以 `removed-dns-hosts-file` 報錯，設定失敗。
 
@@ -605,6 +756,9 @@ NXDOMAIN 的快取時間是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒，`neg_ttl`
 
 ## 相關文件
 
+- [快速遷移指南](../../migration/zh/quick-migration.md)
 - [DNS 設計](../design/dns.md)
+- [DNS syslog 稽核設計](../design/dns-syslog.md)
+- [DNS 金絲雀部署與復原操作手冊](../operations/dns-rollout.md)
 - [實驗性設定參考（`store_dns`）](./experimental.md)
 - [全域設定參考](./global.md)

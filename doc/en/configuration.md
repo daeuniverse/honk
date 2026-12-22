@@ -1,38 +1,39 @@
 # honk Configuration Guide
 
-Use this guide to assemble and operate a honk configuration. For installation and for the direct-only, proxy and UI/API starting points, begin with the [startup guide](./how-to-start.md#minimal-configuration). The reference docs list individual fields.
+Use this guide to assemble and operate a honk configuration. For installation and direct-only, proxy, and UI/API starting points, begin with the [startup guide](./how-to-start.md#minimal-configuration). The reference docs list every individual field.
+
+**Quick template & migration map:**
+- [`config.min.dae`](../../config.min.dae) — Minimal TC starter for a local host or `--mock-ebpf` development.
+- [`config.dae`](../../config.dae) — Production-ready English template (Tier 2 DNS, Score v2, subscriptions, APIs).
+- [`example.dae`](../../example.dae) — Annotated Simplified Chinese template covering all major sections.
+- **Migrating from `dae` or older `honk`?** Start with the [Quick Migration Guide](../migration/en/quick-migration.md).
 
 honk uses a dialect of dae configuration syntax; the [dialect reference](./reference/dialect.md) lists known differences. The table below lists the runtime sections and the CLI entry point. `include {}` composes files.
 
 | Section | Purpose | Reference |
 | --- | --- | --- |
 | `global` | Select interfaces, dial behavior, health checks, and runtime paths. | [Global reference](./reference/global.md) |
-| `datapath` | Select TC, XDP or TUN; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
-| `node` | Declare static proxy nodes as share links. | [Node reference](./reference/nodes.md) |
+| `datapath` | Select TC, XDP, or TUN; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
+| `node` | Declare static proxy nodes and chains. | [Node reference](./reference/nodes.md) |
 | `group` | Select among nodes and nested groups. | [Group reference](./reference/groups.md) |
 | `routing` | Apply ordered traffic rules and a fallback outbound. | [Routing reference](./reference/routing.md) |
-| `dns` | Configure listeners, upstreams, request/response policy, and cache behavior. | [DNS reference](./reference/dns.md) |
+| `dns` | Configure upstreams, resolver pipelines, flat or legacy routing, and cache. | [DNS reference](./reference/dns.md) |
 | `subscription` | Fetch remote node lists. | [Subscription reference](./reference/subscription.md) |
 | `assets` | Set download defaults for geodata, the external UI, and subscriptions. | [Assets reference](./reference/assets.md) |
-| `experimental` | Enable the independent native API, Clash API, or persistent cache. | [Experimental reference](./reference/experimental.md) |
+| `experimental` | Enable the native API (doona), Clash API, or persistent state cache. | [Experimental reference](./reference/experimental.md) |
 | CLI | Select a config, backend, object file, or local command. | [CLI reference](./reference/cli.md) |
 
 honk injects the built-in outbounds `direct` and `block` at startup. Use them in groups and routing rules.
 
 ## Configuration format
 
-The entry file and included `.dae` files must be UTF-8; other encodings are rejected.
+The entry file and all included `.dae` files must be UTF-8.
 
-- Put settings in `section { ... }` blocks as one `key: value` pair per line. One-line blocks such as `global { log_level: debug }` and nested one-line blocks are accepted.
-- Prefer quoting URLs, values containing whitespace, and values containing syntax characters such as `:`, `+`, or `#`. Scalar values and `include`, `node`, and `subscription` entries accept single or double quotes.
-- Quoted text is literal: escapes such as `\n` are not decoded, and a backslash only keeps the next quote from closing the string. A quote must close on the same line. `filter: name(regex: '^edge\.example$')` passes `^edge\.example$` to the regex engine.
-- Matching single or double quotes keep commas, closing parentheses, `&&`, and `->` literal in matcher arguments and filter/routing expressions. `group(...)` and `qtype(...)` still interpret quoted comma-separated text as lists.
-- Write lists accepted by a setting or matcher with commas: `lan_interface: eth0, eth1` or `dport(80, 443)`.
-- Second-based durations such as `check_interval` and subscription `interval` take whole seconds, bare or with an `s`, `m`, or `h` suffix; `1.5s` is invalid. An `ms` value rounds up to whole seconds, so `500ms` becomes `1s`. An invalid value warns and becomes `0`, which `check_interval` rejects with `check_interval must be a positive duration`.
-- Millisecond settings such as `check_tolerance` take bare milliseconds, an integer with `ms`, or seconds with `s`, so `1.5s` is 1500 ms. Fractions of a millisecond are dropped; `1.5ms` and the `m` and `h` suffixes are invalid. An invalid value warns and keeps the default.
-- An unquoted token-head `#` starts a comment; hashes inside bare values remain data. Entry readers also accept a glued `#` after a closing link quote or subscription `(UA)` suffix, with `legacy-glued-hash`; put whitespace before comments. Braces inside a token-head comment never close a block.
-- Braces inside matching single or double quotes are data. An unmatched closing `}` is ignored with a diagnostic; an unclosed block rejects the document. Detailed diagnostics carry physical line numbers where the current reader provides them; error text never echoes arbitrary input.
-- In lenient sections, unknown scalar keys are diagnosed and ignored, and unknown nested blocks are skipped as complete balanced subtrees, not flattened into their parent. Only documented node/subscription wrapper compatibility remains. Unknown outer `experimental` settings and unsupported legacy NFQUEUE content are errors. The `datapath` extension is strict: unknown settings/blocks, duplicate settings/subblocks, invalid values and unsupported combinations reject the configuration; they are not ignored. See the [dialect reference](./reference/dialect.md#sections-and-includes).
+- **Blocks and key/value pairs:** Put settings in `section { ... }` blocks (one `key: value` per line; one-line blocks such as `global { log_level: debug }` are also accepted). Always leave whitespace before `{`.
+- **Quotes and lists:** Quote URLs, whitespace, and syntax characters (`:`, `+`, `#`) with single or double quotes closed on the same line. Quotes are literal (`\n` is not decoded; `\` only escapes the closing quote, so `name(regex: '^edge\.example$')` passes `^edge\.example$` to regex). Separate list items with commas outside quotes (`lan_interface: eth0, eth1`, `dport(80, 443)`) — never wrap a whole list in one quote (`'eth0,eth1'` is parsed as a single interface name). Inside matchers, quotes keep `,`, `)`, `&&`, and `->` literal (except `group(...)` and `qtype(...)`, which still split quoted commas).
+- **Durations:** Second-based settings (`check_interval`, subscription `interval`) take whole seconds (bare, `s`, `m`, or `h`; `ms` rounds up; invalid values warn and become `0`, which `check_interval` rejects). Millisecond settings (`check_tolerance`) take bare ms, `ms`, or decimal `s` (e.g. `1.5s` = `1500` ms; invalid values warn and keep the default).
+- **Comments and braces:** An unquoted token-head `#` starts a comment; put whitespace before inline `#` (`val # note`, not `val#note`, which emits `legacy-glued-hash`), avoid `{`/`}` inside comments, and put `#` on its own line inside `dns.upstream`. Braces inside quotes are data; an unmatched `}` warns and is ignored, while an unclosed block rejects the file.
+- **Lenient vs. strict sections:** In lenient sections, unknown scalar keys warn and are ignored, and unknown nested blocks are skipped as balanced subtrees (only documented `node`/`subscription` wrappers remain). Unknown outer `experimental` settings and unsupported legacy NFQUEUE content are errors. **`datapath` is strict**: unknown settings or blocks, duplicates, invalid values, and unsupported combinations reject the configuration. See the [dialect reference](./reference/dialect.md#sections-and-includes).
 
 ### Splitting a configuration with `include {}`
 
@@ -44,19 +45,24 @@ include {
 }
 ```
 
-`include` entries are file patterns, bare or quoted, with `*`, `?`, and `[]` globs. An empty path, a nested block, or an invalid glob is a configuration error. Patterns run in declaration order. Each pattern's matches load in lexical order. Unmatched patterns, directories, and files without the `.dae` extension are skipped. A `**` path component matches one directory level like `*` and is not recursive, so the example lists `config.d/*/*.dae` for files one level below `config.d`.
+- **Globs and ordering:** Entries are bare or quoted `.dae` globs (`*`, `?`, `[]`; `**` matches only one directory level, not recursively). Patterns expand in declaration order and each pattern's matches load lexically. Unmatched patterns, directories, non-`.dae` files are skipped; empty or comment-only fragments are allowed.
+- **Syntax:** Write `include {` on one line (`include` with a next-line `{` warns `legacy-include-opener`), put whitespace before inline `#` (quote literal `#` in paths), and do not splice fragments into an open block.
+- **Confinement and merging:** Relative paths resolve against the entry config's directory; paths or symlinks escaping that directory and duplicate/cyclic includes are rejected. Entry sections merge first regardless of where `include {}` sits, followed by included files in order: later scalars win, while collection entries (nodes, subscriptions, groups, DNS upstreams, fixed TTLs, routing rules) append.
 
-Empty or comment-only included `.dae` files contribute no sections; the dae entry-document block requirement does not apply to these fragments.
+## Choosing a datapath
 
-Only top-level `include` accepts an opener on a later line, with a `legacy-include-opener` warning; prefer `include {` on one line. Include comments follow the token rule: `path.dae # note` includes `path.dae`, but `path.dae#note` is a literal glob and emits `legacy-include-hash`. Quote literal hashes to avoid the migration warning. String parsing checks include structure but never opens included files. Includes do not splice fragments into an open block.
+Choose one capture backend in `datapath`: `tc {}`, `xdp { ... }`, or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Included files may extend the same backend (XDP interface lists append in declaration order), while duplicate interface names, repeated scalar settings, or mixed backends reject the configuration.
 
-Every relative include, including one in a nested included file, resolves against the directory containing the entry config passed to `--config`. The loader canonicalizes the entry directory and every match. It rejects any absolute path or symlink target that resolves outside that directory. It also rejects loading the same canonical file twice, directly or through a cycle.
+| Topology | Backend | Minimal config | Key rules & prerequisites |
+| --- | --- | --- | --- |
+| **TC — Local host** | TC (default) | Omit `datapath`; `global.wan_interface: auto` | Linux 6.12+ (`ebpf`). Omit `global.lan_interface` (never `lo`). `lan_interface`/`wan_interface` are TC-only. |
+| **TC — LAN router / gateway** | TC (default) | Omit `datapath`; `global.wan_interface: auto` + `global.lan_interface: br-lan` | `nfqueue_enable` defaults `true` on TC for ambiguous LAN UDP. Add explicit `dip(geoip: private) && !dport(53) -> direct(must)` for router access. |
+| **XDP — Gateway & host egress** | `datapath { xdp { ... } }` | `global.nfqueue_enable: false` + `datapath.xdp` (`lan: bond0, wg0?`, `host: eth0`, `xsk: auto`) | Leave `global.lan_interface`/`wan_interface` empty; set `nfqueue_enable: false` (`true` is rejected). Put default-route host egress in `xdp.host` (`packet-ebpf`), **never** `xdp.wan`. `xsk` defaults to `zerocopy` (use `auto`/`copy` if NIC lacks ZC). Only raw-IP `xdp.lan` entries accept `?`. No `--mock-ebpf`. |
+| **TUN — Policy-routed endpoint** | `datapath { tun { ... } }` | `global.nfqueue_enable: false` + `datapath.tun` (`name`, `address4`/`address6`, `table`, `rule_priority`, `capture`) | Leave `global.lan_interface`/`wan_interface` empty; set `nfqueue_enable: false` (`true` is rejected). IPv4 TUN requires `net.ipv4.conf.all.rp_filter` = `0` or `2` (not `1`). `pname()` needs `host_facts: true` + `queues: 1` + `packet-ebpf`; `mac()` and nonzero routing marks are rejected. No `--mock-ebpf`. |
 
-The entry file's own sections merge first regardless of where its `include` block appears, followed by each included file and its descendants. Later scalar keys override earlier values. Collection entries such as nodes, subscriptions, groups, DNS upstreams, fixed TTLs, and routing rules append in merge order.
+### XDP gateway example
 
-Choose one backend in `datapath`: `tc {}`, `xdp { ... }` or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Includes may extend the same backend. LAN, WAN and Host lists append in declaration order; honk rejects duplicate names, repeated scalar settings and mixed backends. XDP and TUN disable NFQUEUE when omitted and reject an explicit request to enable it. Only a raw-IP LAN may use `?` to wait for a missing interface; honk rejects an existing Ethernet port with `?`. A Linux TUN Endpoint uses `tun { ... }` with its own device, addresses, table, rule priorities and capture prefixes; see [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint).
-
-For an XDP Endpoint gateway, configure the logical LAN interface, which may be a numbered Ethernet interface or bond, and optionally set `xsk: auto`, which lets honk choose the bind mode for each member:
+For an XDP Endpoint gateway, declare the logical LAN interface (a numbered Ethernet interface or bond) and optionally set `xsk: auto` so honk picks the bind mode per member. Only a raw-IP LAN may carry `?` to wait for a missing interface; an existing Ethernet port with `?` is rejected:
 
 ```dae
 datapath {
@@ -71,9 +77,41 @@ routing {
 }
 ```
 
-The DNS rule is only needed when that address and local listener should receive port 53; put it before domain rules. See [gateway admission and limits](./design/datapath.md#full-xdp-startup).
+> **Note:** Omitting `global.nfqueue_enable` on XDP automatically disables NFQUEUE with one `datapath-nfqueue-auto-disabled` Info notice. In production XDP configs, add `global { nfqueue_enable: false }` and keep `global.lan_interface`/`wan_interface` unset.
 
-On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using the shared DNS routing facts. IP fragments requiring reassembly cannot establish or renew a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `lan: bond0, wg0?` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Physical LAN, auxiliary LAN and an optional [Host egress](./reference/global.md#xdp-host-endpoint) share DNS routing facts within one control plane. Host egress requires a `packet-ebpf` build; physical XDP WAN neither publishes nor consults these facts. Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols.
+The DNS rule above is only needed when that address and local listener should receive port 53; put it before domain rules. See [gateway admission and limits](./design/datapath.md#full-xdp-startup).
+
+On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using shared DNS routing facts (IP fragments requiring reassembly cannot establish or renew a DNS-native UDP flow). Physical LAN, [auxiliary LAN](./reference/global.md#auxiliary-l3-lan) (`wg0?`), and optional [Host egress](./reference/global.md#xdp-host-endpoint) (`packet-ebpf` required) share these facts within one control plane; physical XDP WAN neither publishes nor consults them. Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection).
+
+### Linux TUN Endpoint starter
+
+A [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint) owns its own device, addresses, routing table, five consecutive policy-rule priorities (`rule_priority` through `rule_priority + 4`), and capture prefixes. Ensure `net.ipv4.conf.all.rp_filter` is `0` or `2` before starting IPv4 TUN:
+
+```dae
+# IPv4 TUN prerequisite: net.ipv4.conf.all.rp_filter must be 0 or 2 (not 1).
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    tun {
+        name: honk0
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128
+        table: 202
+        rule_priority: 10000
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+```
+
+See [Capture backend selection](./reference/global.md#capture-backend-selection) and, for upgrading legacy flat `datapath.*` keys, the [Quick Migration Guide](../migration/en/quick-migration.md).
 
 ## Runtime data directory
 
@@ -157,6 +195,8 @@ dns {
     }
 }
 ```
+
+> **Tip for new setups:** For production configs, prefer modern Tier 2 `dns {}` and `policy: score` (shown in [`config.dae`](../../config.dae), [Building groups](#building-groups), and [DNS setup](#dns-setup) below). `auto_config_kernel_parameter` is a legacy `dae`-compatibility no-op and can be omitted.
 
 ## Fuller configuration
 
@@ -244,9 +284,13 @@ experimental {
 }
 ```
 
+> **Tip for new setups:** The block above demonstrates legacy Tier 0 `dns` and `policy: fallback`. For new deployments, see [`config.dae`](../../config.dae) and [DNS setup](#dns-setup) below for modern Tier 2 `dns {}` + `policy: score`, and omit the legacy no-op `auto_config_kernel_parameter`.
+
 ## Choosing interfaces
 
-- Set `lan_interface` to the interface receiving forwarded LAN traffic; separate multiple interfaces with commas.
+`global.lan_interface` and `global.wan_interface` apply to the **TC backend only**; leave both unset when using `datapath { xdp { ... } }` or `datapath { tun { ... } }`.
+
+- Set `lan_interface` to the interface receiving forwarded LAN traffic; separate multiple interfaces with commas outside quotes (`eth0, eth1`, not `'eth0,eth1'`).
 - Set `wan_interface` to the interface carrying host-originated traffic. `auto` follows the IPv4 default-route interface. Without a default route it stays pending, rather than falling back to loopback, and reconciles on link, address or route changes.
 - For a WAN-only host proxy, omit `lan_interface`: configured WAN hooks still process host-originated TCP and UDP. Never add `lo` as a synthetic LAN interface.
 
@@ -279,7 +323,25 @@ Build a group in this order:
 
 1. Select members with `filter: name(...)` for static names, `filter: subtag(...)` for subscription provenance, or `filter: group(...)` for nested groups.
 2. Combine `name(...)` and `subtag(...)` predicates with `&&` for AND and `!` to negate one predicate. `group(...)` must be the whole `filter:` value; honk ignores a line that combines it with `&&` or `!` and emits a diagnostic. Separate `filter:` lines mean OR. A group with neither filters nor nested groups includes all ordinary proxy nodes, never built-in `direct` or `block`; a group with only nested-group filters does not.
-3. Choose `selector`/`fixed`, `urltest`/`min_moving_avg`, `loadbalance`/`roundrobin`, `fallback`, or `score`. Set `final` for an empty policy selection.
+3. Choose `score` (recommended automatic policy with live TCP/UDP health tracking and zero tuning knobs), `selector`/`fixed`, `urltest`/`min_moving_avg`, `loadbalance`/`roundrobin`, or `fallback`. Set `final` for an empty policy selection.
+
+For most production setups, pair automatic `policy: score` pools with a top-level `policy: selector` group:
+
+```dae
+group {
+    hk {
+        filter: subtag('paid') && name(keyword: 'HK')
+        policy: score
+    }
+    proxy {
+        filter: group(hk)
+        filter: name('backup')
+        policy: selector
+        default: 'hk'
+        final: block
+    }
+}
+```
 
 Leave group names unquoted in the group header and after `->` or `fallback:`, even when they contain spaces. Quotes in these positions become part of the name, so `fallback: 'proxy'` does not find group `proxy`. `group(...)`, `final`, and `default` strip the quotes. Put subgroup and node selections on separate filter lines:
 
@@ -315,9 +377,61 @@ See the [routing reference](./reference/routing.md).
 
 ## DNS setup
 
-Keep legacy request/response routing, add named resolvers to it, or use flat client routing with a separate node-host policy. See [DNS resolver pipelines](./reference/dns.md#resolver-pipelines).
+For new configurations, use **modern DNS v2 (Tier 2)**: `cache {}`, `upstream {}` with explicit `-> direct` / `-> proxy` detours, named `resolver {}` pipelines, flat `routing {}`, and optional `node_host {}`. Legacy `request`/`response` routing remains supported for existing configs. See [DNS resolver pipelines](./reference/dns.md#resolver-pipelines).
 
-Upstream forms are bare `host:port` (UDP) or `udp://`, `tcp://`, `tcp+udp://`/`udp+tcp://`, `tls://`, `https://`, `quic://`, and `h3://` or its alias `http3://`. Add `-> node-or-group` to force the dial path. Every listed transport can use a proxy outbound when the selected leaf supplies its required capability. DoQ and DoH3 require the leaf's UDP-capable `PacketTransport`; a missing proxy registry or packet capability fails closed. Request routing chooses `reject`, `asis`, or a named upstream. Response routing chooses `accept`, `reject`, or a named upstream for a bounded re-query:
+### Recommended modern DNS v2 (Tier 2)
+
+```dae
+dns {
+    use_host: true
+    ipversion_prefer: 4
+    cache {
+        size: 10000
+    }
+
+    upstream {
+        # Direct IP upstreams need no bootstrap lookup.
+        alidns: 'udp://223.5.5.5:53' -> direct
+        dnspod: 'udp://119.29.29.29:53' -> direct
+        # Trusted remote upstream via proxy group.
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+
+    resolver {
+        cn_direct {
+            upstream: fallback(alidns, dnspod, wait: 150ms)
+            ttl: 60..600
+        }
+        smart_cn: fallback(cn_direct, googledns, accept: resp_ip(geoip: cn))
+    }
+
+    # Optional: resolve subscription node hostnames directly (direct-safe targets only).
+    node_host {
+        subtag('paid') -> alidns
+    }
+
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        qname(geosite: category-ads-all) -> reject(nxdomain)
+        qname(geosite: cn) -> cn_direct
+        qname(geosite: geolocation-!cn) -> googledns
+        fallback: smart_cn
+    }
+}
+```
+
+**How new DNS works & migrating from legacy `request`/`response`:**
+- **Response IP matcher:** Tier 2 `accept:` and `response {}` use `resp_ip(...)` instead of legacy `ip(...)`.
+- **No mixing tiers (even across `include`):** Never mix flat `routing {}` with `request`/`response` (`mixed-dns-routing`), `cache {}` with `optimistic_cache*`/`max_cache_size` (`mixed-dns-cache`), or `node_host {}` with legacy request `subtag()` (`mixed-dns-node-host`).
+- **Wire-TTL cache default:** Adding `cache {}` changes default positive `ttl` from legacy `600`s to `0` (respect upstream wire TTL) and rejects `size: 0`.
+- **Bootstrap & direct-safe node resolution:** Set a numeric `global.bootstrap_resolver` (e.g. `'223.5.5.5:53'`) whenever proxies or DoH/DoT upstreams use hostnames (`fallback_resolver` is unused), keep at least one upstream `-> direct`, and target only direct-safe upstreams in `node_host {}`.
+- **Syntax guardrails:** Put `#` comments on their own lines inside `upstream {}` (inline `#` warns `legacy-upstream-comment`), put multi-line continuation `->` at the start of the next line, and write `fallback:` explicitly (`default:` is legacy-only).
+
+Upstream forms are bare `host:port` (UDP) or `udp://`, `tcp://`, `tcp+udp://`/`udp+tcp://`, `tls://`, `https://`, `quic://`, and `h3://` or its alias `http3://`. Add `-> node-or-group` to force the dial path. Every listed transport can use a proxy outbound when the selected leaf supplies its required capability. DoQ and DoH3 require the leaf's UDP-capable `PacketTransport`; a missing proxy registry or packet capability fails closed.
+
+### Legacy Tier 0 / source-IP (`sip`) example
+
+Legacy `request`/`response` routing chooses `reject`, `asis`, or a named upstream in `request`, and `accept`, `reject`, or a named upstream in `response` for a bounded re-query:
 
 ```dae
 dns {
@@ -335,7 +449,7 @@ dns {
 }
 ```
 
-`sip(...)` is request-only and matches the logical DNS client IP against host addresses or CIDRs. Transparent port-53 and `dns.bind` queries use their socket peer. DNS lookups made for an admitted TCP/UDP flow use that flow's client address. Internal, bootstrap, prefetch, and Clash API queries have no client source, so neither `sip(...)` nor `!sip(...)` matches and routing falls through. A source-aware flow lookup still lacks an intercepted DNS-server destination, so selecting `asis` fails closed.
+`sip(...)` is request-only (available in both Tier 2 flat `routing {}` and legacy `request {}`) and matches the logical DNS client IP against host addresses or CIDRs. Transparent port-53 and `dns.bind` queries use their socket peer. DNS lookups made for an admitted TCP/UDP flow use that flow's client address. Internal, bootstrap, prefetch, and Clash API queries have no client source, so neither `sip(...)` nor `!sip(...)` matches and routing falls through. A source-aware flow lookup still lacks an intercepted DNS-server destination, so selecting `asis` fails closed.
 
 Leave `bind` empty to disable only standalone listening, not transparent port-53 interception. Transparent port-53 interception still follows [traffic-rule ownership](./reference/routing.md#outbound-targets-and-must). Standalone forms require an explicit port: bare numeric `IP:port` (UDP), `udp://host:port`, `tcp://host:port`, or `tcp+udp://host:port`; an empty host binds wildcard addresses. Bind loopback unless a host firewall protects LAN exposure. Omit `ipversion_prefer` for `both`, or set `4`/`6` to prefer that family for both DNS results and bootstrap-resolved upstream dials; a failed preferred-family dial falls back to the other family.
 
@@ -355,21 +469,26 @@ Declare each source as `tag: 'url'`; `subtag(...)` matches that tag. To override
 
 See the [subscription reference](./reference/subscription.md).
 
-## Enabling the Clash API, cache file, and held-first-packet UDP
+## Native API (doona), Clash API, state cache, and NFQUEUE
 
-**Native API.** `native-api` is opt-in: build with `--features native-api` (or `native-ui`), and the full and `-native-api` release artifacts include it. The listener requires `experimental.native_api.enabled: true` and one of a bearer `secret`, `password_auth: true`, or `allow_anonymous_loopback: true` on a loopback `listen`. honk sets no minimum `secret` length, so use a long random value. The default address is `127.0.0.1:9527`; explicitly anonymous loopback is for local development only. All effective native fields require a restart. An optional `ui` directory needs a readable `index.html`. Alternatively, `--features native-ui` enables `ui: embedded` with a pinned doona release. The `ui: embedded-lite` value selects the lighter doona lite edition (preview) and requires `native-ui`. None of these modes downloads or builds the UI at runtime. Traffic history defaults on and retains at most 3,600 points over 3,600 seconds; memory history retains at most 600 points over 600 seconds. Setting `record_traffic` or `record_memory` to `false` releases that buffer on restart. See [native settings](./reference/experimental.md#native_api) and the [API contract](./reference/api.md#native-api).
+### Native API (doona)
+- **Build & auth:** Opt-in via `--features native-api` or `native-ui` (included in full and `-native-api` releases). Enable with `experimental.native_api.enabled: true` plus one auth mode: bearer `secret` (use a long random value), `password_auth: true`, or loopback-only `allow_anonymous_loopback: true` (local dev only). Default address: `127.0.0.1:9527`; all effective fields require restart.
+- **UI & history:** Point `ui` at a directory containing `index.html`, or use `ui: embedded` / `ui: embedded-lite` (preview) with `--features native-ui` (pinned doona; no runtime download or build). Bounded history defaults on (traffic: 3,600 pts / 3,600 s; memory: 600 pts / 600 s); set `record_traffic` or `record_memory` to `false` and restart to release those buffers.
+- **Config edits & `--store db`:** `config_write` defaults `false` and requires `secret` or `password_auth`. It authorizes main-source node/provider edits, whole-source PUT, restricted Group PATCH, non-credential include edits, and verified geodata reloads (written bytes are not auto-rolled back on activation failure — avoid concurrent external edits). Reads mask listener secrets; credential-bearing sources stay read-only. With `--store db`, honk runs the active db revision and imports `-c` only when empty.
+- See [native settings](./reference/experimental.md#native_api), [API contract](./reference/api.md#native-api), [configuration safety](./reference/api.md#accepted-configuration-and-reload-operations), [entry and geodata management](./reference/api.md#managed-entries-and-geodata), and [configuration db](./reference/api.md#configuration-db---store-db).
 
-For a captured `.dae` startup, source metadata, offline validation, and real reload operations share the existing engine. Configuration reads return the accepted content and mask only listener-secret values, including duplicate or overridden values and their other occurrences. Credential-bearing sources remain read-only and carry original-byte hashes. Source `path` remains relative and `absolute_path` adds the canonical absolute path. Admitted anonymous loopback requests read the same data as bearer-authenticated requests. `config_write` defaults false and requires a nonempty secret or `password_auth`. Creating and deleting nodes or providers in the main source, an authorized whole-source PUT, and a restricted Group PATCH reuse this authority. All accepted noncredential includes qualify for source edits when `config_write` is enabled, but not for dedicated entry deletion. Configured geodata updates use verified immutable bytes and the same reload owner. Written bytes are not automatically rolled back after activation failure. Avoid concurrent external edits; see [configuration safety](./reference/api.md#accepted-configuration-and-reload-operations) and [entry and geodata management](./reference/api.md#managed-entries-and-geodata).
+### Clash API
+- Enabled whenever `experimental.clash_api.external_controller` is non-empty. Bind loopback unless a firewall and non-empty `secret` protect it (empty `secret` disables auth).
+- Relative `external_ui` prefers an existing directory under `<data_dir>`, `/var/share/honk`, then the working directory; if none exists, honk downloads the ZIP under `data_dir` from `assets.ui.url` (overridable via `HONK_UI_DOWNLOAD_URL`) through `assets.ui.route` (defaulting to `assets.route`, or normal traffic routing if unset).
 
-With `--store db`, honk runs the active db revision; at startup it imports the `-c` file only when the db is empty. See [configuration db](./reference/api.md#configuration-db---store-db).
+### State cache (`cache_file`)
+- Selector choices and delay samples persist in `<data_dir>/state/honk.db` by default.
+- `experimental.cache_file.enabled: true` also persists Clash mode and GLOBAL selection when Native API is disabled (Native API keeps them transient); adding `store_dns: true` persists eligible DNS answers too. `enabled: false` disables all of them.
+- Legacy `path`, `cache_id`, and `store_fakeip` have no effect; first start imports and removes old `cache.db` ([upgrade notes](./reference/experimental.md#upgrading-from-cachedb)).
 
-**Clash API.** A non-empty `experimental.clash_api.external_controller` enables the server. Keep it on loopback unless a firewall and non-empty `secret` protect it; an empty secret disables API authentication. A relative `external_ui` prefers an existing directory below `data_dir`, then `/var/share/honk`, then the working directory; if none exists, the dashboard is downloaded under `data_dir`. `assets.ui.url` selects the ZIP source, while `assets.ui.route` selects the download route, defaulting to `assets.route`. Without a configured URL or route, the built-in URL and normal traffic routing apply. `HONK_UI_DOWNLOAD_URL` overrides the ZIP URL.
-
-**Cache file.** By default, Selector choices and delay samples persist in `<data_dir>/state/honk.db`. Setting `experimental.cache_file.enabled: true` also persists the Clash mode and GLOBAL selection when the native API is disabled; an enabled native API keeps them transient. With `store_dns: true`, it persists eligible DNS answers too. `enabled: false` persists none of them. `path`, `cache_id` and `store_fakeip` no longer have an effect; the first start imports and removes a legacy `cache.db` ([upgrade notes](./reference/experimental.md#upgrading-from-cachedb)).
-
-**Held-first-packet UDP.** On TC, `global.nfqueue_enable` defaults to `true`, which stages ambiguous LAN-forwarded UDP through NFQUEUE. Set it to `false` to disable that staging. Changing the setting requires a restart. If startup uses mock eBPF, lacks `legacy-tc` (enabled by `ebpf`), or fails the fixed-queue preflight, honk logs a warning. It disables NFQUEUE for that process without rewriting the config file. After acquiring the real-instance lock, startup binds queue `320` and reclaims the stale owned nftables table before publishing `inet honk_nfqueue` / `udp_decision`. A firewall manager must not mutate those reserved objects while honk runs.
-
-On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+### NFQUEUE (held-first-packet UDP)
+- **TC backend:** `global.nfqueue_enable` defaults `true` to stage ambiguous LAN-forwarded UDP through fixed queue `320` (`inet honk_nfqueue` / `udp_decision`; firewall managers must not mutate those reserved objects). Changing it requires restart. Under `--mock-ebpf`, without `legacy-tc`, or on preflight failure, honk warns and disables NFQUEUE for that process without editing the config file.
+- **XDP / TUN backends:** Omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info; explicit `false` silences the notice. Explicit `true` in either `global.nfqueue_enable` or deprecated `experimental.udp_nfqueue.enabled` is rejected, even if the other is `false`.
 
 See the [global reference](./reference/global.md), [experimental reference](./reference/experimental.md), and [UDP NFQUEUE design](./design/nfqueue.md).
 
@@ -417,6 +536,7 @@ See the [CLI reference](./reference/cli.md).
 
 ## Related docs
 
+- [Quick Migration Guide](../migration/en/quick-migration.md)
 - [Design overview](./design/overview.md)
 - [Global configuration reference](./reference/global.md)
 - [DNS rollout operations](./operations/dns-rollout.md)

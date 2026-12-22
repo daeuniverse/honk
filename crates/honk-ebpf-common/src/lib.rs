@@ -14,10 +14,9 @@ pub mod xdp;
 pub mod xdp_gateway;
 
 // Re-export types moved to sub-modules (for honk-core compatibility)
-pub use crate::conn::{
-    ConnState, FlowIncarnationSequence, FlowMapValue, RetirementFence, UdpDecisionSequence,
-    UdpDecisionState,
-};
+pub use crate::conn::{ConnState, RetirementFence, UdpDecisionState};
+#[cfg(feature = "ebpf-types")]
+pub use crate::conn::{FlowIncarnationSequence, FlowMapValue, UdpDecisionSequence};
 pub use crate::redirect_need::{
     DomainRouting, ROUTING_BITMAP_WORDS, RoutingHandoffEntry, RoutingResult, SocketIdentity,
     TCP_BINDING_CHILD, TcpSocketBinding, Tuples, TuplesKey,

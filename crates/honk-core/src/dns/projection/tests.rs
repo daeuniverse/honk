@@ -411,21 +411,11 @@ async fn ip_capacity_prefers_matching_facts_and_bounds_reload_projection() {
         now,
     );
     assert_eq!(state.desired.len(), IP_CAPACITY);
-    assert!(state.desired.values().all(|entry| entry.bitmap[0] == 1));
+    assert!(state.desired.values().all(|entry| entry.words()[0] == 1));
     assert!(state.desired.contains_key(&matching[0]));
     assert!(!state.desired.contains_key(matching.last().unwrap()));
     let projected = state.project(&current);
-    assert_eq!(
-        state
-            .desired
-            .iter()
-            .map(|(ip, value)| (*ip, value.bitmap))
-            .collect::<Vec<_>>(),
-        projected
-            .iter()
-            .map(|(ip, value)| (*ip, value.bitmap))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(state.desired, projected);
     while !state.dirty_ips.is_empty() {
         let batch = state.batch(now);
         state.commit_success(&batch.sets, &batch.removes);
@@ -467,17 +457,7 @@ async fn ip_capacity_prefers_matching_facts_and_bounds_reload_projection() {
     let projected = state.project(&replacement);
     state.update_snapshot(&replacement);
     assert_eq!(state.desired.len(), ZERO_IP_CAPACITY);
-    assert_eq!(
-        state
-            .desired
-            .iter()
-            .map(|(ip, value)| (*ip, value.bitmap))
-            .collect::<Vec<_>>(),
-        projected
-            .iter()
-            .map(|(ip, value)| (*ip, value.bitmap))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(state.desired, projected);
 }
 
 #[tokio::test(start_paused = true)]
@@ -556,7 +536,7 @@ async fn mapped_ipv6_and_ipv4_share_one_projected_fact() {
     );
     let projected = state.project(&current);
     assert_eq!(projected.len(), 1);
-    assert_eq!(projected[&IpAddr::V4(ip)].bitmap[0], 3);
+    assert_eq!(projected[&IpAddr::V4(ip)].words()[0], 3);
 }
 
 #[test]
@@ -1105,7 +1085,7 @@ fn partial_or_obsolete_writes_cannot_prime_a_cache_hint() {
         .renew(shard, bank.ticket_for_shard(shard).unwrap())
         .unwrap();
     let short = tokio::time::Instant::now() + Duration::from_millis(50);
-    let bitmap = current.bitmap_for("a.test").unwrap();
+    let bitmap = current.bitmap_for("a.test").unwrap().kernel().unwrap();
     assert_eq!(
         bank.insert(shard, next, ip, bitmap, short),
         crate::xdp::gateway::dns::InsertOutcome::Inserted
@@ -1271,3 +1251,58 @@ fn unspawned_projection(
 
 mod scoped;
 mod worker_tests;
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test(start_paused = true)]
+async fn wide_domain_projection_unions_expires_and_rebuilds_across_256() {
+    use crate::routing::{GeoSourceSet, tests::domain_rules};
+    let mut rules = honk_config::parser::parse_dae_config(&domain_rules(4096))
+        .unwrap()
+        .routing;
+    let sources = GeoSourceSet::load(&Default::default());
+    let build = |rules: &honk_config::routing::RoutingConfig, generation| {
+        let router = Router::from_config_sharing(
+            rules,
+            &sources,
+            &mut Default::default(),
+            crate::DatapathProfile::EmbeddedBareTun,
+        )
+        .unwrap();
+        Arc::new(RoutingProjectionSnapshot::new(generation, Arc::new(router)))
+    };
+    let current = build(&rules, 1);
+    assert_eq!(current.matcher.domain_predicate_count(), 4096);
+    let ip = "192.0.2.15".parse().unwrap();
+    let mut state = DesiredState::new(current, 8, false);
+    let now = tokio::time::Instant::now();
+    for (name, lifetime) in [
+        ("predicate4096.test", 90),
+        ("predicate1.test", 3),
+        ("predicate257.test", 90),
+    ] {
+        state.observe(
+            positive(name, &[ip], now + Duration::from_secs(lifetime)),
+            now,
+        );
+    }
+    assert_eq!(state.project(&state.snapshot), state.desired);
+    let words = state.bitmap(ip).unwrap();
+    assert_eq!(
+        (words.words()[0], words.words()[8], words.words()[127]),
+        (1, 1, 1 << 31)
+    );
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(state.project(&state.snapshot), state.desired);
+    let words = state.bitmap(ip).unwrap();
+    assert_eq!(
+        (words.words()[0], words.words()[8], words.words()[127]),
+        (0, 1, 1 << 31)
+    );
+    rules.rules.swap(0, 4095);
+    state.update_snapshot(&build(&rules, 2));
+    assert_eq!(state.bitmap(ip).unwrap().words()[0], 1);
+    rules.rules.truncate(256);
+    state.update_snapshot(&build(&rules, 3));
+    assert_eq!(state.bitmap(ip).unwrap().kernel().unwrap().bitmap[0], 1);
+    assert!(state.dirty_ips.is_empty());
+}

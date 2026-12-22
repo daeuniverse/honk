@@ -2,6 +2,8 @@
 
 `node { ... }` 從分享連結宣告可撥號的出站，並為每個節點分配穩定的執行時身分。
 
+如果只是撰寫分享連結或鏈式節點，而非結構化 JSON/YAML/TOML 輸入，可直接跳至[分享連結 scheme](#分享連結-scheme)、[VLESS](#vless)（[REALITY 與 Vision](#reality-與-vision)）、[WireGuard](#wireguard) 或[鏈式節點](#鏈式節點)；下文[欄位](#欄位)一節列出的是完整的內部 Node 模型。
+
 ## 範例
 
 ```dae
@@ -26,7 +28,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `protocol` | enum | `ss` | 從分享連結協定方案派生；鏈式節點為 `chain`。 |
 | `address` | string | `""` | 從連結解析的 `host:port`；它不補充缺失的埠。 |
 | `host` | string | `""` | 明確伺服器端主機；否則 `Node::host()` 從 `address` 派生。 |
-| `port` | u16 | `0` | 伺服器端埠；URL 形連結省略埠時使用 `443`，v2rayN VMess 酬載則必須帶有效埠。 |
+| `port` | u16 | `0` | 伺服器端埠；WireGuard 連結必須明確提供非零埠，其他 URL 形連結省略埠時使用 `443`，v2rayN VMess 酬載則必須帶有效埠。 |
 | `username` / `password` | string? | `null` | 協定憑據；扁平 VMess 和 VLESS 從 `password` 讀取使用者 UUID。 |
 | `encryption` | string? | `null` | SS/VMess 加密方式或 VLESS Encryption 用戶端字串；Shadowsocks 省略時在撥號階段回退到 `aes-128-gcm`。見 [Encryption](#encryption)。 |
 | `packet_encoding` | `VlessUdpEncoding` | VLESS 為 `auto` | VLESS 回退編碼：`auto`、`native`、`xudp` 或 `uot-v2`；標準 URI 的 `packetEncoding=none` 對映為 `native`。 |
@@ -335,10 +337,10 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | `vless` | — | 是 | 可設定* | 原生 UDP、UoT v2、H2MUX、XUDP、Mux.Cool、Encryption、REALITY 與 Vision；handler 需要 `rprx` |
 | `socks5` | — | 是 | 是 | CONNECT 與 UDP ASSOCIATE |
 | `hysteria2` | — | 是 | 是 | QUIC/H3、salamander、brutal/BBR 與埠跳躍 |
-| `wireguard` | `wg` | 是 | 是* | 單 peer IPv4/IPv6 使用者空間隧道；目標依位址撥號，且必須落在 peer 的 allowed IPs 內 |
 | `tuic` | — | 是 | 是 | QUIC 上的 TUIC v5 |
 | `juicity` | — | 是 | 是 | QUIC 上的 Juicity |
 | `anytls` | — | 是 | 是* | 多路複用 TLS session 與 UoT v2 |
+| `wireguard` | `wg` | 是 | 是* | 單 peer IPv4/IPv6 使用者空間隧道；目標依位址撥號，且必須落在 peer 的 allowed IPs 內 |
 | `direct` | — | 是 | 是 | 保留的內建直連出站；沒有分享連結協定方案 |
 | `block` | — | 否 | 否 | 保留的內建拒絕出站；沒有分享連結協定方案 |
 | `chain` | — | 是 | 需要符合條件的前序跳點與出口 | 依序經過兩至四個節點撥號。見[鏈式節點](#鏈式節點)。 |
@@ -451,7 +453,7 @@ VMess JSON 的 `net` 與 Shadowrocket 的傳輸參數只選擇串流傳輸方式
 
 VLESS 支援 TCP+REALITY+Vision、TCP+REALITY、TCP+WS、TCP+WS+TLS、TCP+gRPC 與下述 H2 XHTTP 設定方案。未加密 Vision 的 direct-copy 要求使用 TLS 1.3 或 REALITY 的裸 TCP，不能使用 WS/gRPC/XHTTP；加密 Vision 遵循下文的組合規則。
 
-Vision 新增上行填充並移除下行填充。上行 Direct 要求在第一個完整的應用資料記錄前已觀察到符合條件的 TLS 1.3 ServerHello；出現早期資料，或檢查預算耗盡時仍未決定，都會改用 End 結束填充並保留外層傳輸。兩個方向各自獨立切換。參見 [Vision 支援邊界](../design/outbound.md)。
+Vision 新增上行填充並移除下行填充。上行 Direct 要求在第一個完整的應用資料記錄前已觀察到符合條件的 TLS 1.3 ServerHello；出現早期資料，或檢查預算耗盡時仍未決定，都會改用 End 結束填充並保留外層傳輸。兩個方向各自獨立切換。參見 [Vision 支援邊界](../design/outbound.md#vision-與-vless-encryption)。
 
 #### H2 上的 XHTTP
 
@@ -647,24 +649,6 @@ node {
 
 **升級注意：** 依賴此前 `tuic` 回退的匯入節點須明確設定 `alpn: [tuic]` 才能保留舊行為。協定專用 ALPN 不改變節點 UUID，但有效設定變化會為新請求重建執行時；已有流繼續遵循正常的 generation 退休機制。
 
-### WireGuard
-
-`wireguard://` 和 `wg://` 同時接受 v2rayN 的 userinfo 私鑰形式及 Hiddify 的 `pk` query 形式。所有金鑰欄位接受標準或 URL-safe base64，可帶或不帶填充，解碼後必須恰好 32 位元組；序列化統一為帶填充的標準 base64。請對 userinfo 和 query 中的金鑰做百分號編碼，尤其是 `/` 與 `+`；query 中未編碼的 `+` 也會保留為金鑰資料。錯誤和診斷不會回顯憑據。重複鍵與別名必須在類型規範化後相同。每個節點恰好一個 peer；多 peer 條目會遭拒，訂閱中的其他有效條目仍可保留。
-
-| 分享連結 query | 規範欄位 | 接受的別名 / 規則 |
-| --- | --- | --- |
-| userinfo 或 `privatekey` | `wg_private_key` | `private_key`、`private-key`、`privateKey`、`pk`；userinfo 與 query 必須一致 |
-| `publickey` | `wg_public_key` | `public_key`、`public-key`、`publicKey`、`peer_pk`、`peer_public_key` |
-| `presharedkey` | `wg_preshared_key` | `preshared_key`、`pre_shared_key`、`pre-shared-key`、`presharedKey`、`psk` |
-| `address` | `wg_addresses` | `local_address`、`local-address`；逗號分隔的主機 IP，可帶前綴；獨立 `selfIP` / `selfIPv6` 宣告必須一致 |
-| `mtu` | `wg_mtu` | 預設值及依位址族區分的範圍見上表；格式錯誤不會靜默回退預設值 |
-| `keepalive` | `wg_keepalive` | `keep-alive`、`persistent-keepalive`、`persistent_keepalive`、`persistent_keepalive_interval`；無號 16 位元整數秒數 |
-| `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
-| `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
-| `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
-
-WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
-
 ### AnyTLS
 
 | 連結輸入 | 節點欄位 / 行為 |
@@ -832,11 +816,11 @@ VLESS 依以下規則選擇 TLS：
 
 REALITY 僅使用 TLS 1.3，首次嘗試依次通告 hybrid `X25519MLKEM768` 與預設 classic `X25519` share。僅當握手完成後收到非 ed25519 葉憑證，才向同一對端新建一次僅使用 X25519 的連線；新連線仍須通過設定的 REALITY key/HMAC 認證，之後才能傳送代理資料。
 
-兩次嘗試共享 `3 × connect_timeout` 的 setup deadline，不增加設定項。這個觸發結果沒有經過認證，不是伺服器端版本檢測。ed25519 HMAC 錯誤、TLS/IO 錯誤和 HRR 仍然是最終失敗。每條連線只 seal 一次 ClientHello，不復用 key/nonce。參見[相容與認證邊界](../design/outbound.md)。
+兩次嘗試共享 `3 × connect_timeout` 的 setup deadline，不增加設定項。這個觸發結果沒有經過認證，不是伺服器端版本檢測。ed25519 HMAC 錯誤、TLS/IO 錯誤和 HRR 仍然是最終失敗。每條連線只 seal 一次 ClientHello，不復用 key/nonce。參見[相容與認證邊界](../design/outbound.md#伺服器認證與指紋約束)。
 
 裸 TCP 池只接納握手前保持靜默的 socket。任何排隊的伺服器端位元組，包括致命 TLS 警報，都會讓該裸連線在接納或取出時被拒絕；沒有 SNI/警報特例，也不會重試握手。已經完成協定準備的就緒流即使緩衝了有效應用資料，也不會因此被拒絕。
 
-REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝限制取決於伺服器端版本。文件中的 sing-box 1.12 / MetaCubeX-uTLS 1.8.0 對端使用 8192 位元組緩衝區，包含訊框開銷，這不是 honk 統一的憑證上限。參見[伺服器端版本約束](../design/outbound.md)。REALITY 設定方案還會加入 ed25519；被忽略的 `fp` 和全域 Chrome-oriented 模式都不承諾精確的瀏覽器身分。
+REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝限制取決於伺服器端版本。文件中的 sing-box 1.12 / MetaCubeX-uTLS 1.8.0 對端使用 8192 位元組緩衝區，包含訊框開銷，這不是 honk 統一的憑證上限。參見[伺服器端版本約束](../design/outbound.md#伺服器認證與指紋約束)。REALITY 設定方案還會加入 ed25519；被忽略的 `fp` 和全域 Chrome-oriented 模式都不承諾精確的瀏覽器身分。
 
 ## TLS 指紋與 ECH
 
@@ -866,6 +850,32 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 明文串流不能啟用 ECH。QUIC 與 AnyTLS 即使扁平欄位 `tls` 為假也使用 TLS。REALITY 忽略外部 ECH 檔案，但仍驗證內嵌內容。
 真正的 ECH 遭拒後交握失敗，不降級重試。無法選出支援的設定時，`utls` 傳送 ECH GREASE。
 探索使用引導解析器或系統第一部名稱伺服器，IP 位址略過探索。格式錯誤的回覆視為查無記錄並快取五分鐘，通訊端保護遭拒仍會中止撥號。
+
+## WireGuard
+
+`wireguard://` 和 `wg://` 同時接受 v2rayN 的 userinfo 私鑰形式及 Hiddify 的 `pk` query 形式。所有金鑰欄位接受標準或 URL-safe base64，可帶或不帶填充，解碼後必須恰好 32 位元組；序列化統一為帶填充的標準 base64。請對 userinfo 和 query 中的金鑰做百分號編碼，尤其是 `/` 與 `+`；query 中未編碼的 `+` 也會保留為金鑰資料。錯誤和診斷不會回顯憑據。重複鍵與別名必須在類型規範化後相同。每個節點恰好一個 peer；多 peer 條目會遭拒，訂閱中的其他有效條目仍可保留。
+
+| 分享連結 query | 規範欄位 | 接受的別名 / 規則 |
+| --- | --- | --- |
+| userinfo 或 `privatekey` | `wg_private_key` | `private_key`、`private-key`、`privateKey`、`pk`；userinfo 與 query 必須一致 |
+| `publickey` | `wg_public_key` | `public_key`、`public-key`、`publicKey`、`peer_pk`、`peer_public_key` |
+| `presharedkey` | `wg_preshared_key` | `preshared_key`、`pre_shared_key`、`pre-shared-key`、`presharedKey`、`psk` |
+| `address` | `wg_addresses` | `local_address`、`local-address`；逗號分隔的主機 IP，可帶前綴；獨立 `selfIP` / `selfIPv6` 宣告必須一致 |
+| `mtu` | `wg_mtu` | 預設值及依位址族區分的範圍見上表；格式錯誤不會靜默回退預設值 |
+| `keepalive` | `wg_keepalive` | `keep-alive`、`persistent-keepalive`、`persistent_keepalive`、`persistent_keepalive_interval`；無號 16 位元整數秒數 |
+| `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
+| `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
+| `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
+
+WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
+
+範例（使用合成的 32 位元組 Base64 金鑰）：
+
+```dae
+node {
+    wg_edge: 'wireguard://AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=@edge.example:51820?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=&address=172.16.0.2/32,fd00::2/128&mtu=1280&keepalive=25#wg-edge'
+}
+```
 
 ## 鏈式節點
 
@@ -910,25 +920,25 @@ honk 像連線到其他節點一樣連線到入口的伺服器。之後每一跳
 | 之後各跳，包括出口 | SOCKS5；Shadowsocks；不使用 XHTTP 的 Trojan 與 VMess；不使用 Vision、Encryption、XHTTP 或 TCP 多路複用（`mux=h2mux` 或 Mux.Cool）的 VLESS |
 | 經資料報的後續跳點 | Hysteria2、TUIC 或 Juicity；前綴須能轉送 UDP，Hy2 跳埠還須支援多目的地收發 |
 
-AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
+AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。
 
-鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生鏈 ID。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。
+honk 依一般方式解析入口伺服器。串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
 
-限制：
+鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生[鏈 ID](#節點身分)。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。一般節點的 ID 規則維持不變。
+
+### 選擇、連線池與健康
 
 - 純串流的多跳 UDP 保留對入口及後續跳點的原有限制。資料報跳點必須使用前一跳實際提供的 UDP 載體；固定目的地的載體不支援跳埠。
 - UDP 出口可用允許 UDP 的 Trojan、允許 UDP 的 VMess UoT v2、關閉多工且編碼為 `auto` 或 `native` 的 VLESS、Hysteria2、TUIC 或 Juicity。
 - VLESS 隧道出口即使設定為 `auto`，也會對所有獲准的連接埠使用原生 UDP。每條流各自開啟傳輸，只接受來自該流目的對端的回覆。
 - 設定鏈使用 Trojan 或 VMess UoT v2 出口時，在同一條鏈的執行階段和同一回覆位址模式下，同一用戶端來源的多個目的地可以共用一個關聯和接收器。由群組出口組成的多跳路由會為每條流各自開啟傳輸。折疊成單一節點的路由會使用該節點的一般 UDP 傳輸。
 - 鏈不預熱。實體入口可重用其 session；後置 QUIC 連線僅在同一世代的相同有序前綴上重用。
-- 串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。
 - dae 中既無節點篩選條件、也無子群組的群組預設納入全部代理節點，其中也包括鏈和各實體跳。出口無法直接連線時，用 `filter` 將它排除。
 - 訂閱重新整理前後只要有一份設定含鏈，明確指定且無節點篩選條件的成員清單只會重新繫結或移除成員，不會自動加入無關節點。前後均無鏈時，沒有篩選條件也沒有子群組的群組沿用原行為，也會納入新增的一般節點；這次重新整理不會讓該群組日後自動納入鏈。
-- TCP 撥號結果與一般 TCP 健康狀態歸屬於鏈自己的 ID。策略選定鏈時，Score 使用該鏈作為選定的葉節點。重新載入產生新鏈 ID 時，新鏈不會承接舊鏈的健康狀態。設定 HTTP 檢查目標時，TCP 探測會經過整條鏈。缺少 HTTP 檢查目標時，原始 TCP 探測不會為沒有伺服器端點的鏈記錄樣本，兩種位址族的 TCP 健康狀態都維持原狀。一般扁平節點即使 `address` 為空，仍依原有規則處理。仍能透過失效鏈成功連線的 TCP 流量或符合復原條件的 HTTP 探測，可以復原 TCP 健康狀態。另見[原生探測](./api.md#有界探測)與 [Clash 延遲測量](./api.md#延遲測量)。
+- TCP 撥號結果與一般 TCP 健康狀態歸屬於鏈自己的 ID。策略選定鏈時，Score 使用該鏈作為選定的葉節點。設定 HTTP 檢查目標時，TCP 探測會經過整條鏈。`tcp_check_url` 為空時，原始 TCP 探測不適用於鏈，其 TCP 健康狀態維持不變。一般節點（包括 `address` 為空的扁平節點）保留原有的原始探測行為。仍能透過失效鏈成功連線的 TCP 流量可復原其 TCP 健康狀態；連續兩次成功的手動 Clash 延遲檢查也可復原其 TCP IPv4 健康狀態。重新載入產生新鏈 ID 時，新鏈會以新的存活狀態註冊。參見[原生探測](./api.md#有界探測)、[Clash 延遲測量](./api.md#延遲測量)與 [CLI delay](./cli.md#delay)。
 - 路由 UDP 健康狀態依繫結的實體跳點及有序前綴記錄。實際送達的 UDP 回覆可以確認路徑。故障歸屬和復原條件見[出口存活](./groups.md#出口存活)。
-- 鏈式流量可能對實體入口節點造成傳輸壓力。後置 QUIC 跳點的壓力只記在本世代通往該跳點的有序前綴上，不計入該跳點的獨立節點，也不彙總至整條鏈。
-- 原生 API 的節點介面只能用分享連結建立節點，也拒絕刪除鏈式節點；請在設定中管理鏈式節點。
-- Clash 連線的 `chains` 先列出各跳（出口在前），再列出鏈式節點及其所在的群組。
+- 鏈式流量可能對實體入口節點造成傳輸壓力。後置 QUIC 跳點的壓力只記在本世代通往該跳點的有序前綴上，不計入該跳點的獨立節點，也不彙總至整條鏈。參見[出站設計](../design/outbound.md#鏈式節點)。
+- 可在設定中管理鏈式節點，也可透過[原生節點項目管理](./api.md#主檔案項目與-geodata-管理)維護主檔案中的鏈式節點；連線中的跳點順序見 [Clash 連線回報](./api.md#endpoint-表)。
 
 ## 分享連結 scheme
 
@@ -944,8 +954,8 @@ XHTTP 以外，未知查詢 key 會被忽略，因此拼錯 key 名不會報錯�
 | `hysteria2://` | 上述 Hysteria2 查詢參數對映；也接受 `hysteria://` |
 | `tuic://` | 上述 TUIC userinfo 與 QUIC 調校 |
 | `juicity://` | Juicity userinfo 與共用 QUIC/TLS 查詢參數 |
-| `wireguard://`、`wg://` | 單 peer WireGuard 使用者資訊/查詢參數中的金鑰、隧道位址、路由及 WARP reserved 位元組；必須明確提供端點連接埠 |
 | `socks5://` | SOCKS5 userinfo；也接受 `socks4://` 和 `socks4a://`，但仍使用 SOCKS5 協定，因此不能連線僅支援 SOCKS4 的伺服器端 |
+| `wireguard://`、`wg://` | 單 peer WireGuard 使用者資訊/查詢參數中的金鑰、隧道位址、路由及 WARP reserved 位元組；必須明確提供端點連接埠 |
 
 明文 `method:password` userinfo 中的方法本身可以是 Base64，例如 `ss://YWVzLTEyOC1nY20=:password@host:port`。無法得到方法和密碼的 userinfo 會整體當成密碼，方法回退到 `aes-128-gcm`。
 

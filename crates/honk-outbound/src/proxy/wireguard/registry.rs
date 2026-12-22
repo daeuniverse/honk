@@ -179,6 +179,7 @@ pub fn init_memory_share(bytes: u64) -> io::Result<()> {
 /// limits never see each other's tunnels.
 #[derive(Default)]
 pub(crate) struct Registry {
+    pub(crate) socket_errors: crate::socket_error::SocketErrorObserver,
     #[cfg(feature = "socket-protect")]
     replacement: tokio::sync::Mutex<()>,
     tunnels: Mutex<HashMap<[u8; 32], Arc<Shared>>>,
@@ -218,9 +219,10 @@ impl Registry {
         self: &Arc<Self>,
         cfg: TunnelConfig,
         candidates: Vec<SocketAddr>,
+        epoch: crate::util::NetworkEpoch,
         limits: &Limits,
     ) -> anyhow::Result<Tunnel> {
-        let epoch = crate::util::current_network_epoch();
+        epoch.check()?;
         let io = super::socket::OuterUdp::bind(&candidates, limits.budget.limit()).await?;
         #[cfg(feature = "socket-protect")]
         let _replace = self.replacement.lock().await;
@@ -306,23 +308,30 @@ impl Registry {
         if let Some(tunnel) = self.live_equal(&cfg) {
             crate::runtime::start_scoped_dial();
             // A handshake that never completed may have been aimed at an address the name has left.
+            let epoch = tunnel.0.epoch;
             if tunnel.0.take_resolve_due()
                 && cfg.host.parse::<IpAddr>().is_err()
+                && epoch.is_current()
                 && let Ok(ips) = crate::bootstrap::resolve(&cfg.host).await
+                && epoch.is_current()
             {
                 tunnel.0.set_candidates(endpoints(&ips, cfg.port));
             }
             return Ok(tunnel);
         }
         crate::runtime::admit_physical_dial(async {
+            let epoch = crate::util::current_network_epoch();
             let (ips, selection) = crate::runtime::flow_observation::observe_resolution(
                 std::pin::pin!(crate::bootstrap::resolve(&cfg.host)),
             )
             .await;
             let ips = ips?;
+            epoch.check()?;
             anyhow::ensure!(!ips.is_empty(), "resolve {}: no addresses", cfg.host);
             let candidates = endpoints(&ips, cfg.port);
-            let tunnel = self.install(cfg, candidates, &Limits::current()).await?;
+            let tunnel = self
+                .install(cfg, candidates, epoch, &Limits::current())
+                .await?;
             if let Some(selection) = selection {
                 selection.selected_ip(tunnel.endpoint().ip());
             }

@@ -26,7 +26,9 @@ pub struct TransportPressure {
 #[derive(Debug, Default)]
 pub struct TransportQuality {
     enabled: AtomicBool,
+    pending: AtomicBool,
     pressure: Mutex<[Option<TransportPressure>; 2]>,
+    wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 tokio::task_local! {
@@ -37,6 +39,21 @@ impl TransportQuality {
     /// Enable collection only when a Score authority binds this runtime.
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn bind_wake(&self, wake: Arc<tokio::sync::Notify>) {
+        *self.wake.lock() = Some(Arc::clone(&wake));
+        if self.pending.load(Ordering::Acquire) {
+            wake.notify_one();
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -58,21 +75,27 @@ impl TransportQuality {
         CURRENT_QUALITY.try_with(Arc::clone).ok()
     }
 
-    pub(crate) fn report(&self, ipv6: bool, reason: PressureReason, now: Instant) {
+    pub fn report(&self, ipv6: bool, reason: PressureReason, now: Instant) {
         if !self.is_enabled() {
             return;
         }
-        let mut slots = self.pressure.lock();
-        let slot = &mut slots[usize::from(ipv6)];
-        if slot.is_some_and(|previous| {
-            now.saturating_duration_since(previous.observed_at) < Duration::from_secs(30)
-        }) {
-            return;
+        {
+            let mut slots = self.pressure.lock();
+            let slot = &mut slots[usize::from(ipv6)];
+            if slot.is_some_and(|previous| {
+                now.saturating_duration_since(previous.observed_at) < Duration::from_secs(30)
+            }) {
+                return;
+            }
+            *slot = Some(TransportPressure {
+                observed_at: now,
+                reason,
+            });
+            self.pending.store(true, Ordering::Release);
         }
-        *slot = Some(TransportPressure {
-            observed_at: now,
-            reason,
-        });
+        if let Some(wake) = self.wake.lock().as_ref().cloned() {
+            wake.notify_one();
+        }
     }
 }
 
@@ -80,6 +103,8 @@ impl TransportQuality {
 pub(crate) struct CarrierSample {
     pub at: Instant,
     pub rtt: Option<Duration>,
+    pub snd_mss: Option<u32>,
+    pub advmss: Option<u32>,
     pub acknowledged: Option<u64>,
     pub transmitted: Option<u64>,
     pub lost: Option<u64>,
@@ -124,15 +149,31 @@ impl Episode {
     }
 }
 
+const LOSS_WINDOW: Duration = Duration::from_secs(30);
+const BASELINE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Default)]
+struct LossWindow {
+    start: Option<Instant>,
+    tx_bytes: u64,
+    tx_datagrams: u64,
+    sent: u64,
+    lost: u64,
+    lost_bytes: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct CarrierSampler {
     quality: Arc<TransportQuality>,
     ipv6: bool,
     previous: Option<CarrierSample>,
+    last_active: Option<Instant>,
     baseline: Duration,
     trained: u8,
     rtt: Episode,
     loss: Episode,
+    window: LossWindow,
+    mss: Episode,
 }
 
 impl CarrierSampler {
@@ -141,19 +182,77 @@ impl CarrierSampler {
             quality,
             ipv6,
             previous: None,
+            last_active: None,
             baseline: Duration::ZERO,
             trained: 0,
             rtt: Episode::default(),
             loss: Episode::default(),
+            window: LossWindow::default(),
+            mss: Episode::default(),
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.previous = None;
+        self.last_active = None;
         self.baseline = Duration::ZERO;
         self.trained = 0;
         self.rtt = Episode::default();
         self.loss = Episode::default();
+        self.window = LossWindow::default();
+        self.mss = Episode::default();
+    }
+
+    fn interrupt(&mut self) {
+        self.rtt.observe(None);
+        self.loss.observe(None);
+        self.window = LossWindow::default();
+        self.mss.observe(None);
+    }
+
+    fn observe_loss(
+        &mut self,
+        previous: &CarrierSample,
+        sample: &CarrierSample,
+        tx: u64,
+        datagrams: u64,
+    ) -> bool {
+        let (Some(sent), Some(lost), Some(lost_bytes)) = (
+            delta(sample.transmitted, previous.transmitted),
+            delta(sample.lost, previous.lost),
+            delta(sample.lost_bytes, previous.lost_bytes),
+        ) else {
+            self.window = LossWindow::default();
+            return self.loss.observe(None);
+        };
+        let w = &mut self.window;
+        if w.start
+            .is_some_and(|at| sample.at.saturating_duration_since(at) > LOSS_WINDOW)
+        {
+            *w = LossWindow::default();
+            self.loss.observe(None);
+        }
+        // RX-only ACK traffic is not evidence about payload transmission.
+        if tx == 0 && datagrams == 0 {
+            if w.start.is_none() {
+                self.loss.observe(None);
+            }
+            return false;
+        }
+        w.start.get_or_insert(previous.at);
+        w.tx_bytes = w.tx_bytes.saturating_add(tx);
+        w.tx_datagrams = w.tx_datagrams.saturating_add(datagrams);
+        w.sent = w.sent.saturating_add(sent);
+        w.lost = w.lost.saturating_add(lost);
+        w.lost_bytes = w.lost_bytes.saturating_add(lost_bytes);
+        if (w.tx_bytes < 4096 && w.tx_datagrams < 32) || w.sent < 32 {
+            // An incomplete bucket must not break a streak of qualified buckets.
+            return false;
+        }
+        let pressure =
+            w.lost >= 3 && w.lost_bytes > 0 && u128::from(w.lost) * 100 >= u128::from(w.sent) * 5;
+        *w = LossWindow::default();
+        self.loss.observe(Some(pressure))
     }
 
     pub(crate) fn observe(&mut self, sample: CarrierSample) {
@@ -179,7 +278,10 @@ impl CarrierSampler {
             (sample.tx_datagrams, previous.tx_datagrams),
             (sample.rx_datagrams, previous.rx_datagrams),
         ];
-        if elapsed > Duration::from_secs(10)
+        if elapsed > BASELINE_TTL
+            || self
+                .last_active
+                .is_some_and(|at| sample.at.saturating_duration_since(at) > BASELINE_TTL)
             || counters
                 .iter()
                 .any(|(new, old)| new.zip(*old).is_some_and(|(new, old)| new < old))
@@ -189,9 +291,10 @@ impl CarrierSampler {
             return;
         }
         self.previous = Some(sample);
-        let delta = |new: Option<u64>, old: Option<u64>| {
-            new.zip(old).and_then(|(new, old)| new.checked_sub(old))
-        };
+        if elapsed > Duration::from_secs(10) {
+            self.interrupt();
+            return;
+        }
         let tx = delta(sample.tx_bytes, previous.tx_bytes);
         let rx = delta(sample.rx_bytes, previous.rx_bytes);
         let tx_datagrams = delta(sample.tx_datagrams, previous.tx_datagrams);
@@ -207,10 +310,10 @@ impl CarrierSampler {
         let acknowledged = delta(sample.acknowledged, previous.acknowledged)
             .is_some_and(|acknowledged| acknowledged > 0);
         if !active || !acknowledged {
-            self.rtt.observe(None);
-            self.loss.observe(None);
+            self.interrupt();
             return;
         }
+        self.last_active = Some(sample.at);
 
         let rtt_pressure = sample.rtt.filter(|rtt| !rtt.is_zero()).and_then(|rtt| {
             if self.trained < 4 {
@@ -229,17 +332,18 @@ impl CarrierSampler {
             }
             Some(pressure)
         });
-        let sent_payload =
-            tx.is_some_and(|tx| tx >= 4096) || tx_datagrams.is_some_and(|tx| tx >= 32);
-        let loss_pressure = delta(sample.transmitted, previous.transmitted)
-            .zip(delta(sample.lost, previous.lost))
-            .zip(delta(sample.lost_bytes, previous.lost_bytes))
-            .filter(|((sent, _), _)| sent_payload && *sent >= 32)
-            .map(|((sent, lost), bytes)| {
-                lost >= 3 && bytes > 0 && u128::from(lost) * 100 >= u128::from(sent) * 5
-            });
+        // RFC 879's default 536-byte MSS alone is not a collapse.
+        let mss_pressure = sample
+            .snd_mss
+            .zip(sample.advmss)
+            .map(|(snd, adv)| snd > 0 && snd < 536 && adv >= 1024 && snd * 2 <= adv);
         let rtt = self.rtt.observe(rtt_pressure);
-        let loss = self.loss.observe(loss_pressure);
+        let loss = self.observe_loss(
+            &previous,
+            &sample,
+            tx.unwrap_or_default(),
+            tx_datagrams.unwrap_or_default(),
+        ) | self.mss.observe(mss_pressure);
         let reason = match (rtt, loss) {
             (true, true) => PressureReason::Both,
             (true, false) => PressureReason::Rtt,
@@ -248,6 +352,10 @@ impl CarrierSampler {
         };
         self.quality.report(self.ipv6, reason, sample.at);
     }
+}
+
+fn delta(new: Option<u64>, old: Option<u64>) -> Option<u64> {
+    new.zip(old).and_then(|(new, old)| new.checked_sub(old))
 }
 
 #[cfg(test)]

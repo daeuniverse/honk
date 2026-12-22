@@ -64,6 +64,7 @@ async fn race_rows(
             &ConnectionObservation::default(),
         )
         .await
+        .map(|(winner, _)| winner)
 }
 
 /// Whether the route wins; a failed route returns no winner, not an error.
@@ -404,7 +405,7 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     assert!(set_pin("land") > original_revision);
     tokio::time::resume();
 
-    let winner = race.await.unwrap().unwrap();
+    let winner = race.await.unwrap().0.unwrap();
     assert_eq!(
         plan.candidates[winner.index].target.key(),
         delayed.target.key()
@@ -544,7 +545,7 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     assert_eq!(greeting, [5, 1, 0]);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3)).await;
-    assert!(dial.await.unwrap().is_none());
+    assert!(dial.await.unwrap().0.is_none());
     assert_eq!(manager.score_state().root_business_starts(), before + 1);
     assert_eq!(state(), ScoreVerificationState::ObservedUsable);
 }

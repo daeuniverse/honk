@@ -1,8 +1,6 @@
 //! Inspection and bounded source-time capture of the accepted compiled routing policy.
 
-use super::{
-    CompiledCondition, CompiledPredicate, ConnectionInfo, DomainRouting, RouteMatch, Router,
-};
+use super::{CompiledCondition, CompiledPredicate, ConnectionInfo, RouteMatch, Router};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MatchResult {
@@ -53,7 +51,7 @@ impl Router {
     pub(crate) fn route_full_observed(
         &self,
         conn: &ConnectionInfo,
-        bitmap: Option<&DomainRouting>,
+        bitmap: Option<&[u32]>,
         max_steps: usize,
     ) -> ObservedRoute<'_> {
         let (mut rules, truncated) = self.trace_slots(max_steps);

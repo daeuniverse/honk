@@ -68,11 +68,42 @@ impl Bindings {
     }
 }
 
+#[cfg(test)]
+impl PacketScope {
+    pub(in crate::control) fn attached_tun_flow(&self) -> Option<FlowId> {
+        self.0
+            .protocol()?
+            .tun_direct
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.active.is_some())?
+            .id
+    }
+}
+
 impl PacketDriver {
-    /// Called before capture publication. Refusal drops every provisional queue grant.
+    pub(crate) fn prepare_bare_tun_direct(
+        drivers: &mut [Self],
+        budget: &Arc<MemoryBudget>,
+    ) -> io::Result<Option<Arc<DirectRelayFence>>> {
+        // Keep the original Direct (including UDP) density independently of TIME_WAIT.
+        let (reactor_slots, _) = realm::flow_limits(budget.limit(), 1);
+        Self::prepare_tun_direct_limited(drivers, budget, reactor_slots)
+    }
+
     pub(crate) fn prepare_tun_direct(
         drivers: &mut [Self],
         budget: &Arc<MemoryBudget>,
+    ) -> io::Result<Option<Arc<DirectRelayFence>>> {
+        Self::prepare_tun_direct_limited(drivers, budget, usize::MAX)
+    }
+
+    /// Called before capture publication. Refusal drops every provisional queue grant.
+    fn prepare_tun_direct_limited(
+        drivers: &mut [Self],
+        budget: &Arc<MemoryBudget>,
+        reactor_slots: usize,
     ) -> io::Result<Option<Arc<DirectRelayFence>>> {
         let mut prepare = || -> io::Result<Arc<DirectRelayFence>> {
             let fence = DirectRelayFence::new(budget)?;
@@ -83,7 +114,8 @@ impl PacketDriver {
                     .and_then(|n| n.checked_add(size_of::<Bindings>()))
                     .ok_or_else(capacity)?;
                 let memory = budget.reserve(bytes).ok_or_else(capacity)?;
-                let reactor = DirectReactor::new(n, |b| budget.reserve(b))?;
+                let reactor = DirectReactor::new(n.min(reactor_slots), |b| budget.reserve(b))?;
+                // Bindings, unlike reactor handles, are indexed by the full protocol slab.
                 let bindings = Bindings {
                     owner: Arc::downgrade(&driver.scope.0),
                     entries: (0..n).map(|_| Entry::default()).collect(),
@@ -125,14 +157,23 @@ impl PacketDriver {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::control) fn tun_direct_attached(&self) -> bool {
+    #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+    pub(in crate::control) fn pending_tun_attach(&self) -> bool {
         self.scope
             .0
             .protocol()
-            .as_deref()
-            .and_then(|s| s.tun_direct.as_deref())
-            .is_some_and(|b| b.entries.iter().any(|e| e.active.is_some()))
+            .unwrap()
+            .tun_direct
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.request.is_some())
+    }
+
+    #[cfg(test)]
+    pub(in crate::control) fn tun_direct_attached(&self) -> bool {
+        self.scope.attached_tun_flow().is_some()
     }
 
     #[cfg(test)]

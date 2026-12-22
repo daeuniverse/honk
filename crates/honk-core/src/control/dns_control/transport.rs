@@ -329,3 +329,110 @@ async fn read_tcp_dns_query(
         .is_ok()
         && is_exact_dns_query(query)
 }
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+const APP_DIRECT_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(all(feature = "embedded", packet_datapath))]
+const APP_DIRECT_DNS_ATTEMPT_MAX: Duration = Duration::from_millis(1_500);
+#[cfg(all(feature = "embedded", packet_datapath))]
+const APP_DIRECT_UDP_MAX_RESPONSE: usize = 4096;
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+fn is_matching_dns_reply(query: &[u8], response: &[u8]) -> bool {
+    response.len() >= 12
+        && query.len() >= 2
+        && response[..2] == query[..2]
+        && (response[2] & 0x80) != 0
+}
+
+/// Forward a raw DNS wire query directly to active physical `fallback_dns`
+/// over `SocketPurpose::AppDirect`, returning RFC 1035 SERVFAIL if no server succeeds.
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(in crate::control) async fn forward_app_direct_dns(query: &[u8], tcp: bool) -> Vec<u8> {
+    let servers = honk_outbound::bootstrap::fallback_resolvers();
+    let deadline = tokio::time::Instant::now() + APP_DIRECT_DNS_TIMEOUT;
+    let mut buf = vec![0u8; if tcp { 0 } else { APP_DIRECT_UDP_MAX_RESPONSE }];
+    for (index, &server) in servers.iter().enumerate() {
+        let Some(remaining) = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|r| !r.is_zero())
+        else {
+            break;
+        };
+        let attempt_timeout = if index + 1 < servers.len() {
+            remaining.min(APP_DIRECT_DNS_ATTEMPT_MAX)
+        } else {
+            remaining
+        };
+        let attempt = honk_outbound::proxy::SocketPurpose::AppDirect.scope(async {
+            if tcp {
+                let mut upstream = honk_outbound::util::connect_marked_resolved(
+                    &[server],
+                    Some(honk_outbound::util::bypass_mark()),
+                    attempt_timeout,
+                )
+                .await?;
+                let _ = upstream.set_nodelay(true);
+                write_length_prefixed(&mut upstream, query)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                buf.clear();
+                read_length_prefixed_into(&mut upstream, &mut buf, Some(attempt_timeout))
+                    .await
+                    .map_err(std::io::Error::other)?;
+                is_matching_dns_reply(query, &buf)
+                    .then(|| std::mem::take(&mut buf))
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
+            } else {
+                let sock = honk_outbound::util::udp_bind_tokio_for_peer(
+                    server,
+                    honk_outbound::util::current_network_epoch(),
+                )
+                .await?;
+                sock.connect(server).await?;
+                sock.send(query).await?;
+                loop {
+                    let n = sock.recv(&mut buf).await?;
+                    if is_matching_dns_reply(query, &buf[..n]) {
+                        buf.truncate(n);
+                        return Ok(std::mem::take(&mut buf));
+                    }
+                }
+            }
+        });
+        match tokio::time::timeout(attempt_timeout, attempt).await {
+            Ok(Ok(reply)) => return reply,
+            Ok(Err(err)) if honk_outbound::util::socket_protection_terminal(&err) => break,
+            Ok(Err(_)) | Err(_) => continue,
+        }
+    }
+    honk_dns::response::build_dns_servfail(query)
+}
+
+/// Serve a bare-TUN `AppDirect` TCP/53 stream targeting a virtual TUN DNS IP by
+/// forwarding each RFC 7766 wire query directly to active `fallback_dns` over
+/// `SocketPurpose::AppDirect`.
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(in crate::control) async fn serve_app_direct_tcp_dns(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    retired: &(dyn Fn() -> bool + Sync),
+) -> anyhow::Result<bool> {
+    let mut query = Vec::new();
+    let mut served = false;
+    loop {
+        if retired() {
+            return Err(PacketDnsScopeRetired.into());
+        }
+        if !read_tcp_dns_query(stream, &mut query, Some(TCP_DNS_IO_TIMEOUT)).await {
+            return (!retired())
+                .then_some(served)
+                .ok_or_else(|| PacketDnsScopeRetired.into());
+        }
+        let reply = forward_app_direct_dns(&query, true).await;
+        if retired() {
+            return Err(PacketDnsScopeRetired.into());
+        }
+        write_tcp_dns_response(stream, &reply, TCP_DNS_IO_TIMEOUT).await?;
+        served = true;
+    }
+}

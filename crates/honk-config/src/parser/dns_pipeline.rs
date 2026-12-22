@@ -120,6 +120,7 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
             let t = Text::segment(first).trim();
             let (name, mut stages) =
                 if first.body().is_some() && identifier(t.raw()) && group.len() == 1 {
+                    let dup_name = out.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(t.raw()));
                     let mut stages = Vec::new();
                     for row_group in self.fold(first)? {
                         let row = &row_group[0];
@@ -134,8 +135,15 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
                             if text.raw() != "response" {
                                 return Err(bad(text, "unknown resolver block"));
                             }
+                            let ctx = if dup_name
+                                || stages.iter().any(|s| matches!(s, StageExpr::Response(_)))
+                            {
+                                Table::Inline
+                            } else {
+                                Table::Resolver(t.raw())
+                            };
                             let mut table = RuleTable::default();
-                            self.table(row, &mut table, Table::Resolver(t.raw()), 0)?;
+                            self.table(row, &mut table, ctx, 0)?;
                             stages.push(StageExpr::Response(table));
                         } else {
                             let (key, value) = text
@@ -185,10 +193,16 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
                     let (name, rhs) = t.kv().ok_or_else(|| {
                         bad(t, "expected a braced resolver declaration or name: target")
                     })?;
-                    (
-                        name,
-                        self.chain(&group, rhs, Table::Resolver(name.raw()), 0)?,
-                    )
+                    let ctx = if out
+                        .0
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(name.raw()))
+                    {
+                        Table::Inline
+                    } else {
+                        Table::Resolver(name.raw())
+                    };
+                    (name, self.chain(&group, rhs, ctx, 0)?)
                 };
             if !identifier(name.raw()) {
                 return Err(bad(name, "expected one DNS resolver identifier"));
@@ -222,8 +236,15 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
                     if part.raw() != "response" {
                         return Err(bad(part, "only response may own a block in a DNS chain"));
                     }
+                    let ctx = if matches!(context, Table::Resolver(_))
+                        && stages.iter().any(|s| matches!(s, StageExpr::Response(_)))
+                    {
+                        Table::Inline
+                    } else {
+                        context
+                    };
                     let mut table = RuleTable::default();
-                    self.table(segment, &mut table, context, depth + 1)?;
+                    self.table(segment, &mut table, ctx, depth + 1)?;
                     stages.push(StageExpr::Response(table));
                 } else {
                     expr::stage(part, &mut stages)?;

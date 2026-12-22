@@ -158,6 +158,7 @@ impl SnifferSession {
 pub struct PacketSnifferPool {
     sessions: Box<[Mutex<HashMap<PacketSnifferKey, SnifferSession>>]>,
     failed_dcids: Box<[Mutex<HashMap<PacketSnifferKey, Instant>>]>,
+    inserted: tokio::sync::Notify,
 }
 
 impl PacketSnifferPool {
@@ -171,6 +172,7 @@ impl PacketSnifferPool {
         Self {
             sessions,
             failed_dcids,
+            inserted: tokio::sync::Notify::new(),
         }
     }
 
@@ -226,6 +228,9 @@ impl PacketSnifferPool {
 
     fn mark_dcid_failed_for_shard(&self, shard: usize, key: PacketSnifferKey, ttl: Duration) {
         let mut cache = self.failed_dcids[shard].lock();
+        if cache.is_empty() {
+            self.inserted.notify_one();
+        }
         let now = Instant::now();
         cache.insert(key, now + ttl);
         if cache.len() > 512 {
@@ -254,6 +259,9 @@ impl PacketSnifferPool {
         let fragments = quic::decrypt_initial_datagram(data);
 
         let mut sessions = self.sessions[shard].lock();
+        if sessions.is_empty() {
+            self.inserted.notify_one();
+        }
         let session = sessions.entry(key).or_insert_with(SnifferSession::new);
 
         // Another packet on this flow may have completed while decryption ran.
@@ -394,6 +402,14 @@ impl PacketSnifferPool {
         let pool = self.clone();
         tokio::spawn(async move {
             loop {
+                crate::pool::wait_for_pool_work(&pool.inserted, || {
+                    pool.sessions.iter().any(|shard| !shard.lock().is_empty())
+                        || pool
+                            .failed_dcids
+                            .iter()
+                            .any(|shard| !shard.lock().is_empty())
+                })
+                .await;
                 tokio::time::sleep(JANITOR_INTERVAL).await;
                 pool.janitor_cycle();
             }
@@ -419,6 +435,30 @@ mod tests {
             "8.8.8.8:443".parse().unwrap(),
             None,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_janitor_expires_first_session() {
+        let pool = Arc::new(PacketSnifferPool::new());
+        let owner = pool.spawn_janitor();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::task::yield_now().await;
+        let key = test_key();
+        assert_eq!(
+            pool.feed_quic_initial(key, &test_utils::rfc9001_client_initial()),
+            QuicSniffOutcome::Domain("example.com".into())
+        );
+        pool.expire_for_test();
+        tokio::task::yield_now().await;
+        tokio::time::advance(JANITOR_INTERVAL + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            pool.feed_quic_initial(key, b"not QUIC"),
+            QuicSniffOutcome::NotQuic
+        );
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
     }
 
     #[test]

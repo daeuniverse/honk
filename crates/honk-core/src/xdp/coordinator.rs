@@ -113,11 +113,9 @@ impl GatewayMaintenance {
         Ok(())
     }
 
-    fn revalidate_gateway_zones(&mut self) -> io::Result<()> {
+    fn revalidate_gateway_zones(&mut self) -> anyhow::Result<()> {
         let result = self.zones.revalidate(&self.polling_budget);
-        // A notification can supply evidence before a hard inventory failure.
-        self.zones.report_notrack(&self.diagnostics);
-        result
+        gateway_zone_revalidation(result, self.zones.notrack_seen(), &self.diagnostics)
     }
     fn maintain_gateway(&mut self, now: Instant) -> Result<(), MaintenanceError> {
         if now.duration_since(self.gateway_maintenance_checked) < Duration::from_secs(1) {
@@ -232,10 +230,19 @@ impl From<anyhow::Error> for MaintenanceError {
         Self::Fatal(error)
     }
 }
-impl From<io::Error> for MaintenanceError {
-    fn from(error: io::Error) -> Self {
-        Self::Fatal(error.into())
+
+pub(super) const GATEWAY_ZONE_REVALIDATION: &str = "XDP gateway conntrack-zone revalidation";
+
+pub(super) fn gateway_zone_revalidation(
+    result: io::Result<()>,
+    notrack_seen: bool,
+    diagnostics: &Diagnostics,
+) -> anyhow::Result<()> {
+    // A notification can supply evidence before a hard inventory failure.
+    if notrack_seen {
+        diagnostics.set_notrack_observed();
     }
+    result.context(GATEWAY_ZONE_REVALIDATION)
 }
 
 pub(super) fn standby_identity(result: io::Result<()>) -> Result<(), MaintenanceError> {

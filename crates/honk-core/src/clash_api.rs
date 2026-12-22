@@ -388,7 +388,6 @@ async fn patch_configs(State(s): State<Arc<ClashState>>, body: Bytes) -> Respons
                 "invalid mode (expected Rule/Global/Direct)",
             );
         };
-        #[cfg(feature = "native-api")]
         if s.datapath_flags.snapshot().is_native() {
             let Some(control) = &s.control else {
                 return error_response(
@@ -397,7 +396,7 @@ async fn patch_configs(State(s): State<Arc<ClashState>>, body: Bytes) -> Respons
                 );
             };
             return match control
-                .mode(crate::control::client::ModeRequest::ClashMode(mode))
+                .request(crate::control::client::ModeRequest::ClashMode(mode))
                 .await
             {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -653,7 +652,6 @@ async fn put_proxy(
     };
     // GLOBAL is a synthetic selector backed by the shared mode state.
     if group_name == "GLOBAL" {
-        #[cfg(feature = "native-api")]
         if s.datapath_flags.snapshot().is_native() {
             let Some(control) = &s.control else {
                 return error_response(
@@ -662,7 +660,7 @@ async fn put_proxy(
                 );
             };
             return match control
-                .mode(crate::control::client::ModeRequest::ClashSelection(
+                .request(crate::control::client::ModeRequest::ClashSelection(
                     body.name,
                 ))
                 .await

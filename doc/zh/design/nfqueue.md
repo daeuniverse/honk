@@ -94,17 +94,17 @@ Token 表示所有权，不只是用来关联的元数据。它必须在这些�
 | Block | 提交 token-bound `Block` → 丢弃所有原始 skb → 以 kernel handoff 方式退役 initializer |
 | Cancel 或过期 | 只 abort 匹配的 Pending incarnation → 丢弃所有原始 skb，并退役其 lease identity |
 
-Direct 不创建用户态 UDP socket，也不复制或重放 payload，不创建 `Ready` endpoint 或 `/connections` 条目。最终的 verdict mark 保留 classified 状态，去掉 Pending/token carrier。如果该流的另一个包在 Arm 之后到达，correlator 只追加它的 verdict guard，丢弃 payload 和 slow permit，并在 activation 之前回到 FIFO accept 循环。
+Direct 不创建用户态 UDP socket，也不复制或重放 payload，不创建 `Ready` endpoint 或 `/connections` 条目。最终的 verdict mark 保留 classified 状态，去掉 Pending/token carrier。如果该流的另一个包在 Arm 之后到达，correlator 只追加它的 verdict guard 并丢弃 payload 和 slow permit；pump 会在持有 cell 锁时按 FIFO 顺序排空这些迟到的 follower，随即调用 `ActivateDirect` 并将 cell 切为 `ActiveDirect`，避免 follower 活锁。
 
 Proxy 不创建第二条路由路径。它复用普通透明 UDP 的同一个 `UdpInitLease` 和 `UdpEndpointPool` initializer。拨号或发送之前先发布最终内核状态，可以避免 reply race。只转移保留的 payload，丢掉原始包，就能保证只发送一次，也没有 replay fallback。
 
 ## 截止时间与 fatal 策略
 
-每个包只有一个 3 秒的绝对 deadline，从 raw-netlink listener 收到包算起，到 verdict 为止。actor 延迟、commit 队列等待和每一次后端锁等待都消耗同一份预算，包括 Direct Arm 与 Activate 之间第二次取锁。队列、correlator 或 slow path 饱和，或者 deadline 到期时，一律按 fail-closed 丢包：不延长所有权，也不再增加内存占用。
+每个包只有一个 3 秒的绝对 deadline，从 raw-netlink listener 收到包算起，到 verdict 为止。actor 延迟、commit 队列等待和 Arm 之前的后端锁等待消耗同一份预算。队列、correlator 或 slow path 饱和，或者在流提交或 Arm 之前 deadline 到期时，一律按 fail-closed 丢包：不延长所有权，也不再增加内存占用。
 
-`PendingUdpVerdicts` 持有一个 joined pump，每批最多处理 1,024 个终态请求。取锁顺序是先后端写锁，再 correlator cell；释放后端锁之后，才把 endpoint 交给内核。同步的后端工作在多线程 runtime 上用 `block_in_place`，在 current-thread runtime 上直接内联执行。调用方取消之后，pump 仍持有 direct/block lease，并在四个时点重新校验原始 deadline：出队时、取得后端锁后、grace 结束后、每一项执行前。过期请求不会修改 conn。取消会等待已 Arm 的 Direct 在同一期限内完成。
+`PendingUdpVerdicts` 持有一个 joined pump，每批最多处理 1,024 个终态请求。取锁顺序是先后端写锁，再 correlator cell，并在同一次后端写锁持有期内完成 `ArmDirect` → 按 FIFO 顺序发出 `NF_ACCEPT` → 无 grace 的 `ActivateDirect`；释放后端锁之后，才拒绝过期请求、丢弃 `Proxy`/`Block` 原始包或将 endpoint 交给内核。同步的后端工作在多线程 runtime 上用 `block_in_place`，在 current-thread runtime 上直接内联执行。调用方取消之后，pump 仍持有 direct/block lease，并在四个时点重新校验原始 deadline：出队时、取得后端锁后、grace 结束后、每一项执行前。过期请求不会修改 conn。Direct 一旦完成 Arm，在激活期间越过 3 秒墙钟不再触发进程 fatal；取消会等待已 Arm 的 Direct 完成，而不是靠定时器抢杀。
 
-watchdog 独立检查持有的 cell，强制执行硬持有上限。token、endpoint generation 或后端状态不匹配时，它丢掉这个包，也不改动更新的 incarnation。verdict 失败，或 Direct 已经 Arm 之后的任何失败，都会让进程 fatal，因为用户态已经无法安全判断内核接受了哪些原始包。
+watchdog 独立检查持有的 cell，无需等待后端写锁即可立即释放已过期的未 Arm verdict，并以非阻塞方式按最多 1,024 条一批排空 scheduled cleanup。token、endpoint generation 或后端状态不匹配时，它丢掉这个包，也不改动更新的 incarnation。verdict 失败、Direct 已 Arm 之后的后端激活失败或拒绝，以及 commit pump panic 仍然保持进程 fatal，因为用户态已经无法安全判断内核接受了哪些原始包；unwind 清理会将未完成激活的已 Arm cell 转为 `Dead`，drop 全部持有的 verdict guard 并唤醒等待者。
 
 ## fence 与生命周期
 
@@ -114,7 +114,7 @@ reload 和 shutdown 共用同一套 producer fence：
 
 1. 发布 `DATAPATH_FLAG_NFQ_READY=false`。此时需要暂存的新流会 fail-closed。
 2. 完成同步的 `RETIRE_GRACE_ROOT` barrier，再用有界、检查 incarnation 的 tuple-fence batch 移除残留的 `Preparing`、`Pending`、`Aborted` 状态。之后延迟到达的 queue delivery 会因 token lookup 失败而终止。descriptor generation 发布仍会对排队的 DNS fragment 实施 fence。
-3. 关闭 correlator admission。在改动 runtime 所有权之前，drain 或 cancel verdict guard、initializer lease、scheduled token cleanup、endpoint tombstone、retirement work 和已通过 admission 的 commit。最终 shutdown 会停止并 join pump；reload 保留 pump。已 Arm 的 Direct 会让 reload 延迟到它原来的三秒[收包至 verdict deadline](#截止时间与-fatal-策略)；取消既不会提前中止，也不会重新计时。
+3. 关闭 correlator admission。在改动 runtime 所有权之前，先等待正在激活的已 Arm Direct commit，在后端写锁内复检 cell 状态后批量退役未 Arm 的 pending 流，以阻塞方式取得后端写锁彻底排空 scheduled cleanup，并完成 verdict guard、initializer lease、endpoint tombstone、retirement work 和已通过 admission 的 commit 清理。最终 shutdown 会停止并 join pump；reload 保留 pump。取消会等待已 Arm 的 Direct 在其单次后端写锁内完成，而不会因[持有 deadline](#截止时间与-fatal-策略)提前中止。
 4. 成功 reload 会发布 replacement runtime generation，最后才重开 correlator admission 和 readiness。Shutdown 先 detach producer，释放 queue 所有权，最后删除 `inet honk_nfqueue`。
 
 listener、queue、watchdog、cleanup、verdict 或 retirement 生命周期中的失败或歧义都是 fatal。所有权不确定时，runtime 绝不会重新开放暂存。

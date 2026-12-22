@@ -139,10 +139,22 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 if let Some(rejection) = honk_outbound::fault::local_refusal(error.as_ref()) {
                     return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection).into();
                 }
-                return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
-                    "warm failed: {error:#}"
-                ))
-                .into();
+                let observation = entry.has_warmable().then(|| HealthObservation {
+                    error: Some("warm_failed"),
+                    ..HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        family,
+                        None,
+                        std::time::SystemTime::now(),
+                    )
+                });
+                return honk_outbound::alive::HttpProbeOutcome {
+                    result: honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
+                        "warm failed: {error:#}"
+                    )),
+                    observation,
+                };
             }
 
             let mut qualified = None;

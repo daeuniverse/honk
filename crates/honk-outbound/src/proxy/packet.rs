@@ -299,13 +299,18 @@ pub trait PacketTransport: Send + Sync + Debug {
     }
     /// Split a funded tier between caller slots and transport-owned receive slabs.
     /// Keep a credit reference for as long as transport buffers outlive their receiver.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn receive_batch_width(
         &self,
         funded: usize,
         _credit: &Arc<honk_io::udp::BufferCharge>,
     ) -> usize {
         funded
+    }
+    /// Releases any transport-retained receive slabs/credits when no decoded datagrams
+    /// remain buffered. Returns `true` if the caller may drop its receive-slot grants.
+    fn release_receive_batch(&self) -> bool {
+        true
     }
     /// Only for an immediate nonblocking receive followed by a flush on Pending.
     fn continue_receive_burst(&self) -> bool {
@@ -740,13 +745,16 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
         self.inner.receive(slots)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn receive_batch_width(
         &self,
         funded: usize,
         credit: &Arc<honk_io::udp::BufferCharge>,
     ) -> usize {
         self.inner.receive_batch_width(funded, credit)
+    }
+    fn release_receive_batch(&self) -> bool {
+        self.inner.release_receive_batch()
     }
     fn continue_receive_burst(&self) -> bool {
         self.inner.continue_receive_burst()
@@ -925,7 +933,9 @@ impl AtomicDatagrams for UdpSocketTransport {
             self.socket
                 .poll_send_to(cx, data, target)
                 .map_ok(|_| ())
-                .map_err(Into::into)
+                .map_err(|e| {
+                    crate::socket_error::PhysicalSocketError::annotate(target.ip(), e).into()
+                })
         })
     }
 }

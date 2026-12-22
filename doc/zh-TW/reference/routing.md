@@ -2,15 +2,19 @@
 
 `routing { ... }` 按順序匹配流量，再把命中的流量交給指定的出站。
 
-## XDP Endpoint 閘道
+## 快速開始
 
-D1 遵循設定的規則順序。靜態放行要求終態 Direct：一般 Direct 需要 Rule mode、目的埠非 53 且 direct finality 成立；可靜態決定的 `direct(must)` 也可涵蓋 53。不能越過更早命中的 block/proxy。
+```dae
+routing {
+    dip(geoip: private) && !dport(53) -> direct(must)
+    dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    domain(geosite: cn) -> direct
+    dip(geoip: cn) -> direct
+    fallback: proxy
+}
+```
 
-遇到實際可達的 domain/geosite 條件時，靜態求值停止；此後只有[來自可信入口的共用 DNS 投影](./global.md#xdp-endpoint-dns-投影)可授權純 TCP SYN 或完整 UDP 資料報走核心路由，絕不授權目的埠 53。來源 MAC、IP、埠、協定及 DSCP 可用；LAN pname 為 Missing，正向不匹配、否定匹配。未啟用 Host 時 pname 規則透過 `pname_routing` 報告降級，本機發起的流留在核心。mode 在執行時讀取。
-
-命中 DNS 事實後，Rule 模式的一般無 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可走核心路由。靜態判定不變；DNS 事實不能放行目的埠 53。
-
-本機 DNS listener 需要接收流量時，可在網域規則前設定合適的靜態規則，例如 `dip(10.10.10.1) && dport(53) -> direct(must)`；honk 不會自動產生此規則。
+建議將 `dip(geoip: private) && !dport(53) -> direct(must)` 放在前面：honk 不會自動產生本地介面或閘道器 IP 規則（見[顯式本地路由](#顯式本地路由)），這樣既能讓區域網路與閘道器流量不依賴代理健康狀態，又透過 `!dport(53)` 保留透明 DNS 接管。從 `dae` 遷移時注意：`must_rules {}` 會被忽略（`unknown-block`），`must_direct` / `must_proxy` 會被拒絕，請在 `routing {}` 內直接寫 `<outbound>(must)`（如 `direct(must)`）。
 
 ## 完整範例
 
@@ -272,9 +276,21 @@ LAN 入站和 WAN 出站的 TCP、UDP 目的埠 `53` 豁免健康檢查丟包。
 
 為應對節點故障，可以設定以下路徑：
 
-- 新增 `dip(geoip: private) -> direct(must)`，讓私有網路流量不依賴代理健康狀態。這條規則也會繞過 LAN 私網 DNS，要保留接管就顯式加上 `&& !dport(53)`。
+- 新增明確的私網規則（例如 `dip(geoip: private) && !dport(53) -> direct(must)`），讓私有網路流量不依賴代理健康狀態，同時保留透明 LAN DNS 接管；僅在需要一併繞過私網 DNS 時省略 `&& !dport(53)`（見上文）。
 - 讓 `fallback:` 指向至少包含兩個節點的 [`fallback` 代理群組](./groups.md)，而不是單個節點。
 - 至少保留一個走直連路徑的 DNS 上游。
+
+在 [`datapath.xdp` 或 `datapath.tun`](./global.md#擷取後端選擇) 下，交給 Endpoint 的 `direct` 流量會以新 socket 中繼；這與 XDP 准入後交給核心原生轉發的封包不同。
+
+## XDP Endpoint 閘道
+
+D1 遵循設定的規則順序。靜態放行要求終態 Direct：一般 Direct 需要 Rule mode、目的埠非 53 且 direct finality 成立；可靜態決定的 `direct(must)` 也可涵蓋 53。不能越過更早命中的 block/proxy。
+
+遇到實際可達的 domain/geosite 條件時，靜態求值停止；此後只有[來自可信入口的共用 DNS 投影](./global.md#xdp-endpoint-dns-投影)可授權純 TCP SYN 或完整 UDP 資料報走核心路由，絕不授權目的埠 53。來源 MAC、IP、埠、協定及 DSCP 可用；LAN pname 為 Missing，正向不匹配、否定匹配。未啟用 Host 時 pname 規則透過 `pname_routing` 報告降級，本機發起的流留在核心。mode 在執行時讀取。
+
+命中 DNS 事實後，Rule 模式的一般無 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可走核心路由。靜態判定不變；DNS 事實不能放行目的埠 53。
+
+本機 DNS listener 需要接收流量時，可在網域規則前設定合適的靜態規則，例如 `dip(10.10.10.1) && dport(53) -> direct(must)`；honk 不會自動產生此規則。
 
 ## 相關文件
 

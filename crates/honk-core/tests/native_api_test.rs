@@ -223,10 +223,126 @@ async fn routing_reads_that_cannot_pin_the_router_are_retryable_snapshot_unavail
 }
 
 #[tokio::test]
+async fn node_preview_is_read_only_and_never_echoes_credentials() {
+    let app = TestApp::new(|config| config.experimental.native_api.config_write = false).await;
+    let path = "/api/v1/x-honk/nodes/preview";
+    let discovery = response_json(app.get("/api").send().await.unwrap()).await;
+    assert_eq!(discovery["links"]["x-honk"]["node_link_preview"], path);
+    let caps = response_json(app.get("/api/v1/capabilities").send().await.unwrap()).await;
+    assert_eq!(
+        caps["resources"]["x-honk"]["node_link_preview"],
+        json!({"available":true,"max_bytes":65536,"max_lines":1024})
+    );
+    let post = |text: &str| {
+        app.client
+            .post(app.url(path))
+            .bearer_auth(SECRET)
+            .json(&json!({"text":text}))
+    };
+    let before = app.control.published().load().config.clone();
+    let text = format!(
+        "socks5://127.0.0.1:1#East\n\r\ntrojan://privatePass@example.invalid:443?insecure=yes#West\r\nnot-a-link-private\nsocks5://127.0.0.1:1#http%3A%2F%2Fprivate\nsocks5://127.0.0.1:1#mail%40private\nsocks5://127.0.0.1:1#{SECRET}\nsocks5://127.0.0.1:1#bad%09control\nsocks5://127.0.0.1:1#thislooksLikeAReallyLongToken00001\ntrojan://shortpass@host.invalid#shortpass"
+    );
+    let result = response_json(post(&text).send().await.unwrap()).await;
+    assert_eq!(result["importable_count"], 8);
+    assert_eq!(result["skipped_count"], 1);
+    assert_eq!(
+        result["importable"][0],
+        json!({"line":1,"name":"East","protocol":"socks5","warnings":[]})
+    );
+    assert_eq!(
+        result["importable"][1],
+        json!({"line":3,"name":"West","protocol":"trojan","warnings":["legacy-config-warning"]})
+    );
+    assert_eq!(result["skipped"], json!([{"line":4,"code":"config-parse"}]));
+    for (i, n) in (5..=10).enumerate() {
+        let row = &result["importable"][i + 2];
+        assert_eq!(
+            row["name"],
+            format!("{}-{n}", row["protocol"].as_str().unwrap())
+        );
+    }
+    let wire = result.to_string();
+    for hidden in [
+        SECRET,
+        "://",
+        "@",
+        "private",
+        "shortpass",
+        "control",
+        "LongToken",
+    ] {
+        assert!(!wire.contains(hidden));
+    }
+    assert!(Arc::ptr_eq(&before, &app.control.published().load().config));
+    let no_auth = app
+        .client
+        .post(app.url(path))
+        .json(&json!({"text":""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_limits_include_json_overhead_and_physical_blank_lines() {
+    let app = TestApp::new(|_| {}).await;
+    let path = "/api/v1/x-honk/nodes/preview";
+    let post = |text: &str| {
+        app.client
+            .post(app.url(path))
+            .bearer_auth(SECRET)
+            .json(&json!({"text":text}))
+    };
+    let overhead = json!({"text":""}).to_string().len();
+    for size in [65535, 65536, 65537] {
+        let response = post(&" ".repeat(size - overhead)).send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            if size <= 65536 {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+        );
+    }
+    for lines in [1023, 1024, 1025] {
+        let text = format!("{}bad", "\n".repeat(lines - 1));
+        let response = post(&text).send().await.unwrap();
+        if lines <= 1024 {
+            assert_eq!(response_json(response).await["skipped"][0]["line"], lines);
+        } else {
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+    let warnings = format!(
+        "trojan://p@host.invalid?{}insecure=yes#East\n",
+        "insecure=yes&".repeat(12)
+    )
+    .repeat(20);
+    let result = response_json(post(&warnings).send().await.unwrap()).await;
+    assert_eq!(result["importable_count"], 20);
+    assert_eq!(result["warnings_truncated"], true);
+    assert_eq!(
+        result["importable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["warnings"].as_array().unwrap().len())
+            .sum::<usize>(),
+        128
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn diagnostic_json_requests_reject_duplicate_and_unsupported_media_types() {
     let app = TestApp::new(|_| {}).await;
     for (method, path) in [
         (Method::POST, "/api/v1/probes"),
+        (Method::POST, "/api/v1/x-honk/nodes/preview"),
         (Method::POST, "/api/v1/routing/trace"),
         (Method::POST, "/api/v1/dns/cache/flush"),
         (Method::PATCH, "/api/v1/runtime/settings"),
@@ -269,6 +385,12 @@ async fn diagnostic_json_requests_reject_duplicate_and_unsupported_media_types()
 async fn json_bodies_name_the_failing_field_without_echoing_values() {
     let app = TestApp::new(|_| {}).await;
     for (method, path, body, details) in [
+        (
+            Method::POST,
+            "/api/v1/x-honk/nodes/preview",
+            json!({"text":"", "PRIVATE":1}),
+            json!({"field":"body","kind":"unknown_field"}),
+        ),
         (
             Method::POST,
             "/api/v1/routing/trace",

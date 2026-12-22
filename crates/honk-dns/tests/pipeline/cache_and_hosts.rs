@@ -679,3 +679,61 @@ async fn cancelled_leaders_waiter_reacquires_the_current_epoch() {
     assert!(answer.answer.fresh.revision.is_some());
     assert_eq!(f.run(input(&w)).await.unwrap().source, Source::Cache);
 }
+
+#[tokio::test]
+async fn suppress_client_aaaa_precedes_cache_and_preserves_other_purposes() {
+    let cfg = DnsConfig {
+        strategy: DnsStrategy::PreferIpv6,
+        ..Default::default()
+    };
+    let mut f = Fixture::new(&cfg);
+    f.ex.script("default", 1, Behavior::Ipv4([192, 0, 2, 1]));
+    f.ex.script("default", 28, Behavior::Ip("2001:db8::1".parse().unwrap()));
+    let aaaa = build_dns_query("example.com", 28);
+    let warm = f
+        .run(QueryInput::new(&aaaa, IngressProfile::Tcp))
+        .await
+        .unwrap();
+    assert_eq!(warm.rendered[7], 1);
+    let before = f.ex.count("default", 28);
+    for ingress in [
+        IngressProfile::Tcp,
+        IngressProfile::Udp {
+            advertised_size: 512,
+        },
+    ] {
+        let mut q = QueryInput::new(&aaaa, ingress);
+        q.suppress_client_aaaa = true;
+        let out = f.run(q).await.unwrap();
+        assert_eq!(out.source, Source::Local);
+        assert_eq!(out.answer.status, OutcomeStatus::Accepted);
+        assert!(out.final_upstream().is_none());
+        assert_eq!(response_rcode(&out.rendered), Ok(0));
+        assert_eq!(out.rendered[7], 0);
+    }
+    assert_eq!(f.ex.count("default", 28), before);
+    for ingress in [IngressProfile::Api, IngressProfile::Internal] {
+        let mut q = QueryInput::new(&aaaa, ingress);
+        q.suppress_client_aaaa = true;
+        let out = f.run(q).await.unwrap();
+        assert_eq!(out.rendered[7], 1);
+    }
+    let mut edns = aaaa.clone();
+    edns[10..12].copy_from_slice(&1u16.to_be_bytes());
+    let opt = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+    edns.extend_from_slice(&opt);
+    let mut q = QueryInput::new(&edns, IngressProfile::Tcp);
+    q.suppress_client_aaaa = true;
+    let out = f.run(q).await.unwrap();
+    assert_eq!(out.rendered[7], 0);
+    assert_eq!(&out.rendered[10..12], &[0, 1]);
+    assert!(out.rendered.ends_with(&opt));
+    let a = build_dns_query("example.com", 1);
+    let mut q = QueryInput::new(&a, IngressProfile::Tcp);
+    q.suppress_client_aaaa = true;
+    let out = f.run(q).await.unwrap();
+    assert_eq!(
+        out.rendered[7], 0,
+        "PreferIpv6 must still see the real sibling AAAA answer"
+    );
+}

@@ -329,7 +329,10 @@ impl AliveDialerSet {
         let cached = self.check_url_ips.read().clone();
         let addrs: Vec<SocketAddr> = if cached.is_empty() {
             // Cache miss — one-time resolution via the installed resolver.
-            let resolved = self.resolve_host(hostname, port).await.unwrap_or_default();
+            let resolved = self
+                .resolve_host_in(hostname, port, cancel)
+                .await
+                .unwrap_or_default();
             let ips = Self::merge_check_addrs(resolved, &check_url, port);
             *self.check_url_ips.write() = ips.clone();
             ips
@@ -488,7 +491,7 @@ impl AliveDialerSet {
         let Some(ref prober) = prober_opt else {
             return false;
         };
-        let addrs = match self.check_ips_for_url(url).await {
+        let addrs = match self.check_ips_for_url(url, cancel).await {
             Ok(addrs) => addrs,
             Err(_) => {
                 tracing::debug!("Health check target resolution was locally refused for '{url}'");
@@ -601,7 +604,7 @@ impl AliveDialerSet {
         if !current() {
             return false;
         }
-        let addrs = match self.resolve_host(host, port).await {
+        let addrs = match self.resolve_host_in(host, port, cancel).await {
             Ok(addrs) if !addrs.is_empty() => addrs,
             Ok(_) if !current() => return false,
             Ok(_) => {
@@ -689,6 +692,10 @@ impl AliveDialerSet {
             }
             let outcome = match result {
                 Some(Ok(Ok(elapsed))) => RawProbeOutcome::Connected(elapsed),
+                Some(Ok(Err(error))) if crate::fault::is_local_refusal(&error) => {
+                    drop(observer);
+                    continue;
+                }
                 Some(Ok(Err(error))) => RawProbeOutcome::Io(error.kind()),
                 Some(Err(_)) => RawProbeOutcome::Timeout,
                 None => return any_ok,
@@ -881,6 +888,7 @@ async fn probe_http_addrs(
         name,
     } = request;
     let mut saw_failure = false;
+    let mut last_failure = None;
     for &addr in addrs {
         let deadline = Deadline::now() + timeout;
         let run = async {
@@ -921,16 +929,24 @@ async fn probe_http_addrs(
             Err(Some(r)) => LocalRefusal(r).into(),
             Err(None) => return HttpProbeAttempt::Cancelled { saw_failure },
         };
-        if let Some(observation) = outcome.observation {
-            on_observation(observation);
-        }
         tracing::debug!(node = %node_id, name, %addr, result = ?outcome.result, "HTTP health probe");
         match outcome.result {
-            WarmSuccess(elapsed) => return HttpProbeAttempt::Success(elapsed),
+            WarmSuccess(elapsed) => {
+                if let Some(observation) = outcome.observation {
+                    on_observation(observation);
+                }
+                return HttpProbeAttempt::Success(elapsed);
+            }
             LocalRefusal(_) => return HttpProbeAttempt::LocalRefusal,
-            SetupFailure(_) | ExchangeFailure(_) => saw_failure = true,
+            SetupFailure(_) | ExchangeFailure(_) => {
+                saw_failure = true;
+                last_failure = outcome.observation.or(last_failure);
+            }
             Cancelled => unreachable!(),
         }
+    }
+    if let Some(observation) = last_failure.filter(|_| !cancel.is_cancelled()) {
+        on_observation(observation);
     }
     HttpProbeAttempt::Failed
 }

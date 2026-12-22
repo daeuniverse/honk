@@ -6,95 +6,31 @@ Install, configure, and start honk. honk is an experimental transparent proxy en
 >
 > honk is an alpha release. The default real TC backend loads eBPF programs, attaches TC and cgroup hooks, creates `dae0`/`daens`, changes sysctls, and uses NFQUEUE 320 by default. Keep an out-of-band management path available during the first deployment.
 
-## Linux kernel requirements
+## Pick your datapath in 30 seconds
 
-### Kernel version
+Choose one datapath backend for your topology, then jump to [Installation](#installation) and [Minimal configuration](#minimal-configuration).
 
-```shell
-uname -r
-```
+| Topology | Backend | Minimal config hint | Key prerequisites and gotchas |
+| --- | --- | --- | --- |
+| **Local Linux host (host traffic only)** | TC (default) | Omit `datapath`; set `global.wan_interface: auto` (omit `lan_interface`, never `lo`) | Linux `6.12+`, `ebpf` build, cgroup v2, mounted `bpffs`. |
+| **Linux router / side-router (LAN + host)** | TC (default) | Omit `datapath`; set `global.wan_interface: auto` and `global.lan_interface: br-lan` | Same + NFQUEUE (`nf_tables` + `nfnetlink_queue`). Add explicit `direct(must)` for router management; single-arm gateways are unsupported. |
+| **XDP Gateway (LAN + optional Host)** | `datapath.xdp` | `global.nfqueue_enable: false` + `datapath.xdp` (`lan: eth1`, optional `host: eth0`, `xsk: auto`, optional `wg0?` aux L3 LAN) | `CONFIG_XDP_SOCKETS` (`ebpf`/`packet-ebpf` for `host`). Leave `global.lan_interface`/`wan_interface` unset; no default route on `xdp.lan`/`xdp.wan`; `xsk` defaults to forced `zerocopy` (`auto`/`copy` if NIC lacks zero-copy). |
+| **XDP Host-only (local host egress)** | `datapath.xdp` | `global.nfqueue_enable: false` + `datapath.xdp` (`host: eth0` only) | `ebpf`/`packet-ebpf` build, cgroup v2 root capture, default `workers: 1`. Leave `global.lan_interface`/`wan_interface` unset; needs no physical XDP queues. |
+| **TUN Endpoint (policy-routed L3)** | `datapath.tun` | `global.nfqueue_enable: false` + `datapath.tun` (`name`, `address4`/`address6`, `table`, `rule_priority`, `capture`) | `/dev/net/tun`. IPv4 requires `net.ipv4.conf.all.rp_filter` set to `0` or `2` (strict `1` rejects startup). Leave `global.lan_interface`/`wan_interface` unset; `pname()` needs `host_facts: true`, `queues: 1`, and `packet-ebpf`; no `mac()` or nonzero marks. |
 
-- Only Linux is supported. The real transparent datapath must run as `root`.
-- The TC backend requires Linux `6.12+`: compiled routing needs synchronous map-in-map publication, and honk rejects older kernels before loading its TC eBPF objects.
-- `netkit` is optional. honk falls back to veth when the kernel does not support it. XDP physical capture needs `CONFIG_XDP_SOCKETS`; TUN needs `/dev/net/tun` (`CONFIG_TUN`).
+See [Capture backend selection](./reference/global.md#capture-backend-selection) for the full backend contract, or jump straight to the [XDP](#xdp-gateway-and-host-egress) and [TUN](#tun-endpoint) starter snippets below.
 
-`lan_interface` intercepts traffic entering the gateway from the LAN. `wan_interface` intercepts traffic originated by the gateway itself:
+> **Migrating from `dae` or older `honk`?**
+>
+> Start with the [Quick Migration Guide](../migration/en/quick-migration.md). It maps `dae` syntax and routing differences, old flat `datapath` keys to nested `tc`/`xdp`/`tun` blocks, legacy DNS to DNS v2, `policy: honk`/`min` to `score`, `vless_mode` removal, and `--store db` recovery.
 
-- LAN only: intercept forwarded traffic only.
-- WAN only: intercept locally originated traffic only.
-- Both: intercept forwarded and locally originated traffic.
-- `wan_interface: auto` follows the lowest-metric IPv4 default route.
+## Requirements
 
-### Kernel configuration
+- **Linux kernel**: Only Linux is supported. The default TC backend requires Linux `6.12+` (with eBPF, TCX, cgroup v2, and mounted `bpffs` at `/sys/fs/bpf`). Physical XDP requires `CONFIG_XDP_SOCKETS`; TUN requires `/dev/net/tun` (`CONFIG_TUN`).
+- **Privileges**: Real transparent datapaths must run as `root` (requiring `CAP_BPF`, `CAP_NET_ADMIN`, and network namespace/mount/sysctl privileges). For unprivileged testing without traffic interception, see [Unprivileged development](#unprivileged-development).
+- **Geo data (optional)**: `geosite.dat` and `geoip.dat` are only required when your rules reference `geosite:` or `geoip:`; see [GeoIP and Geosite](#geoip-and-geosite).
 
-Desktop and server distributions usually enable the required features. Check them explicitly on minimal systems such as OpenWrt, Armbian, and VyOS. Display the current kernel configuration with:
-
-```shell
-zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
-```
-
-The TC backend needs at least these kernel options:
-
-```text
-CONFIG_BPF=y
-CONFIG_BPF_SYSCALL=y
-CONFIG_BPF_JIT=y
-CONFIG_CGROUP_BPF=y
-CONFIG_NET_SCHED=y
-CONFIG_NET_CLS_ACT=y
-CONFIG_NET_XGRESS=y
-CONFIG_NET_NS=y
-```
-
-The TCX backend needs `CONFIG_NET_XGRESS`. `CONFIG_NET_CLS_ACT` selects that hidden option, not legacy `CONFIG_NET_CLS_BPF` or `CONFIG_NET_SCH_INGRESS`. XDP auxiliary LANs and Host egress also use TCX. See [hook and qdisc ownership](./design/datapath.md#interface-hook-sets).
-
-On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`. TC enables held-first-packet UDP by default and needs:
-
-```text
-CONFIG_NF_TABLES=y|m
-CONFIG_NF_TABLES_INET=y|m
-CONFIG_NFT_CT=y|m
-CONFIG_NFT_QUEUE=y|m
-CONFIG_NETFILTER_NETLINK_QUEUE=y|m
-```
-
-honk relies on kernel module autoloading for `nfnetlink_queue` and `nft_queue`. On a system with autoloading disabled, load both with `modprobe` and list them in `/etc/modules-load.d/`.
-
-The TC backend requires cgroup v2 with `CONFIG_CGROUP_BPF` and attaches socket-identity hooks and the TCP `sock_ops` program `honk_tcp_passive` to the root cgroup. Startup fails if either is unavailable. A legacy program with flags=0 that occupies the root cgroup's `sock_ops` slot also prevents startup, even one attached with `bpftool cgroup attach`. XDP Host process-name rules require cgroup2 root capture; TUN `host_facts` uses the same root cgroup2 socket identity.
-
-`honk_tcp_passive` receives every host TCP `sock_ops` callback, several per connection. It returns immediately for sockets outside honk's namespace. TCP ownership proof needs no in-kernel BTF, ftrace, or built-in IPv6 support; an external raw BTF file is enough.
-
-For the TC backend, startup loads raw BTF for its target and for the process-name and receive-trace offsets. It selects the file in this order. XDP capture, XDP Host and TUN `host_facts` instead read the running kernel's `/sys/kernel/btf/vmlinux` and any required module BTF (`nf_conntrack`, `tun`) directly; `HONK_VMLINUX_BTF` applies only to the TC loader.
-
-1. The file specified by `HONK_VMLINUX_BTF`.
-2. `/sys/kernel/btf/vmlinux` when no override is set.
-3. `/usr/lib/debug/boot/vmlinux` when the preceding default path is unreadable. OpenWrt's `vmlinux-btf` package installs this file.
-
-On TC, the optional native UDP receive-trace fallback attaches fentry/fexit programs only with the native API attached and `native_api.record_flows` enabled. It runs when UDP receive-priority ancillary metadata is unavailable, requires the in-kernel BTF and ftrace (`HONK_VMLINUX_BTF` does not substitute), and degrades without them:
-
-```text
-CONFIG_DEBUG_INFO_BTF=y
-CONFIG_FUNCTION_TRACER=y
-CONFIG_DYNAMIC_FTRACE=y
-```
-
-A missing or incompatible `udp_recvmsg` or `udpv6_recvmsg` hook disables the fallback for that socket family only. Both families require the shared `__skb_recv_udp` hook. honk does not retry a partial or failed fallback attachment when it reloads a listener. Restart honk after changing kernel or BTF support. See [receive-trace ownership](./design/control-plane.md#startup-and-shutdown).
-
-### bpffs
-
-Pin TC and TUN `host_facts` eBPF maps on bpffs, not an ordinary directory:
-
-```shell
-sudo install -d -m 0755 /sys/fs/bpf
-mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
-mountpoint /sys/fs/bpf
-```
-
-If the system does not mount bpffs automatically, add this entry to `/etc/fstab`:
-
-```fstab
-bpf /sys/fs/bpf bpf defaults 0 0
-```
+For required kernel flags, NFQUEUE modules, `sock_ops` and BTF lookup order, UDP receive-trace fallback, and `bpffs` mounting (especially on OpenWrt, Armbian, or VyOS), see [Kernel prerequisites and runtime details](#kernel-prerequisites-and-runtime-details).
 
 ## Installation
 
@@ -233,7 +169,13 @@ sh ci/ebpf-objects.sh build packet-ebpf
 
 ## Minimal configuration
 
-Start with a direct-only configuration to verify the datapath, then add subscriptions or proxy nodes. Replace `br-lan` with the LAN interface receiving client traffic. Remove `lan_interface` to intercept only local traffic. To use XDP or TUN instead of TC, set [`datapath`](./reference/global.md#capture-backend-selection).
+Start with a direct-only TC configuration to verify the datapath, then add subscriptions or proxy nodes. On TC, `lan_interface` intercepts forwarded client traffic from the LAN and `wan_interface` intercepts locally originated traffic (`wan_interface: auto` follows the lowest-metric IPv4 default route):
+
+- LAN only: intercept forwarded traffic only.
+- WAN only: intercept locally originated traffic only (remove `lan_interface`).
+- Both: intercept forwarded and locally originated traffic.
+
+Replace `br-lan` with the LAN interface receiving client traffic. To use XDP or TUN instead of TC, see [XDP gateway and Host egress](#xdp-gateway-and-host-egress), [TUN Endpoint](#tun-endpoint), and [`datapath`](./reference/global.md#capture-backend-selection).
 
 ```dae
 global {
@@ -291,13 +233,109 @@ routing {
 }
 ```
 
+> **Recommended group policies for production**
+>
+> The minimal example above uses `policy: fixed(0)` (a `selector` alias) for upstream `dae` syntax compatibility. For multi-node deployments, prefer `policy: score` (Score v2, which adapts automatically using real TCP/UDP flow health and probes with zero tuning knobs) for automatic groups, and `policy: selector` (with optional `default:`) for manual switching. See [Group policies](./reference/groups.md#policies) and [Score policy](./reference/groups.md#score-policy).
+
 When a proxy server uses a hostname, add an independent bootstrap resolver under `global` to avoid recursive DNS interception:
 
 ```dae
 bootstrap_resolver: '1.1.1.1:53'
 ```
 
-See the [configuration guide](configuration.md) for the complete configuration flow. The repository's `config.dae`, `config.min.dae`, and `example.dae` contain example interfaces or nodes and must be adapted before deployment.
+See the [configuration guide](configuration.md) for the complete configuration flow. The repository root also ships three ready-to-adapt templates (replace placeholder interfaces, nodes, and credentials before deployment):
+
+- `config.min.dae` — minimal TC / `--mock-ebpf` starter (upstream `dae`-syntax compatible).
+- `config.dae` — modern English production template with Score v2 (`policy: score`), DNS v2 (`cache {}`, `resolver {}`, flat `routing {}`), and Clash/Native API setup (also installed as `/etc/honk/example.dae` by distribution packages).
+- `example.dae` — annotated Simplified Chinese template walking through datapath selection, protocols, Score v2, and DNS v2.
+
+### XDP gateway and Host egress
+
+To run the Linux XDP backend instead of TC, disable NFQUEUE (`true` is rejected on XDP), leave `global.lan_interface` and `global.wan_interface` unset, and declare `datapath { xdp { ... } }`:
+
+```dae
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    xdp {
+        lan: eth1
+        host: eth0
+        xsk: auto
+    }
+}
+
+routing {
+    fallback: direct
+}
+```
+
+- Replace `eth1` with your physical LAN interface and `eth0` with the router's own egress interface (`host` requires an `ebpf` or `packet-ebpf` build). Never place an interface carrying a default route in `xdp.lan` or `xdp.wan`.
+- For **Host-only XDP** on a single Linux machine (no physical LAN capture), remove `lan: eth1` and keep only `host: eth0`.
+- To also capture an optional WireGuard or raw-IP auxiliary LAN alongside a physical LAN, list it with `?`, for example `lan: eth1, wg0?`.
+- Omitting `xsk` defaults to forced `zerocopy`; keep `xsk: auto` (or `xsk: copy`) on virtual NICs or drivers without AF_XDP zero-copy.
+- Before switching `fallback` to a proxy group, add explicit local-bypass rules such as `dip(geoip: private) && !dport(53) -> direct(must)`. See [Capture backend selection](./reference/global.md#capture-backend-selection).
+
+### TUN Endpoint
+
+To use a policy-routed Linux TUN interface instead of TC or XDP, first confirm `net.ipv4.conf.all.rp_filter` is `0` or `2` (strict `1` rejects IPv4 TUN startup), set `nfqueue_enable: false`, leave `global.lan_interface` and `global.wan_interface` unset, and declare `datapath { tun { ... } }`:
+
+```dae
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    tun {
+        name: honk0
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128
+        table: 202
+        rule_priority: 10000
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+
+routing {
+    fallback: direct
+}
+```
+
+- For IPv4-only hosts, remove `address6` and `::/0`.
+- `rule_priority: 10000` reserves five consecutive RPDB priorities (`10000`–`10004`), which must be unused.
+- To match process names with `pname(...)` on TUN, add `host_facts: true` (requires `queues: 1` and a `packet-ebpf`/`ebpf` build). TUN does not support `mac()` rules or nonzero routing marks. See [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint).
+
+### DNS v2
+
+For new configurations, prefer honk's DNS v2 pipeline (`cache {}` + flat `routing {}`, plus optional `resolver {}` and `node_host {}`). Pair this starter with `global { bootstrap_resolver: '223.5.5.5:53' }`, a declared `proxy` group, and `geosite.dat`:
+
+```dae
+dns {
+    cache {}
+
+    upstream {
+        alidns: 'udp://223.5.5.5:53' -> direct
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+
+    routing {
+        qname(geosite: cn) -> alidns
+        fallback: googledns
+    }
+}
+```
+
+Do not mix flat `routing {}` with legacy `request {}`/`response {}`, or `cache {}` with legacy `optimistic_cache*`/`max_cache_size` scalars (even across `include` files). For hedged resolvers and anti-pollution split-DNS (`accept: resp_ip(geoip: cn)`), see the [configuration guide](configuration.md), `config.dae`, and [DNS resolver pipelines](./reference/dns.md#resolver-pipelines).
 
 ### Side-router LAN clients
 
@@ -540,7 +578,7 @@ The backup does not restore `/usr/bin/honk-core`, kernel modules or geodata pack
 
 The image `ghcr.io/daeuniverse/honk` on [GitHub Container Registry](https://github.com/daeuniverse/honk/pkgs/container/honk) contains the musl `full` release binary and the GeoIP and Geosite files pinned by the repository. The build checks every download against its SHA-256 checksum. Each release is tagged with its version without the `v`, for example `ghcr.io/daeuniverse/honk:0.1.0-beta.4`. `latest` follows formal releases only, never pre-releases. Images are published for linux/amd64 and linux/arm64. Pulling needs no login.
 
-The container runs privileged in the host's network and PID namespaces. It needs that access because honk loads and attaches eBPF programs, creates `dae0` and the `daens` namespace, changes sysctls, and pins maps on the host's bpffs. It therefore changes the host exactly as a native installation does and provides no isolation. The host must meet the [kernel requirements](#linux-kernel-requirements), including Linux 6.12+ and a mounted bpffs.
+The container runs privileged in the host's network and PID namespaces. It needs that access because honk loads and attaches eBPF programs, creates `dae0` and the `daens` namespace, changes sysctls, and pins maps on the host's bpffs. It therefore changes the host exactly as a native installation does and provides no isolation. The host must meet the [kernel prerequisites](#kernel-prerequisites-and-runtime-details), including Linux 6.12+ and a mounted bpffs.
 
 Prepare `/etc/honk/config.dae` and `/var/lib/honk` as in [Minimal configuration](#minimal-configuration), then start the repository's `docker-compose.yml` with the release version in `.env`:
 
@@ -678,6 +716,89 @@ sudo systemctl stop honk-core
 
 Do not use `kill -9` for routine shutdown. honk closes datapath admission, fences NFQUEUE, then removes hooks and links. Only one real datapath instance may run on a host; `/run/honk-core.lock` prevents fixed-resource conflicts.
 
+## Kernel prerequisites and runtime details
+
+### Kernel version
+
+```shell
+uname -r
+```
+
+- Only Linux is supported. The real transparent datapath must run as `root`.
+- The TC backend requires Linux `6.12+`: compiled routing needs synchronous map-in-map publication, and honk rejects older kernels before loading its TC eBPF objects.
+- `netkit` is optional. honk falls back to veth when the kernel does not support it. XDP physical capture needs `CONFIG_XDP_SOCKETS`; TUN needs `/dev/net/tun` (`CONFIG_TUN`).
+
+### Kernel configuration
+
+Desktop and server distributions usually enable the required features. Check them explicitly on minimal systems such as OpenWrt, Armbian, and VyOS. Display the current kernel configuration with:
+
+```shell
+zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
+```
+
+The TC backend needs at least these kernel options:
+
+```text
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_CGROUP_BPF=y
+CONFIG_NET_SCHED=y
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_XGRESS=y
+CONFIG_NET_NS=y
+```
+
+The TCX backend needs `CONFIG_NET_XGRESS`. `CONFIG_NET_CLS_ACT` selects that hidden option, not legacy `CONFIG_NET_CLS_BPF` or `CONFIG_NET_SCH_INGRESS`. XDP auxiliary LANs and Host egress also use TCX. See [hook and qdisc ownership](./design/datapath.md#interface-hook-sets).
+
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`. TC enables held-first-packet UDP by default and needs:
+
+```text
+CONFIG_NF_TABLES=y|m
+CONFIG_NF_TABLES_INET=y|m
+CONFIG_NFT_CT=y|m
+CONFIG_NFT_QUEUE=y|m
+CONFIG_NETFILTER_NETLINK_QUEUE=y|m
+```
+
+honk relies on kernel module autoloading for `nfnetlink_queue` and `nft_queue`. On a system with autoloading disabled, load both with `modprobe` and list them in `/etc/modules-load.d/`.
+
+The TC backend requires cgroup v2 with `CONFIG_CGROUP_BPF` and attaches socket-identity hooks and the TCP `sock_ops` program `honk_tcp_passive` to the root cgroup. Startup fails if either is unavailable. A legacy program with flags=0 that occupies the root cgroup's `sock_ops` slot also prevents startup, even one attached with `bpftool cgroup attach`. XDP Host process-name rules require cgroup2 root capture; TUN `host_facts` uses the same root cgroup2 socket identity.
+
+`honk_tcp_passive` receives every host TCP `sock_ops` callback, several per connection. It returns immediately for sockets outside honk's namespace. TCP ownership proof needs no in-kernel BTF, ftrace, or built-in IPv6 support; an external raw BTF file is enough.
+
+For the TC backend, startup loads raw BTF for its target and for the process-name and receive-trace offsets. It selects the file in this order. XDP capture, XDP Host and TUN `host_facts` instead read the running kernel's `/sys/kernel/btf/vmlinux` and any required module BTF (`nf_conntrack`, `tun`) directly; `HONK_VMLINUX_BTF` applies only to the TC loader.
+
+1. The file specified by `HONK_VMLINUX_BTF`.
+2. `/sys/kernel/btf/vmlinux` when no override is set.
+3. `/usr/lib/debug/boot/vmlinux` when the preceding default path is unreadable. OpenWrt's `vmlinux-btf` package installs this file.
+
+On TC, the optional native UDP receive-trace fallback attaches fentry/fexit programs only with the native API attached and `native_api.record_flows` enabled. It runs when UDP receive-priority ancillary metadata is unavailable, requires the in-kernel BTF and ftrace (`HONK_VMLINUX_BTF` does not substitute), and degrades without them:
+
+```text
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+```
+
+A missing or incompatible `udp_recvmsg` or `udpv6_recvmsg` hook disables the fallback for that socket family only. Both families require the shared `__skb_recv_udp` hook. honk does not retry a partial or failed fallback attachment when it reloads a listener. Restart honk after changing kernel or BTF support. See [receive-trace ownership](./design/control-plane.md#startup-and-shutdown).
+
+### bpffs
+
+Pin TC and TUN `host_facts` eBPF maps on bpffs, not an ordinary directory:
+
+```shell
+sudo install -d -m 0755 /sys/fs/bpf
+mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+mountpoint /sys/fs/bpf
+```
+
+If the system does not mount bpffs automatically, add this entry to `/etc/fstab`:
+
+```fstab
+bpf /sys/fs/bpf bpf defaults 0 0
+```
+
 ## Unprivileged development
 
 `--mock-ebpf` can exercise configuration, API, DNS, and userspace outbounds, but it never intercepts real traffic.
@@ -717,10 +838,10 @@ cargo run --release -p honk-core -- \
 
 | Symptom | Action |
 | --- | --- |
-| `bpf-linker` is missing | Install it as shown in the source-build section and add Cargo's bin directory to PATH. |
+| `bpf-linker` is missing | Install it as shown in [Build from source](#build-from-source) and add Cargo's bin directory to PATH. |
 | `no BTF parsed for object` | Clear `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`, rebuild the eBPF object, and confirm `.BTF` with `readelf`. |
 | The kernel or verifier rejects compiled routing | Use Linux `6.12+` with BPF/BTF and freplace support. Keep the full verifier log and the generated rule attribution; do not bypass the startup failure. |
-| Pinning a map returns `Invalid argument` | `/sys/fs/bpf` is not bpffs; mount it as shown above. |
+| Pinning a map returns `Invalid argument` | `/sys/fs/bpf` is not bpffs; mount it as shown in [bpffs](#bpffs). |
 | Mock mode starts but traffic bypasses honk | This is expected. Build with the `ebpf` feature and run as root. |
 | NFQUEUE is disabled or queue 320 is busy | Check nftables/NFQUEUE kernel support, the queue owner, and stale honk instances. Set `nfqueue_enable: false` only when staging is intentionally unnecessary. |
 | Traffic fails after stopping OpenWrt's firewall | Stopping the firewall can remove honk's `inet honk_nfqueue` table and `udp_decision` chain. Start the firewall again, then restart the honk service. The firewall manager must leave both objects intact while honk runs. |
@@ -730,10 +851,13 @@ cargo run --release -p honk-core -- \
 | On a single-arm gateway, clients bypass honk or forwarded traffic is dropped | Set `send_redirects` to `0` for `all` and the LAN interface, and `net.ipv4.conf.all.rp_filter` to `0`. See [Single-arm gateways](#single-arm-gateways); if direct traffic still fails, see [Direct traffic fails](#direct-traffic-fails). |
 | VLESS/VMess reports `No handler for protocol` | The build lacks `rprx`; use the default features or add `rprx` explicitly. |
 | A Geo rule fails to load | Put `geoip.dat`/`geosite.dat` in the configured `data_dir`, or verify the documented legacy/share search locations; remove unused Geo rules if not needed. |
+| XDP rejects startup (`xsk` bind, default route, or TC interfaces) | Set `xsk: auto` (or `xsk: copy`) if the NIC lacks AF_XDP zero-copy, leave `global.lan_interface`/`wan_interface` unset, set `nfqueue_enable: false`, and put default-route host egress in `xdp.host` instead of `xdp.wan`. |
+| IPv4 TUN rejects startup on `rp_filter` | Set `net.ipv4.conf.all.rp_filter` to `0` or `2` (strict `1` rejects IPv4 TUN startup), set `nfqueue_enable: false`, and leave `global.lan_interface`/`wan_interface` unset. |
 | A GNU binary does not execute on VyOS or a minimal system | Use the musl release for the same architecture. |
 
 ## Further reading
 
+- [Quick migration guide](../migration/en/quick-migration.md)
 - [Configuration guide](configuration.md)
 - [Global configuration](reference/global.md)
 - [Nodes and protocols](reference/nodes.md)
@@ -744,7 +868,9 @@ cargo run --release -p honk-core -- \
 - [CLI](reference/cli.md)
 - [Architecture overview](design/overview.md)
 
-## Check parser changes
+## Contributor appendix: check parser changes
+
+This section is for contributors modifying honk's configuration parser or CI gates; users deploying honk can skip it.
 
 From the repository root, run `just parser-ci` with the pinned stable Rust compiler, Go 1.26 or newer, Python 3.11 or newer, and network access. Case instructions are in `crates/honk-config/conformance/README.md`; oracle and licence details are in `tools/dae-parse/README.md`.
 

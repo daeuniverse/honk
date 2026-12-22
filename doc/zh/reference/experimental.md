@@ -39,28 +39,23 @@ assets {
 
 `native_api`、`clash_api` 和 `cache_file` 中仍有效的键都只在启动时生效：改配置后要重启，SIGHUP 会拒绝改动其中任一键的候选配置，当前 listener 和配置 generation 保持不变。`cache_file` 的旧版字段除外，见[旧版字段](#旧版字段)。
 
-### `udp_nfqueue`
-
-`experimental.udp_nfqueue.enabled` 已弃用，会产生迁移警告。在 TC 上，全局键优先；未设全局键时采用旧 `enabled` 值（旧空块为 `false`）。两处均省略才保留 TC 默认的 `true`。
-
-XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
-
-下例使用 TC（未指定 `datapath`），全局键优先，NFQUEUE 保持关闭：
-
-```dae
-global {
-    nfqueue_enable: false
-}
-experimental {
-    udp_nfqueue {
-        enabled: true
-    }
-}
-```
-
 ## `native_api`
 
 原生 API 需要显式启用的 `native-api` Cargo feature。用 `--features native-api` 或 `--features native-ui` 构建，或直接用 full 发布版本、名字里带 `-native-api` 的发布版本。它不依赖 `clash-api`。listener 默认关闭；没编译该 feature 却在配置里启用时，启动会报错。
+
+推荐快速起步（full 发布版本或 `--features native-ui`，管理员密码登录 + 内嵌 doona UI + 在线编辑配置）：
+
+```dae
+experimental {
+    native_api {
+        enabled: true
+        listen: '127.0.0.1:9527'
+        password_auth: true # 或省略 password_auth 并改设 secret: 'replace-with-strong-token'
+        ui: 'embedded' # 需要包含 native-ui feature 的构建
+        config_write: true
+    }
+}
+```
 
 字段直接写在 `experimental` 下时，启动会报 `native API setting belongs inside native_api { }`；把字段移进嵌套块。`unknown experimental setting` 表示该 key 不属于任何 experimental 小节；`enabled` 和 `secret` 也会报这个错误，因为它们属于多个块。`native-api feature is required` 表示构建缺少该 feature，而 `enabled` 为 true。
 
@@ -84,6 +79,8 @@ experimental {
 | `record_logs` | `true` | 在获准的 `/logs` SSE 需求或显式运行时设置下，允许保留 60 秒内的 512 条结构化日志。 |
 | `record_dns_log` | `true` | 在成功的 `/dns/log` GET 或显式运行时设置下，允许记录客户端 DNS 历史，最多 512 条、8 MiB。 |
 | `config_write` | `false` | 允许整源替换并 reload 已接受的主文件和 `include`。见 [`native_api.config_write`](#native_apiconfig_write)。 |
+
+使用静态 Bearer token 与本地 UI 目录的示例：
 
 ```dae
 experimental {
@@ -116,6 +113,7 @@ token 至少 16 字节，并且不可预测。token 模式下，已启用的 lis
 ```dae
 experimental {
     native_api {
+        enabled: true
         listen: '127.0.0.1:9527'
         allow_anonymous_loopback: true
     }
@@ -199,7 +197,7 @@ Host 和 Origin 的检查独立于认证：
 
 ### Geodata 来源
 
-配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和 content encoding。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。
+配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和不支持的内容编码。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。
 
 用 `assets.geodata.route` 或已存储的路由，可以让下载走路由规则，或改为经过某个代理组；路由承载不了请求时不会退回直连。每次更新都用当时适用的配置来源、已存储来源或内置来源。[主文件条目与 geodata 契约](./api.md#主文件条目与-geodata-管理)说明了网络期限、按已验证字节激活和部分耐久替换，不承诺回滚。
 
@@ -228,7 +226,7 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 
 能不能读正文和能不能写入是两件事。含凭据的源可以读，但正文被遮蔽，遮蔽后的正文不能回写。Selector 写入、受限组 PATCH，以及主文件的创建和删除，都走同一套来源写权限。自动策略里的固定成员只在运行时生效，不写回来源。
 
-源 PUT 的 `If-Match` 按磁盘字节的 SHA-256 求值，遵循 RFC 9110：strong tag、列表或多个 field line、`*` 都能匹配，weak tag 永不匹配。写完后还要执行真正的 reload 操作。写入完成不等于激活成功；不与其他编辑者协调的外部编辑器仍可能抢在最后一次检查和改名之间写入。受限组 PATCH 复用同一套来源事务，但要求已接受的组 ETag 或配置 ETag，并在写入前和激活前各检查一次；源和依赖分别检查，这个 revision 不是磁盘 hash。失败后如何恢复，见 [API 契约](./api.md#主文件条目与-geodata-管理)。
+源 PUT 的 `If-Match` 按磁盘字节的 SHA-256 求值，遵循 RFC 9110：strong tag、列表或多个 field line、`*` 都能匹配，weak tag 永不匹配。写完后还要执行真正的 reload 操作。写入完成不等于激活成功；不与其他编辑者协调的外部编辑器仍可能抢在最后一次检查和改名之间写入。受限组 PATCH 复用同一套来源事务，但要求已接受的组 ETag 或配置 ETag，并在写入前和激活前各检查一次；源和依赖分别检查，这个 revision 不是磁盘 hash。失败后如何恢复，见 [API 契约](./api.md#配置来源校验与操作)。
 
 ### 探测目标
 
@@ -297,7 +295,7 @@ experimental {
 
 原生 API 没启用时，`default_mode` 接受 `Rule`、`Global` 和 `Direct`，不区分大小写。`cache_file.enabled: true` 且缓存里有有效的 Clash 模式时，以缓存为准；缓存值或配置值无效时回退到 `Rule`。
 
-启用原生 API 后，两个 API 共用同一个临时模式 owner，既不恢复也不持久化模式，启动时用 `Rule`。已接受的显式激活（哪怕只是 no-op）都会在后端重置成功后恢复 `Rule`；provider 刷新或网络刷新则保留当前模式。如果提交后重置失败，honk 保留原模式、关闭 admission，并返回 `CommittedDegraded`。`Global` 模式绑定稳定的节点或组身份；刷新把目标移除后，honk 会拒绝新的流量。见[运行时模式](./api.md#连接关闭模式与数据面生命周期)。
+启用原生 API 后，两个 API 共用同一个临时模式，启动时使用 `Rule`。显式配置激活保留模式，只有当所选 `Global` 目标 ID 不再存在时才回退至 `Rule`。provider 或网络刷新保留模式，目标消失时拒绝新流量。见[运行时模式](./api.md#连接关闭模式与数据面生命周期)。
 
 ## `cache_file`
 
@@ -332,12 +330,6 @@ experimental {
     }
 }
 ```
-
-### 旧版字段
-
-`path`、`cache_id` 和 `store_fakeip` 已不再是设置项。它们仍能解析，但只产生 `legacy-cache-file` warning，不起作用；SIGHUP 也不会因修改它们而拒绝。`path` 和 `cache_id` 只在导入旧 `cache.db` 时读取一次，见[从 `cache.db` 升级](#从-cachedb-升级)。
-
-`path` 省略或为空时指 `cache.db`；`cache_id` 省略时为 `""`，也就是 key 不带前缀。
 
 ### 持久化的状态
 
@@ -386,8 +378,35 @@ honk 按文件和 `cache_id` 在状态数据库里记录导入进度；旧版本
 
 `cache_id` 为空时，honk 随后删掉 `cache.db` 及其 `-wal`、`-shm`，但保留 `cache.db.corrupt-*` 副本。`cache_id` 非空时，这个文件可能被其他实例共用，honk 会保留它，只记一条 warning。之后旧版本再启动时找不到 `cache.db`，运行时状态从空开始。
 
+## 旧版字段
+
+### `udp_nfqueue`
+
+`experimental.udp_nfqueue.enabled` 已弃用，请改用 `global.nfqueue_enable`；继续保留会产生迁移警告。在 TC 上，全局键优先；未设全局键时采用旧 `enabled` 值（旧空块为 `false`）。两处均省略才保留 TC 默认的 `true`。
+
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
+
+下例使用 TC（未指定 `datapath`），全局键优先，NFQUEUE 保持关闭：
+
+```dae
+global {
+    nfqueue_enable: false
+}
+experimental {
+    udp_nfqueue {
+        enabled: true
+    }
+}
+```
+
+### 已移除的 `cache_file` 字段
+
+`path`、`cache_id` 和 `store_fakeip` 已不再是设置项。它们仍能解析，但只产生 `legacy-cache-file` warning，不起作用；SIGHUP 也不会因修改它们而拒绝。`path` 和 `cache_id` 只在导入旧 `cache.db` 时读取一次，见[从 `cache.db` 升级](#从-cachedb-升级)。
+
+`path` 省略或为空时指 `cache.db`；`cache_id` 省略时为 `""`，也就是 key 不带前缀。
+
 ## 相关文档
 
-- [Clash API 参考](./api.md)
+- [API 参考（原生与 Clash）](./api.md)
 - [NFQUEUE 设计](../design/nfqueue.md)
 - [全局配置参考](./global.md)

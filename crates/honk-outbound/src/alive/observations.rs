@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 /// Timing captured at the successful exchange, before retries or cleanup.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeMeasurement {
     pub latency: Duration,
     pub observed_at: SystemTime,
@@ -90,6 +90,13 @@ pub struct GroupHealthObservation {
     pub member_id: Uuid,
     pub node_id: Uuid,
     pub observation: HealthObservation,
+    stability: StabilityWindow,
+}
+
+impl GroupHealthObservation {
+    pub fn stability(&self) -> ProbeStability {
+        self.stability.report()
+    }
 }
 
 pub struct UrlProbeMember {
@@ -98,45 +105,138 @@ pub struct UrlProbeMember {
     pub native: Option<GroupProbeContext>,
 }
 
-/// Healthy-only latency statistics for one retained key; absent while the key is unavailable.
+/// Per-key probe statistics. Only the latency averages are hidden on failure.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HealthAverages {
     /// Halving average `(prev + sample) / 2`, the formula URLTest ranks by.
     pub moving: Option<Duration>,
     /// Arithmetic mean of the newest `AVG_WINDOW` successful probes, fewer while warming up.
     pub avg10: Option<Duration>,
+    pub stability: ProbeStability,
 }
 
 const AVG_WINDOW: usize = 10;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeStability {
+    pub attempts: u8,
+    pub successes: u8,
+    pub jitter: Option<Duration>,
+}
+
+impl HealthAverages {
+    pub const WINDOW: u8 = AVG_WINDOW as u8;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StabilityWindow {
+    outcome_bits: u16,
+    outcome_count: u8,
+    recent_rtt: [Duration; 2],
+}
+
+impl StabilityWindow {
+    fn fold(&mut self, observation: HealthObservation) {
+        self.outcome_count = (self.outcome_count + 1).min(HealthAverages::WINDOW);
+        self.outcome_bits = (self.outcome_bits << 1) & ((1 << AVG_WINDOW) - 1);
+        if let (HealthState::Healthy, Some(rtt)) = (observation.state, observation.latency) {
+            self.outcome_bits |= 1;
+            self.recent_rtt = [self.recent_rtt[1], rtt];
+        }
+    }
+
+    fn report(&self) -> ProbeStability {
+        let successes = self.outcome_bits.count_ones() as u8;
+        ProbeStability {
+            attempts: self.outcome_count,
+            successes,
+            jitter: (successes >= 2).then(|| self.recent_rtt[1].abs_diff(self.recent_rtt[0])),
+        }
+    }
+}
+
 /// Fed only by native probe observations, never by the legacy restored/traffic collections.
-#[derive(Default)]
 pub(super) struct LatencyAverages {
     moving: Option<Duration>,
-    recent: [Duration; AVG_WINDOW],
+    recent: [ProbeMeasurement; AVG_WINDOW],
     count: usize,
 }
 
+impl Default for LatencyAverages {
+    fn default() -> Self {
+        Self {
+            moving: None,
+            recent: [ProbeMeasurement {
+                observed_at: SystemTime::UNIX_EPOCH,
+                latency: Duration::ZERO,
+            }; AVG_WINDOW],
+            count: 0,
+        }
+    }
+}
+
 impl LatencyAverages {
-    fn fold(&mut self, latency: Duration) {
+    fn fold(&mut self, observation: HealthObservation) {
+        let (HealthState::Healthy, Some(latency)) = (observation.state, observation.latency) else {
+            return;
+        };
         self.moving = Some(self.moving.map_or(latency, |moving| (moving + latency) / 2));
-        self.recent[self.count % AVG_WINDOW] = latency;
+        self.recent[self.count % AVG_WINDOW] = ProbeMeasurement {
+            observed_at: observation.observed_at,
+            latency,
+        };
         self.count += 1;
     }
 
-    fn report(&self) -> HealthAverages {
+    fn report(&self, stability: ProbeStability) -> HealthAverages {
         let filled = self.count.min(AVG_WINDOW);
         HealthAverages {
             moving: self.moving,
-            avg10: (filled > 0)
-                .then(|| self.recent[..filled].iter().sum::<Duration>() / filled as u32),
+            avg10: (filled > 0).then(|| {
+                self.recent[..filled]
+                    .iter()
+                    .map(|sample| sample.latency)
+                    .sum::<Duration>()
+                    / filled as u32
+            }),
+            stability,
         }
+    }
+
+    fn history(&self) -> Vec<ProbeMeasurement> {
+        let filled = self.count.min(AVG_WINDOW);
+        let start = if self.count > AVG_WINDOW {
+            self.count % AVG_WINDOW
+        } else {
+            0
+        };
+        let (newer, older) = self.recent[..filled].split_at(start);
+        let mut history = Vec::with_capacity(filled);
+        history.extend_from_slice(older);
+        history.extend_from_slice(newer);
+        history
     }
 }
 
 pub(super) struct RetainedHealth {
     observation: HealthObservation,
     averages: LatencyAverages,
+    stability: StabilityWindow,
+}
+
+impl RetainedHealth {
+    fn sample(&self) -> (HealthObservation, HealthAverages) {
+        let stability = self.stability.report();
+        let averages = if self.observation.state == HealthState::Healthy {
+            self.averages.report(stability)
+        } else {
+            HealthAverages {
+                stability,
+                ..Default::default()
+            }
+        };
+        (self.observation, averages)
+    }
 }
 
 const GROUP_SAMPLES: usize = 4096;
@@ -166,21 +266,35 @@ fn stale(
 
 impl HealthHistory {
     // ponytail: at most 4096 fixed-size group tuples; add an index only if probe cost warrants it.
-    fn record_group(&mut self, sample: GroupHealthObservation) -> bool {
+    fn record_group(&mut self, mut sample: GroupHealthObservation) -> bool {
         let hit = self.groups.iter().position(|old| {
             old.group_id == sample.group_id
                 && old.member_id == sample.member_id
                 && old.observation.same_key(&sample.observation)
         });
+        let advance = if let Some(index) = hit {
+            let previous = &self.groups[index];
+            if stale(
+                sample.observation.observed_at,
+                previous.observation.observed_at,
+                SystemTime::now,
+            ) {
+                return false;
+            }
+            if previous.node_id == sample.node_id {
+                sample.stability = previous.stability;
+                sample.observation.observed_at != previous.observation.observed_at
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if advance {
+            sample.stability.fold(sample.observation);
+        }
         match hit {
             Some(index) => {
-                if stale(
-                    sample.observation.observed_at,
-                    self.groups[index].observation.observed_at,
-                    SystemTime::now,
-                ) {
-                    return false;
-                }
                 self.groups[index] = sample;
                 self.group_recent[index] = true;
             }
@@ -489,32 +603,56 @@ impl AliveDialerSet {
 
     /// Read completed global checks only; custom group targets remain separate.
     pub fn health_observations(&self, node: Uuid) -> Vec<HealthObservation> {
-        self.health_samples(node)
-            .into_iter()
-            .map(|(observation, _)| observation)
-            .collect()
+        Self::project_health(
+            self.store.health_observations.read().as_ref(),
+            node,
+            |entry| entry.observation,
+        )
     }
 
     /// Like [`Self::health_observations`], with each key's averages while it is healthy.
     pub fn health_samples(&self, node: Uuid) -> Vec<(HealthObservation, HealthAverages)> {
-        self.store
-            .health_observations
-            .read()
-            .as_ref()
+        Self::project_health(
+            self.store.health_observations.read().as_ref(),
+            node,
+            RetainedHealth::sample,
+        )
+    }
+
+    /// Compact reports in selection order from one read of the observation store.
+    pub fn health_samples_batch(
+        &self,
+        nodes: impl Iterator<Item = Uuid>,
+    ) -> Vec<Vec<(HealthObservation, HealthAverages)>> {
+        let retained = self.store.health_observations.read();
+        nodes
+            .map(|node| Self::project_health(retained.as_ref(), node, RetainedHealth::sample))
+            .collect()
+    }
+
+    /// Detail-only: the recent successful exchanges for each key, oldest first.
+    pub fn health_samples_with_history(
+        &self,
+        node: Uuid,
+    ) -> Vec<(HealthObservation, HealthAverages, Vec<ProbeMeasurement>)> {
+        Self::project_health(
+            self.store.health_observations.read().as_ref(),
+            node,
+            |entry| {
+                let (observation, averages) = entry.sample();
+                (observation, averages, entry.averages.history())
+            },
+        )
+    }
+
+    fn project_health<T>(
+        retained: Option<&HealthHistory>,
+        node: Uuid,
+        project: impl Fn(&RetainedHealth) -> T,
+    ) -> Vec<T> {
+        retained
             .and_then(|observations| observations.nodes.get(&node))
-            .map_or_else(Vec::new, |retained| {
-                retained
-                    .iter()
-                    .map(|entry| {
-                        let averages = if entry.observation.state == HealthState::Healthy {
-                            entry.averages.report()
-                        } else {
-                            HealthAverages::default()
-                        };
-                        (entry.observation, averages)
-                    })
-                    .collect()
-            })
+            .map_or_else(Vec::new, |entries| entries.iter().map(project).collect())
     }
 
     pub(super) fn record_health_observation(
@@ -557,20 +695,20 @@ impl AliveDialerSet {
                 return false;
             }
             // A replay at the same instant must not weigh twice.
-            if observation.observed_at != previous.observation.observed_at
-                && let Some(latency) = observation.latency
-            {
-                previous.averages.fold(latency);
+            if observation.observed_at != previous.observation.observed_at {
+                previous.stability.fold(observation);
+                previous.averages.fold(observation);
             }
             previous.observation = observation;
         } else {
+            let mut stability = StabilityWindow::default();
+            stability.fold(observation);
             let mut averages = LatencyAverages::default();
-            if let Some(latency) = observation.latency {
-                averages.fold(latency);
-            }
+            averages.fold(observation);
             observations.push(RetainedHealth {
                 observation,
                 averages,
+                stability,
             });
         }
         true
@@ -647,6 +785,7 @@ impl AliveDialerSet {
             member_id: context.member_id,
             node_id: node,
             observation,
+            stability: StabilityWindow::default(),
         };
         retained.record_group(sample)
     }
@@ -793,8 +932,8 @@ mod tests {
 
         record(probe(None, 3));
         assert_eq!(
-            averages(),
-            HealthAverages::default(),
+            (averages().moving, averages().avg10),
+            (None, None),
             "unavailable hides averages"
         );
         record(probe(Some(300), 4));
@@ -808,6 +947,144 @@ mod tests {
             record(probe(Some(10), second));
         }
         assert_eq!(averages().avg10, ms(10), "only the newest ten count");
+    }
+
+    #[test]
+    fn stability_counts_failed_rounds_and_expires_successes() {
+        let mut window = StabilityWindow::default();
+        let tick = |n, rtt: Option<u64>| {
+            HealthObservation::probe(
+                ProbeDomain::Tcp,
+                HealthMeasurement::HttpHeaders,
+                IpVersion::V4,
+                rtt.map(Duration::from_micros),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(n),
+            )
+        };
+        assert_eq!(window.report().attempts, 0);
+        window.fold(tick(1, Some(7000)));
+        window.fold(tick(2, None));
+        assert_eq!(
+            window.report(),
+            ProbeStability {
+                attempts: 2,
+                successes: 1,
+                jitter: None
+            }
+        );
+        window.fold(tick(3, Some(2250)));
+        assert_eq!(
+            window.report(),
+            ProbeStability {
+                attempts: 3,
+                successes: 2,
+                jitter: Some(Duration::from_micros(4750))
+            }
+        );
+        for n in 4..=11 {
+            window.fold(tick(n, None));
+        }
+        assert_eq!(
+            window.report(),
+            ProbeStability {
+                attempts: 10,
+                successes: 1,
+                jitter: None
+            }
+        );
+        window.fold(tick(12, None));
+        window.fold(tick(13, None));
+        assert_eq!(
+            window.report(),
+            ProbeStability {
+                attempts: 10,
+                successes: 0,
+                jitter: None
+            }
+        );
+    }
+
+    #[test]
+    fn group_stability_restarts_on_leaf_switch_and_slot_eviction() {
+        let mut history = HealthHistory::default();
+        let group = Uuid::from_u128(1);
+        let row = |member, node, sec| GroupHealthObservation {
+            group_id: group,
+            member_id: Uuid::from_u128(member),
+            node_id: Uuid::from_u128(node),
+            observation: HealthObservation {
+                observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(sec),
+                ..sample()
+            },
+            stability: StabilityWindow::default(),
+        };
+        for sec in 1..=2 {
+            assert!(history.record_group(row(0, 1, sec)));
+        }
+        assert_eq!(history.groups[0].stability().attempts, 2);
+        assert!(history.record_group(row(0, 2, 3)));
+        assert_eq!(history.groups[0].stability().attempts, 1);
+        assert_eq!(history.groups[0].stability().jitter, None);
+        for member in 1..=2 * GROUP_SAMPLES as u128 {
+            assert!(history.record_group(row(member, 1, 4)));
+        }
+        assert!(
+            history
+                .groups
+                .iter()
+                .all(|entry| entry.member_id != Uuid::nil())
+        );
+        assert!(history.record_group(row(0, 2, 5)));
+        let fresh = history
+            .groups
+            .iter()
+            .find(|entry| entry.member_id.is_nil())
+            .unwrap();
+        assert_eq!(
+            fresh.stability(),
+            ProbeStability {
+                attempts: 1,
+                successes: 1,
+                jitter: None
+            }
+        );
+    }
+
+    #[test]
+    fn successful_history_wraps_in_order_and_ignores_failure_replay_and_expired_ticket() {
+        let set = AliveDialerSet::new();
+        let node = honk_config::config::DIRECT_NODE_ID;
+        set.enable_health_history();
+        let ticket = set.probe_ticket(node);
+        let observation = |n: u64| HealthObservation {
+            observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(n),
+            latency: Some(Duration::from_millis(n)),
+            ..sample()
+        };
+        for n in 1..=11 {
+            assert!(set.complete_probe(&ticket, None, observation(n)));
+        }
+        assert!(set.complete_probe(
+            &ticket,
+            None,
+            HealthObservation {
+                state: HealthState::Unavailable,
+                ..observation(12)
+            }
+        ));
+        assert!(set.complete_probe(&ticket, None, observation(12)));
+        set.invalidate_group_health_observations();
+        set.sync_group_check_urls(&[]);
+        assert!(!set.complete_probe(&ticket, None, observation(13)));
+        let (_, averages, history) = set.health_samples_with_history(node).pop().unwrap();
+        assert_eq!(averages.avg10, Some(Duration::from_micros(6500)));
+        let expected = (2..=11)
+            .map(|n| ProbeMeasurement {
+                observed_at: observation(n).observed_at,
+                latency: Duration::from_millis(n),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(history, expected);
     }
 
     #[test]
@@ -898,6 +1175,9 @@ mod tests {
         let after_step = at(SystemTime::now(), 200);
         assert!(set.complete_probe(&ticket, Some(context), after_step));
         assert!(set.complete_probe(&ticket, None, after_step));
+        let replay = at(after_step.observed_at, 200);
+        assert!(set.complete_probe(&ticket, Some(context), replay));
+        assert!(set.complete_probe(&ticket, None, replay));
         assert_eq!(set.health_observations(node), [after_step]);
         assert_eq!(
             set.group_health_observations(context.group_id)[0].observation,
@@ -906,6 +1186,16 @@ mod tests {
         let averages = set.health_samples(node)[0].1;
         let expected = Some(Duration::from_millis(150));
         assert_eq!((averages.moving, averages.avg10), (expected, expected));
+        let stability = ProbeStability {
+            attempts: 2,
+            successes: 2,
+            jitter: Some(Duration::from_millis(100)),
+        };
+        assert_eq!(averages.stability, stability);
+        assert_eq!(
+            set.group_health_observations(context.group_id)[0].stability(),
+            stability
+        );
     }
 
     #[test]

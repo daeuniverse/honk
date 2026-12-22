@@ -411,7 +411,7 @@ mod tests {
         let budget = MemoryBudget::new(4 << 20);
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
-                1,
+                (1, None),
                 Arc::new(SystemUdpReplySocketFactory),
                 Arc::clone(&budget),
             )

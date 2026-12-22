@@ -58,6 +58,43 @@ pub(in crate::control) struct PacketRoutingSnapshot {
 }
 
 impl PacketRoutingSnapshot {
+    pub(super) fn terminal(
+        published: Arc<PublishedGeneration>,
+        decision: RoutingDecision,
+        record_route: bool,
+    ) -> Self {
+        Self {
+            source: None,
+            source_mac: None,
+            process: None,
+            mode: super::handoff::ModeDecision {
+                name: decision.outbound.clone(),
+                constraint: Default::default(),
+                group_id: None,
+            },
+            mode_state: None,
+            admission_final: true,
+            memory: None,
+            decision,
+            catalog: published.catalog.clone().filter(|_| record_route),
+            published,
+        }
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn app_direct(handle: &ControlPlaneHandle) -> Self {
+        Self::terminal(
+            handle.published.load(),
+            RoutingDecision {
+                outbound: "direct".into(),
+                must: true,
+                matched_rule: Some(("AppDirect".into(), String::new())),
+                ..Default::default()
+            },
+            false,
+        )
+    }
+
     pub(in crate::control) fn final_before_sniff(&self) -> bool {
         self.admission_final
             || self.decision.must
@@ -85,7 +122,7 @@ impl RoutingDecision {
     pub(in crate::control) fn from_router(
         router: &crate::routing::Router,
         input: &ConnectionInfo,
-        domain_bitmap: Option<&honk_ebpf_common::DomainRouting>,
+        domain_bitmap: Option<&[u32]>,
         native: Option<(&crate::observe::Observation, u64)>,
     ) -> Self {
         let (matched, native_route) = if let Some((native, generation)) = native {
@@ -112,7 +149,11 @@ impl RoutingDecision {
             (observed.matched, route)
         } else {
             (
-                router.route_full_with_domain_bitmap(input, domain_bitmap),
+                router.route_with_sink(
+                    input,
+                    domain_bitmap,
+                    &mut honk_matcher::eval::NoopTraceSink,
+                ),
                 RouteTraceSlot::default(),
             )
         };
@@ -408,7 +449,10 @@ impl ControlPlaneHandle {
             let decision = RoutingDecision::from_router(
                 router,
                 &input,
-                facts.bitmap.as_ref(),
+                facts
+                    .bitmap
+                    .as_ref()
+                    .map(crate::routing::DomainFacts::words),
                 self.native
                     .as_deref()
                     .filter(|_| record_route)

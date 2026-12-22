@@ -27,6 +27,7 @@ async fn scored_dial(
             &ConnectionObservation::default(),
         )
         .await
+        .map(|(winner, _)| winner)
 }
 
 #[tokio::test]
@@ -585,6 +586,7 @@ async fn direct_race_preserves_per_flow_marks() {
                 )
                 .await
                 .unwrap()
+                .0
                 .unwrap();
             let stream = winner.stream.into_tcp_stream().unwrap();
             let socket = &stream;

@@ -533,16 +533,17 @@ impl<'a> ProtoDecoder<'a> {
     }
 }
 
-pub fn validate_geosite(bytes: &[u8]) -> GeoResult<()> {
+pub fn validate_geosite(bytes: &[u8]) -> GeoResult<usize> {
     validate_entries(bytes, |domain| parse_geosite_domain(domain).map(|_| ()))
 }
 
-pub fn validate_geoip(bytes: &[u8]) -> GeoResult<()> {
+pub fn validate_geoip(bytes: &[u8]) -> GeoResult<usize> {
     validate_entries(bytes, |cidr| parse_cidr(cidr).map(|_| ()))
 }
 
-fn validate_entries(bytes: &[u8], validate: impl Fn(&[u8]) -> GeoResult<()>) -> GeoResult<()> {
+fn validate_entries(bytes: &[u8], validate: impl Fn(&[u8]) -> GeoResult<()>) -> GeoResult<usize> {
     let mut decoder = ProtoDecoder::new(bytes);
+    let mut categories = 0;
     while !decoder.is_empty() {
         let (tag, wire) = decoder.read_tag()?;
         if tag != 1 {
@@ -552,12 +553,15 @@ fn validate_entries(bytes: &[u8], validate: impl Fn(&[u8]) -> GeoResult<()>) -> 
         if wire != 2 {
             return Err(GeoError::EntryWire);
         }
-        let (_, items) = split_entry(decoder.read_len_delimited()?)?;
+        let (code, items) = split_entry(decoder.read_len_delimited()?)?;
         for item in items {
             validate(item)?;
         }
+        if code.is_some_and(|c| !c.is_empty()) {
+            categories += 1;
+        }
     }
-    Ok(())
+    Ok(categories)
 }
 
 /// Wire type of a decoded geosite domain entry (v2ray `Domain.Type`).

@@ -232,9 +232,15 @@ impl Stack {
         {
             return Some(self.drop_packet(DropReason::HalfOpen));
         }
+        let evict = if reopen.is_none() && !self.table.can_insert(None) {
+            self.table.oldest_evictable_timewait()
+        } else {
+            None
+        };
+        let replacing = reopen.map(|(index, _)| index).or(evict);
         if self.table.active >= self.cfg.max_flows
             || self.table.tcp_active >= self.floor_cap
-            || !self.table.can_insert(reopen.map(|(index, _)| index))
+            || !self.table.can_insert(replacing)
             || !self.half_open_release_room()
             || (self.has_realm_resources() && report.half_open.is_none())
             || !self.pool.admit_floor()
@@ -261,6 +267,9 @@ impl Stack {
             if !crate::tcp::seq::gt(iss, snd_nxt) {
                 iss = snd_nxt.wrapping_add(65_537);
             }
+        } else if let Some(victim) = evict {
+            self.table.remove(victim);
+            self.purge_stale();
         }
         let offset = flow::ts_offset(&self.cfg.secret, tuple.local.ip(), source);
         let mut t = Tcb::new_passive(tuple, &self.cfg, now, self.epoch, iss, offset, h);

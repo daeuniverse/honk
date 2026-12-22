@@ -111,7 +111,7 @@ async fn tun_sharded_receive_preserves_routed_rxmeta_and_verifies_reassembly() {
     let (endpoints, mut supervisor, drivers) = PacketEndpoints::start(
         &mut Some(plane),
         vec![(realm.clone(), owners)],
-        4,
+        (4, None),
         false,
         None,
         ScopeId::HOST,
@@ -333,7 +333,7 @@ async fn one_logical_realm_drives_two_owners_through_the_shared_udp_pool() {
         let (endpoints, mut owner, drivers) = PacketEndpoints::start(
             &mut Some(plane),
             vec![(realm.clone(), owners)],
-            4,
+            (4, None),
             false,
             None,
             ScopeId::HOST,
@@ -415,7 +415,7 @@ async fn realm_start_refuses_swapped_original_owner_capabilities() {
     let result = PacketEndpoints::start(
         &mut Some(plane),
         vec![(realm.clone(), owners)],
-        4,
+        (4, None),
         false,
         None,
         ScopeId::HOST,

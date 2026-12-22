@@ -11,7 +11,7 @@ use honk_config::dns::{
     DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsResponseAction, DnsTagMatcher,
     pipeline::{RuleTable, StageExpr},
 };
-use honk_config::parser::source_edit::{RuleSourceIndex, RuleSourceList};
+use honk_config::parser::source_edit::{RuleSourceList, SourceIndex};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -70,6 +70,8 @@ pub(super) struct DnsRuleList {
     generation_id: String,
     request: Vec<DnsRule>,
     response: Vec<DnsRule>,
+    request_fallback_anchor: Option<Value>,
+    response_fallback_anchor: Option<Value>,
     routing: Vec<PipelineRule>,
     node_host: Vec<PipelineRule>,
     resolvers: Vec<ResolverRules>,
@@ -93,7 +95,7 @@ struct PipelineRule {
 fn location(
     state: &NativeState,
     index: Option<usize>,
-    pick: impl FnOnce(&RuleSourceIndex) -> Option<&RuleSourceList>,
+    pick: impl FnOnce(&SourceIndex) -> Option<&RuleSourceList>,
 ) -> Option<(RuleSource, String)> {
     state
         .observation
@@ -182,6 +184,14 @@ fn list(state: &NativeState, dns: &DnsConfig, generation: u64) -> DnsRuleList {
     let response = &routing.response;
     DnsRuleList {
         generation_id: format!("{}:{generation}", state.instance_id),
+        request_fallback_anchor: state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.dns_request.fallback_anchor),
+        response_fallback_anchor: state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.dns_response.fallback_anchor),
         request: entries(
             state,
             generation,

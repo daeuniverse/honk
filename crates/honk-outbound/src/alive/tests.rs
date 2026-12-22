@@ -8,6 +8,95 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
+#[tokio::test(start_paused = true)]
+async fn parked_health_has_no_ticks_but_serves_external_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probes_hook = Arc::clone(&probes);
+    set.register_node(id(1), "n1".into(), Some("probe.invalid:443".into()));
+    set.set_resolver(Arc::new(move |_host, _port| {
+        let probes = Arc::clone(&probes_hook);
+        Box::pin(async move {
+            probes.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        })
+    }));
+    set.set_auto_probe_enabled(false).await;
+    let task = set.spawn_health_check_loop(Duration::from_secs(2), Duration::from_secs(1));
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(
+        probes.load(Ordering::Relaxed),
+        0,
+        "parked health timer fired"
+    );
+    assert!(
+        set.run_external_probe(|cancel| async move { !cancel.is_cancelled() })
+            .await
+            .unwrap()
+    );
+    set.set_auto_probe_enabled(true).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(probes.load(Ordering::Relaxed) > 0);
+    set.set_auto_probe_enabled(false).await;
+    let parked = probes.load(Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(probes.load(Ordering::Relaxed), parked);
+    set.shutdown_health_checks().await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_and_manual_probe_origin_propagated_without_task_local() {
+    let set = Arc::new(AliveDialerSet::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_hook = Arc::clone(&started);
+    let release_hook = Arc::clone(&release);
+    set.register_node(id(1), "n1".into(), Some("origin.invalid:443".into()));
+    set.set_resolver(Arc::new(move |_host, _port| {
+        let started = Arc::clone(&started_hook);
+        let release = Arc::clone(&release_hook);
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(Vec::new())
+        })
+    }));
+    let task = set.spawn_health_check_loop(Duration::from_millis(50), Duration::from_secs(5));
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("automatic background probe started");
+    // Parking automatic probes must cancel the background probe (automatic=true)
+    // while leaving manual/external probes (automatic=false) active and uncancelled.
+    let manual = set.acquire_health_probe().unwrap();
+    assert!(!manual.cancellation().is_cancelled());
+    let park = tokio::spawn({
+        let set = Arc::clone(&set);
+        async move { set.set_auto_probe_enabled(false).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), park)
+        .await
+        .expect("automatic probe cancelled on park without waiting for release")
+        .unwrap();
+    assert!(!manual.cancellation().is_cancelled());
+    assert!(
+        set.run_external_probe(|cancel| async move { !cancel.is_cancelled() })
+            .await
+            .unwrap()
+    );
+    drop(manual);
+    release.notify_waiters();
+    set.shutdown_health_checks().await.unwrap();
+    task.await.unwrap();
+}
+
 #[test]
 fn test_parse_check_literals() {
     let lits = AliveDialerSet::parse_check_literals(
@@ -372,7 +461,7 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         state.cooldown_until = Instant::now();
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_cycle(Duration::from_secs(1), 1, false)
         .await;
 
     assert!(
@@ -394,7 +483,7 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     };
     assert!(!available());
     for recovered in [false, true] {
-        set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        set.run_recovery_cycle(Duration::from_secs(1), 1, false)
             .await;
         assert_eq!(available(), recovered);
         assert!(
@@ -1649,7 +1738,7 @@ async fn udp_confirmation_clears_backoff_before_reviving_and_fencing_traffic() {
     let stale = crate::shared_error::next_episode();
     let rtt = Duration::from_millis(23);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(rtt)));
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_cycle(Duration::from_secs(1), 1, false)
         .await;
     assert!(store.is_alive_for(node, DnsUdp, V4));
     assert!(!store.is_probe_stopped(node, DnsUdp, V4));
@@ -2556,6 +2645,120 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
 }
 
 #[tokio::test]
+async fn multi_address_http_cycle_publishes_only_winner_or_last_failure() {
+    struct TwoAddresses {
+        set: std::sync::Weak<AliveDialerSet>,
+        last: HttpProbeResult,
+    }
+    impl HttpProber for TwoAddresses {
+        fn probe_http(
+            &self,
+            node: Uuid,
+            addr: SocketAddr,
+            _: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            let first = addr.ip() == std::net::Ipv4Addr::LOCALHOST;
+            let result = if first {
+                HttpProbeResult::ExchangeFailure("first".into())
+            } else {
+                let set = self.set.upgrade().unwrap();
+                assert!(
+                    set.health_observations(node).is_empty(),
+                    "partial node round"
+                );
+                assert!(
+                    set.group_health_observations(id(3)).is_empty(),
+                    "partial group round"
+                );
+                self.last.clone()
+            };
+            Box::pin(async move {
+                let latency = match &result {
+                    HttpProbeResult::WarmSuccess(ms) => Some(*ms),
+                    HttpProbeResult::Cancelled => return result.into(),
+                    _ => None,
+                };
+                let at = std::time::SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(if first { 1 } else { 2 });
+                HttpProbeOutcome {
+                    result,
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        IpVersion::V4,
+                        latency,
+                        at,
+                    )),
+                }
+            })
+        }
+    }
+    for custom in [false, true] {
+        for last in [
+            HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+            HttpProbeResult::ExchangeFailure("last".into()),
+            HttpProbeResult::Cancelled,
+        ] {
+            let set = Arc::new(AliveDialerSet::new());
+            let node = id(1);
+            set.register_node(node, "node".into(), None);
+            set.enable_health_history();
+            let url = "http://127.0.0.1/,127.0.0.1,127.0.0.2";
+            set.set_http_probe(
+                Arc::new(TwoAddresses {
+                    set: Arc::downgrade(&set),
+                    last: last.clone(),
+                }),
+                url.into(),
+                "HEAD".into(),
+            )
+            .await;
+            let timeout = Duration::from_secs(1);
+            let (ok, samples) = if custom {
+                let context = GroupProbeContext {
+                    group_id: id(3),
+                    member_id: node,
+                };
+                let ok = set
+                    .probe_node_with_url(
+                        "node",
+                        node,
+                        url,
+                        timeout,
+                        Some((context, set.health_epoch().unwrap())),
+                    )
+                    .await;
+                (
+                    ok,
+                    set.group_health_observations(id(3))
+                        .into_iter()
+                        .map(|row| row.observation)
+                        .collect(),
+                )
+            } else {
+                (
+                    set.probe_node(node, timeout).await,
+                    set.health_observations(node),
+                )
+            };
+            assert_eq!(ok, matches!(last, HttpProbeResult::WarmSuccess(_)));
+            if last == HttpProbeResult::Cancelled {
+                assert!(samples.is_empty());
+            } else {
+                assert_eq!(samples.len(), 1);
+                assert_eq!(
+                    samples[0].observed_at,
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2)
+                );
+                assert_eq!(samples[0].latency, ok.then_some(Duration::from_millis(7)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_custom_probe_retains_sampled_leaf_and_rejects_old_config() {
     for reload in [false, true] {
         let set = Arc::new(AliveDialerSet::new());
@@ -3426,7 +3629,7 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
         }
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
 
     let probed_tcp: Vec<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3551,7 +3754,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
 
     // Recovery revives the all-dead (idle_timeout=0) group and the dead pinned
     // member, while skipping the partial-dead idle group and unrelated group.
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
     let mut probed: Vec<_> = calls.lock().clone();
     probed.sort();
@@ -3936,7 +4139,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     kill_ready(dead_direct, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(dead_direct, ProbeDomain::DataUdp, IpVersion::V4);
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
 
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3968,7 +4171,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     udp_calls.lock().clear();
     kill_ready(sub_leaf, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(sub_leaf, ProbeDomain::DataUdp, IpVersion::V4);
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_cycle(Duration::from_secs(1), 4, false)
         .await;
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
     let probed_udp: HashSet<Uuid> = udp_calls.lock().iter().copied().collect();

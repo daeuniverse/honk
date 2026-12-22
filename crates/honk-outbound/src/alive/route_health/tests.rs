@@ -101,7 +101,9 @@ async fn pressure_cycle_leaves_routed_recovery_ticket_available() {
     let target = pick(&gm, "A");
     fail_prefix(&gm, "A", &target, V4);
     alive.set_route_http_probe(Arc::new(Routes));
-    alive.run_cycle(Duration::from_secs(1), 1, true).await;
+    alive
+        .run_cycle_for(Duration::from_secs(1), 1, true, false)
+        .await;
     let ticket = alive
         .take_route_probe()
         .expect("Score pressure must leave the due ticket unclaimed");

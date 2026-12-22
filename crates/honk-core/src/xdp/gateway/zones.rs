@@ -3,11 +3,14 @@ use honk_xsk::rtnl::{self, TailPolicy::StrictPadding};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const NFT_REG_VERDICT: u32 = 0;
 const XT_CT_NOTRACK_FLAGS: usize = 0x03;
 const RECEIVE_BUF_BYTES: usize = 1 << 20;
 const ZONE_SCAN_RESERVED: usize = 4 << 20;
+const NOTIFICATION_RCVBUF_BYTES: usize = 4 << 20;
+const MAX_NOTIFICATION_OVERRUNS: usize = 16;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -388,22 +391,115 @@ fn legacy_table_with<S>(
     }
 }
 
+fn configure_notification_rcvbuf(
+    mut current: impl FnMut() -> io::Result<usize>,
+    read_max: impl FnOnce() -> io::Result<String>,
+    set: impl FnOnce(usize) -> io::Result<()>,
+) {
+    let Ok(before) = current() else {
+        return;
+    };
+    if before >= NOTIFICATION_RCVBUF_BYTES {
+        return;
+    }
+    let Some(limit) = read_max()
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+    else {
+        return;
+    };
+    // Linux clamps the request to rmem_max before doubling it for SO_RCVBUF.
+    if 2 * limit.min(NOTIFICATION_RCVBUF_BYTES) <= before {
+        return;
+    }
+    if set(NOTIFICATION_RCVBUF_BYTES).is_ok()
+        && let Ok(after) = current()
+        && after < before
+    {
+        // A lowered cap can prevent restoration. Keep the live subscription.
+        tracing::warn!(
+            before,
+            after,
+            "nftables notification receive buffer shrank during tuning"
+        );
+    }
+}
+
 fn netfilter_socket(groups: u32, nonblocking: bool) -> io::Result<OwnedFd> {
     let fd = rtnl::open_socket(libc::NETLINK_NETFILTER, nonblocking, groups)?;
-    rtnl::set_recv_timeout(fd.as_fd(), std::time::Duration::from_secs(2))?;
+    if groups != 0 {
+        let sock = socket2::SockRef::from(&fd);
+        configure_notification_rcvbuf(
+            || sock.recv_buffer_size(),
+            || std::fs::read_to_string("/proc/sys/net/core/rmem_max"),
+            |size| sock.set_recv_buffer_size(size),
+        );
+    }
     Ok(fd)
 }
 
-fn receive(fd: &OwnedFd, nonblocking: bool, bytes: &mut [u8]) -> io::Result<Option<usize>> {
-    let flags = if nonblocking { libc::MSG_DONTWAIT } else { 0 };
-    match rtnl::retry_eintr(|| rtnl::recv_netlink(fd.as_fd(), bytes, flags)) {
-        Ok((n, Some(0))) => Ok(Some(n)),
+fn receive(fd: &OwnedFd, bytes: &mut [u8], flags: i32) -> io::Result<usize> {
+    match rtnl::recv_netlink(fd.as_fd(), bytes, flags)? {
+        (n, Some(0)) => Ok(n),
         #[cfg(test)]
-        Ok((n, None)) => Ok(Some(n)), // unnamed UnixDatagram pair
-        Ok(_) => Err(invalid("invalid netfilter sender")),
-        Err(e) if nonblocking && e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        Err(e) => Err(e),
+        (n, None) => Ok(n), // unnamed UnixDatagram pair
+        _ => Err(invalid("invalid netfilter sender")),
     }
+}
+
+fn receive_notification(fd: &OwnedFd, bytes: &mut [u8]) -> io::Result<Option<usize>> {
+    match rtnl::retry_eintr(|| receive(fd, bytes, libc::MSG_DONTWAIT)) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn nft_notifications(bytes: &[u8], mut new_rule: impl FnMut(&[u8])) -> io::Result<()> {
+    for message in rtnl::messages(bytes, StrictPadding) {
+        let message = message?;
+        if message.kind >> 8 != 10 || message.body.len() < 4 {
+            return Err(invalid("invalid nft notification"));
+        }
+        let attributes = &message.body[4..];
+        attrs(attributes, |_, _| Ok(()))?;
+        if message.kind == (10 << 8) | 6 {
+            new_rule(attributes);
+        }
+    }
+    Ok(())
+}
+
+fn netfilter_status(payload: &[u8], short: &'static str) -> io::Result<()> {
+    let bytes = payload.first_chunk().ok_or_else(|| invalid(short))?;
+    match i32::from_ne_bytes(*bytes) {
+        0 => Ok(()),
+        i32::MIN | 1.. => Err(invalid("invalid netfilter error")),
+        error => Err(io::Error::from_raw_os_error(-error)),
+    }
+}
+
+fn reply_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "netfilter dump deadline")
+}
+
+fn receive_reply(
+    fd: &OwnedFd,
+    bytes: &mut [u8],
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> io::Result<usize> {
+    rtnl::retry_eintr(|| {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(reply_timeout());
+        }
+        // A zero timeval disables the timeout, including sub-microsecond truncation.
+        rtnl::set_recv_timeout(fd.as_fd(), remaining.max(Duration::from_micros(1)))?;
+        match receive(fd, bytes, 0) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(reply_timeout()),
+            result => result,
+        }
+    })
 }
 
 fn put_attr(bytes: &mut Vec<u8>, kind: u16, value: &[u8]) {
@@ -429,6 +525,7 @@ impl ScanBudget<'_> {
     }
 }
 
+#[derive(Default)]
 struct NetfilterReplies {
     entries: Vec<(u8, Vec<u8>, MemoryReservation)>,
     _memory: Option<MemoryReservation>,
@@ -499,86 +596,84 @@ impl<'a> Netfilter<'a> {
         if rtnl::send_kernel(self.fd.as_fd(), &request, false)? != request.len() {
             return Err(invalid("short netfilter request"));
         }
-        self.replies(kind, dump)
+        self.replies(kind, dump, Instant::now)
     }
 
-    fn replies(&mut self, kind: u16, dump: bool) -> io::Result<NetfilterReplies> {
-        let mut out = NetfilterReplies {
-            entries: Vec::new(),
-            _memory: None,
-        };
+    fn replies(
+        &mut self,
+        kind: u16,
+        dump: bool,
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<NetfilterReplies> {
+        let mut out = Some(NetfilterReplies::default());
         let mut total = 0usize;
         let mut done = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = now() + Duration::from_secs(2);
         while !done {
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "netfilter dump deadline",
-                ));
-            }
-            let n = receive(&self.fd, false, self.receive_buf)?
-                .ok_or_else(|| invalid("missing netfilter reply"))?;
+            let n = receive_reply(&self.fd, self.receive_buf, deadline, &mut now)?;
             total = total
                 .checked_add(n)
+                .filter(|&size| size <= 32 * 1024 * 1024)
                 .ok_or_else(|| invalid("netfilter dump too large"))?;
-            if total > 32 * 1024 * 1024 {
-                return Err(invalid("netfilter dump too large"));
-            }
             for message in rtnl::messages(&self.receive_buf[..n], StrictPadding) {
-                let rtnl::Message {
-                    kind: msg_type,
-                    flags,
-                    seq,
-                    body: payload,
-                } = message?;
-                if seq != self.sequence || done {
+                let msg = message?;
+                if msg.seq != self.sequence || done {
                     return Err(invalid("unexpected netfilter reply"));
                 }
-                if flags & 0x10 != 0 {
-                    return Err(invalid("interrupted netfilter dump"));
-                }
-                match msg_type {
-                    2 => {
-                        if payload.len() < 4 {
-                            return Err(invalid("short netfilter error"));
-                        }
-                        let error =
-                            i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                        if error != 0 {
-                            return Err(io::Error::from_raw_os_error(-error));
-                        }
-                        done = true;
+                if msg.flags & 0x10 != 0 {
+                    if !dump {
+                        return Err(invalid("unexpected interrupted netfilter reply"));
                     }
+                    // Release the interrupted dump now, but drain through DONE before reuse.
+                    out = None;
+                }
+                done = match msg.kind {
+                    2 => {
+                        netfilter_status(msg.body, "short netfilter error")?;
+                        // Requests never set NLM_F_ACK.
+                        return Err(invalid("unexpected netfilter ack"));
+                    }
+                    3 if !dump => return Err(invalid("unexpected netfilter done")),
                     3 => {
-                        if payload.len() >= 4 {
-                            let error = i32::from_ne_bytes([
-                                payload[0], payload[1], payload[2], payload[3],
-                            ]);
-                            if error != 0 {
-                                return Err(io::Error::from_raw_os_error(-error));
-                            }
+                        if !msg.body.is_empty() {
+                            netfilter_status(msg.body, "short netfilter done")?;
                         }
-                        done = true;
+                        true
                     }
                     _ => {
-                        if payload.len() < 4 || msg_type >> 8 != kind >> 8 {
+                        if msg.body.len() < 4 || msg.kind >> 8 != kind >> 8 {
                             return Err(invalid("invalid netfilter reply"));
                         }
-                        out.push(self.budget, payload[0], &payload[4..])?;
-                        if !dump && flags & 2 == 0 {
-                            done = true;
+                        if let Some(replies) = &mut out {
+                            replies.push(self.budget, msg.body[0], &msg.body[4..])?;
                         }
+                        !dump && msg.flags & 2 == 0
                     }
-                }
+                };
+            }
+            // Decode hard kernel errors before rejecting a late completion.
+            if now() >= deadline {
+                return Err(reply_timeout());
             }
         }
-        Ok(out)
+        out.ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, DumpInterrupted))
     }
 }
 
-fn generation(net: &mut Netfilter<'_>) -> io::Result<u32> {
-    let replies = net.request((10 << 8) | 16, 0, false, &[])?;
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted netfilter dump")]
+struct DumpInterrupted;
+
+fn is_dump_interrupted(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<DumpInterrupted>())
+}
+
+fn generation_with(
+    request: &mut impl FnMut(u16, u8, bool, &[(u16, &[u8])]) -> io::Result<NetfilterReplies>,
+) -> io::Result<u32> {
+    let replies = request((10 << 8) | 16, 0, false, &[])?;
     if replies.entries.len() != 1 {
         return Err(invalid("invalid nft generation reply"));
     }
@@ -586,46 +681,100 @@ fn generation(net: &mut Netfilter<'_>) -> io::Result<u32> {
 }
 
 fn nft_inventory(net: &mut Netfilter<'_>) -> io::Result<bool> {
+    nft_inventory_with(net.budget, |kind, family, dump, attributes| {
+        net.request(kind, family, dump, attributes)
+    })
+}
+
+enum InventoryScanError {
+    DumpInterrupted,
+    MissingReferencedSet(io::Error),
+    Fatal(io::Error),
+}
+
+impl From<io::Error> for InventoryScanError {
+    fn from(error: io::Error) -> Self {
+        if is_dump_interrupted(&error) {
+            Self::DumpInterrupted
+        } else {
+            Self::Fatal(error)
+        }
+    }
+}
+
+fn nft_inventory_scan(
+    budget: ScanBudget<'_>,
+    request: &mut impl FnMut(u16, u8, bool, &[(u16, &[u8])]) -> io::Result<NetfilterReplies>,
+    notrack_seen: &mut bool,
+) -> Result<(), InventoryScanError> {
+    for operation in [1u16, 4, 10] {
+        let replies = request((10 << 8) | operation, 0, true, &[])?;
+        for (_, item, _) in &replies.entries {
+            attrs(item, |_, _| Ok(()))?;
+        }
+    }
+    let rules = request((10 << 8) | 7, 0, true, &[])?;
+    for (family, rule, _) in &rules.entries {
+        let table = required(rule, 1)?;
+        nft_string(table)?;
+        let mut missing_set = false;
+        let result = nft_rule(rule, |set| {
+            let _name_memory = budget.reserve(set.len() + 1)?;
+            let mut name = Vec::with_capacity(set.len() + 1);
+            name.extend_from_slice(set);
+            name.push(0);
+            let mut query_set = |operation: u16, dump| {
+                request(
+                    (10 << 8) | operation,
+                    *family,
+                    dump,
+                    &[(1, table), (2, &name)],
+                )
+                .inspect_err(|error| missing_set = error.raw_os_error() == Some(libc::ENOENT))
+            };
+            let definitions = query_set(10, false)?;
+            if definitions.entries.len() != 1 {
+                return Err(invalid("missing referenced nft set"));
+            }
+            let definition = &definitions.entries[0].1;
+            if be32(required(definition, 3)?)? & 0x120 != 0 {
+                return Err(invalid("packet-updated nft zone map is not provably zero"));
+            }
+            if be32(required(definition, 7)?)? != 2 {
+                return Err(invalid("nft zone map has unexpected value width"));
+            }
+            let elements = query_set(13, true)?;
+            for (_, elements, _) in &elements.entries {
+                nft_set_elements(elements)?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(notrack) => *notrack_seen |= notrack,
+            Err(error) if missing_set => {
+                return Err(InventoryScanError::MissingReferencedSet(error));
+            }
+            Err(error) => return Err(InventoryScanError::from(error)),
+        }
+    }
+    Ok(())
+}
+
+fn nft_inventory_with(
+    budget: ScanBudget<'_>,
+    mut request: impl FnMut(u16, u8, bool, &[(u16, &[u8])]) -> io::Result<NetfilterReplies>,
+) -> io::Result<bool> {
     let mut notrack_seen = false;
     for _ in 0..3 {
-        let before = generation(net)?;
-        for operation in [1u16, 4, 10] {
-            let replies = net.request((10 << 8) | operation, 0, true, &[])?;
-            for (_, item, _) in &replies.entries {
-                attrs(item, |_, _| Ok(()))?;
-            }
-        }
-        let rules = net.request((10 << 8) | 7, 0, true, &[])?;
-        for (family, rule, _) in &rules.entries {
-            let table = required(rule, 1)?;
-            nft_string(table)?;
-            notrack_seen |= nft_rule(rule, |set| {
-                let _name_memory = net.budget.reserve(set.len() + 1)?;
-                let mut name = Vec::with_capacity(set.len() + 1);
-                name.extend_from_slice(set);
-                name.push(0);
-                let definitions =
-                    net.request((10 << 8) | 10, *family, false, &[(1, table), (2, &name)])?;
-                if definitions.entries.len() != 1 {
-                    return Err(invalid("missing referenced nft set"));
-                }
-                let definition = &definitions.entries[0].1;
-                if be32(required(definition, 3)?)? & 0x120 != 0 {
-                    return Err(invalid("packet-updated nft zone map is not provably zero"));
-                }
-                if be32(required(definition, 7)?)? != 2 {
-                    return Err(invalid("nft zone map has unexpected value width"));
-                }
-                let elements =
-                    net.request((10 << 8) | 13, *family, true, &[(1, table), (2, &name)])?;
-                for (_, elements, _) in &elements.entries {
-                    nft_set_elements(elements)?;
-                }
-                Ok(())
-            })?;
-        }
-        if before == generation(net)? {
-            return Ok(notrack_seen);
+        let before = generation_with(&mut request)?;
+        let result = match nft_inventory_scan(budget, &mut request, &mut notrack_seen) {
+            Ok(()) => Ok(notrack_seen),
+            Err(InventoryScanError::DumpInterrupted) => continue,
+            Err(InventoryScanError::MissingReferencedSet(error)) => Err(error),
+            Err(InventoryScanError::Fatal(error)) => return Err(error),
+        };
+        if generation_with(&mut request)? == before {
+            return result;
         }
     }
     Err(invalid("nft ruleset changed during zone inventory"))
@@ -635,6 +784,7 @@ pub(crate) struct ZoneAdmission {
     notifications: OwnedFd,
     observe_notrack: bool,
     notrack_seen: bool,
+    notification_overrun: bool,
     receive_buf: Vec<u8>,
     _receive_memory: MemoryReservation,
     budget: Arc<MemoryBudget>,
@@ -653,6 +803,7 @@ impl ZoneAdmission {
             notifications: socket()?,
             observe_notrack,
             notrack_seen: false,
+            notification_overrun: false,
             receive_buf: vec![0; RECEIVE_BUF_BYTES],
             _receive_memory: receive_memory,
             budget,
@@ -702,44 +853,69 @@ impl ZoneAdmission {
         }
     }
 
-    fn drain_notifications(&mut self) -> io::Result<()> {
+    fn drain_notifications_with(
+        &mut self,
+        mut read: impl FnMut(&OwnedFd, &mut [u8]) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
         let mut total = 0usize;
-        while let Some(n) = receive(&self.notifications, true, &mut self.receive_buf)? {
+        let mut overruns = 0usize;
+        let result = loop {
+            let n = match read(&self.notifications, &mut self.receive_buf) {
+                Ok(Some(n)) => n,
+                Ok(None) => break Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                    overruns += 1;
+                    if overruns >= MAX_NOTIFICATION_OVERRUNS {
+                        break Ok(());
+                    }
+                    continue;
+                }
+                Err(error) => break Err(error),
+            };
             total += n;
             if total > 32 * 1024 * 1024 {
-                return Err(invalid("nft notification backlog too large"));
+                break Err(invalid("nft notification backlog too large"));
             }
             let mut saw_notrack = false;
-            let result =
-                rtnl::messages(&self.receive_buf[..n], StrictPadding).try_for_each(|message| {
-                    let rtnl::Message {
-                        kind,
-                        body: payload,
-                        ..
-                    } = message?;
-                    if kind >> 8 != 10 || payload.len() < 4 {
-                        return Err(invalid("invalid nft notification"));
-                    }
-                    let attributes = &payload[4..];
-                    attrs(attributes, |_, _| Ok(()))?;
-                    if self.observe_notrack && !self.notrack_seen && kind == (10 << 8) | 6 {
-                        // A committed new rule may have been removed before the inventory dump.
-                        // Only the current inventory can reject the gateway on its zone checks.
-                        saw_notrack |= matches!(nft_rule(attributes, |_| Ok(())), Ok(true));
-                    }
-                    Ok(())
-                });
+            let parsed = nft_notifications(&self.receive_buf[..n], |rule| {
+                if self.observe_notrack && !self.notrack_seen {
+                    saw_notrack |= matches!(nft_rule(rule, |_| Ok(())), Ok(true));
+                }
+            });
+            // A transient rule can precede a malformed message in the same datagram.
             if saw_notrack {
                 self.record_notrack();
             }
-            result?;
+            if let Err(error) = parsed {
+                break Err(error);
+            }
+        };
+        if overruns > 0 {
+            let entered = !std::mem::replace(&mut self.notification_overrun, true);
+            if result.is_ok() {
+                crate::logging::warn_on_entry!(
+                    entered,
+                    overruns,
+                    saturated = overruns >= MAX_NOTIFICATION_OVERRUNS,
+                    "nftables notification socket overflowed (ENOBUFS); continuing with full conntrack-zone inventory scan"
+                );
+            } else {
+                crate::logging::warn_on_entry!(
+                    entered,
+                    overruns,
+                    "nftables notification socket overflowed (ENOBUFS) before notification drain failed"
+                );
+            }
+        } else if result.is_ok() {
+            self.notification_overrun = false;
         }
-        Ok(())
+        result
     }
 
     pub(crate) fn revalidate(&mut self, budget: &Arc<MemoryBudget>) -> io::Result<()> {
         self.revalidate_with(
             budget,
+            receive_notification,
             |scan, buf| nft_inventory(&mut Netfilter::open(scan, buf)?),
             legacy_table,
         )
@@ -748,10 +924,11 @@ impl ZoneAdmission {
     fn revalidate_with(
         &mut self,
         budget: &Arc<MemoryBudget>,
+        read: impl FnMut(&OwnedFd, &mut [u8]) -> io::Result<Option<usize>>,
         nft: impl FnOnce(ScanBudget<'_>, &mut [u8]) -> io::Result<bool>,
         mut legacy: impl FnMut(bool, ScanBudget<'_>) -> io::Result<bool>,
     ) -> io::Result<()> {
-        self.drain_notifications()?;
+        self.drain_notifications_with(read)?;
         let scan = ScanBudget {
             reserved: &self.budget,
             overflow: budget,
@@ -784,6 +961,7 @@ impl AsFd for ZoneAdmission {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use std::os::unix::net::UnixDatagram;
 
     #[test]
     fn zone_dump_memory_is_charged_until_replies_drop() {
@@ -794,10 +972,7 @@ pub(super) mod tests {
             reserved: &budget,
             overflow: &overflow,
         };
-        let mut replies = NetfilterReplies {
-            entries: Vec::new(),
-            _memory: None,
-        };
+        let mut replies = NetfilterReplies::default();
         replies.push(scan, 2, b"abc").unwrap();
         assert_eq!(budget.used(), storage + 3);
         assert!(replies.push(scan, 2, b"x").is_err());
@@ -824,11 +999,16 @@ pub(super) mod tests {
         assert_eq!(root.used(), 0);
     }
 
+    fn subscription(root: &Arc<MemoryBudget>, observe: bool) -> (UnixDatagram, ZoneAdmission) {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let zones = ZoneAdmission::subscribe(root, observe, || Ok(rx.into())).unwrap();
+        (tx, zones)
+    }
+
     #[test]
     fn scan_borrows_overflow_only_when_its_reserved_share_is_full() {
         let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 4096);
-        let (socket, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let zones = ZoneAdmission::subscribe(&root, false, || Ok(socket.into())).unwrap();
+        let (_, zones) = subscription(&root, false);
         let full = zones
             .reserve_maintenance(zones.budget.limit() - RECEIVE_BUF_BYTES, &root)
             .unwrap();
@@ -865,30 +1045,39 @@ pub(super) mod tests {
         let (tx, rx) = eintr::pair();
         let fd = rx.into();
         let mut buffer = [0; 4];
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        let retry = start + Duration::from_secs(1);
+        let mut now = start;
         let received = eintr::interrupt(
-            || receive(&fd, false, &mut buffer),
+            || {
+                receive_reply(&fd, &mut buffer, deadline, || {
+                    std::mem::replace(&mut now, retry)
+                })
+            },
             || {
                 tx.send(b"test").unwrap();
             },
         );
-        assert_eq!(received.expect("interrupted netfilter receive"), Some(4));
+        assert_eq!(received.expect("interrupted netfilter receive"), 4);
         assert_eq!(&buffer, b"test");
-        assert_eq!(receive(&fd, true, &mut buffer).unwrap(), None);
+        assert_eq!(
+            socket2::SockRef::from(&fd).read_timeout().unwrap(),
+            Some(deadline - retry)
+        );
+        assert_eq!(receive_notification(&fd, &mut buffer).unwrap(), None);
         tx.send(b"large").unwrap();
         assert_eq!(
-            receive(&fd, true, &mut buffer).unwrap_err().kind(),
+            receive_notification(&fd, &mut buffer).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
 
     #[test]
     fn full_root_still_scans_and_replaces_local_maps() {
-        use std::os::unix::net::UnixDatagram;
-
         let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 65536);
         let local = root.reserve(65536).unwrap();
-        let (notify, rx) = UnixDatagram::pair().unwrap();
-        let mut zones = ZoneAdmission::subscribe(&root, false, || Ok(rx.into())).unwrap();
+        let (notify, mut zones) = subscription(&root, false);
         let pressure = root.reserve(root.limit() - root.used()).unwrap();
         let buffer = zones.receive_buf.as_ptr();
         let (reply, fd) = UnixDatagram::pair().unwrap();
@@ -901,7 +1090,9 @@ pub(super) mod tests {
         for seq in [1u32, 2] {
             message[8..12].copy_from_slice(&seq.to_ne_bytes());
             notify.send(&message).unwrap();
-            zones.drain_notifications().unwrap();
+            zones
+                .drain_notifications_with(receive_notification)
+                .unwrap();
             assert_eq!(&zones.receive_buf[..message.len()], &message);
             message[24..].copy_from_slice(&seq.to_ne_bytes());
             reply.send(&message).unwrap();
@@ -914,7 +1105,7 @@ pub(super) mod tests {
                     overflow: &root,
                 },
             };
-            let replies = net.replies(kind, false).unwrap();
+            let replies = net.replies(kind, false, Instant::now).unwrap();
             fd = net.fd;
             assert_eq!(replies.entries[0].1, message[20..]);
             assert_eq!(&zones.receive_buf[..message.len()], &message);
@@ -1184,35 +1375,45 @@ pub(super) mod tests {
     }
 
     pub(in crate::xdp::gateway) fn observed_notrack(budget: &Arc<MemoryBudget>) -> ZoneAdmission {
-        let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let mut zones = ZoneAdmission::subscribe(budget, true, || Ok(rx.into())).unwrap();
+        let (tx, mut zones) = subscription(budget, true);
+        let valid = attr(4, &attr(1, &attr(1, b"notrack\0")));
+        for (attributes, seen) in [(rule(7), false), (valid.clone(), true), (valid, true)] {
+            tx.send(&nft_msg((10 << 8) | 6, 0, 0, &attributes)).unwrap();
+            zones
+                .drain_notifications_with(receive_notification)
+                .unwrap();
+            assert_eq!(zones.notrack_seen(), seen);
+        }
+        zones
+    }
+
+    fn with_zone_log(test: &str, check: impl FnOnce(&dyn Fn() -> String)) {
+        // Other tracing tests can invalidate the global callsite interest cache.
+        let name = format!("xdp::gateway::zones::tests::{test}");
+        if crate::test_support::run_exact_in_child("HONK_TEST_ZONE_LOG", &name) {
+            return;
+        }
         let log = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(Arc::new(log.reopen().unwrap()))
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let valid = attr(4, &attr(1, &attr(1, b"notrack\0")));
-            for (attributes, seen) in [(rule(7), false), (valid.clone(), true), (valid, true)] {
-                let mut message = vec![0; 20];
-                message.extend(attributes);
-                let len = message.len() as u32;
-                message[..4].copy_from_slice(&len.to_ne_bytes());
-                message[4..6].copy_from_slice(&((10u16 << 8) | 6).to_ne_bytes());
-                tx.send(&message).unwrap();
-                zones.drain_notifications().unwrap();
-                assert_eq!(zones.notrack_seen(), seen);
-            }
+        let read = || std::fs::read_to_string(log.path()).unwrap();
+        tracing::subscriber::with_default(subscriber, || check(&read));
+    }
+
+    #[test]
+    fn notrack_notification_warns_once() {
+        with_zone_log("notrack_notification_warns_once", |read| {
+            observed_notrack(&MemoryBudget::new(ZONE_SCAN_RESERVED));
+            let output = read();
+            let warnings = output.lines().filter(|line| {
+                line.contains("WARN") && line.contains("datapath.xdp.dns_projection: false")
+            });
+            assert_eq!(warnings.count(), 1, "{output}");
         });
-        let output = std::fs::read_to_string(log.path()).unwrap();
-        assert_eq!(
-            output.matches("datapath.xdp.dns_projection: false").count(),
-            1,
-            "{output}"
-        );
-        zones
     }
 
     #[test]
@@ -1226,6 +1427,7 @@ pub(super) mod tests {
                 let error = zones
                     .revalidate_with(
                         &root,
+                        receive_notification,
                         |_, _| Ok(nft),
                         |ipv6, _| {
                             families.push(ipv6);
@@ -1548,5 +1750,483 @@ pub(super) mod tests {
         })
         .join()
         .map_err(|_| io::Error::other("zone admission fixture thread panicked"))?
+    }
+
+    fn nft_msg(kind: u16, flags: u16, seq: u32, attributes: &[u8]) -> Vec<u8> {
+        // nfgenmsg precedes the attributes, unlike a Netlink control payload.
+        netlink_msg(kind, flags, seq, &[&[0; 4][..], attributes].concat())
+    }
+
+    fn netlink_msg(kind: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let len = 16 + payload.len();
+        let padded = (len + 3) & !3;
+        let mut message = vec![0u8; padded];
+        message[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        message[4..6].copy_from_slice(&kind.to_ne_bytes());
+        message[6..8].copy_from_slice(&flags.to_ne_bytes());
+        message[8..12].copy_from_slice(&seq.to_ne_bytes());
+        message[16..len].copy_from_slice(payload);
+        message
+    }
+
+    #[test]
+    fn notification_rcvbuf_only_requests_provable_increases() {
+        let request = |before, limit: Option<&str>| {
+            let mut write = None;
+            configure_notification_rcvbuf(
+                || Ok(before),
+                || {
+                    assert!(before < 4 << 20, "unnecessary rmem_max read");
+                    limit
+                        .map(str::to_owned)
+                        .ok_or(io::ErrorKind::PermissionDenied.into())
+                },
+                |size| {
+                    write = Some(size);
+                    Ok(())
+                },
+            );
+            write
+        };
+        for limit in ["16777216\n", "106497"] {
+            assert_eq!(request(212992, Some(limit)), Some(4 << 20));
+        }
+        for before in [4 << 20, 6 << 20, 16 << 20] {
+            assert_eq!(request(before, Some("16777216\n")), None);
+        }
+        for limit in [Some("65536"), Some("106496"), None, Some("invalid")] {
+            assert_eq!(request(212992, limit), None, "{limit:?}");
+        }
+    }
+
+    #[test]
+    fn notification_rcvbuf_warns_if_cap_falls_during_tuning() {
+        let test = "notification_rcvbuf_warns_if_cap_falls_during_tuning";
+        with_zone_log(test, |read| {
+            for after in [8 << 20, 212992, 131072] {
+                let mut sizes = [212992, after].into_iter();
+                configure_notification_rcvbuf(
+                    || Ok(sizes.next().unwrap()),
+                    || Ok("16777216".into()),
+                    |_| Ok(()),
+                );
+                assert_eq!(sizes.len(), 0);
+            }
+            let output = read();
+            let warnings: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains("WARN"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{output}");
+            assert!(
+                warnings[0].contains("before=212992") && warnings[0].contains("after=131072"),
+                "{output}"
+            );
+        });
+    }
+
+    #[test]
+    fn netfilter_request_socket_keeps_kernel_default() {
+        let size = |fd: OwnedFd| socket2::SockRef::from(&fd).recv_buffer_size().unwrap();
+        let before = size(rtnl::open_socket(libc::NETLINK_NETFILTER, false, 0).unwrap());
+        assert_eq!(size(netfilter_socket(0, false).unwrap()), before);
+        match netfilter_socket(1 << 6, true) {
+            Ok(fd) => {
+                let limit = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                    .ok()
+                    .and_then(|text| text.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let expected = if before < 4 << 20 {
+                    before.max(2 * limit.min(4 << 20))
+                } else {
+                    before
+                };
+                assert_eq!(size(fd), expected);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {}
+            Err(error) => panic!("unexpected multicast socket error: {error}"),
+        }
+    }
+
+    fn notifications<'a>(
+        events: impl IntoIterator<Item = Result<Option<&'a [u8]>, i32>>,
+    ) -> impl FnMut(&OwnedFd, &mut [u8]) -> io::Result<Option<usize>> {
+        let mut events = events.into_iter();
+        move |_, buf| {
+            let event = events.next().expect("unexpected notification read");
+            Ok(event.map_err(io::Error::from_raw_os_error)?.map(|frame| {
+                buf[..frame.len()].copy_from_slice(frame);
+                frame.len()
+            }))
+        }
+    }
+
+    fn drain(zones: &mut ZoneAdmission, events: &[Result<Option<&[u8]>, i32>]) -> io::Result<()> {
+        let mut queue = events.iter().copied();
+        let result = zones.drain_notifications_with(notifications(&mut queue));
+        assert_eq!(queue.len(), 0);
+        result
+    }
+
+    #[test]
+    fn notification_enobufs_recovers_drains_remaining_and_bounds_floods() {
+        let test = "notification_enobufs_recovers_drains_remaining_and_bounds_floods";
+        with_zone_log(test, |read| {
+            let root = MemoryBudget::new(ZONE_SCAN_RESERVED);
+            let (_tx, mut zones) = subscription(&root, true);
+            let assert_levels = |expected: &[&str]| {
+                let text = read();
+                let levels: Vec<_> = text
+                    .lines()
+                    .filter(|line| {
+                        line.contains("continuing with full conntrack-zone inventory scan")
+                    })
+                    .map(|line| line.split_whitespace().next().unwrap())
+                    .collect();
+                assert_eq!(levels, expected, "{text}");
+            };
+            let rule = attr(4, &attr(1, &attr(1, b"notrack\0")));
+            let msg = nft_msg((10 << 8) | 6, 0, 0, &rule);
+            let loss = Err(libc::ENOBUFS);
+            drain(&mut zones, &[loss, Ok(Some(&msg)), Ok(None)]).unwrap();
+            assert!(zones.notrack_seen());
+            assert_levels(&["WARN"]);
+            drain(&mut zones, &[loss, Ok(None)]).unwrap();
+            assert_levels(&["WARN", "DEBUG"]);
+            drain(&mut zones, &[Ok(None)]).unwrap();
+            drain(&mut zones, &[loss; 16]).unwrap();
+            assert_levels(&["WARN", "DEBUG", "WARN"]);
+            assert!(read().contains("saturated=true"));
+
+            drain(&mut zones, &[Ok(None)]).unwrap();
+            for events in [&[loss, Err(libc::EIO)][..], &[Err(libc::EIO)]] {
+                let err = zones
+                    .revalidate_with(
+                        &root,
+                        notifications(events.iter().copied()),
+                        |_, _| panic!("nft scan after failed drain"),
+                        |_, _| panic!("legacy scan after failed drain"),
+                    )
+                    .unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            }
+            assert_levels(&["WARN", "DEBUG", "WARN"]);
+            let failed = read();
+            let warnings = failed.lines().filter(|line| {
+                line.contains("WARN") && line.contains("before notification drain failed")
+            });
+            assert_eq!(warnings.count(), 1, "{failed}");
+
+            let bad_msg = nft_msg((1 << 8) | 1, 0, 0, &[]);
+            let err = drain(&mut zones, &[loss, Ok(Some(&bad_msg))]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            drop(zones);
+            let (_tx, mut zones) = subscription(&root, true);
+            let malformed = nft_msg((10 << 8) | 6, 0, 0, &[0; 4]);
+            let mixed = [msg, malformed].concat();
+            let err = drain(&mut zones, &[loss, Ok(Some(&mixed))]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(zones.notrack_seen());
+        });
+    }
+
+    #[test]
+    fn revalidate_after_enobufs_runs_and_enforces_authoritative_scans() {
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED);
+        let (_tx, mut zones) = subscription(&root, false);
+        let nft_zone = "nonzero or unproven nft CT zone";
+        let legacy_zone = "nonzero or dynamic xt CT target zone";
+        for (nft, ipv6, expected) in [
+            (Ok(true), Ok(false), Ok(())),
+            (Err(nft_zone), Ok(false), Err(nft_zone)),
+            (Ok(false), Err(legacy_zone), Err(legacy_zone)),
+        ] {
+            let mut queue = [Err(libc::ENOBUFS), Ok(None)].into_iter();
+            let mut nft_ran = false;
+            let mut families = Vec::new();
+            let result = zones.revalidate_with(
+                &root,
+                notifications(&mut queue),
+                |_, _| {
+                    nft_ran = true;
+                    nft.map_err(invalid)
+                },
+                |v6, _| {
+                    assert!(nft.is_ok(), "legacy scan after failed nft inventory");
+                    families.push(v6);
+                    if v6 { ipv6.map_err(invalid) } else { Ok(false) }
+                },
+            );
+            assert_eq!(queue.len(), 0);
+            assert!(zones.notification_overrun);
+            assert!(nft_ran);
+            if nft.is_ok() {
+                assert_eq!(families, [false, true]);
+            }
+            assert_eq!(
+                result.map_err(|e| e.to_string()),
+                expected.map_err(str::to_owned)
+            );
+        }
+    }
+
+    fn reply_socket<'a>(
+        budget: &'a Arc<MemoryBudget>,
+        receive_buf: &'a mut [u8],
+    ) -> (UnixDatagram, Netfilter<'a>) {
+        let (peer, fd) = UnixDatagram::pair().unwrap();
+        let net = Netfilter {
+            fd: fd.into(),
+            sequence: 1,
+            budget: ScanBudget {
+                reserved: budget,
+                overflow: budget,
+            },
+            receive_buf,
+        };
+        (peer, net)
+    }
+
+    #[test]
+    fn interrupted_netfilter_dump_drains_to_done_and_releases_budget() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut buf = [0; 4096];
+        let (peer, mut net) = reply_socket(&budget, &mut buf);
+        let kind = (10 << 8) | 7;
+        for flags in [2, 0x12, 2] {
+            peer.send(&nft_msg(kind, flags, 1, &attr(1, b"t\0")))
+                .unwrap();
+        }
+        peer.send(&netlink_msg(3, 2, 1, &0i32.to_ne_bytes()))
+            .unwrap();
+        let next = (10 << 8) | 16;
+        peer.send(&nft_msg(next, 0, 2, &attr(1, &7u32.to_be_bytes())))
+            .unwrap();
+
+        let mut charged = Vec::new();
+        let err = net
+            .replies(kind, true, || {
+                charged.push(budget.used() != 0);
+                Instant::now()
+            })
+            .err()
+            .unwrap();
+        assert!(is_dump_interrupted(&err), "{err}");
+        // The first interruption must release the charge before DONE, not on return.
+        charged.dedup();
+        assert_eq!(charged, [false, true, false]);
+        assert_eq!(budget.used(), 0);
+        net.sequence = 2;
+        let replies = net.replies(next, false, Instant::now).unwrap();
+        assert_eq!(replies.entries.len(), 1);
+        assert_eq!(
+            be32(required(&replies.entries[0].1, 1).unwrap()).unwrap(),
+            7
+        );
+        drop(replies);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn netfilter_control_replies_reject_invalid_errno_and_unsolicited_ack() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut buf = [0; 128];
+        let (peer, mut net) = reply_socket(&budget, &mut buf);
+        let kind = (10 << 8) | 7;
+        let mut reject = |frame: Vec<u8>, dump, expected: &str| {
+            peer.send(&frame).unwrap();
+            let err = net.replies(kind, dump, Instant::now).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{frame:?}");
+            assert_eq!(err.to_string(), expected);
+            assert!(!is_dump_interrupted(&err));
+        };
+        for control in [2, 3] {
+            for errno in [1i32, i32::MIN] {
+                let msg = netlink_msg(control, 0x12, 1, &errno.to_ne_bytes());
+                reject(msg, true, "invalid netfilter error");
+            }
+        }
+        peer.send(&nft_msg(kind, 0x12, 1, &[])).unwrap();
+        for (control, body, dump, expected) in [
+            (2, &[0u8; 4][..], true, "unexpected netfilter ack"),
+            (2, &[], true, "short netfilter error"),
+            (3, &[0; 2], true, "short netfilter done"),
+            (3, &[0; 4], false, "unexpected netfilter done"),
+        ] {
+            reject(netlink_msg(control, 0, 1, body), dump, expected);
+        }
+        let interrupted = nft_msg(kind, 0x10, 1, &[]);
+        reject(interrupted, false, "unexpected interrupted netfilter reply");
+    }
+
+    #[test]
+    fn interrupted_dump_deadline_preserves_hard_errors_but_not_late_done() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut buf = [0; 128];
+        let (peer, mut net) = reply_socket(&budget, &mut buf);
+        let kind = (10 << 8) | 7;
+        let start = Instant::now();
+        for (control, errno, end_ms) in [
+            (3, 0, 2260),
+            (3, 0, 2000),
+            (3, 0, 1999),
+            (2, -libc::EPERM, 2260),
+            (3, -libc::EPERM, 2260),
+        ] {
+            peer.send(&nft_msg(kind, 0x12, 1, &[])).unwrap();
+            peer.send(&netlink_msg(control, 2, 1, &errno.to_ne_bytes()))
+                .unwrap();
+            // Request start, then before/after each datagram, without sleeping.
+            let mut ticks = [0, 0, 780, 780, end_ms].into_iter();
+            let err = net
+                .replies(kind, true, || {
+                    start + Duration::from_millis(ticks.next().unwrap())
+                })
+                .err()
+                .unwrap();
+            if errno != 0 {
+                assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+            } else if end_ms < 2000 {
+                assert!(is_dump_interrupted(&err));
+                continue;
+            } else {
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+            assert!(!is_dump_interrupted(&err));
+            let timeout = socket2::SockRef::from(&net.fd)
+                .read_timeout()
+                .unwrap()
+                .unwrap();
+            assert!((1220..=1240).contains(&timeout.as_millis()), "{timeout:?}");
+        }
+        let mut receive = |duration: Duration| {
+            receive_reply(&net.fd, net.receive_buf, start + duration, || start)
+        };
+        let err = receive(Duration::from_millis(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        peer.send(b"x").unwrap();
+        let err = receive(Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(receive(Duration::from_nanos(1)).unwrap(), 1);
+        assert!(
+            socket2::SockRef::from(&net.fd)
+                .read_timeout()
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn nft_inventory_retries_interrupted_dumps_and_stale_set_enoent() {
+        let budget = MemoryBudget::new(1 << 20);
+        let overflow = MemoryBudget::new(0);
+        let scan = ScanBudget {
+            reserved: &budget,
+            overflow: &overflow,
+        };
+        let empty = NetfilterReplies::default;
+        let reply = |family, items: &[&[u8]]| {
+            let mut replies = empty();
+            for item in items {
+                replies.push(scan, family, item).unwrap();
+            }
+            replies
+        };
+        let gen_reply = |generation: u32| reply(0, &[&attr(1, &generation.to_be_bytes())]);
+        let ct = [attr(2, &17u32.to_be_bytes()), attr(4, &1u32.to_be_bytes())].concat();
+        let exprs = [lookup(b"zones\0", 1, 1), expression(b"ct", &ct)].concat();
+        let table = |rule| [attr(1, b"filter\0"), rule].concat();
+        let map_rule = table(attr(4, &exprs));
+        let bad_rule = table(rule(7));
+        let plain = table(rule(0));
+        let notrack = table(attr(4, &expression(b"notrack", &[])));
+        let set_def = [attr(3, &0u32.to_be_bytes()), attr(7, &2u32.to_be_bytes())].concat();
+
+        let scan_rules = |generations: &[u32], rules: Vec<io::Result<NetfilterReplies>>| {
+            let mut gens = generations.iter();
+            let mut rules = rules.into_iter();
+            let result = nft_inventory_with(scan, |kind, _, _, _| match kind & 0xff {
+                16 => Ok(gen_reply(*gens.next().expect("extra generation read"))),
+                7 => rules.next().expect("extra rules dump"),
+                _ => Ok(empty()),
+            });
+            assert_eq!(rules.len(), 0);
+            assert_eq!(gens.len(), 0);
+            result
+        };
+        let interrupted = || Err(io::Error::new(io::ErrorKind::Interrupted, DumpInterrupted));
+        assert!(!scan_rules(&[1, 2, 2], vec![interrupted(), Ok(empty())]).unwrap());
+        let bad = Ok(reply(2, &[&bad_rule]));
+        let err = scan_rules(&[1], vec![bad]).unwrap_err();
+        assert_eq!(err.to_string(), "nonzero or unproven nft CT zone");
+        let changes = "nft ruleset changed during zone inventory";
+        let all = vec![interrupted(), interrupted(), interrupted()];
+        assert_eq!(scan_rules(&[1; 3], all).unwrap_err().to_string(), changes);
+        let mixed = vec![interrupted(), Ok(empty()), interrupted()];
+        let err = scan_rules(&[1, 1, 2, 2], mixed).unwrap_err();
+        assert_eq!(err.to_string(), changes);
+
+        for operation in [1, 4, 10, 7] {
+            for errno in [libc::EINTR, libc::ENOENT] {
+                let mut generations = 0;
+                let err = nft_inventory_with(scan, |kind, _, dump, _| match kind & 0xff {
+                    16 => {
+                        generations += 1;
+                        Ok(gen_reply(generations))
+                    }
+                    op if op == operation && dump => Err(io::Error::from_raw_os_error(errno)),
+                    _ => Ok(empty()),
+                })
+                .unwrap_err();
+                assert_eq!(generations, 1, "op {operation}, errno {errno}");
+                assert_eq!(err.raw_os_error(), Some(errno));
+            }
+        }
+
+        let together = Ok(reply(2, &[&notrack, &plain]));
+        assert!(scan_rules(&[0, 0], vec![together]).unwrap());
+        let separate = vec![Ok(reply(2, &[&notrack])), Ok(reply(2, &[&plain]))];
+        assert!(scan_rules(&[0, 1, 1, 1], separate).unwrap());
+
+        for missing in [(10, false), (13, true)] {
+            let scan_missing = |generations: &[u32], next_rule: &[u8]| {
+                let mut gens = generations.iter();
+                let mut scans = 0;
+                let mut misses = 0;
+                let result =
+                    nft_inventory_with(scan, |kind, _, dump, attrs| match (kind & 0xff, dump) {
+                        (16, false) => Ok(gen_reply(*gens.next().expect("extra generation read"))),
+                        (7, true) => {
+                            scans += 1;
+                            let rule = if scans == 1 { &map_rule } else { next_rule };
+                            Ok(reply(2, &[rule]))
+                        }
+                        op if op == missing => {
+                            assert_eq!(attrs, [(1, &b"filter\0"[..]), (2, &b"zones\0"[..])]);
+                            misses += 1;
+                            Err(io::Error::from_raw_os_error(libc::ENOENT))
+                        }
+                        (10, false) => Ok(reply(2, &[&set_def])),
+                        _ => Ok(empty()),
+                    });
+                assert_eq!(gens.len(), 0);
+                (result, scans, misses)
+            };
+            let (ok, scans, misses) = scan_missing(&[10, 11, 11, 11], &plain);
+            assert_eq!((scans, misses), (2, 1));
+            assert!(!ok.unwrap());
+            let (bad, scans, misses) = scan_missing(&[10, 11, 11], &bad_rule);
+            assert_eq!((scans, misses), (2, 1));
+            assert_eq!(
+                bad.unwrap_err().to_string(),
+                "nonzero or unproven nft CT zone"
+            );
+            let (stable, scans, misses) = scan_missing(&[10, 10], &plain);
+            assert_eq!((scans, misses), (1, 1));
+            assert_eq!(stable.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+            let (churn, scans, misses) = scan_missing(&[1, 2, 2, 3, 3, 4], &map_rule);
+            assert_eq!((scans, misses), (3, 3));
+            assert_eq!(churn.unwrap_err().to_string(), changes);
+        }
     }
 }

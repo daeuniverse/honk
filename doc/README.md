@@ -10,6 +10,8 @@ Start with the Startup guide to install honk and choose a minimal configuration,
 
 ## Guide / 指南
 
+Ready-to-use templates at the repo root: [config.min.dae](../config.min.dae) (minimal TC / `--mock-ebpf`), [config.dae](../config.dae) (production-leaning), and [example.dae](../example.dae) (annotated Chinese). / 仓库根目录提供分层现成模板：[config.min.dae](../config.min.dae)（最小 TC / `--mock-ebpf`）、[config.dae](../config.dae)（面向实际部署）与 [example.dae](../example.dae)（中文注释版）。
+
 | Document | English | 简体中文 | 正體中文 |
 | ---------- | --------- | ------ | ------ |
 | Startup guide | [en/how-to-start.md](./en/how-to-start.md) | [zh/how-to-start.md](./zh/how-to-start.md) | [zh-TW/how-to-start.md](./zh-TW/how-to-start.md) |
@@ -17,11 +19,11 @@ Start with the Startup guide to install honk and choose a minimal configuration,
 
 ## Reference / 参考
 
-Field-by-field configuration and API reference. / 逐字段的配置与 API 参考。
+Field-by-field configuration and API reference. `global.md` covers both `global { }` and `datapath { tc / xdp / tun }`. / 逐字段的配置与 API 参考。`global.md` 同时涵盖 `global { }` 与 `datapath { tc / xdp / tun }`。
 
 | Document | English | 简体中文 | 正體中文 |
 | ---------- | --------- | ------ | ------ |
-| `global { }` | [en/reference/global.md](./en/reference/global.md) | [zh/reference/global.md](./zh/reference/global.md) | [zh-TW/reference/global.md](./zh-TW/reference/global.md) |
+| `global { }` + `datapath { tc / xdp / tun }` | [en/reference/global.md](./en/reference/global.md) | [zh/reference/global.md](./zh/reference/global.md) | [zh-TW/reference/global.md](./zh-TW/reference/global.md) |
 | `node { }` + share links | [en/reference/nodes.md](./en/reference/nodes.md) | [zh/reference/nodes.md](./zh/reference/nodes.md) | [zh-TW/reference/nodes.md](./zh-TW/reference/nodes.md) |
 | `subscription { }` | [en/reference/subscription.md](./en/reference/subscription.md) | [zh/reference/subscription.md](./zh/reference/subscription.md) | [zh-TW/reference/subscription.md](./zh-TW/reference/subscription.md) |
 | `group { }` | [en/reference/groups.md](./en/reference/groups.md) | [zh/reference/groups.md](./zh/reference/groups.md) | [zh-TW/reference/groups.md](./zh-TW/reference/groups.md) |
@@ -35,16 +37,17 @@ Field-by-field configuration and API reference. / 逐字段的配置与 API 参�
 
 ## Migration / 迁移
 
-Migrate an existing configuration by release tag or by feature. / 按发行标签或功能查找已有配置的迁移说明。
+Start with the **Quick Migration Guide** when migrating from upstream `dae` or older `honk` versions (datapath, DNS v2, Score v2, VLESS, `--store db`), or jump to a feature or release page below. / 从上游 `dae` 或旧版 `honk` 迁移（涵盖 datapath、DNS v2、Score v2、VLESS 与 `--store db`）请先看**快速迁移指南**，也可按功能或发行标签查阅下表。
 
 | Release or feature | English | 简体中文 | 正體中文 |
 | --------- | --------- | ------ | ------ |
-| `v0.1.0-beta.1` | [en/v0.1.0-beta.1.md](./migration/en/v0.1.0-beta.1.md) | [zh/v0.1.0-beta.1.md](./migration/zh/v0.1.0-beta.1.md) | — |
-| `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
-| V2.3 upgrade / 升级（PR #483） | [English](./migration/en/refactor-layer.md) | [简体中文](./migration/zh/refactor-layer.md) | — |
+| **Quick Migration Guide / 快速迁移指南** | [English](./migration/en/quick-migration.md) | [简体中文](./migration/zh/quick-migration.md) | — |
+| Datapath, DNS v2 & Score v2 upgrade / Datapath、DNS v2 与 Score v2 升级 | [English](./migration/en/refactor-layer.md) | [简体中文](./migration/zh/refactor-layer.md) | — |
 | Datapath backend blocks / 数据路径后端子块 | [English](./migration/en/datapath-v2.md) | [简体中文](./migration/zh/datapath-v2.md) | — |
 | XDP Gateway Host migration / XDP Gateway Host 迁移 | [English](./migration/en/gateway-host.md) | [简体中文](./migration/zh/gateway-host.md) | — |
 | XDP router migration / XDP 路由器迁移 | [English](./migration/en/xdp-core.md) | [简体中文](./migration/zh/xdp-core.md) | — |
+| `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
+| `v0.1.0-beta.1` | [en/v0.1.0-beta.1.md](./migration/en/v0.1.0-beta.1.md) | [zh/v0.1.0-beta.1.md](./migration/zh/v0.1.0-beta.1.md) | — |
 
 ## Operations / 运维
 

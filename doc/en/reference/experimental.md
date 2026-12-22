@@ -39,28 +39,23 @@ assets {
 
 Every effective key in `native_api`, `clash_api` and `cache_file` is startup-owned. A configuration change takes effect only after a restart, and SIGHUP rejects a candidate that changes any of them, so the active listener and configuration generation stay in place. The legacy `cache_file` keys are the exception; see [Legacy keys](#legacy-keys).
 
-### `udp_nfqueue`
-
-`experimental.udp_nfqueue.enabled` is deprecated and emits a migration warning. On TC, the global key wins; without it the old `enabled` value applies (false for an empty legacy block). Omit both to keep the TC default of true.
-
-On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
-
-With TC (no `datapath` here), the global key wins, so NFQUEUE stays off:
-
-```dae
-global {
-    nfqueue_enable: false
-}
-experimental {
-    udp_nfqueue {
-        enabled: true
-    }
-}
-```
-
 ## `native_api`
 
 The `native_api` section requires the opt-in `native-api` Cargo feature. Build with `--features native-api` or `--features native-ui`, or use a full release or a release whose name contains `-native-api`. It does not require `clash-api`. The listener is off by default, and enabling it in a build without the feature fails startup.
+
+Recommended quick-start (full release or `--features native-ui`, administrator password login with embedded doona UI and source editing):
+
+```dae
+experimental {
+    native_api {
+        enabled: true
+        listen: '127.0.0.1:9527'
+        password_auth: true # or omit password_auth and set secret: 'replace-with-strong-token'
+        ui: 'embedded' # requires a build with native-ui
+        config_write: true
+    }
+}
+```
 
 These startup errors point at a misplaced setting. `native API setting belongs inside native_api { }` means the field sits directly under `experimental`; move it into the nested block. `unknown experimental setting` means the key is not part of any experimental section; `enabled` and `secret` also produce it because they belong to several blocks. `native-api feature is required` means the build lacks the feature while `enabled` is true.
 
@@ -84,6 +79,8 @@ Boolean keys take `true` or `false`; the loader also accepts `yes`/`no`, `1`/`0`
 | `record_logs` | `true` | Permit up to 512 structured logs for 60 seconds under an admitted `/logs` SSE demand or an explicit runtime pin. |
 | `record_dns_log` | `true` | Permit client DNS history under a successful `/dns/log` GET or an explicit runtime pin, bounded to 512 records and 8 MiB. |
 | `config_write` | `false` | Allow whole-source replacement and reload of the accepted main file and includes. See [`native_api.config_write`](#native_apiconfig_write). |
+
+Static bearer token with a local UI directory:
 
 ```dae
 experimental {
@@ -116,6 +113,7 @@ Use an unpredictable token of at least 16 bytes. In token mode, an enabled non-l
 ```dae
 experimental {
     native_api {
+        enabled: true
         listen: '127.0.0.1:9527'
         allow_anonymous_loopback: true
     }
@@ -199,7 +197,7 @@ To serve the UI from a single binary, use a full release build. Alternatively, b
 
 ### Geodata sources
 
-An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. honk rejects userinfo, fragments, redirects and content encoding. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
+An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and unsupported content encodings are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
 
 `assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
 
@@ -297,7 +295,7 @@ A download follows at most five redirects. Each HTTP exchange has a 30-second ti
 
 With the native API disabled, `default_mode` accepts `Rule`, `Global`, and `Direct` in any case. With `cache_file.enabled: true`, a valid cached Clash mode takes precedence, and invalid values fall back to `Rule`.
 
-With the native API enabled, both APIs share one transient mode owner. It does not restore or persist a mode, starts at `Rule`, and returns to `Rule` on every accepted explicit activation, a no-op included, when the backend reset succeeds. It keeps its mode across a provider or network refresh. A reset failure after commit retains the previous mode, closes admission and returns `CommittedDegraded`. Native `Global` mode targets a stable node/group identity and fails closed if a refresh removes it. See [runtime mode](./api.md#connection-closing-mode-and-datapath-lifecycle).
+With the native API enabled, both APIs share a transient mode that starts at `Rule`. Explicit activation preserves it unless the selected `Global` target ID is missing, in which case the mode returns to `Rule`. Provider and network refreshes preserve the mode and fail closed for a missing target. See [runtime mode](./api.md#connection-closing-mode-and-datapath-lifecycle).
 
 ## `cache_file`
 
@@ -332,12 +330,6 @@ experimental {
     }
 }
 ```
-
-### Legacy keys
-
-`path`, `cache_id` and `store_fakeip` are no longer settings. They still parse, emit a `legacy-cache-file` warning and have no effect, and SIGHUP accepts edits to them. `path` and `cache_id` are read once, to import a legacy `cache.db` (see [Upgrading from `cache.db`](#upgrading-from-cachedb)).
-
-An omitted or empty `path` means `cache.db`, and an omitted `cache_id` means `""`, which leaves keys without a prefix.
 
 ### Persisted state
 
@@ -386,8 +378,35 @@ honk leaves a `cache.db` in place with a warning when it is a symlink, is not a 
 
 With an empty `cache_id`, honk then deletes `cache.db`, its `-wal` and `-shm`. Any `cache.db.corrupt-*` copies stay. With a non-empty `cache_id`, another instance may share the file, so honk keeps the file and logs one warning. An older binary started afterwards finds no `cache.db` and starts with empty runtime state.
 
+## Legacy keys
+
+### `udp_nfqueue`
+
+`experimental.udp_nfqueue.enabled` is deprecated; use `global.nfqueue_enable` instead. Keeping it emits a migration warning. On TC, the global key wins; without it the old `enabled` value applies (false for an empty legacy block). Omit both to keep the TC default of true.
+
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+
+With TC (no `datapath` here), the global key wins, so NFQUEUE stays off:
+
+```dae
+global {
+    nfqueue_enable: false
+}
+experimental {
+    udp_nfqueue {
+        enabled: true
+    }
+}
+```
+
+### Removed `cache_file` keys
+
+`path`, `cache_id` and `store_fakeip` are no longer settings. They still parse, emit a `legacy-cache-file` warning and have no effect, and SIGHUP accepts edits to them. `path` and `cache_id` are read once, to import a legacy `cache.db` (see [Upgrading from `cache.db`](#upgrading-from-cachedb)).
+
+An omitted or empty `path` means `cache.db`, and an omitted `cache_id` means `""`, which leaves keys without a prefix.
+
 ## Related docs
 
-- [Clash API reference](./api.md)
+- [API reference (Native & Clash)](./api.md)
 - [NFQUEUE design](../design/nfqueue.md)
 - [Global configuration reference](./global.md)

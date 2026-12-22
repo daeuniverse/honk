@@ -234,7 +234,9 @@ pub struct AliveDialerSet {
     trigger_pending: Mutex<HashMap<Uuid, bool>>,
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
-    health_changed: tokio::sync::Notify,
+    auto_probe_enabled: tokio::sync::watch::Sender<bool>,
+    auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
+    health_changed: Arc<tokio::sync::Notify>,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
     health_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     so_mark: Option<u32>,
@@ -283,7 +285,7 @@ impl AliveDialerSet {
     }
 
     pub(crate) fn with_probe_concurrency(concurrency: usize) -> Self {
-        let probe_limit = concurrency.max(1);
+        let io_limit = concurrency.max(1);
         const TRIGGER_QUEUE_CAPACITY: usize = 256;
         let (tx, rx) = tokio::sync::mpsc::channel(TRIGGER_QUEUE_CAPACITY);
         let (health_mode, _) = tokio::sync::watch::channel(runner::HealthMode::Running);
@@ -308,7 +310,9 @@ impl AliveDialerSet {
             trigger_pending: Mutex::new(HashMap::new()),
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
-            health_changed: tokio::sync::Notify::new(),
+            auto_probe_enabled: tokio::sync::watch::channel(true).0,
+            auto_resolver_tasks: Mutex::default(),
+            health_changed: Arc::new(tokio::sync::Notify::new()),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
             health_resolver_tasks: Mutex::new(None),
             so_mark: None,
@@ -333,8 +337,9 @@ impl AliveDialerSet {
             group_check_urls: RwLock::new(HashMap::new()),
             url_member_resolver: RwLock::new(None),
             url_check_ips: RwLock::new(HashMap::new()),
-            probe_limit,
-            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(probe_limit)),
+            // Manual URL tests share the I/O gate; keep automatic sweeps at ten.
+            probe_limit: io_limit.min(10),
+            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(io_limit)),
             runtime_registry: Default::default(),
         }
     }
@@ -342,6 +347,31 @@ impl AliveDialerSet {
     pub fn with_so_mark(mut self, mark: u32) -> Self {
         self.so_mark = Some(mark);
         self
+    }
+
+    pub(crate) fn health_changed_notify(&self) -> std::sync::Weak<tokio::sync::Notify> {
+        Arc::downgrade(&self.health_changed)
+    }
+
+    pub(super) fn has_recovery_work(&self) -> bool {
+        let has_dead_node = {
+            let registered = self.registered.read();
+            let states = self.store.states.read();
+            registered.nodes.keys().any(|id| {
+                states
+                    .get(id)
+                    .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
+            })
+        };
+        has_dead_node
+            || self.store.route_health.read().has_failed_routes()
+            || self
+                .store
+                .url_states
+                .read()
+                .values()
+                .any(|state| !state.alive)
+            || self.score_schedule.read().has_udp_recovery_pending()
     }
 
     pub fn set_direct_check_addr(&self, addr: String) {
@@ -363,6 +393,9 @@ impl AliveDialerSet {
         );
     }
 
+    /// Configure HTTP-based health checks from config (Go: TcpCheckOption).
+    ///
+    /// A parked sweep keeps only literal fallback IPs until its first refresh.
     pub async fn set_http_probe(
         &self,
         prober: HttpProberRef,
@@ -384,8 +417,13 @@ impl AliveDialerSet {
         // Resolve the check URL hostname once at startup; dae-format literal
         // fallback IPs (comma-separated) are merged in so probes still have
         // targets even when DNS resolution fails.
-        let addrs = self.resolve_host(hostname, port).await.unwrap_or_default();
-        if addrs.is_empty() {
+        let enabled = *self.auto_probe_enabled.borrow();
+        let addrs = if enabled {
+            self.resolve_host(hostname, port).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if enabled && addrs.is_empty() {
             tracing::warn!("Failed to resolve health check URL '{}'", hostname);
         }
         let ips = Self::merge_check_addrs(addrs, &check_url, port);
@@ -421,6 +459,18 @@ impl AliveDialerSet {
     pub async fn resolve_host(&self, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
         let permit = self.acquire_health_probe()?;
         let cancel = permit.cancellation();
+        self.resolve_host_in(host, port, &cancel).await
+    }
+
+    pub(super) async fn resolve_host_in(
+        &self,
+        host: &str,
+        port: u16,
+        cancel: &ProbeCancellation,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
+        if cancel.is_cancelled() {
+            return Err(HealthCheckError::Stopped.into());
+        }
         // Boxed: unboxed, this future is large enough in debug builds to overflow
         // the worker stack when the check URL resolves through a proxied upstream.
         let operation = Box::pin(self.resolve_host_inner(host, port));
@@ -432,35 +482,21 @@ impl AliveDialerSet {
 
     async fn resolve_host_inner(&self, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
         let hook = self.resolver.read().clone();
-        if let Some(hook) = hook {
-            match hook(host.to_string(), port).await {
-                Ok(out) if !out.is_empty() => return Ok(out),
-                Err(error) if crate::fault::is_local_refusal(error.as_ref()) => return Err(error),
-                Ok(_) => {
-                    tracing::debug!(
-                        "health-check resolver found nothing for {host}; bootstrap/system fallback"
-                    )
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        "health-check resolver failed for {host}; bootstrap/system fallback"
-                    )
-                }
-            }
-        }
-        Ok(crate::bootstrap::resolve(host)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect())
+        crate::bootstrap::resolve_probe_target(host, port, hook).await
     }
 
     pub async fn refresh_check_ips(&self) {
+        let Ok(permit) = self.acquire_health_probe() else {
+            return;
+        };
+        self.refresh_check_ips_in(&permit.cancellation()).await;
+    }
+
+    pub(super) async fn refresh_check_ips_in(&self, cancel: &ProbeCancellation) {
         let check_url = self.check_url.read().clone();
         if let Ok(target) = honk_config::check::decode_health_http_target(&check_url) {
             let port = target.port();
-            let ips = match self.resolve_host(target.host(), port).await {
+            let ips = match self.resolve_host_in(target.host(), port, cancel).await {
                 Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
                 Err(_) => {
                     *self.check_url_ips.write() =

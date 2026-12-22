@@ -2,24 +2,34 @@
 
 `assets {}` 設定 geodata、外部 Clash 面板和訂閱的下載預設值，也設定 geodata 的自動更新排程和檢查碼開關。
 
+啟用狀態資料庫時，內建的 `geosite.dat`/`geoip.dat` URL、每日 `0 3 * * *` 自動更新（啟用原生 API 時）和 `.sha256sum` 檢查碼核對開箱即用，**不需要編寫 `assets {}` 區塊**。只有在需要覆寫下載出口（例如 `route: proxy`）、URL 或更新排程時，才需要加入 `assets {}`。
+
 ```dae
 assets {
-    route: routing
+    # 常見覆寫項：讓受管理下載經由指定代理群組（預設 routing）。
+    route: proxy
+
     geodata {
-        geosite: 'https://example.org/geosite.dat'
-        geoip: 'https://example.org/geoip.dat'
-        route: direct
-        auto_update: true
-        cron: '0 3 * * *'
-        checksum: true
+        # 可選覆寫項；省略則繼承 assets.route 與內建預設值。
+        # geosite: 'https://example.org/geosite.dat'
+        # geoip: 'https://example.org/geoip.dat'
+        # route: direct
+        # auto_update: true
+        # cron: '0 3 * * *'
+        # checksum: true
     }
+
     ui {
-        url: 'https://example.org/dashboard.zip'
+        # 可選覆寫項；省略則使用內建面板 URL 與 assets.route。
+        # url: 'https://example.org/dashboard.zip'
+        # route: direct
     }
+
     subscription {
-        ua: 'clash.meta'
-        interval: 6h
-        cache: true
+        # 訂閱條目的可選共用預設值。
+        # ua: 'clash.meta'
+        # interval: 6h
+        # cache: true
     }
 }
 ```

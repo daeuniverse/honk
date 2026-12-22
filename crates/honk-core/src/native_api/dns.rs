@@ -37,6 +37,7 @@ mod records;
 pub(super) mod rules;
 #[cfg(test)]
 mod tests;
+pub(super) mod upstreams;
 
 pub(crate) use rules::capability as rules_capability;
 
@@ -44,6 +45,45 @@ pub(super) const MAX_RESPONSE_BYTES: usize = 262_144;
 const MAX_QUERY_TYPES: usize = 8;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPES: &[u16] = &[1, 2, 5, 6, 12, 15, 16, 28, 33, 64, 65, 257];
+
+pub(super) fn stats(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Response, ApiError> {
+    super::parse_query(uri, &[], id)?;
+    let delta = crate::stats::dns::dns_snapshot().delta(state.dns_baseline);
+    Ok(axum::Json(json!({
+        "observed_at": timestamp(SystemTime::now()),
+        "counter_since": timestamp(state.dns_counter_since),
+        "counters": {
+            "cache_hit": delta.cache_hit.to_string(),
+            "cache_miss": delta.cache_miss.to_string(),
+            "cache_stale": delta.cache_stale.to_string(),
+            "singleflight_cancel": delta.singleflight_cancel.to_string(),
+            "singleflight_retry": delta.singleflight_retry.to_string(),
+            "singleflight_rejected": delta.singleflight_rejected.to_string(),
+            "singleflight_amplification_avoided": delta.singleflight_amplification_avoided.to_string(),
+            "persistence_drop": delta.persistence_drop.to_string(),
+            "persistence_flush_failure": delta.persistence_flush_failure.to_string(),
+            "runtime_retirement_timeout": delta.runtime_retirement_timeout.to_string(),
+            "runtime_forced_close": delta.runtime_forced_close.to_string(),
+            "transport_init": delta.transport_init.to_string(),
+            "transport_reset": delta.transport_reset.to_string(),
+            "socket_admission_refused": delta.socket_admission_refused.to_string(),
+            "socket_admission_timeout": delta.socket_admission_timeout.to_string(),
+            "proxy_admission_timeout": delta.proxy_admission_timeout.to_string(),
+            "pressure_retired_udp_pool": delta.pressure_retired_udp_pool.to_string(),
+            "pressure_retired_transport": delta.pressure_retired_transport.to_string(),
+            "projection_stale_generation": delta.projection_stale_generation.to_string(),
+            "projection_write_failure": delta.projection_write_failure.to_string(),
+            "projection_retry": delta.projection_retry.to_string(),
+            "outcome_positive": delta.outcome_positive.to_string(),
+            "outcome_nodata": delta.outcome_nodata.to_string(),
+            "outcome_nxdomain": delta.outcome_nxdomain.to_string(),
+            "outcome_servfail": delta.outcome_servfail.to_string(),
+            "outcome_rejected": delta.outcome_rejected.to_string(),
+            "outcome_error": delta.outcome_error.to_string(),
+        },
+    }))
+    .into_response())
+}
 
 fn elapsed_ms(elapsed: Duration) -> u64 {
     elapsed.as_millis().min(u128::from(super::MAX_SAFE_UINT)) as u64

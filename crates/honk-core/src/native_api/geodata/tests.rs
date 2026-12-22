@@ -174,6 +174,24 @@ fn url(address: SocketAddr) -> String {
     format!("http://{address}/geosite.dat")
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn geodata_keeps_the_failed_physical_peer_without_the_source_url() {
+    let failure = world(Vec::new())
+        .fetch(
+            Route::Direct,
+            &["http://255.255.255.255:9421/private-token".into()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, "connection_failed");
+    assert_eq!(
+        json!(failure.socket_error),
+        json!({"dialed_ip":"255.255.255.255", "os_error":"network_unreachable"})
+    );
+    assert!(!format!("{failure:?}").contains("private-token"));
+}
+
 #[tokio::test]
 async fn a_group_route_downloads_through_the_group() {
     let (address, requests) = server(b"through the group").await;
@@ -419,6 +437,7 @@ async fn a_rejected_status_is_kept_with_the_failure() {
         Failure {
             code: "http_status_rejected",
             status: Some(429),
+            socket_error: None,
         }
     );
 }

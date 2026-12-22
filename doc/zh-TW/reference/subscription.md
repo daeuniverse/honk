@@ -111,7 +111,7 @@ URL 帶引號時，緊貼結束引號或完整 `(UA)` 字尾的 `#` 會被當作
 | 欄位 | 型別 | 預設值 | 可在 dae 中設定 | 意義 |
 | --- | --- | --- | --- | --- |
 | `id` | UUID | 隨機 UUID | 否 | 執行時訂閱身分。SIGHUP 時，如果抓取身分與已有訂閱匹配，就保留這個值；抓取身分由 URL、設定的 `ua` 和 header 組成。結構化設定 `id` 時，值不能為 nil，並且要在所有條目中唯一。 |
-| `name` | string | `""` | 是，作為標籤；省略時取 URL 主機名 | 顯示標籤，也是代理群組 `subtag(...)` 過濾條件和 DNS `subtag(...)` 規則用的值。 |
+| `name` | string | `""` | 是，作為標籤；省略時取 URL 主機名 | 顯示標籤，也是代理群組 `subtag(...)` 過濾條件和 DNS `subtag(...)` 規則（Tier 2 的 `dns { node_host { subtag(...) -> ... } }`，或舊版 `dns.routing.request`）用的值。 |
 | `url` | string | `""` | 是 | HTTP(S) 抓取 URL。 |
 | `sub_type` | enum | `simple` | 否 | 正文解析器：`simple`、`clash`、`sip008` 或 `custom`。 |
 | `update_interval` | u64 | `86400` | 是，對應 `interval` | 定期重新整理間隔，單位為秒；`0` 停用定期重新整理。 |
@@ -147,7 +147,7 @@ URL 帶引號時，緊貼結束引號或完整 `(UA)` 字尾的 `#` 會被當作
 | 容量限制 | 單一正文最多 8 MiB，全部正文合計最多 32 MiB。寫入會讓總量超過 32 MiB 時，honk 先刪除已停用訂閱的正文；仍然超出就拒絕寫入，保留原正文，並在本次抓取中報告 `subscription-store-write-failed`。訂閱連續兩次維護都沒啟用時，honk 刪掉它的正文；維護每 60 秒一次。啟動時 `store_subscribe: false`，但因 `cache_file`、`password_auth` 或 `--store db` 仍開啟了狀態資料庫時，honk 會清空該表。 |
 | 從 `.sub` 升級 | 取得實例鎖後，honk 匯入符合條件的舊正文，步驟見下文。 |
 | 重新導向 | 最多 5 跳。從 `https` 重新導向到其他 scheme，本次抓取失敗。重新導向到 loopback、私有、連結本機或未指定的字面位址，也同樣失敗，除非設定的 URL 自己就用了該位址。解析到這類位址的主機名不在檢查範圍內。 |
-| 正文大小 | 最多 8 MiB，在讀取過程中判定，不等整個正文緩衝完。 |
+| 正文大小 | 傳輸正文與解壓後的正文各限 8 MiB，邊讀邊檢查。未明確指定時傳送 `Accept-Encoding: gzip, br`。回應可不編碼，或使用 `identity`、`gzip`、`x-gzip`、`br` 其中一種，不能疊加。 |
 
 啟動時，honk 取得實例鎖，然後按下面的步驟匯入舊 `.sub` 儲存：
 

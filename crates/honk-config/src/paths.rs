@@ -43,6 +43,29 @@ pub fn set_data_dir(path: impl Into<PathBuf>) -> Result<(), PathBuf> {
     }
 }
 
+/// Resolve symlinks in the existing prefix of an absolute path without creating its missing tail.
+pub fn canonicalize_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
+    let mut ancestor = path;
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                if ancestor != path {
+                    resolved.push(path.strip_prefix(ancestor).expect("ancestor of path"));
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is not a new virtual path.
+                if ancestor.file_name().is_none() || std::fs::symlink_metadata(ancestor).is_ok() {
+                    return Err(error);
+                }
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Resolve an artifact path for creation or mutation.
 ///
 /// An absolute configured path remains explicit. Every relative path is rooted

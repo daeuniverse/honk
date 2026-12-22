@@ -18,7 +18,7 @@ fn static_price_is_the_exact_root_debit_and_zero_is_not_admission() {
         assert!(price > previous);
         previous = price;
     }
-    for n in [1, 3, 7, 896, 897, 1024, embedded] {
+    for n in [1, 3, 7, 256, 896, 897, 1024, embedded] {
         let fixed = PoolMemory::new(n, root.clone()).unwrap();
         let price = PoolMemory::static_bytes_for(n).unwrap();
         assert_eq!(root.used(), price);
@@ -55,7 +55,7 @@ fn large_capture_udp_is_price_limited_and_starts_without_map_entries() {
         previous = n;
         let region = Region::new(&INSTRUMENTED_SYSTEM);
         let pool = UdpEndpointPool::with_packet_reply_factory(
-            n,
+            (n, None),
             Arc::new(SystemUdpReplySocketFactory),
             Arc::clone(&root),
         )
@@ -85,11 +85,12 @@ fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
         return;
     }
     for n in [1usize, 3, 7, 112, 896, 897, 1024] {
+        let shards = map_shards(n);
         for probe in [false, true] {
-            let map = DashMap::<usize, usize, BuildHasherDefault<DefaultHasher>>::with_hasher_and_shard_amount(Default::default(), MAP_SHARDS);
+            let map = DashMap::<usize, usize, BuildHasherDefault<DefaultHasher>>::with_hasher_and_shard_amount(Default::default(), shards);
             // Keep every key in one real DashMap shard, including the never-inserted probe.
-            let mut keys = (0..)
-                .filter(|k| (map.hash_usize(k) << 7) >> (usize::BITS - MAP_SHARDS.ilog2()) == 0);
+            let mut keys =
+                (0..).filter(|k| (map.hash_usize(k) << 7) >> (usize::BITS - shards.ilog2()) == 0);
             let missing = keys.next().unwrap();
             let mut active: Vec<_> = keys.by_ref().take(n).collect();
             let mut largest = 0;
@@ -137,7 +138,7 @@ fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
                 let stride = size_of::<(EndpointKey, EndpointEntry)>()
                     + size_of::<(SourceScope, Arc<SourceOwner>)>()
                     + 2;
-                let shard_peak = (buckets + buckets / 2) * stride * MAP_SHARDS;
+                let shard_peak = (buckets + buckets / 2) * stride * shards;
                 assert!(
                     PoolMemory::static_bytes_for(n).unwrap() >= shard_peak,
                     "shard peak at {n} entries"
@@ -214,7 +215,7 @@ async fn live_udp_cap_protects_tcp_and_refunds_original_owners() {
     let driver = tokio::spawn(owner.run());
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1024,
+            (1024, None),
             Arc::new(SystemUdpReplySocketFactory),
             budget.clone(),
         )
@@ -286,7 +287,7 @@ async fn live_udp_cap_protects_tcp_and_refunds_original_owners() {
 async fn completed_tasks_keep_live_credit_until_join_and_root_refusal_refunds_it() {
     let root = MemoryBudget::new(384 << 20);
     let pool = UdpEndpointPool::with_packet_reply_factory(
-        1,
+        (1, None),
         Arc::new(SystemUdpReplySocketFactory),
         root.clone(),
     )

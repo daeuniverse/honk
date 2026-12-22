@@ -270,6 +270,58 @@ pub(super) async fn next_event(
 }
 
 #[tokio::test]
+async fn socket_errors_reach_plain_sse_with_auto_or_disabled_flow_recording() {
+    let peer: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let fact = honk_outbound::socket_error::PhysicalSocketError {
+        dialed_ip: peer,
+        os_error: honk_outbound::socket_error::SocketOsError::HostUnreachable,
+    };
+    let auto = TestApp::new(|c| c.experimental.native_api.record_flows = true).await;
+    let off = TestApp::new(|c| c.experimental.native_api.record_flows = true).await;
+    let settings = "/api/v1/runtime/settings";
+    let response = off
+        .client
+        .patch(off.url(settings))
+        .bearer_auth(SECRET)
+        .json(&json!({"record_flows": "off"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (app, mode) in [(&auto, "auto"), (&off, "off")] {
+        let mut stream = app.get("/api/v1/events").send().await.unwrap();
+        let mut pending = String::new();
+        let (kind, _, ready) = next_event(&mut stream, &mut pending).await;
+        assert_eq!(kind, "stream.ready");
+        let state = response_json(app.get(settings).send().await.unwrap()).await;
+        assert_eq!(state["recording"]["flows"]["mode"], mode);
+        assert_eq!(state["recording"]["flows"]["active"], false);
+        app.control
+            .published()
+            .load()
+            .runtime_registry
+            .wireguard_socket_errors()
+            .report(fact);
+        let data = timeout(IO_TIMEOUT, async {
+            loop {
+                let (kind, _, data) = next_event(&mut stream, &mut pending).await;
+                if kind == "x-honk.socket_error" {
+                    break data;
+                }
+            }
+        })
+        .await
+        .expect("socket error missing from the unfiltered stream");
+        assert_eq!(data["instance_id"], ready["instance_id"]);
+        assert_eq!(data["dialed_ip"], "192.0.2.1");
+        assert_eq!(data["os_error"], "host_unreachable");
+        assert_eq!(data.as_object().unwrap().len(), 4);
+    }
+    auto.shutdown().await;
+    off.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_events_replay_actual_commits_after_ready_and_reject_changed_filters() {
     let app = TestApp::new(|_| {}).await;
     let path = "/api/v1/events?kinds=generation.changed";
@@ -388,6 +440,7 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
                         .unwrap(),
                 )
                 .await;
+                assert!(datapath["x-honk"].get("tcp_admission").is_none());
                 assert_eq!(
                     runtime["datapath"],
                     json!({"kind":"userspace", "state":expected, "visibility":"partial", "ebpf":null})
@@ -461,6 +514,72 @@ async fn native_catalog_capabilities_and_recording_disable_are_honest() {
         "resource_not_found",
     )
     .await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_node_detail_reports_recent_successes_for_its_health_key() {
+    use honk_outbound::alive::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+    let node = honk_config::node::Node::from_share_link("socks5://127.0.0.1:24321#probe").unwrap();
+    let id = node.id;
+    let app = TestApp::new(move |config| {
+        config.nodes.push(node);
+        config.groups.push(honk_config::group::Group {
+            name: "probe group".into(),
+            nodes: vec![id],
+            ..Default::default()
+        });
+    })
+    .await;
+    let alive = app.control.alive_set();
+    let ticket = alive.probe_ticket(id);
+    for n in 1..=2 {
+        assert!(alive.complete_probe(
+            &ticket,
+            None,
+            HealthObservation::probe(
+                ProbeDomain::Tcp,
+                HealthMeasurement::TcpConnect,
+                IpVersion::V4,
+                Some(Duration::from_millis(n)),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(n)
+            )
+        ));
+    }
+    let get = async |path: &str| response_json(app.get(path).send().await.unwrap()).await;
+    let detail = get(&format!("/api/v1/nodes/{id}")).await;
+    let history = detail["health"][0]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    for (row, n) in history.iter().zip([1, 2]) {
+        assert_eq!(row["latency_ms"].as_f64(), Some(n as f64));
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(row["observed_at"].as_str().unwrap())
+                .unwrap()
+                .timestamp(),
+            n
+        );
+    }
+    let list = get("/api/v1/nodes").await;
+    let summary = list["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.to_string())
+        .unwrap();
+    assert_eq!(summary["health"][0]["latency_ms"].as_f64(), Some(2.0));
+    assert!(summary["health"][0].get("history").is_none());
+    let groups = get("/api/v1/groups").await;
+    let group = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "probe group")
+        .unwrap();
+    assert!(group.get("runtime").is_none());
+    let detail = get(&format!("/api/v1/groups/{}", group["id"].as_str().unwrap())).await;
+    let health = &detail["runtime"]["health"][0];
+    assert_eq!(health["latency_ms"].as_f64(), Some(2.0));
+    assert!(health.get("history").is_none());
     app.shutdown().await;
 }
 

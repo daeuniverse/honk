@@ -34,9 +34,33 @@ pub(crate) const TX_CAPS: honk_netstack::TxCaps = honk_netstack::TxCaps {
 pub(crate) const RX_BYTES: usize = VNET_BYTES + MAX_IP_BYTES + 1;
 pub(super) const TURN_BYTES: usize = 1 << 20;
 pub(super) const TURN_TIME: Duration = Duration::from_millis(1);
+const ENOBUFS_STREAK_LIMIT: u8 = 4;
+const PRESSURE_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+fn pump_now<const VNET: bool>() -> Instant {
+    // Bare socketpair tests advance protocol time without sleeping through TIME_WAIT.
+    #[cfg(test)]
+    if !VNET {
+        return tokio::time::Instant::now().into_std();
+    }
+    Instant::now()
+}
 
 const fn record_bytes<const VNET: bool>(len: usize) -> usize {
     if VNET { VNET_BYTES + len } else { len }
+}
+
+/// Typed context preserves the original io::Error for callers of poll_turn.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PumpError {
+    #[error("TUN packet read")]
+    Read,
+    #[error("TUN packet write")]
+    Write,
+    #[error("TUN packet reader reached EOF")]
+    Eof,
+    #[error("TUN record exceeds {0} IP representation")]
+    Oversized(&'static str),
 }
 
 pub(super) struct ReceiveBuffer {
@@ -53,14 +77,10 @@ impl ReceiveBuffer {
         }
     }
     fn decode<const VNET: bool>(&self, length: usize) -> anyhow::Result<Option<(&[u8], RxMeta)>> {
-        ensure!(length != 0, "TUN packet reader reached EOF");
+        ensure!(length != 0, PumpError::Eof);
         ensure!(
             length < self.bytes.len(),
-            if VNET {
-                "TUN record exceeds vnet and ordinary IP representation"
-            } else {
-                "TUN record exceeds bare IP representation"
-            }
+            PumpError::Oversized(if VNET { "vnet and ordinary" } else { "bare" })
         );
         let record = &self.bytes[..length];
         Ok(if VNET {
@@ -73,34 +93,42 @@ impl ReceiveBuffer {
         &mut self,
         io: &AsyncFd<T>,
         cx: &mut Context<'_>,
+        started: Instant,
         open: impl Fn() -> bool,
         mut read: impl FnMut(RawFd, &mut [u8]) -> io::Result<Option<(usize, M)>>,
         mut deliver: impl FnMut(M, &[u8], RxMeta) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<(bool, bool)> {
         let mut ready = match io.poll_read_ready(cx) {
-            Poll::Ready(result) => result?,
-            Poll::Pending => return Ok(false),
+            Poll::Ready(result) => result.context(PumpError::Read)?,
+            Poll::Pending => return Ok((false, false)),
         };
-        let started = Instant::now();
+        let mut service_at = started;
         let mut bytes = 0;
         for attempt in 0..BATCH {
             if !open() {
-                return Ok(false);
+                return Ok((false, bytes > 0));
             }
-            if turn_limit(attempt, bytes, started, BATCH) {
-                return Ok(true);
+            if turn_limit_at(
+                attempt,
+                bytes,
+                started,
+                BATCH,
+                &mut service_at,
+                pump_now::<VNET>,
+            ) {
+                return Ok((true, bytes > 0));
             }
             let (len, meta) =
                 match ready.try_io(|inner| read(inner.get_ref().as_raw_fd(), &mut self.bytes)) {
                     Ok(Ok(Some(record))) => record,
                     Ok(Ok(None)) => continue,
                     Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(error)) => return Err(error).context("TUN packet read"),
+                    Ok(Err(error)) => return Err(error).context(PumpError::Read),
                     Err(_) => {
                         return match io.poll_read_ready(cx) {
-                            Poll::Ready(Ok(_)) => Ok(true),
-                            Poll::Ready(Err(e)) => Err(e.into()),
-                            Poll::Pending => Ok(false),
+                            Poll::Ready(Ok(_)) => Ok((true, bytes > 0)),
+                            Poll::Ready(Err(e)) => Err(e).context(PumpError::Read),
+                            Poll::Pending => Ok((false, bytes > 0)),
                         };
                     }
                 };
@@ -110,7 +138,7 @@ impl ReceiveBuffer {
                 None => self.malformed = self.malformed.saturating_add(1),
             }
         }
-        Ok(true)
+        Ok((true, bytes > 0))
     }
 }
 
@@ -128,6 +156,7 @@ pub struct TunPump<
     pub(super) plain_scope: ScopeId,
     pub(super) rx: ReceiveBuffer,
     pub(super) first_group: usize,
+    pub(super) pressure_retry: Option<Instant>,
     pub(super) _memory: MemoryReservation,
 }
 impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>>
@@ -150,17 +179,20 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             Instant,
         ) -> anyhow::Result<()>,
     ) -> Poll<anyhow::Result<()>> {
-        let now = Instant::now();
+        let now = pump_now::<VNET>();
+        let mut latest = now;
         let drivers = self.drivers.as_mut();
-        let serviced = service_turn(drivers, cx, now, |drivers, cx| {
+        drivers.iter_mut().for_each(|d| d.begin_turn(now));
+        let result = (|| -> anyhow::Result<bool> {
             if !active {
+                self.pressure_retry = None;
                 return Ok(false);
             }
             let io = self.io.as_ref().expect("live TUN FD");
             let open = || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing();
-            let read_more =
+            let (read_more, read_any) =
                 self.rx
-                    .read_batch::<VNET, _, _>(io, cx, open, read, |tag, packet, rx| {
+                    .read_batch::<VNET, _, _>(io, cx, now, open, read, |tag, packet, rx| {
                         admit(
                             &self.endpoints,
                             &self.admission,
@@ -171,26 +203,52 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                             now,
                         )
                     })?;
-            let direct_now = Instant::now();
+            if read_any {
+                latest = pump_now::<VNET>().max(latest);
+            }
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
-                direct_more |= driver.service_tun_direct(cx, direct_now)?;
+                direct_more |= driver.service_tun_direct(cx, latest)?;
             }
-            let write_more = poll_outputs::<VNET, _>(
-                io,
-                drivers,
-                &mut self.first_group,
-                cx,
-                Instant::now(),
-                open,
-            )?;
+            if direct_more {
+                latest = pump_now::<VNET>().max(latest);
+            }
+            let write_more = if self.pressure_retry.is_some_and(|until| latest < until) {
+                false
+            } else {
+                self.pressure_retry = None;
+                poll_outputs::<VNET, _>(
+                    io,
+                    drivers,
+                    &mut self.first_group,
+                    Some(&mut self.pressure_retry),
+                    cx,
+                    latest,
+                    open,
+                )
+                .context(PumpError::Write)?
+            };
+            if write_more {
+                latest = pump_now::<VNET>().max(latest);
+            }
             Ok(read_more || direct_more || write_more)
-        })?;
-        if serviced || external_ready {
+        })();
+        let serviced =
+            finish_turn_drivers(drivers, cx, latest, result, self.pressure_retry.is_some())?;
+        let deadline = drivers
+            .iter()
+            .filter_map(PacketDriver::deadline)
+            .chain(self.pressure_retry)
+            .min();
+        // The last turn may have returned the driver, leaving no timer or waker
+        // for the bare owner to learn that its endpoint has closed.
+        if serviced || external_ready || (!VNET && self.endpoints.is_closing()) {
+            if self.pressure_retry.is_some() {
+                let _ = poll_deadline(timer, deadline, latest, cx);
+            }
             return Poll::Ready(Ok(()));
         }
-        let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
-        if poll_deadline(timer, deadline, cx).is_ready() {
+        if poll_deadline(timer, deadline, latest, cx).is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -277,11 +335,12 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
             plain_scope: scope,
             rx: ReceiveBuffer::new(size, false),
             first_group: 0,
+            pressure_retry: None,
             _memory: memory,
         };
         pump.drivers.as_mut()[0].prepare_tun_output()?;
         pump.direct_fence = Some(
-            PacketDriver::prepare_tun_direct(pump.drivers.as_mut(), budget)?
+            PacketDriver::prepare_bare_tun_direct(pump.drivers.as_mut(), budget)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
         );
         if !pump.drivers.as_ref()[0].tun_direct_udp_ready() {
@@ -364,7 +423,7 @@ pub(crate) fn admit_packet(
 }
 pub(crate) fn turn_limit(attempts: usize, bytes: usize, started: Instant, maximum: usize) -> bool {
     let mut sample = started;
-    turn_limit_at(attempts, bytes, started, maximum, &mut sample)
+    turn_limit_at(attempts, bytes, started, maximum, &mut sample, Instant::now)
 }
 
 fn turn_limit_at(
@@ -373,15 +432,35 @@ fn turn_limit_at(
     started: Instant,
     maximum: usize,
     service_at: &mut Instant,
+    now: impl Fn() -> Instant,
 ) -> bool {
     if attempts >= maximum || bytes >= TURN_BYTES {
         return true;
     }
     if attempts != 0 && attempts.is_multiple_of(8) {
-        *service_at = Instant::now().max(*service_at);
+        *service_at = now().max(*service_at);
         return service_at.duration_since(started) >= TURN_TIME;
     }
     false
+}
+
+fn finish_turn_drivers(
+    drivers: &mut [PacketDriver],
+    cx: &mut Context<'_>,
+    now: Instant,
+    result: anyhow::Result<bool>,
+    outputs_deferred: bool,
+) -> anyhow::Result<bool> {
+    // No materialization after the output pass: overdue work retains its next-turn deadline.
+    let mut rescan = false;
+    for driver in drivers {
+        if let Ok(more) = result {
+            rescan |= driver.finish_tun_turn(cx, now, more || rescan, outputs_deferred);
+        } else {
+            driver.finish_turn(cx, Instant::now());
+        }
+    }
+    result.map(|more| more || rescan)
 }
 
 pub(crate) fn service_turn(
@@ -390,26 +469,14 @@ pub(crate) fn service_turn(
     now: Instant,
     io: impl FnOnce(&mut [PacketDriver], &mut Context<'_>) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    for driver in drivers.iter_mut() {
-        driver.begin_turn(now);
-    }
+    drivers.iter_mut().for_each(|d| d.begin_turn(now));
     let result = io(drivers, cx);
-    // No materialization after the output pass: overdue work retains its next-turn deadline.
-    let mut rescan = false;
-    for driver in drivers {
-        if result.is_ok() {
-            rescan |= driver.finish_tun_turn(cx, now, matches!(result, Ok(true)) || rescan);
-        } else {
-            driver.finish_turn(cx, Instant::now());
-        }
-    }
-    result.map(|more| more || rescan)
+    finish_turn_drivers(drivers, cx, now, result, false)
 }
 
 /// A ready None means another bounded turn. Pending already has a wake
 /// source; at budget exhaustion Tokio registers the continuation itself.
-#[cfg(target_os = "linux")]
-pub(super) fn poll_turns<T>(
+pub(crate) fn poll_turns<T>(
     cx: &mut Context<'_>,
     mut turn: impl FnMut(&mut Context<'_>) -> Poll<Option<T>>,
 ) -> Poll<T> {
@@ -425,13 +492,19 @@ pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
     io: &AsyncFd<T>,
     drivers: &mut [PacketDriver],
     first_group: &mut usize,
+    pressure_retry: Option<&mut Option<Instant>>,
     cx: &mut Context<'_>,
     now: Instant,
     open: impl Fn() -> bool,
 ) -> io::Result<bool> {
     let mut ready = None;
-    let result =
-        write_output_turn::<VNET>(drivers, first_group, now, &open, |header, parts, tx| {
+    let result = write_output_turn::<VNET>(
+        drivers,
+        first_group,
+        pressure_retry,
+        now,
+        &open,
+        |header, parts, tx| {
             if ready.is_none() {
                 // Probe writability only when the scope actually has output.
                 ready = match io.poll_write_ready(cx) {
@@ -446,7 +519,8 @@ pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
                     write_packet_iov::<VNET>(inner.get_ref().as_raw_fd(), header, parts, tx)
                 })
                 .unwrap_or_else(|_| Err(io::ErrorKind::WouldBlock.into()))
-        });
+        },
+    );
     match result {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             if !open() {
@@ -469,9 +543,23 @@ pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
     }
 }
 
+/// A device write either accepted the record (true) or consumed it as a local
+/// drop (false). Only classify the write itself, never a failed reservation.
+pub(super) fn consume_write(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) => {
+            crate::stats::record_tun_write_pressure_drop();
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn write_output_turn<const VNET: bool>(
     drivers: &mut [PacketDriver],
     first_group: &mut usize,
+    mut pressure_retry: Option<&mut Option<Instant>>,
     now: Instant,
     open: impl Fn() -> bool,
     mut write: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
@@ -480,6 +568,7 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     let mut attempts = 0;
     let mut bytes = 0;
     let mut more = false;
+    let mut pressure_streak = 0u8;
     let groups = drivers.len() * 2;
     let first = *first_group;
     *first_group = (first + 1) % groups;
@@ -488,7 +577,16 @@ pub(crate) fn write_output_turn<const VNET: bool>(
         let mut driver = drivers[group / 2].tun_writer();
         let class = [TxClass::Control, TxClass::Bulk][group % 2];
         for _ in 0..BATCH {
-            if !open() || turn_limit_at(attempts, bytes, now, BATCH * 2, &mut service_at) {
+            if !open()
+                || turn_limit_at(
+                    attempts,
+                    bytes,
+                    now,
+                    BATCH * 2,
+                    &mut service_at,
+                    pump_now::<VNET>,
+                )
+            {
                 return Ok(true);
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
@@ -497,16 +595,30 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 if !open() {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                write(header, parts, tx)
+                // Consume inside the callback: both the queued head and a borrowed
+                // scatter transmit must advance and return their credit exactly once.
+                consume_write(write(header, parts, tx))
             }) {
                 Ok(TunOutput::Packet(len)) => {
+                    pressure_streak = 0;
                     bytes += record_bytes::<VNET>(len);
                     // Every eighth attempt already refreshes at the budget check.
                     if attempts % 8 == 4 {
-                        service_at = Instant::now().max(service_at);
+                        service_at = pump_now::<VNET>().max(service_at);
                     }
                 }
-                Ok(TunOutput::Progress) => service_at = Instant::now().max(service_at),
+                Ok(TunOutput::Dropped) => {
+                    pressure_streak = pressure_streak.saturating_add(1);
+                    if pressure_streak >= ENOBUFS_STREAK_LIMIT {
+                        if let Some(retry) = pressure_retry.as_deref_mut() {
+                            *retry =
+                                Some(pump_now::<VNET>().max(service_at) + PRESSURE_RETRY_DELAY);
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(TunOutput::Progress) => service_at = pump_now::<VNET>().max(service_at),
                 Ok(TunOutput::Idle) => continue 'groups,
                 Ok(TunOutput::Closed) if !open() => return Ok(true),
                 Ok(TunOutput::Closed) => {
@@ -943,14 +1055,14 @@ thread_local! {
 pub(crate) fn poll_deadline(
     mut timer: Pin<&mut Option<tokio::time::Sleep>>,
     deadline: Option<Instant>,
+    now: Instant,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
     let Some(deadline) = deadline else {
         timer.set(None);
         return Poll::Pending;
     };
-    if deadline <= Instant::now() {
-        timer.set(None);
+    if deadline <= now {
         return Poll::Ready(());
     }
     let deadline = tokio::time::Instant::from_std(deadline);

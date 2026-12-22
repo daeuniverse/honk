@@ -24,6 +24,49 @@ fn edit_first_subscription(
 }
 
 #[test]
+fn literal_include_preserves_surrounding_bytes_and_round_trips() {
+    let path = "extra/配置:a,b.dae";
+    for newline in ["\n", "\r\n"] {
+        for (input, expected) in [
+            (
+                "global {}\n# tail",
+                "global {}\n# tail\ninclude {\n    'PATH'\n}\n",
+            ),
+            ("include {} # note\n", "include {\n    'PATH'\n} # note\n"),
+            (
+                "include {}\ninclude {\n 'old.dae' # keep\n}\n",
+                "include {}\ninclude {\n 'old.dae' # keep\n    'PATH'\n}\n",
+            ),
+        ] {
+            let source = managed_source(&input.replace('\n', newline));
+            let edited = append_include_source(&source.sources[0], path).unwrap();
+            assert_eq!(
+                edited,
+                expected.replace("PATH", path).replace('\n', newline)
+            );
+            let parsed = managed_source(&edited);
+            let document = managed_document(&parsed.sources[0]).unwrap();
+            let section = document
+                .sections()
+                .rfind(|s| s.header() == "include")
+                .unwrap();
+            let paths = super::super::parse_include_body(section, &parsed.sources[0].path).unwrap();
+            let expected = if input.contains("old.dae") {
+                vec!["old.dae", path]
+            } else {
+                vec![path]
+            };
+            assert_eq!(paths, expected);
+        }
+    }
+    for c in [
+        '*', '?', '[', ']', '\'', '"', '#', '{', '}', '\\', '\n', '\t', '\u{2003}',
+    ] {
+        assert!(!literal_include_path(&format!("a{c}b.dae")));
+    }
+}
+
+#[test]
 fn splices_keep_insertions_at_the_same_offset_in_request_order() {
     let mut edits = Splices::default();
     assert!(edits.is_empty());
@@ -55,6 +98,7 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
         user_agent: Some(None),
         update_interval: Some(0),
         cache: Some(false),
+        ..Default::default()
     };
     let (output, target) = edit_first_subscription(&loaded, &edit).unwrap().unwrap();
     assert_eq!(target.user_agent.as_deref(), Some("inherited"));
@@ -92,6 +136,57 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
         output,
         "subscription {\r\n  feed: 'https://a.test/' {\r\n      ua: 'agent:A'\r\n      cache: true\r\n  } # keep\r\n}\r\n"
     );
+}
+
+#[test]
+fn subscription_routes_override_and_clear_without_rewriting_siblings() {
+    for newline in ["\n", "\r\n"] {
+        let source = "assets { route: direct }\ngroup { East exit {} }\nsubscription {\n old: {\n  url: 'https://old.test/'\n  download_detour: routing # keep note\n }\n other: 'https://other.test/' # sibling\n}\n".replace('\n', newline);
+        let loaded = managed_source(&source);
+        for route in ["direct", "routing", "East exit"] {
+            let created = append_subscription_source(
+                &loaded.sources[0],
+                "new",
+                "https://new.test/",
+                &SubscriptionOptions {
+                    route: Some(route),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                managed_source(&created).config.subscriptions[2].download_detour,
+                route
+            );
+        }
+        let (changed, _) = edit_first_subscription(
+            &loaded,
+            &SubscriptionEdit {
+                route: Some(Some("East exit")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            managed_source(&changed).config.subscriptions[0].download_detour,
+            "East exit"
+        );
+        let (cleared, _) = edit_first_subscription(
+            &managed_source(&changed),
+            &SubscriptionEdit {
+                route: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared, source.replace("download_detour: routing", ""));
+        assert_eq!(
+            managed_source(&cleared).config.subscriptions[0].download_detour,
+            "direct"
+        );
+    }
 }
 
 #[test]
@@ -408,6 +503,7 @@ fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole(
             update_interval: Some(3600),
             user_agent: Some("east's agent/1.0"),
             cache: Some(false),
+            ..Default::default()
         };
         let edited =
             append_subscription_source(&loaded.sources[0], "b", "https://example.test/b", &options)
@@ -478,6 +574,7 @@ fn managed_subscription_options_equal_to_built_in_defaults_override_assets() {
         update_interval: Some(86400),
         user_agent: None,
         cache: Some(true),
+        ..Default::default()
     };
     let edited =
         append_subscription_source(&loaded.sources[0], "b", "https://example.test/b", &options)
@@ -679,7 +776,10 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(source_indices(&loaded.sources).unwrap().0["G"], 1);
+    assert_eq!(
+        SourceIndex::build(&loaded.sources).unwrap().groups["G"].source_index,
+        1
+    );
     let edited = edit_group_source(
         &loaded.sources[1],
         "G",
@@ -1014,13 +1114,13 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
         &mut Vec::new(),
     )
     .unwrap();
-    let index = source_indices(&loaded.sources).unwrap().1;
+    let index = SourceIndex::build(&loaded.sources).unwrap().routing;
     assert_eq!(index.rules.len(), loaded.config.routing.rules.len());
     fn summary(loc: &RuleSourceLocation) -> (usize, usize, usize, &str) {
         (
-            loc.source_index,
-            loc.line,
-            loc.column,
+            loc.location.source_index,
+            loc.location.span.start_line,
+            loc.location.span.start_column,
             loc.expression.as_str(),
         )
     }
@@ -1068,6 +1168,150 @@ fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
 }
 
 #[test]
+fn append_group_preserves_source_and_literal_member_filters() {
+    let old = "group { Old {} } # keep\r\nrouting { fallback: Old }\r\n";
+    let loaded = managed_source(old);
+    let src = &loaded.sources[0];
+    let fields = [
+        (GroupField::Policy, "selector".into()),
+        (GroupField::Default, "one node".into()),
+    ];
+    let members = [
+        StaticGroupMember::Node("one node"),
+        StaticGroupMember::Group("Old"),
+    ];
+    let edited = src
+        .append_group_source("New group", &fields, &members)
+        .unwrap();
+    assert!(edited.contains("# keep\r\nrouting { fallback: Old }\r\n"));
+    assert!(!edited.replace("\r\n", "").contains('\n'));
+    let config = managed_source(&edited).config;
+    assert_eq!(config.groups.len(), 2);
+    let new = &config.groups[1];
+    assert_eq!(new.name, "New group");
+    assert_eq!(new.default.as_deref(), Some("one node"));
+    assert_eq!(new.groups, ["Old"]);
+    assert_eq!(new.filters, ["name('one node')"]);
+    for name in ["two {} broken", "must_rules", "asis", "must_direct"] {
+        assert!(src.append_group_source(name, &fields, &members).is_err());
+    }
+    assert!(src.append_group_source("Empty", &fields, &[]).is_err());
+}
+
+fn slice_span(text: &str, span: SourceSpan) -> &str {
+    let offset = |line: usize, column: usize| {
+        text.split_inclusive('\n')
+            .take(line - 1)
+            .map(str::len)
+            .sum::<usize>()
+            + column
+            - 1
+    };
+    &text[offset(span.start_line, span.start_column)..offset(span.end_line, span.end_column)]
+}
+
+#[test]
+fn implicit_fallback_anchors_are_zero_width_at_the_winning_close() {
+    let first = "include { 'extra.dae' }\r\nrouting { domain(\r\n '中文.test'\r\n ) -> direct }\r\ndns { routing { request { fallback: asis } } }";
+    let second = "group { 中文 {} } routing {}\r\ndns { routing { response {} request { fallback: reject } } }";
+    let loaded = parse_dae_sources(
+        &[
+            ("main.dae".into(), Arc::from(first)),
+            ("extra.dae".into(), Arc::from(second)),
+        ],
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let index = SourceIndex::build(&loaded.sources).unwrap();
+    assert_eq!(
+        slice_span(first, index.routing.rules[0].location.span),
+        "domain(\r\n '中文.test'\r\n ) -> direct"
+    );
+    for (list, section) in [
+        (&index.routing, "routing {}"),
+        (&index.dns_response, "response {}"),
+    ] {
+        assert!(list.fallback.is_none());
+        let anchor = list.fallback_anchor.unwrap();
+        assert_eq!(anchor.source_index, 1);
+        assert_eq!(slice_span(second, anchor.section_span), section);
+        assert_eq!(slice_span(second, anchor.insert_at), "");
+        assert_eq!(
+            anchor.insert_at.start_column + 1,
+            anchor.section_span.end_column
+        );
+    }
+    assert!(index.dns_request.fallback_anchor.is_none());
+    let fallback = index.dns_request.fallback.unwrap().location;
+    assert_eq!(fallback.source_index, 1);
+    assert_eq!(slice_span(second, fallback.span), "fallback: reject");
+    assert!(
+        SourceIndex::build(&managed_source("global {}").sources)
+            .unwrap()
+            .routing
+            .fallback_anchor
+            .is_none()
+    );
+}
+
+#[test]
+fn upstream_and_subscription_positions_follow_semantic_declarations() {
+    let first = "include { 'child.dae' }\r\nassets { subscription { ua: 'inherited' } }\r\ndns { upstream { r: 'udp://192.0.2.1' } }\r\ngroup { G {} }\r\nsubscription {\r\n dup: 'https://first.test'\r\n a: b: {\r\n child: 'http://two.test'( legacy ua )\r\n }\r\n}";
+    let second = "group { G { policy: selector } }\r\ndns { upstream { r: 'https://user:password@dns.test:8443/private?q=secret' -> direct } }\r\nsubscription { dup: 'https://second.test' {\r\n ua: old\r\n ua: '中文 agent'\r\n} }";
+    let loaded = parse_dae_sources(
+        &[
+            ("main.dae".into(), Arc::from(first)),
+            ("child.dae".into(), Arc::from(second)),
+        ],
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let index = SourceIndex::build(&loaded.sources).unwrap();
+    let group = index.groups["G"];
+    assert_eq!(group.source_index, 1);
+    assert_eq!(slice_span(second, group.span), "G { policy: selector }");
+    let (location, display) = &index.upstreams["r"];
+    assert_eq!(location.source_index, 1);
+    assert_eq!(
+        slice_span(second, location.span),
+        "r: 'https://user:password@dns.test:8443/private?q=secret' -> direct"
+    );
+    assert_eq!(
+        serde_json::json!(display),
+        serde_json::json!({"scheme":"https","host":"dns.test","port":8443,"path_present":true})
+    );
+    let rows = index
+        .subscriptions
+        .iter()
+        .map(|row| {
+            let text = &loaded.sources[row.declaration.source_index].content;
+            (
+                slice_span(text, row.declaration.span),
+                row.ua_span.map(|span| slice_span(text, span)),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("dup: 'https://first.test'", None),
+            ("a: b:", None),
+            ("child: 'http://two.test'( legacy ua )", Some(" legacy ua ")),
+            (
+                "dup: 'https://second.test' {\r\n ua: old\r\n ua: '中文 agent'\r\n}",
+                Some("'中文 agent'")
+            )
+        ]
+    );
+    assert_eq!(
+        loaded.config.subscriptions[0].user_agent.as_deref(),
+        Some("inherited")
+    );
+}
+
+#[test]
 fn affinity_source_edits_preserve_quotes_and_restore_the_default() {
     for quote in ['\'', '"'] {
         let mut text = if quote == '"' {
@@ -1098,4 +1342,40 @@ fn affinity_source_edits_preserve_quotes_and_restore_the_default() {
             assert_eq!(group.own.tcp_udp_affinity, value.is_some());
         }
     }
+}
+
+#[test]
+fn source_index_normalizes_upstream_case_and_ignores_duplicate_resolver_responses() {
+    let valid = managed_source("dns {\n    upstream { AliDNS: 'udp://223.5.5.5:53' }\n}\n");
+    let index = SourceIndex::build(&valid.sources).unwrap();
+    assert!(index.upstreams.contains_key("alidns"));
+    let dup = "\
+dns {
+    upstream { AliDNS: 'udp://223.5.5.5:53' }
+    resolver {
+        R1 {
+            upstream: AliDNS
+            response { qname(a.example) -> accept }
+            response { qname(b.example) -> accept }
+        }
+        r1 {
+            upstream: AliDNS
+            response { qname(c.example) -> accept }
+        }
+    }
+}
+";
+    let mut snap = valid.sources[0].clone();
+    snap.content = Arc::from(dup);
+    let dup_index = SourceIndex::build(&[snap]).unwrap();
+    assert!(dup_index.upstreams.contains_key("alidns"));
+    assert_eq!(dup_index.dns_resolver_responses["r1"].rules.len(), 1);
+    assert!(
+        parse_dae_sources(
+            &[(PathBuf::from("main.dae"), Arc::from(dup))],
+            SourceLimits::default(),
+            &mut Vec::new(),
+        )
+        .is_err()
+    );
 }

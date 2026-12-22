@@ -128,7 +128,11 @@ impl ControlPlane {
             )
             .map_err(|e| anyhow::Error::new(e).context("invalid node set"))?;
         let runtime_registry = Arc::new(runtime_registry);
-        group_manager.bind_transport_quality(&runtime_registry);
+        let stats = Arc::new(StatsManager::with_tcp_flow_limit(
+            resource_budget.active_tcp_flows,
+        ));
+        group_manager
+            .bind_transport_quality(&runtime_registry, Some(stats.transport_quality_work()));
         runtime_registry.activate_background_dial_admission();
         info!(
             nofile = resource_budget.effective_nofile,
@@ -160,6 +164,7 @@ impl ControlPlane {
         let initial_generation = ebpf.routing_policy_generation();
         let projects_tc_domain_map = ebpf.projects_tc_domain_map();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
+        let autonomous_plane = !host.embedded();
         let connection_tracker = host.tracker();
         #[cfg(target_os = "linux")]
         let polling = config
@@ -263,9 +268,7 @@ impl ControlPlane {
             proxy_registry,
             dns_resolver,
             dns_controller,
-            stats: Arc::new(StatsManager::with_tcp_flow_limit(
-                resource_budget.active_tcp_flows,
-            )),
+            stats,
             drain_tracker: Arc::new(DrainTracker::new()),
             udp_pool: Arc::new(UdpEndpointPool::with_capacity_limit(
                 resource_budget.udp_endpoints,
@@ -276,6 +279,7 @@ impl ControlPlane {
             command_rx: Some(rx),
             network_refresh_retry: None,
             alive_set,
+            autonomous_plane,
             connection_pool: Arc::new(ConnectionPool::with_capacity_limit(
                 resource_budget.tcp_pool_entries,
             )),

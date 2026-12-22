@@ -334,7 +334,7 @@ async fn reload_prefilled_facts_are_removed_after_clear_or_concurrent_expiry() {
 
         let mut backend = ebpf.write().await;
         let publication = projection.prepare_snapshot_publication();
-        let published = publication.project(&new);
+        let published = publication.project_kernel(&new).unwrap();
         let plan = crate::control::routing_matcher::RoutingPushPlan::compile(
             &new.matcher,
             &std::collections::HashMap::from([("direct".to_owned(), 0)]),
