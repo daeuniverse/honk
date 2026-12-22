@@ -27,6 +27,7 @@ use super::types::{Admitted, ApiError, ErrorCode, RequestId, WriteRefusal};
 pub(super) const MAX_TARGET_BYTES: usize = 4096;
 pub(super) const MAX_HEADER_BYTES: usize = 16384;
 pub(super) const MAX_BODY_BYTES: usize = 65536;
+pub(super) const MAX_VALIDATION_BODY_BYTES: usize = 1048576;
 const ALLOW_HEADERS: &str =
     "Authorization, Last-Event-ID, Content-Type, If-Match, Idempotency-Key, Accept";
 
@@ -268,13 +269,22 @@ fn public_route(method: &Method, path: &str) -> bool {
     }
 }
 
+fn body_limit(request: &Request) -> usize {
+    if request.method() == Method::POST && request.uri().path() == "/api/v1/config/validate" {
+        MAX_VALIDATION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 async fn bounded_body(
     request: Request,
     header_bytes: usize,
     request_id: &str,
 ) -> Result<Request, ApiError> {
+    let limit = body_limit(&request);
     let (parts, body) = request.into_parts();
-    let bytes = read_body(body, header_bytes, request_id).await?;
+    let bytes = read_body(body, header_bytes, limit, request_id).await?;
     if matches!(parts.method, Method::GET | Method::HEAD) && !bytes.is_empty() {
         return Err(invalid_request(
             request_id,
@@ -522,7 +532,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
         }
         if length
             .parse::<u64>()
-            .map_or(true, |length| length > MAX_BODY_BYTES as u64)
+            .map_or(true, |length| length > body_limit(request) as u64)
         {
             return Err(too_large(request_id).with_details(super::body::too_large()));
         }
@@ -539,6 +549,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
 async fn read_body(
     mut body: Body,
     mut headers_size: usize,
+    limit: usize,
     request_id: &str,
 ) -> Result<BytesMut, ApiError> {
     let mut bytes = BytesMut::new();
@@ -547,7 +558,7 @@ async fn read_body(
             .map_err(|_| invalid_request(request_id, json!({"field":"body","kind":"malformed"})))?;
         match frame.into_data() {
             Ok(data) => {
-                if data.len() > MAX_BODY_BYTES - bytes.len() {
+                if data.len() > limit - bytes.len() {
                     return Err(too_large(request_id).with_details(super::body::too_large()));
                 }
                 bytes.extend_from_slice(&data);

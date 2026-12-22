@@ -222,7 +222,7 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 - 來源的 `path` 是相對入口目錄的名稱，`absolute_path` 給出正規化後的絕對路徑。
 - 如果主檔案要透過 API 編輯，先在本機把認證資訊移進一個專用的唯讀 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
 
-啟用 `config_write` 後，所有已接受的非認證資訊 `include` 都可寫；普通 `include` 的 glob、排序和無符合語意都不變。已接受的來源和依賴共用同一個 admission 額度：32 個來源、8 MiB；同一個依賴被引用多次時，每次引用都各佔一份。HTTP JSON 內容仍最多 64 KiB。
+啟用 `config_write` 後，所有已接受的非認證資訊 `include` 都可寫；普通 `include` 的 glob、排序和無符合語意都不變。已接受的來源和依賴共用同一個 admission 額度：32 個來源、8 MiB；同一個依賴被引用多次時，每次引用都各佔一份。HTTP JSON 內容仍最多 64 KiB，`POST /api/v1/config/validate` 為 1 MiB。
 
 能不能讀內容和能不能寫入是兩件事。含認證資訊的來源可以讀，但內容被遮蔽，遮蔽後的內容不能回寫。Selector 寫入、受限群組 PATCH，以及主檔案的建立和刪除，都走同一套來源寫入權限。自動策略裡的固定成員只在執行時生效，不寫回來源。
 

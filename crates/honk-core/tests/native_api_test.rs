@@ -737,13 +737,13 @@ async fn authenticated_request_limits_cover_declared_and_chunked_bodies() {
     let too_large = json!({"field":"body","kind":"too_large"});
     for (size, status, code, details) in [
         (
-            65536,
+            1048576,
             StatusCode::NOT_FOUND,
             "capability_not_supported",
             Value::Null,
         ),
         (
-            65537,
+            1048577,
             StatusCode::PAYLOAD_TOO_LARGE,
             "request_too_large",
             too_large.clone(),

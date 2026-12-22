@@ -222,7 +222,7 @@ Configuration metadata, validation and reload operations require a genuine `.dae
 - Source `path` stays entry-directory-relative; `absolute_path` exposes the canonical absolute path.
 - To make the main source editable, move credentials to a dedicated read-only include locally, then restart. The API cannot change or move API credentials, or alter native settings; both require a local edit and restart.
 
-With `config_write: true`, every accepted noncredential include is writable, and ordinary `include` glob, ordering and no-match semantics remain unchanged. Accepted sources and their dependencies share one admission budget of 32 sources and 8 MiB, and a dependency referenced more than once is charged once per reference. HTTP JSON bodies stay capped at 64 KiB.
+With `config_write: true`, every accepted noncredential include is writable, and ordinary `include` glob, ordering and no-match semantics remain unchanged. Accepted sources and their dependencies share one admission budget of 32 sources and 8 MiB, and a dependency referenced more than once is charged once per reference. HTTP JSON bodies stay capped at 64 KiB, except 1 MiB for `POST /api/v1/config/validate`.
 
 Reading a body and writing it are separate permissions. A credential-bearing source stays readable with its secrets masked, and its masked body cannot be written back. Selector writes, restricted Group PATCH, and main-source creation and deletion reuse the same source write permissions. Fixed members from automatic policies apply only at runtime and are never written back to a source.
 
