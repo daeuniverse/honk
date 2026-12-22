@@ -161,38 +161,14 @@ async fn udp_wire_peer(
     (endpoint, transport, conn, session)
 }
 
-struct PathCeiling(Arc<AtomicUsize>);
-
-impl crate::quic::UdpFilter for PathCeiling {
-    fn encode(
-        &mut self,
-        dest: SocketAddr,
-        packet: &[u8],
-        out: &mut Vec<u8>,
-    ) -> io::Result<SocketAddr> {
-        out.extend_from_slice(packet);
-        Ok(dest)
-    }
-
-    fn decode(&mut self, source: SocketAddr, packet: &mut [u8]) -> Option<(SocketAddr, usize)> {
-        (packet.len() <= self.0.load(Ordering::Relaxed)).then_some((source, packet.len()))
-    }
-}
-
 #[tokio::test]
 async fn udp_send_fragments_against_the_live_quic_limit() {
     let timeout = Duration::from_secs(5);
     tokio::time::timeout(timeout, async {
         const ORIGINAL_MTU: usize = 1252;
         let ceiling = Arc::new(AtomicUsize::new(ORIGINAL_MTU));
-        let mut config = testutil::server_config(&[b"h3"], true).unwrap();
-        config.options.disable_pmtud = true;
-        let endpoint = Endpoint::filtered(
-            config,
-            "127.0.0.1:0".parse().unwrap(),
-            Some(Box::new(PathCeiling(Arc::clone(&ceiling)))),
-        )
-        .unwrap();
+        let limit = Arc::clone(&ceiling);
+        let endpoint = filtered_endpoint(move |len| len <= limit.load(Ordering::Relaxed));
         let mut node = test_node(endpoint.local_addr().unwrap().port(), TEST_PASSWORD);
         node.hysteria2_mut().unwrap().quic.disable_mtu_discovery = false;
         let handler = Hysteria2Handler::new();

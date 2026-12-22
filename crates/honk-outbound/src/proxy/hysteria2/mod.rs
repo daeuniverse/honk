@@ -27,10 +27,8 @@
 //!   every UDP datagram on the wire gets an 8-byte random salt prefix and the
 //!   payload XORed with `BLAKE2b-256(password ++ salt)` repeated. Implemented
 //!   as a per-socket datagram filter.
-//! - **Congestion control**: without bandwidth hints the connection runs BBR
-//!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
-//!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in
-//!   `Hysteria-CC-RX` so the server can pace its sender.
+//! - **Congestion control**: `Hysteria-CC-RX` advertises the sender's receive
+//!   rate in bytes/s: download in the request, upload in the response.
 //!
 //! ## HTTP/3 layer
 //!
@@ -64,7 +62,9 @@ use crate::quic::defrag::{
     DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
     UDP_SESSION_QUEUE_CAP,
 };
-use crate::quic::{QuicClient, QuicConnState, now_secs};
+use crate::quic::{
+    QuicClient, QuicConnState, QuicConnection, QuicSendStream, TrackedState, now_secs,
+};
 use crate::transport_quality::TransportQuality;
 
 use super::{
@@ -102,29 +102,11 @@ pub(crate) fn test_hop_filter(ports: Vec<u16>) -> Box<dyn crate::quic::UdpFilter
     ))
 }
 
-/// Auth request: HEADERS frame for `POST https://hysteria/auth`
-/// (`client.go:540-549`, `protocol/http.go:41-45`). The receive limit is
-/// bytes/s; 0 asks the server to use its configured congestion controller.
-fn auth_request_frame(password: &str, rx_bytes_per_second: u64) -> Vec<u8> {
-    let padding = random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX);
-    let section = qpack_encode_request_fields(&[
-        (":authority", URL_HOST),
-        (":method", "POST"),
-        (":path", URL_PATH),
-        (":scheme", "https"),
-        (HEADER_AUTH, password),
-        (HEADER_CC_RX, &rx_bytes_per_second.to_string()),
-        (HEADER_PADDING, padding.as_str()),
-        ("content-length", "0"),
-    ]);
-    h3_headers_frame(&section)
-}
-
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, mpsc::Sender<UdpInbound>>>>;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
-    conn: crate::quic::QuicConnection,
+    conn: QuicConnection,
     udp_disabled: bool,
     sessions: SessionMap,
     next_session: AtomicU32,
@@ -136,11 +118,7 @@ struct Hy2ConnState {
     /// H3 client preface streams (control + QPACK encoder/decoder). Held
     /// open for the life of the connection: dropping the send half finishes
     /// the stream, and closing a critical H3 stream is a connection error.
-    _preface: (
-        crate::quic::QuicSendStream,
-        crate::quic::QuicSendStream,
-        crate::quic::QuicSendStream,
-    ),
+    _preface: [QuicSendStream; 3],
 }
 
 impl QuicConnState for Hy2ConnState {
@@ -160,15 +138,7 @@ impl QuicConnState for Hy2ConnState {
 }
 
 impl Hy2ConnState {
-    fn new(
-        conn: crate::quic::QuicConnection,
-        udp_disabled: bool,
-        preface: (
-            crate::quic::QuicSendStream,
-            crate::quic::QuicSendStream,
-            crate::quic::QuicSendStream,
-        ),
-    ) -> Self {
+    fn new(conn: QuicConnection, udp_disabled: bool, preface: [QuicSendStream; 3]) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let state = Self {
@@ -452,8 +422,8 @@ impl AsyncWrite for Hy2TcpStream {
 struct Hy2Client {
     quic: QuicClient<Hy2ConnState>,
     password: String,
-    /// Receive bandwidth advertised in the auth exchange, bytes/s (0 = unset).
     rx_bytes_per_second: u64,
+    tx_bytes_per_second: u64,
 }
 
 #[async_trait]
@@ -476,66 +446,60 @@ impl crate::runtime::QuicRuntimeClient for Hy2Client {
 }
 
 impl Hy2Client {
-    async fn connection(
+    fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(
-        crate::quic::QuicConnection,
-        Arc<crate::quic::TrackedState<Hy2ConnState>>,
-    )> {
-        let password = &self.password;
-        let rx_bytes_per_second = self.rx_bytes_per_second;
+    ) -> impl Future<Output = anyhow::Result<(QuicConnection, Arc<TrackedState<Hy2ConnState>>)>>
+    {
         self.quic
-            .connection_with_metrics(connect_timeout, move |conn| async move {
-                authenticate(&conn, password, rx_bytes_per_second, connect_timeout).await
+            .connection_with_metrics(connect_timeout, async move |conn| {
+                tokio::time::timeout(connect_timeout, self.authenticate(conn))
+                    .await
+                    .map_err(|_| anyhow!("Hysteria2: authentication timed out"))?
             })
-            .await
     }
-}
 
-/// Hysteria2 connection setup: send the H3 client preface, then authenticate
-/// with the `POST https://hysteria/auth` exchange (`client.go:533-605`).
-/// Runs inside the single-flight critical section of `QuicClient`.
-async fn authenticate(
-    conn: &crate::quic::QuicConnection,
-    password: &str,
-    rx_bytes_per_second: u64,
-    timeout: Duration,
-) -> anyhow::Result<Hy2ConnState> {
-    tokio::time::timeout(timeout, async {
-        // Client preface: control stream + SETTINGS, QPACK encoder/decoder
-        // streams (type byte only — no dynamic table instructions).
-        let mut control = conn
-            .open_uni()
-            .await
-            .context("Hysteria2: open control stream")?;
-        control
-            .write_all(&client_preface())
-            .await
-            .context("Hysteria2: send SETTINGS")?;
-        let mut qpack_enc = conn
-            .open_uni()
-            .await
-            .context("Hysteria2: open QPACK encoder stream")?;
-        qpack_enc
-            .write_all(&[H3_STREAM_QPACK_ENCODER as u8])
-            .await
-            .context("Hysteria2: QPACK encoder stream preface")?;
-        let mut qpack_dec = conn
-            .open_uni()
-            .await
-            .context("Hysteria2: open QPACK decoder stream")?;
-        qpack_dec
-            .write_all(&[H3_STREAM_QPACK_DECODER as u8])
-            .await
-            .context("Hysteria2: QPACK decoder stream preface")?;
+    /// A zero receive limit leaves pacing to the server (`protocol/http.go:41-45`).
+    fn auth_request_frame(&self) -> Vec<u8> {
+        let padding = random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX);
+        let section = qpack_encode_request_fields(&[
+            (":authority", URL_HOST),
+            (":method", "POST"),
+            (":path", URL_PATH),
+            (":scheme", "https"),
+            (HEADER_AUTH, &self.password),
+            (HEADER_CC_RX, &self.rx_bytes_per_second.to_string()),
+            (HEADER_PADDING, padding.as_str()),
+            ("content-length", "0"),
+        ]);
+        h3_headers_frame(&section)
+    }
 
-        // Auth request on a bi stream; the response HEADERS carry the result.
+    /// Stay on BBR until authentication succeeds. Switching again on reuse
+    /// would reset quiche's loss history.
+    async fn authenticate(&self, conn: QuicConnection) -> anyhow::Result<Hy2ConnState> {
+        let open = async |name: &str, bytes: &[u8]| {
+            let mut stream = conn
+                .open_uni()
+                .await
+                .with_context(|| format!("Hysteria2: open {name} stream"))?;
+            stream
+                .write_all(bytes)
+                .await
+                .with_context(|| format!("Hysteria2: send {name} preface"))?;
+            Ok::<_, anyhow::Error>(stream)
+        };
+        let preface = [
+            open("control", &client_preface()).await?,
+            open("QPACK encoder", &[H3_STREAM_QPACK_ENCODER as u8]).await?,
+            open("QPACK decoder", &[H3_STREAM_QPACK_DECODER as u8]).await?,
+        ];
+
         let (mut send, mut recv) = conn
             .open_bi()
             .await
             .context("Hysteria2: open auth stream")?;
-        send.write_all(&auth_request_frame(password, rx_bytes_per_second))
+        send.write_all(&self.auth_request_frame())
             .await
             .context("Hysteria2: send auth request")?;
         send.finish().context("Hysteria2: finish auth request")?;
@@ -552,18 +516,27 @@ async fn authenticate(
         if status != STATUS_AUTH_OK {
             anyhow::bail!("Hysteria2: authentication failed, status code: {status}");
         }
-        let udp_enabled = header(HEADER_UDP) == Some("true");
-        // Dropping the receive half issues STOP_SENDING for the unread
-        // response body — what quic-go's http3 client does on
-        // `response.Body.Close()` after a successful auth.
-        Ok(Hy2ConnState::new(
-            conn.clone(),
-            !udp_enabled,
-            (control, qpack_enc, qpack_dec),
-        ))
-    })
-    .await
-    .map_err(|_| anyhow!("Hysteria2: authentication timed out"))?
+        if let Some(rate) = negotiate_rate(self.tx_bytes_per_second, header(HEADER_CC_RX)) {
+            conn.enable_brutal(rate)
+                .context("Hysteria2: enable Brutal congestion control")?;
+        }
+        let udp_disabled = header(HEADER_UDP) != Some("true");
+        // Drop sends STOP_SENDING for an unread body, like quic-go's Response.Body.Close().
+        Ok(Hy2ConnState::new(conn, udp_disabled, preface))
+    }
+}
+
+fn negotiate_rate(local_rate: u64, server_rx: Option<&str>) -> Option<u64> {
+    if local_rate == 0 || server_rx == Some("auto") {
+        return None;
+    }
+    // Rust's unsigned parser also accepts a leading '+', unlike the wire format.
+    let limit = server_rx
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&rate| rate != 0)
+        .unwrap_or(local_rate);
+    Some(local_rate.min(limit))
 }
 
 /// `host:port` address string for the wire (domain preferred; IPv6 gets
@@ -591,7 +564,6 @@ impl Hysteria2Handler {
         slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<Hy2Client>> {
         let hy2 = node.hysteria2().unwrap();
-        let password = hy2.auth.as_deref().unwrap_or("");
         let obfs = hy2.obfs.as_deref().filter(|s| !s.is_empty());
         if let Some(obfs) = obfs
             && obfs.len() < SALAMANDER_MIN_PSK_LEN
@@ -600,8 +572,6 @@ impl Hysteria2Handler {
                 "Hysteria2: Salamander password must be at least {SALAMANDER_MIN_PSK_LEN} bytes"
             );
         }
-        // Hysteria-CC-RX is bytes/s; configuration uses decimal Mbit/s.
-        let rx_bytes_per_second = u64::from(hy2.down_mbps.unwrap_or(0)) * 125_000;
         // Port hopping (`mport`/`mhop`): destination port rotates among the
         // list every interval (default 30s, official client parity).
         let hop = hy2
@@ -616,18 +586,11 @@ impl Hysteria2Handler {
                 ))
             })
             .transpose()?;
-        // A positive upload hint selects the fixed-rate sender; no hint uses BBR.
-        let congestion = match hy2.up_mbps {
-            Some(mbps) if mbps > 0 => {
-                crate::quic::QuicCongestion::Brutal(u64::from(mbps) * 1_000_000)
-            }
-            _ => crate::quic::QuicCongestion::Bbr,
-        };
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
-                congestion,
+                congestion: crate::quic::QuicCongestion::Bbr,
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
                 stream_window: hy2.init_stream_recv_window.unwrap_or(8 << 20),
                 conn_window: hy2.init_conn_recv_window.unwrap_or(8 << 20),
@@ -649,10 +612,13 @@ impl Hysteria2Handler {
                 })
             }
         };
+        // Hysteria-CC-RX is bytes/s; configuration uses decimal Mbit/s.
+        let bytes_per_second = |mbps: Option<u32>| u64::from(mbps.unwrap_or(0)) * 125_000;
         Ok(Arc::new(Hy2Client {
             quic,
-            password: password.to_string(),
-            rx_bytes_per_second,
+            password: hy2.auth.clone().unwrap_or_default(),
+            rx_bytes_per_second: bytes_per_second(hy2.down_mbps),
+            tx_bytes_per_second: bytes_per_second(hy2.up_mbps),
         }))
     }
 

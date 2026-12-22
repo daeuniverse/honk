@@ -174,8 +174,9 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         #[cfg(feature = "socket-protect")]
         drop(state);
 
-        let (conn, socket, ipv6) =
-            if let Some(prefix) = &self.prefix {
+        // Box the cold dial path so cached connection reuse does not copy it.
+        Box::pin(async {
+            let (conn, socket, ipv6) = if let Some(prefix) = &self.prefix {
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
                 let packet = prefix.open(remote, domain, connect_timeout).await?;
                 prefix.live()?;
@@ -293,58 +294,60 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 };
                 (conn, Some(socket), ipv6)
             };
-        let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
-        let ctx = match setup(conn.clone()).await {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                close_guard.0 = None;
-                conn.close(0, b"setup failed");
-                return Err(crate::proxy::quic_carrier_error(error));
+            let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
+            let ctx = match setup(conn.clone()).await {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    close_guard.0 = None;
+                    conn.close(0, b"setup failed");
+                    return Err(crate::proxy::quic_carrier_error(error));
+                }
+            };
+            if self.prefix.is_none() {
+                crate::runtime::flow_observation::milestone(
+                    crate::runtime::flow_observation::Milestone::TransportReady,
+                );
             }
-        };
-        if self.prefix.is_none() {
-            crate::runtime::flow_observation::milestone(
-                crate::runtime::flow_observation::Milestone::TransportReady,
-            );
-        }
-        #[cfg(feature = "socket-protect")]
-        let mut state = self.state.lock().await;
-        epoch.check()?;
-        if let Some(prefix) = &self.prefix {
-            prefix.live()?;
-        }
-        state.network_epoch = epoch;
-        if state.quality.is_some() {
-            on_publish(&ctx, &conn);
-        }
-        close_guard.0 = None;
-        let registry = Arc::downgrade(&self.connections);
-        let id = conn.stable_id();
-        let monitor = Arc::new(spawn_quic_client_connection_monitor(
-            conn.clone(),
-            Arc::clone(&self.flow_control_profiles),
-            ipv6,
-            move || untrack(&registry, id),
-            state.quality.clone(),
-        ));
-        let ctx = Arc::new(TrackedState {
-            protocol: ctx,
-            monitor: Arc::clone(&monitor),
-            connections: Arc::downgrade(&self.connections),
-            _prefix_tasks: self.prefix.as_ref().and_then(|_| self.task_scope.owner()),
-        });
-        let previous = self
-            .connections
-            .lock()
-            .insert(id, (monitor, Arc::downgrade(&ctx)));
-        drop(previous);
-        // A peer close can finish the monitor before its entry is published.
-        if conn.close_reason().is_some() {
-            untrack(&ctx.connections, id);
-        }
-        state.socket = socket;
-        state.conn = Some(Arc::clone(&ctx));
-        Ok((conn, ctx))
+            #[cfg(feature = "socket-protect")]
+            let mut state = self.state.lock().await;
+            epoch.check()?;
+            if let Some(prefix) = &self.prefix {
+                prefix.live()?;
+            }
+            state.network_epoch = epoch;
+            if state.quality.is_some() {
+                on_publish(&ctx, &conn);
+            }
+            close_guard.0 = None;
+            let registry = Arc::downgrade(&self.connections);
+            let id = conn.stable_id();
+            let monitor = Arc::new(spawn_quic_client_connection_monitor(
+                conn.clone(),
+                Arc::clone(&self.flow_control_profiles),
+                ipv6,
+                move || untrack(&registry, id),
+                state.quality.clone(),
+            ));
+            let ctx = Arc::new(TrackedState {
+                protocol: ctx,
+                monitor: Arc::clone(&monitor),
+                connections: Arc::downgrade(&self.connections),
+                _prefix_tasks: self.prefix.as_ref().and_then(|_| self.task_scope.owner()),
+            });
+            let previous = self
+                .connections
+                .lock()
+                .insert(id, (monitor, Arc::downgrade(&ctx)));
+            drop(previous);
+            // A peer close can finish the monitor before its entry is published.
+            if conn.close_reason().is_some() {
+                untrack(&ctx.connections, id);
+            }
+            state.socket = socket;
+            state.conn = Some(Arc::clone(&ctx));
+            Ok((conn, ctx))
+        })
+        .await
     }
 
     /// Drop the cached connection if it is `conn`, forcing the next

@@ -99,10 +99,6 @@ impl crate::quic::QuicPathRef<'_> {
 }
 
 impl QuicConnection {
-    #[cfg(test)]
-    pub(crate) fn shared_local_addr(&self) -> SocketAddr {
-        self.shared().local
-    }
     pub(crate) fn stable_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -343,18 +339,6 @@ impl QuicConnection {
             None
         }
     }
-    #[cfg(test)]
-    pub(crate) fn revalidate_pmtu_for_test(&self) -> bool {
-        let shared = self.shared();
-        let mut core = shared.core.lock();
-        if core.conn.pmtu().is_none() {
-            return false;
-        }
-        core.conn.revalidate_pmtu();
-        drop(core);
-        shared.tx_wake.notify_one();
-        true
-    }
     pub fn handshake_data(&self) -> Option<QuicHandshakeData> {
         self.shared().core.lock().handshake_data()
     }
@@ -384,6 +368,15 @@ impl QuicConnection {
     pub fn remote_address(&self) -> SocketAddr {
         self.shared().remote
     }
+
+    pub(crate) fn enable_brutal(&self, bytes_per_sec: u64) -> quiche::Result<()> {
+        let shared = self.shared();
+        shared.core.lock().conn.enable_brutal(bytes_per_sec)?;
+        // The switch invalidates the pacer's pending send deadline.
+        shared.tx_wake.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn ensure_recv_window_lower_bound(&self, conn_floor: u64, stream_floor: u64) {
         self.shared()
             .core

@@ -1,5 +1,6 @@
 use std::{
     future::Future,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -26,6 +27,33 @@ mod retirement;
 mod tls;
 
 impl crate::quic::QuicConnection {
+    pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.shared().core.lock().conn.brutal_rate_bytes_per_sec()
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_gcongestion(&self, brutal_rate: Option<u64>) {
+        let core = self.shared().core.lock();
+        assert_eq!(core.conn.gcongestion_enabled(), Some(true));
+        assert_eq!(core.conn.brutal_rate_bytes_per_sec(), brutal_rate);
+    }
+
+    pub(crate) fn shared_local_addr(&self) -> SocketAddr {
+        self.shared().local
+    }
+
+    pub(crate) fn revalidate_pmtu_for_test(&self) -> bool {
+        let shared = self.shared();
+        let mut core = shared.core.lock();
+        if core.conn.pmtu().is_none() {
+            return false;
+        }
+        core.conn.revalidate_pmtu();
+        drop(core);
+        shared.tx_wake.notify_one();
+        true
+    }
+
     pub(crate) async fn assert_application_prefix(
         &self,
         source: &dyn crate::proxy::MultiTargetTransport,

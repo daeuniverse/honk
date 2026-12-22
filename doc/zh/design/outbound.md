@@ -781,7 +781,7 @@ raw socket。random-mode Direct 每次 write 最多确认并复制 8 KiB。Heade
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 和 BoringSSL。`DirectUdp` 通过 `honk-io` 驱动带 mark 的 socket；代理 DNS 使用选定的 `PacketTransport`。DoH3 使用内置的 `quiche::h3`。Hysteria2 保留专用的 `hysteria2/h3.rs` 认证交换，省略 `SETTINGS_H3_DATAGRAM`，以兼容官方 quic-go 服务端。
 
-`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；设置 `HONK_QUIC_BBR=v1` 时记录一次警告，仍使用同一控制器。Hysteria2 设置正值上传速率时改用 Brutal。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
+`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；设置 `HONK_QUIC_BBR=v1` 时记录一次警告，仍使用同一控制器。已跟踪的发送包数接近 65,536 时，quiche 暂停发送数据，为控制包预留空间。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
@@ -820,7 +820,7 @@ replacement，现有流可以在旧 clone 上完成。移除最后一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 认证；每个流一条 TCP bi stream | QUIC datagram、分片，以及没有 datagram 时的 uni-stream fallback | 10 秒 heartbeat；默认 8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB，可由节点覆盖 |
 | Juicity（`src/proxy/juicity.rs`，已验证与 juicity-rs 服务端互通） | ALPN `h3`；TLS-exporter 认证；bi-stream header `[network][trojanc metadata]` | 每个客户端源一条 bi stream；打开时写一次 `[network=3][metadata]`，之后双向均为 `[metadata][u16 length][payload]` record，每条各自标明目的地或来源 | 上游 juicity/juicity-rs 默认 BBR；8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 正值 `hy2_up_mbps` 选择 该分支的定速 Brutal 控制器，否则 BBR；`hy2_down_mbps` 按 bytes/s 写入 `Hysteria-CC-RX`；同样默认 8/8 MiB 接收窗口，connection 窗口同样自动调整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 连接从 BBR 开始，认证成功后、共享连接前只应用一次[协商的上传速率](../reference/nodes.md#hysteria2)。在 Brutal 模式下，quiche 最多提速 25% 补偿丢包，拥塞窗口为 `max(2 × 发送速率 × 平滑 RTT, 10 × MSS)`。默认接收窗口为 8/8 MiB，连接窗口自动调整。 |
 
 Go 版 `juicity-server` v0.4.3 有一个实现层面的 UDP relay 限制。它申请 1,500 字节
 buffer，池会把它扩成 2,048 字节，于是服务端会截断更大的分帧数据包。互操作实测中，
