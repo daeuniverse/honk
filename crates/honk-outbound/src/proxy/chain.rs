@@ -774,17 +774,27 @@ impl ChainHandler {
                         name,
                         options.connect_timeout,
                     );
-                    let io = Arc::new(Box::pin(dial).await?);
-                    return Ok((
-                        PreparedUdpTransport::ready(io.clone() as Arc<dyn PacketTransport>),
-                        Some(io),
-                    ));
+                    Box::pin(dial).await.map(|io| {
+                        let io = Arc::new(io);
+                        (
+                            PreparedUdpTransport::ready(io.clone() as Arc<dyn PacketTransport>),
+                            Some(io),
+                        )
+                    })
+                } else {
+                    handler
+                        .prepare_chain_packet(
+                            hop,
+                            carrier,
+                            (peer, name),
+                            options,
+                            exit,
+                            speculative,
+                        )
+                        .await
+                        .map(|prepared| (prepared, None))
                 }
-                handler
-                    .prepare_chain_packet(hop, carrier, (peer, name), options, exit, speculative)
-                    .await
-                    .map(|prepared| (prepared, None))
-                    .map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
+                .map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
             },
         );
         let (prepared, entry) = without_target_milestones(std::pin::pin!(dial)).await?;
