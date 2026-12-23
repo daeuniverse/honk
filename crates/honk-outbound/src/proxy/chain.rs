@@ -774,7 +774,7 @@ impl ChainHandler {
                         .dial_chain_packet(hop, stream, peer, name, options, exit)
                         .await
                         .map(PreparedUdpTransport::ready),
-                    None if !speculative => handler
+                    None if !speculative && hop.node.datagram_ingress() => handler
                         .dial_udp_transport_runtime(hop, peer, name, options.connect_timeout)
                         .await
                         .map(PreparedUdpTransport::ready),
