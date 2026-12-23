@@ -144,14 +144,24 @@ impl PacketPrefix {
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         self.live()?;
         let deadline = Instant::now() + timeout;
-        let (last, handler) = self.legs.last().unwrap();
         let index = self.outer_hop();
         let open = |reality_key_shares| async move {
             let options = TunnelDialOptions {
                 connect_timeout: timeout,
                 reality_key_shares,
             };
-            let legs = self.legs.iter().map(|(hop, handler)| (hop, handler));
+            // Only the first leg can open a physical carrier; later legs use its stream.
+            let owner = speculative
+                .then(|| self.legs[0].0.private_prefix())
+                .flatten();
+            let private = owner.as_ref().map(|guard| guard.runtime());
+            let entry = private.as_ref().unwrap_or(&self.legs[0].0);
+            let legs = self
+                .legs
+                .iter()
+                .enumerate()
+                .map(|(i, (hop, handler))| (if i == 0 { entry } else { hop }, handler));
+            let (last, handler) = legs.clone().next_back().unwrap();
             let stream = stream_carrier(
                 legs,
                 self.start,
@@ -197,7 +207,10 @@ impl PacketPrefix {
                     mt.enable_dialed_domain_reply_ports();
                 }
             }
-            Ok(packet)
+            Ok(match owner {
+                Some(owner) => super::packet_transport_with_owner(packet, owner),
+                None => packet,
+            })
         };
         let scope = crate::runtime::capture_dial_scope();
         let attempt = |shares| scope.physical_setup().scope(open(shares));
