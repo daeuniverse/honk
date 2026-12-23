@@ -551,13 +551,12 @@ impl DriverIo {
         let Carrier::Packet(io) = &self.carrier else {
             return None;
         };
-        let overhead = self.filter.as_ref().map_or(0, |f| f.lock().overhead());
         let cap = io
             .transport
             .max_payload_size()
-            .min(DEFAULT_RECV_UDP_PAYLOAD_SIZE)
-            .saturating_sub(overhead);
-        let limit = |default| budget.unwrap_or(default).min(cap);
+            .min(DEFAULT_RECV_UDP_PAYLOAD_SIZE);
+        let overhead = self.filter.as_ref().map_or(0, |f| f.lock().overhead());
+        let limit = |default| budget.unwrap_or(default).min(cap).saturating_sub(overhead);
         let send = limit(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
         // A routed peer can send a 1280-byte handshake before learning our transport parameters.
         let recv = if io.outer_hop.is_some() {
