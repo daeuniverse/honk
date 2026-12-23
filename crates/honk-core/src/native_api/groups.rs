@@ -594,12 +594,16 @@ impl GroupPatch {
                     if !matches!(op, PatchOp::Add(_)) && values[path.index()].is_none() {
                         return Err(invalid());
                     }
+                    if (matches!(op, PatchOp::Test(_)) || path != PatchField::Name)
+                        && (value_contains_secret(raw, secrets)
+                            || value_contains_secret(&value, secrets))
+                    {
+                        return Err(secret_refusal());
+                    }
                     if matches!(op, PatchOp::Test(_)) {
                         if values[path.index()]
                             .as_ref()
                             .is_some_and(|current| value_contains_secret(current, secrets))
-                            || value_contains_secret(raw, secrets)
-                            || value_contains_secret(&value, secrets)
                         {
                             return Err(secret_refusal());
                         }
@@ -612,12 +616,6 @@ impl GroupPatch {
                             ));
                         }
                     } else {
-                        if path != PatchField::Name
-                            && (value_contains_secret(raw, secrets)
-                                || value_contains_secret(&value, secrets))
-                        {
-                            return Err(secret_refusal());
-                        }
                         values[path.index()] = Some(value);
                     }
                 }

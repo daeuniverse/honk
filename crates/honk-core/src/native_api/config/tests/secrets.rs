@@ -397,7 +397,7 @@ async fn block_edits_refuse_net_zero_secret_swaps_moves_and_test_oracles() {
         let main = files.get_mut("main.dae").unwrap();
         main.push_str(&auth);
         main.push_str(&format!(
-            "node {{\n keep: 'socks5://127.0.0.1:11079'\n}}\ngroup {{\n G {{\n  policy: selector\n  final: direct\n  check_url: 'http://old.test/{SECRET}'\n  filter: name('keep')\n }}\n}}\nsubscription {{\n feed: 'http://127.0.0.1:9/sub' {{\n  ua: '{SECRET}'\n }}\n}}\n"
+            "experimental {{ clash_api {{ secret: '12345678' }} }}\nnode {{\n keep: 'socks5://127.0.0.1:11079'\n}}\ngroup {{\n G {{\n  policy: selector\n  final: direct\n  check_url: 'http://old.test/{SECRET}'\n  filter: name('keep')\n }}\n}}\nsubscription {{\n feed: 'http://127.0.0.1:9/sub' {{\n  ua: '{SECRET}-12345678'\n }}\n}}\n"
         ));
     })
     .await;
@@ -426,6 +426,7 @@ async fn block_edits_refuse_net_zero_secret_swaps_moves_and_test_oracles() {
     for body in [
         json!({"user_agent": null, "name": SECRET}),
         json!({"user_agent": format!("exfil-{SECRET}")}),
+        json!({"user_agent": null, "update_interval": 12345678}),
     ] {
         refused_secret_content(
             &fixture,

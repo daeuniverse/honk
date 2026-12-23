@@ -405,16 +405,6 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
     error
 }
 
-fn refuse_secret<'a>(
-    secrets: &super::secrets::ListenerSecrets,
-    values: impl IntoIterator<Item = &'a str>,
-) -> Result<(), ApiError> {
-    if values.into_iter().any(|value| secrets.contains(value)) {
-        return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
-    }
-    Ok(())
-}
-
 pub(super) async fn mutate(
     state: &Arc<NativeState>,
     action: Action,
@@ -460,16 +450,20 @@ pub(super) async fn mutate(
                     patch.cache,
                     state.observation.providers.caches(),
                 )?;
-                refuse_secret(
-                    &state.observation.configuration.current_secrets(),
-                    [
-                        patch.name.as_deref(),
-                        patch.user_agent.as_ref().and_then(Option::as_deref),
-                        patch.route.as_ref().and_then(Option::as_deref),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                )?;
+                let secrets = state.observation.configuration.current_secrets();
+                let interval = patch.update_interval.map(|seconds| format!("{seconds}s"));
+                if [
+                    patch.name.as_deref(),
+                    patch.user_agent.as_ref().and_then(Option::as_deref),
+                    patch.route.as_ref().and_then(Option::as_deref),
+                    interval.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| secrets.contains(value))
+                {
+                    return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
+                }
                 Mutation::EditProvider { id, patch }
             }
             Action::CreateGroup => {
@@ -521,16 +515,6 @@ pub(super) async fn mutate(
                         ));
                     }
                 };
-                let secrets = state.observation.configuration.current_secrets();
-                let source_values = match &source {
-                    NodeSource::Link(link) => std::slice::from_ref(link),
-                    NodeSource::Hops(hops) => hops.as_slice(),
-                };
-                refuse_secret(
-                    &secrets,
-                    std::iter::once(input.name.as_str())
-                        .chain(source_values.iter().map(String::as_str)),
-                )?;
                 Mutation::CreateNode {
                     name: input.name,
                     source,
@@ -551,17 +535,6 @@ pub(super) async fn mutate(
                     Some(&input.url),
                     input.cache,
                     state.observation.providers.caches(),
-                )?;
-                refuse_secret(
-                    &state.observation.configuration.current_secrets(),
-                    [
-                        Some(input.name.as_str()),
-                        Some(input.url.as_str()),
-                        input.user_agent.as_deref(),
-                        input.route.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten(),
                 )?;
                 Mutation::CreateProvider(input)
             }

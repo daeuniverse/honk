@@ -639,7 +639,9 @@ impl Worker {
                     return Err(groups::protected_reference()
                         .with_reason(WriteRefusal::ListenerSettingsChanged));
                 }
-                if added_secret || check.secrets.more_in(&original[i].content, &doc.content) {
+                if added_secret
+                    || (i == index && check.secrets.more_in(&original[i].content, &doc.content))
+                {
                     return Err(if i != index {
                         groups::protected_reference()
                             .with_reason(WriteRefusal::ListenerSecretInContent)
