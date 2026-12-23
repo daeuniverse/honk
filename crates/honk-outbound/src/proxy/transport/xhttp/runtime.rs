@@ -101,6 +101,7 @@ pub(crate) struct XhttpRuntime {
     download: Option<Peer>,
     // Leave room for uploads: GET-only packet flows cannot consume every request slot.
     flows: Arc<Semaphore>,
+    flow_owner: Option<Arc<Self>>,
     admission: tokio::sync::Mutex<()>,
     pub(super) lifecycle: Mutex<Lifecycle>,
     pub(super) lifecycle_changed: Notify,
@@ -122,10 +123,38 @@ impl XhttpRuntime {
     }
 
     pub(super) fn with_download(node: &Node, download: Option<Node>) -> Arc<Self> {
+        Self::with_peers(Peer::new(node.clone()), download.map(Peer::new), None)
+    }
+
+    pub(crate) fn private(self: &Arc<Self>) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
+        let lease = |p: &Peer| -> anyhow::Result<Peer> {
+            Ok(Peer {
+                pool: p.pool.private()?,
+                ..p.clone()
+            })
+        };
+        let download = self.download.as_ref().map(lease).transpose()?;
+        Ok(Self::with_peers(
+            lease(&self.upload)?,
+            download,
+            Some(self.clone()),
+        ))
+    }
+
+    fn with_peers(
+        upload: Peer,
+        download: Option<Peer>,
+        flow_owner: Option<Arc<Self>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            upload: Peer::new(node.clone()),
-            download: download.map(Peer::new),
-            flows: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            upload,
+            download,
+            flows: flow_owner.as_ref().map_or_else(
+                || Arc::new(Semaphore::new(MAX_REQUESTS)),
+                |owner| owner.flows.clone(),
+            ),
+            flow_owner,
             admission: tokio::sync::Mutex::new(()),
             lifecycle: Mutex::new(Lifecycle {
                 phase: Phase::Running,
@@ -332,7 +361,7 @@ impl XhttpRuntime {
             .map_err(|_| anyhow::Error::new(crate::proxy::PacketRejection::Capacity))?;
         let flow_permit = FlowPermit {
             permit: Some(flow_permit),
-            transport: self.clone(),
+            transport: self.flow_owner.as_ref().unwrap_or(self).clone(),
         };
         let template = self.upload.template()?;
         let session = match template.mode {

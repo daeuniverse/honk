@@ -426,25 +426,6 @@ struct Hy2Client {
     tx_bytes_per_second: u64,
 }
 
-#[async_trait]
-impl crate::runtime::QuicRuntimeClient for Hy2Client {
-    fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
-    async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
-        self.quic.enable_metrics(quality).await;
-    }
-
-    async fn force_close(&self) {
-        self.quic.force_close().await;
-    }
-
-    async fn release_warm(&self) {
-        self.quic.release_cached().await;
-    }
-}
-
 impl Hy2Client {
     fn connection(
         &self,

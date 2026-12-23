@@ -69,7 +69,9 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         .filter(|wait| *wait > Duration::ZERO)
                     {
                         Step::Backoff(wait)
-                    } else if Self::occupied_slots(&pool) >= self.config.max_sessions {
+                    } else if Self::active_slots(&pool) + pool.provisional.len()
+                        >= self.config.max_sessions
+                    {
                         Step::Capacity
                     } else {
                         let slot_id = pool.next_provisional_id;
@@ -184,12 +186,7 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                 if let Some(session) = session {
                     pool.sessions.retain(|existing| !existing.is_closed());
                     let committed = Arc::clone(&session);
-                    let mut active = pool
-                        .sessions
-                        .iter()
-                        .filter(|s| s.state() == SessionState::Active)
-                        .count();
-                    active += usize::from(pool.dial_done.is_some());
+                    let mut active = SessionPool::active_slots(&pool);
                     self.publish(&mut pool, session, &mut active);
                     Ok(committed)
                 } else {
@@ -260,11 +257,7 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                 .iter_mut()
                 .map(|pool| {
                     pool.sessions.retain(|session| !session.is_closed());
-                    pool.sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count()
-                        + usize::from(pool.dial_done.is_some())
+                    SessionPool::active_slots(pool)
                 })
                 .collect();
             for reservation in &mut reservations {

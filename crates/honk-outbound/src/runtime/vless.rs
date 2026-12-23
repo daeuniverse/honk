@@ -5,6 +5,11 @@ use honk_config::node::{VlessConfig, VlessMultiplex, VlessTcpPath, VlessUdpMux, 
 
 use super::{NodeRuntime, ProtocolRuntime, WarmRetention};
 use crate::proxy::WarmRequirement;
+use crate::proxy::vless::{
+    cool::{self, VlessCoolPool},
+    mux::{self, VlessMuxPool},
+};
+use crate::session::SessionPool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoolKind {
@@ -15,12 +20,32 @@ enum PoolKind {
 
 #[derive(Debug)]
 pub struct VlessRuntime {
-    h2: Option<Arc<crate::proxy::vless::mux::VlessMuxPool>>,
-    shared_cool: Option<Arc<crate::proxy::vless::cool::VlessCoolPool>>,
-    separate_cool: Option<Arc<crate::proxy::vless::cool::VlessCoolPool>>,
+    h2: Option<Arc<VlessMuxPool>>,
+    shared_cool: Option<Arc<VlessCoolPool>>,
+    separate_cool: Option<Arc<VlessCoolPool>>,
     tcp_warm: Option<PoolKind>,
     udp_warm: Option<PoolKind>,
     source_key: OnceLock<[u8; 32]>,
+}
+
+// H2 and Cool have different concrete session types but the same pool lifecycle.
+macro_rules! pools {
+    ($this:expr, |$kind:ident, $pool:ident| $op:expr) => {{
+        let h2 = $this.h2.as_ref().map(|$pool| {
+            let $kind = PoolKind::H2;
+            $op
+        });
+        let cool = |$kind, $pool: &Arc<VlessCoolPool>| $op;
+        let shared = $this
+            .shared_cool
+            .as_ref()
+            .map(|p| cool(PoolKind::SharedCool, p));
+        let separate = $this
+            .separate_cool
+            .as_ref()
+            .map(|p| cool(PoolKind::SeparateCool, p));
+        (h2, shared, separate)
+    }};
 }
 
 impl VlessRuntime {
@@ -28,25 +53,21 @@ impl VlessRuntime {
         let (h2, shared_cool, separate_cool) = match &config.multiplex {
             VlessMultiplex::Off => (None, None, None),
             VlessMultiplex::H2 { .. } => (
-                Some(Arc::new(crate::session::SessionPool::new(
-                    crate::proxy::vless::mux::session_pool_config(),
-                ))),
+                Some(Arc::new(SessionPool::new(mux::session_pool_config()))),
                 None,
                 None,
             ),
             VlessMultiplex::Xray { tcp, udp, .. } => (
                 None,
                 tcp.map(|limit| {
-                    Arc::new(crate::session::SessionPool::new(
-                        crate::proxy::vless::cool::session_pool_config(limit.get() as usize),
-                    ))
+                    Arc::new(SessionPool::new(cool::session_pool_config(
+                        limit.get() as usize
+                    )))
                 }),
                 match udp {
-                    VlessUdpMux::Separate(limit) => {
-                        Some(Arc::new(crate::session::SessionPool::new(
-                            crate::proxy::vless::cool::session_pool_config(limit.get() as usize),
-                        )))
-                    }
+                    VlessUdpMux::Separate(limit) => Some(Arc::new(SessionPool::new(
+                        cool::session_pool_config(limit.get() as usize),
+                    ))),
                     VlessUdpMux::Protocol | VlessUdpMux::SharedTcp => None,
                 },
             ),
@@ -72,28 +93,33 @@ impl VlessRuntime {
         }
     }
 
-    pub(crate) fn h2_pool(&self) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
+    pub(super) fn private(&self) -> anyhow::Result<Self> {
+        let (h2, shared, separate) = pools!(self, |_kind, pool| pool.private());
+        Ok(Self {
+            h2: h2.transpose()?,
+            shared_cool: shared.transpose()?,
+            separate_cool: separate.transpose()?,
+            tcp_warm: self.tcp_warm,
+            udp_warm: self.udp_warm,
+            source_key: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn h2_pool(&self) -> anyhow::Result<Arc<VlessMuxPool>> {
         self.h2
-            .as_ref()
-            .map(Arc::clone)
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("VLESS H2 path has no runtime pool"))
     }
 
-    pub(crate) fn shared_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
+    pub(crate) fn shared_cool_pool(&self) -> anyhow::Result<Arc<VlessCoolPool>> {
         self.shared_cool
-            .as_ref()
-            .map(Arc::clone)
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("VLESS shared Cool path has no runtime pool"))
     }
 
-    pub(crate) fn separate_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
+    pub(crate) fn separate_cool_pool(&self) -> anyhow::Result<Arc<VlessCoolPool>> {
         self.separate_cool
-            .as_ref()
-            .map(Arc::clone)
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("VLESS separate Cool path has no runtime pool"))
     }
 
@@ -102,39 +128,15 @@ impl VlessRuntime {
             (retention & WarmRetention::Selector.bit() != 0 && self.tcp_warm == Some(kind))
                 || (retention & WarmRetention::Udp.bit() != 0 && self.udp_warm == Some(kind))
         };
-        if let Some(pool) = &self.h2 {
-            pool.set_warm_retained(retained(PoolKind::H2));
-        }
-        if let Some(pool) = &self.shared_cool {
-            pool.set_warm_retained(retained(PoolKind::SharedCool));
-        }
-        if let Some(pool) = &self.separate_cool {
-            pool.set_warm_retained(retained(PoolKind::SeparateCool));
-        }
+        pools!(self, |kind, pool| pool.set_warm_retained(retained(kind)));
     }
 
     pub(super) fn shutdown(&self) {
-        if let Some(pool) = &self.h2 {
-            pool.shutdown();
-        }
-        if let Some(pool) = &self.shared_cool {
-            pool.shutdown();
-        }
-        if let Some(pool) = &self.separate_cool {
-            pool.shutdown();
-        }
+        pools!(self, |_kind, pool| pool.shutdown());
     }
 
     pub(super) fn retire(&self) {
-        if let Some(pool) = &self.h2 {
-            pool.retire();
-        }
-        if let Some(pool) = &self.shared_cool {
-            pool.retire();
-        }
-        if let Some(pool) = &self.separate_cool {
-            pool.retire();
-        }
+        pools!(self, |_kind, pool| pool.retire());
     }
 
     pub(super) fn is_warm_or_stateless_for(&self, requirement: WarmRequirement) -> bool {
@@ -146,54 +148,19 @@ impl VlessRuntime {
     }
 
     pub(super) fn reap_unretained_idle(&self) -> usize {
-        self.h2
-            .iter()
-            .map(|pool| pool.reap_unretained_idle())
-            .chain(
-                self.shared_cool
-                    .iter()
-                    .map(|pool| pool.reap_unretained_idle()),
-            )
-            .chain(
-                self.separate_cool
-                    .iter()
-                    .map(|pool| pool.reap_unretained_idle()),
-            )
-            .sum()
+        let (h2, shared, separate) = pools!(self, |_kind, pool| pool.reap_unretained_idle());
+        [h2, shared, separate].into_iter().flatten().sum()
     }
 
-    fn pool_has_usable_session(&self, kind: PoolKind) -> bool {
-        match kind {
-            PoolKind::H2 => self
-                .h2
-                .as_ref()
-                .is_some_and(|pool| pool.has_usable_session()),
-            PoolKind::SharedCool => self
-                .shared_cool
-                .as_ref()
-                .is_some_and(|pool| pool.has_usable_session()),
-            PoolKind::SeparateCool => self
-                .separate_cool
-                .as_ref()
-                .is_some_and(|pool| pool.has_usable_session()),
-        }
+    fn pool_has_usable_session(&self, selected: PoolKind) -> bool {
+        let (h2, shared, separate) = pools!(self, |kind, pool| kind == selected
+            && pool.has_usable_session());
+        [h2, shared, separate].contains(&Some(true))
     }
 
     pub(super) fn live_session_count(&self) -> usize {
-        self.h2
-            .iter()
-            .map(|pool| pool.live_session_count())
-            .chain(
-                self.shared_cool
-                    .iter()
-                    .map(|pool| pool.live_session_count()),
-            )
-            .chain(
-                self.separate_cool
-                    .iter()
-                    .map(|pool| pool.live_session_count()),
-            )
-            .sum()
+        let (h2, shared, separate) = pools!(self, |_kind, pool| pool.live_session_count());
+        [h2, shared, separate].into_iter().flatten().sum()
     }
 
     #[cfg(test)]
@@ -314,31 +281,23 @@ pub(super) fn permit(
 }
 
 impl NodeRuntime {
-    pub(crate) fn vless_h2_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
+    fn vless_runtime(&self) -> anyhow::Result<&VlessRuntime> {
         let ProtocolRuntime::Vless(runtime) = &self.runtime else {
             anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
         };
-        runtime.h2_pool()
+        Ok(runtime)
     }
 
-    pub(crate) fn vless_shared_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.shared_cool_pool()
+    pub(crate) fn vless_h2_pool(&self) -> anyhow::Result<Arc<VlessMuxPool>> {
+        self.vless_runtime()?.h2_pool()
     }
 
-    pub(crate) fn vless_separate_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.separate_cool_pool()
+    pub(crate) fn vless_shared_cool_pool(&self) -> anyhow::Result<Arc<VlessCoolPool>> {
+        self.vless_runtime()?.shared_cool_pool()
+    }
+
+    pub(crate) fn vless_separate_cool_pool(&self) -> anyhow::Result<Arc<VlessCoolPool>> {
+        self.vless_runtime()?.separate_cool_pool()
     }
 
     pub fn vless_source_id(
@@ -349,10 +308,9 @@ impl NodeRuntime {
         reply_destination: Option<std::net::SocketAddr>,
         packet_source: Option<[u8; 16]>,
     ) -> anyhow::Result<[u8; 8]> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        Ok(runtime.source_id(scope, client, path, reply_destination, packet_source))
+        Ok(self
+            .vless_runtime()?
+            .source_id(scope, client, path, reply_destination, packet_source))
     }
 
     pub(crate) fn acquire_vless_carrier(

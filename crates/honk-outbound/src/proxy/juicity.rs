@@ -95,25 +95,6 @@ struct JuicityClient {
     password: String,
 }
 
-#[async_trait]
-impl crate::runtime::QuicRuntimeClient for JuicityClient {
-    fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
-    async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
-        self.quic.enable_metrics(quality).await;
-    }
-
-    async fn force_close(&self) {
-        self.quic.force_close().await;
-    }
-
-    async fn release_warm(&self) {
-        self.quic.release_cached().await;
-    }
-}
-
 impl JuicityClient {
     async fn connection(
         &self,

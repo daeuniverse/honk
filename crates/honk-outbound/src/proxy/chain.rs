@@ -151,9 +151,10 @@ impl PacketPrefix {
                 reality_key_shares,
             };
             // Only the first leg can open a physical carrier; later legs use its stream.
-            let owner = speculative
-                .then(|| self.legs[0].0.private_prefix())
-                .flatten();
+            let owner = self.legs[0]
+                .0
+                .private_prefix(speculative)
+                .map_err(|e| (self.start, e))?;
             let private = owner.as_ref().map(|guard| guard.runtime());
             let entry = private.as_ref().unwrap_or(&self.legs[0].0);
             let legs = self

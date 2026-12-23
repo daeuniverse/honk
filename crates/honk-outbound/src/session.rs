@@ -371,6 +371,8 @@ pub struct DetachedSessionReservation<S: ManagedSession + 'static> {
 
 /// Pool state.
 struct KeyPool<S> {
+    /// Dedicated prefix carriers consume capacity but cannot serve other flows.
+    private: usize,
     sessions: Vec<Arc<S>>,
     /// Caller-owned speculative dial slots. The `Option` is filled after a
     /// detached dial succeeds so shutdown and Drop can synchronously close
@@ -400,6 +402,7 @@ struct KeyPool<S> {
 impl<S> Default for KeyPool<S> {
     fn default() -> Self {
         Self {
+            private: 0,
             sessions: Vec::new(),
             provisional: HashMap::new(),
             next_provisional_id: 0,
@@ -451,6 +454,7 @@ pub struct PoolMetrics {
 /// bespoke/static manager.
 pub struct SessionPool<S: ManagedSession + 'static> {
     config: SessionPoolConfig,
+    parent: Option<Arc<Self>>,
     pool: Arc<Mutex<KeyPool<S>>>,
     state: Arc<AtomicUsize>,
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
@@ -469,11 +473,21 @@ impl<S: ManagedSession + 'static> std::fmt::Debug for SessionPool<S> {
     }
 }
 
+impl<S: ManagedSession + 'static> Drop for SessionPool<S> {
+    fn drop(&mut self) {
+        if let Some(parent) = &self.parent {
+            parent.pool.lock().private -= 1;
+            parent.capacity_notify.notify_waiters();
+        }
+    }
+}
+
 impl<S: ManagedSession + 'static> SessionPool<S> {
     pub fn new(config: SessionPoolConfig) -> Self {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             config,
+            parent: None,
             pool: Arc::new(Mutex::new(KeyPool::default())),
             state: Arc::new(AtomicUsize::new(PoolState::Running as usize)),
             shutdown_tx: Arc::new(shutdown_tx),
@@ -489,12 +503,24 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     }
 
     fn active_session_total(&self) -> usize {
-        self.pool
-            .lock()
-            .sessions
-            .iter()
-            .filter(|session| session.state() == SessionState::Active)
-            .count()
+        Self::active_slots(&self.pool.lock())
+    }
+
+    /// Lease a single non-shareable slot for a live speculative QUIC prefix.
+    pub(crate) fn private(self: &Arc<Self>) -> anyhow::Result<Arc<Self>> {
+        let mut pool = self.pool.lock();
+        if self.state() != PoolState::Running {
+            return Err(Self::pool_closed_err());
+        }
+        if Self::active_slots(&pool) + pool.provisional.len() >= self.config.max_sessions {
+            return Err(crate::proxy::PacketRejection::Capacity.into());
+        }
+        pool.private += 1;
+        drop(pool);
+        let mut child = Self::new(self.config.clone());
+        child.config.max_sessions = 1;
+        child.parent = Some(self.clone());
+        Ok(Arc::new(child))
     }
 
     /// Record one establishment failure and arm the redial backoff. A session
@@ -520,12 +546,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         Self::record_dial_failure(&mut pool, &self.config)
     }
 
-    fn occupied_slots(pool: &KeyPool<S>) -> usize {
+    fn active_slots(pool: &KeyPool<S>) -> usize {
         pool.sessions
             .iter()
-            .filter(|session| session.state() == SessionState::Active)
+            .filter(|s| s.state() == SessionState::Active)
             .count()
-            + pool.provisional.len()
+            + pool.private
+            + usize::from(pool.dial_done.is_some())
     }
 
     pub(crate) fn try_reserve(&self, session: &Arc<S>) -> Option<SessionPermit<S>> {
@@ -636,11 +663,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     // dials that may never publish — counting them here once
                     // let hung speculative work park normal dials with no
                     // timeout of their own.
-                    let occupied_slots = pool
-                        .sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count();
+                    let occupied_slots = Self::active_slots(&pool);
                     // Rechecked per pass: a concurrent dial may already have
                     // met the floor this replenishment was started for.
                     let below_floor = replenish

@@ -511,21 +511,6 @@ impl NodeRuntime {
         )
     }
 
-    /// QUIC handshakes need a live prefix before selection. Give stateful entries
-    /// private pools and a private tunnel slot, not a second WireGuard peer.
-    pub(crate) fn private_prefix(&self) -> Option<EphemeralRuntimeGuard> {
-        let registry = match &self.runtime {
-            ProtocolRuntime::Quic(_) => return None, // QUIC keeps its routed prefix and dials detached.
-            ProtocolRuntime::None if self.xhttp.is_none() => return None,
-            ProtocolRuntime::WireGuard(wg) => wg.registry().clone(),
-            _ => TunnelRegistry::standalone(),
-        };
-        let runtime = Self::build_ephemeral_with(&self.node, registry, self.vless_carriers.clone());
-        Some(EphemeralRuntimeGuard {
-            runtime: Some(runtime),
-        })
-    }
-
     /// A runtime outside any plane shares tunnels through the process-wide standalone registry.
     fn build_ephemeral(node: &Node) -> Arc<Self> {
         Self::build_ephemeral_with(node, TunnelRegistry::standalone(), vless::standalone())

@@ -841,6 +841,25 @@ impl<T: ?Sized + Send + Sync + 'static> PreparedUdpTransport<T> {
 macro_rules! quic_udp_outbound {
     ($vis:vis $handler:ident, $packet:ty, $client:ty, $name:literal) => {
         #[async_trait]
+        impl crate::runtime::QuicRuntimeClient for $client {
+            fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+
+            async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
+                self.quic.enable_metrics(quality).await;
+            }
+
+            async fn force_close(&self) {
+                self.quic.force_close().await;
+            }
+
+            async fn release_warm(&self) {
+                self.quic.release_cached().await;
+            }
+        }
+
+        #[async_trait]
         impl TcpOutbound for $handler {
             async fn dial(
                 &self, node: &Node, target: SocketAddr, domain: Option<&str>, timeout: Duration,
