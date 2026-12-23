@@ -11,7 +11,7 @@ use crate::proxy::{
     transport::{MaybeTls, maybe_tls_wrap_concrete},
 };
 use crate::runtime::NodeRuntime;
-use crate::session::{OpenError, SessionPermit, SessionPool, SessionPoolConfig};
+use crate::session::{ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use honk_config::node::Node;

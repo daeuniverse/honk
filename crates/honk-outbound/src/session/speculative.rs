@@ -102,26 +102,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     // are exploratory by definition and must not park.
                     return Err(anyhow!("session dial backing off ({wait:?} remaining)"));
                 }
-                Step::Wait(mut rx) => {
-                    let signal = tokio::select! {
-                        result = rx.wait_for(|signal| !matches!(signal, DialSignal::Pending)) => {
-                            match result {
-                                Ok(signal) => signal.clone(),
-                                // A cancelled/panicked normal dial released its
-                                // guard; re-check and reserve our own slot.
-                                Err(_) => DialSignal::Done,
-                            }
-                        }
-                        _ = shutdown_rx.changed() => return Err(Self::pool_closed_err()),
-                    };
-                    match signal {
-                        DialSignal::Closed => return Err(Self::pool_closed_err()),
-                        DialSignal::Failed(error) => {
-                            return Err(anyhow::Error::new(error).context("session dial failed"));
-                        }
-                        DialSignal::Pending | DialSignal::Done => {}
+                Step::Wait(rx) => match DialSignal::wait(rx, &mut shutdown_rx).await {
+                    DialSignal::Closed => return Err(Self::pool_closed_err()),
+                    DialSignal::Failed(error) => {
+                        return Err(anyhow::Error::new(error).context("session dial failed"));
                     }
-                }
+                    DialSignal::Pending | DialSignal::Done => {}
+                },
             }
         }
     }
@@ -152,31 +139,27 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
     /// Attach a completed detached session and reserve its first pool-owned stream
     /// permit. Retirement, shutdown, and cancellation close it until commit.
     pub fn attach(&mut self, session: &Arc<S>) -> anyhow::Result<SessionPermit<S>> {
-        let attached = {
+        {
             let mut pool = self.pool.pool.lock();
-            if !self.active || self.pool.state() != PoolState::Running {
-                false
+            if self.active
+                && self.pool.state() == PoolState::Running
+                && let Some(slot @ None) = pool.provisional.get_mut(&self.slot_id)
+            {
+                session.bind_capacity_notify(self.pool.capacity_notify.clone());
+                *slot = Some(session.clone());
             } else {
-                pool.provisional.get_mut(&self.slot_id).is_some_and(|slot| {
-                    if slot.is_some() {
-                        false
-                    } else {
-                        session.bind_capacity_notify(Arc::clone(&self.pool.capacity_notify));
-                        *slot = Some(Arc::clone(session));
-                        true
-                    }
-                })
+                drop(pool);
+                session.close();
+                return Err(SessionPool::<S>::pool_closed_err());
             }
-        };
-        if attached {
-            self.pool.try_reserve(session).ok_or_else(|| {
-                anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
-                    .context("detached session has no stream capacity")
-            })
-        } else {
-            session.close();
-            Err(SessionPool::<S>::pool_closed_err())
         }
+        self.pool
+            .try_reserve(session)
+            .ok_or_else(|| match session.state() {
+                SessionState::Active => anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
+                    .context("detached session has no stream capacity"),
+                _ => session.stopped().into(),
+            })
     }
 
     /// Promote the attached session exactly once into the captured pool. A
@@ -194,9 +177,9 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                 .remove(&self.slot_id)
                 .flatten()
                 .ok_or_else(SessionPool::<S>::pool_closed_err)?;
-            pool.sessions.retain(|existing| !existing.is_closed());
-            let mut active = pool.active_slots();
-            self.publish(&mut pool, session.clone(), &mut active);
+            if !self.publish(&mut pool, session.clone()) {
+                return Err(session.stopped().into());
+            }
             session
         };
         self.active = false;
@@ -244,13 +227,6 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                     return Err(SessionPool::<S>::pool_closed_err());
                 }
             }
-            let mut active: Vec<usize> = pools
-                .iter_mut()
-                .map(|pool| {
-                    pool.sessions.retain(|session| !session.is_closed());
-                    pool.active_slots()
-                })
-                .collect();
             for reservation in &mut reservations {
                 let index = owner_of(reservation);
                 let session = pools[index]
@@ -258,9 +234,7 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                     .remove(&reservation.slot_id)
                     .flatten()
                     .expect("validated detached session");
-                if !session.is_closed() {
-                    reservation.publish(&mut pools[index], session, &mut active[index]);
-                }
+                reservation.publish(&mut pools[index], session);
                 reservation.active = false;
             }
         }
@@ -271,16 +245,19 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
         Ok(())
     }
 
-    fn publish(&self, pool: &mut KeyPool<S>, session: Arc<S>, active: &mut usize) {
+    fn publish(&self, pool: &mut KeyPool<S>, session: Arc<S>) -> bool {
+        pool.sessions.retain(|existing| !existing.is_closed());
         // Normal offers may fill the pool while these already-admitted streams are private.
-        if session.state() == SessionState::Active {
-            if *active >= self.pool.config.max_sessions {
-                session.begin_drain();
-            } else {
-                *active += 1;
-            }
+        if session.state() == SessionState::Active
+            && pool.active_slots() >= self.pool.config.max_sessions
+        {
+            session.begin_drain();
+        }
+        if session.is_closed() {
+            return false;
         }
         pool.sessions.push(session);
+        true
     }
 }
 

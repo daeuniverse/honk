@@ -161,12 +161,6 @@ impl XhttpSession {
             io::Error::new(kind, error)
         }
     }
-    pub(super) fn stopped(&self) -> io::Error {
-        self.failure.get().map_or_else(
-            || io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP carrier closed"),
-            |error| io::Error::new(io::ErrorKind::ConnectionReset, error.clone()),
-        )
-    }
     pub(super) async fn request(
         self: Arc<Self>,
         permit: RequestOwner,
@@ -208,6 +202,12 @@ impl XhttpSession {
     }
 }
 impl ManagedSession for XhttpSession {
+    fn stopped(&self) -> io::Error {
+        self.failure.get().map_or_else(
+            || io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP carrier closed"),
+            |error| io::Error::new(io::ErrorKind::ConnectionReset, error.clone()),
+        )
+    }
     fn active_streams(&self) -> usize {
         MAX_REQUESTS - self.capacity.available_permits()
     }

@@ -192,6 +192,10 @@ pub trait ManagedSession: Send + Sync {
     }
     /// Closed/broken sessions are pruned and never offered again.
     fn is_closed(&self) -> bool;
+    /// Preserve a backend failure when a detached carrier dies before use.
+    fn stopped(&self) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "session no longer active")
+    }
     /// Close the session (idle reap, pool shutdown).
     fn close(&self);
     /// Bind the owning pool before publication or provisional attachment.
@@ -272,6 +276,19 @@ enum DialSignal {
     Done,
     /// Dial failed — waiters surface the error themselves.
     Failed(crate::SharedError),
+}
+
+impl DialSignal {
+    async fn wait(
+        mut rx: tokio::sync::watch::Receiver<Self>,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        // wait_for also sees earlier completions. A dropped sender lets waiters re-elect.
+        tokio::select! {
+            result = rx.wait_for(|s| !matches!(s, Self::Pending)) => result.map_or(Self::Done, |s| s.clone()),
+            _ = shutdown.changed() => Self::Closed,
+        }
+    }
 }
 
 struct ObservedSharedDialWait {
@@ -754,7 +771,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             })?;
 
             let mut dial_observer = None;
-            let mut rx = match step {
+            let rx = match step {
                 Step::Have(s) => return Ok(s),
                 Step::Capacity => {
                     tracing::debug!(
@@ -908,21 +925,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 completion: rx.clone(),
             });
             tracing::debug!("offer parked on in-flight dial");
-            let signal = tokio::select! {
-                // `wait_for` checks the current value first — no
-                // race with a dial that completed before parking.
-                r = rx.wait_for(|s| !matches!(s, DialSignal::Pending)) => {
-                    match r {
-                        Ok(v) => v.clone(),
-                        // The pool task dropped its sender: re-elect.
-                        Err(_) => DialSignal::Done,
-                    }
-                }
-                _ = shutdown_rx.changed() => {
-                    return Err(Self::pool_closed_err());
-                }
-            };
-            match signal {
+            match DialSignal::wait(rx, &mut shutdown_rx).await {
                 DialSignal::Closed => return Err(Self::pool_closed_err()),
                 DialSignal::Failed(e) => {
                     let error = anyhow::Error::new(e);
