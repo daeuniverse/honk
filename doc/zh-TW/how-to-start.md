@@ -421,7 +421,7 @@ experimental {
 
 - `enabled` 啟用原生 API listener；`listen` 指定監聽位址和連接埠。
 - `password_auth` 啟用密碼登入。依 doona 手冊的[首次登入](https://daeuniverse.org/doona/first-sign-in)建立管理員帳號；帳號儲存在 `data_dir` 下的 `state/honk.db` 裡，不在設定檔中。
-- `config_write` 允許通過驗證的使用者寫入設定並 reload。含 listener 憑證的原始檔仍然唯讀。
+- `config_write` 允許通過驗證的使用者寫入設定並 reload。含 listener 憑證的原始檔不能整源替換，但仍可編輯其中的群組、節點和 provider。
 - `ui: 'embedded'` 提供內嵌在二進位檔中的標準版 doona，啟動時不會下載面板。
 
 doona lite 是更輕量的預覽版，建置要求、存取位址和登入步驟與上面的內嵌範例相同。用下面的設定取代標準版 doona 設定：

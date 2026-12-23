@@ -37,7 +37,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/nodes/{id}` | 回傳節點詳細資料，`health[].history` 列出最近成功的探測；未知 ID 回傳 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 刪除主檔案的 inline 或鏈式節點，回傳 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 唯讀的代理群組觀測，含直接成員、設定修訂與擷取的健康資料；清單依設定中的宣告順序排列。 |
-| POST | `/api/v1/groups` | 在可寫的主檔案中建立代理群組，回傳 `201`、`Location` 及已生效的群組詳細資料。 |
+| POST | `/api/v1/groups` | 在主檔案中建立代理群組，回傳 `201`、`Location` 及已生效的群組詳細資料。 |
 | GET | `/api/v1/groups/{groupId}/config` | 讀取 `{name,policy,config}`，`ETag` 為已接受的修訂。 |
 | PUT | `/api/v1/groups/{groupId}/selection` | 依直接成員 ID 設定 `tcp`、`udp` 或 `both` 的選擇。寫入 Selector 會替換它的選擇；寫入自動代理群組會固定成員。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自動代理群組在 `tcp`、`udp` 或 `both` 上的固定成員。 |
@@ -422,13 +422,13 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 ### 節點與代理群組
 
-`resources.groups.can_create` 為真時，`POST /groups` 接受 `name`、`policy`（`kind` 與 `native` 相同）以及非空的 `member_ids` 陣列，成員必須是互不重複的節點或子群組 ID。選用的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 與 `check_url` 使用和群組設定編輯相同的值。空清單回傳 `400`；與任何來源中的既有群組同名回傳 `409`。停用寫入或請求內容含受保護金鑰時回傳 `403`，主檔案無法使用或唯讀時回傳 `404`。建立作業是同步的，不使用冪等鍵，也不必輪詢。
+`resources.groups.can_create` 為真時，`POST /groups` 接受 `name`、`policy`（`kind` 與 `native` 相同）以及非空的 `member_ids` 陣列，成員必須是互不重複的節點或子群組 ID。選用的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 與 `check_url` 使用和群組設定編輯相同的值。空清單回傳 `400`；與任何來源中的既有群組同名回傳 `409`。停用寫入或請求內容含受保護金鑰時回傳 `403`，主檔案無法使用時回傳 `404`。建立作業是同步的，不使用冪等鍵，也不必輪詢。
 
 最簡請求：`{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`。
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `7d54845c399c0ca682f41b5da244894e9262c63d624954ac7f73d5b40faa4831`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -568,11 +568,11 @@ PATCH 儲存的是正規化之後的 URL，GET 顯示的與探測實際傳送的
 | 缺少前置條件 | 428 |
 | 修訂已過期 | 412 |
 
-重新命名會重寫所有已接受來源中解析到的群組宣告及參照，包括路由、DNS 上游繞行設定與其他群組的參照。被參照的來源唯讀，或重新命名會改變受保護、需重新啟動的繞行設定時，在寫入前回傳 `422 unsupported_value`。操作完成後請使用結果中的新 `group_id`。
+重新命名會重寫所有已接受來源中解析到的群組宣告及參照，包括路由、DNS 上游繞行設定與其他群組的參照。含 listener secret 的來源也會改寫，但 secret 保持不變。重新命名會改變受保護、需重新啟動的繞行設定，或會讓被參照的來源多出 listener secret 值時，在寫入前回傳 `422 unsupported_value`。操作完成後請使用結果中的新 `group_id`。
 
 寫入 `/config/member_ids` 會以指定成員的明確篩選條件取代全部舊 `filter:` 行，包括 `subtag` 與正規表示式。寫入前會核對組裝後的直接成員集合與請求完全相同，並驗證預設成員仍有效。圖示與動態篩選運算式需編輯來源檔案。
 
-來源不可寫時 `mutable_config` 為空，PATCH 回傳 `404 capability_not_supported`。PATCH 只改解析器定位到的可寫來源片段，其他原文位元組、註解與 include 結構都保留。權限、完整離線驗證、耐久替換與操作冪等沿用設定來源協調器。
+設定寫入無法使用時 `mutable_config` 為空，PATCH 回傳 `404 capability_not_supported`。宣告該群組的來源可以含 listener secret，寫入前依[條目編輯的檢查](#設定來源驗證與操作)處理。PATCH 只改解析器定位到的來源片段，其他原文位元組、註解與 include 結構都保留。權限、完整離線驗證、耐久替換與操作冪等沿用設定來源協調器。
 
 這裡的 `If-Match` 是已接受的群組或設定修訂，不是檔案 SHA-256。寫入前會驗證修訂，同時獨立檢查來源位元組 hash 與依賴拓撲；真正啟用之前，還會在 reload lock 下再檢查一次已接受修訂。並行的 provider 發布可以讓寫入之後的啟用被拒絕，這時回傳 `written:true,committed:false`，磁碟不復原。自動策略的 pin 與 clear 可用（`can_override: true`）。
 
@@ -676,13 +676,15 @@ reload 會重新整理之前擷取的依賴指紋；來源與指紋都沒變時�
 
 已放行的匿名 loopback 請求與 Bearer 認證請求會讀到同一份設定資料。已接受的內容中會有一般憑證、分享連結與路徑。honk 只遮蔽宣告的原生或 Clash listener secret 值，包括重複的宣告、被覆寫的宣告，以及這些值出現在來源中其他位置的情況。
 
-honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構保持不變。憑證來源仍然是唯讀的，hash 仍然對應原始位元組。寫入內容中含有被遮蔽的值時，無論原文還是 JSON 轉義寫法，都回傳 `403 permission_denied`。
+honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構保持不變。宣告或含有 listener secret 的來源不能整源寫入，hash 仍然對應原始位元組。整源寫入的內容中含有被遮蔽的值時，無論原文還是 JSON 轉義寫法，都回傳 `403 permission_denied`。
+
+這樣的來源可以做條目編輯，因為 honk 會讀取原始位元組，只改寫這次編輯涉及的部分。條目編輯包括：建立、修改、重新命名或刪除群組；建立或刪除節點；建立、修改或刪除 provider。群組重新命名還會改寫參照該群組的地方。寫入前，honk 會拒絕以下編輯：改變 listener secret 宣告或 listener 設定；讓被編輯的來源多出被遮蔽的值；其他宣告 listener secret 的來源已有變化。`writable` 與 `read_only_reason` 只描述整源寫入。
 
 不足八位元組的值既不遮蔽，也不拒絕寫入，可以寫進一般來源，讀出來是原樣。`secrets_redacted` 是必備欄位，布林值，表示這次有沒有遮蔽 listener secret 值。遮蔽之後的內容不能拿去編輯再回寫。
 
-啟用 `config_write`、並設定了非空 secret 或 `password_auth` 時，已接受且不含憑證的主檔案與所有不含憑證的 include 都可以寫。只有已接受的來源 ID 才能授權替換；新建只接受由 include 模式載入的新 `.dae` 路徑，呼叫方給的路徑不能用來授權寫入任意檔案。generated 與 subscription 來源不可寫。
+啟用 `config_write`、並設定了非空 secret 或 `password_auth` 時，已接受且不含憑證的主檔案與所有不含憑證的 include 都可以整源寫入。只有已接受的來源 ID 才能授權替換；新建只接受由 include 模式載入的新 `.dae` 路徑，呼叫方給的路徑不能用來授權寫入任意檔案。generated 與 subscription 來源不可寫。
 
-一般 include 仍然沿用原來的語意：入口相對 glob、排序、無匹配以及重複或越界檢查。API 不允許修改原生設定，也不允許改變或移動 API 憑證。要編輯含憑證的主檔案，先在本地把憑證遷到專門的唯讀 include，然後重啟；這個遷移無法透過 API 完成。
+一般 include 仍然沿用原來的語意：入口相對 glob、排序、無匹配以及重複或越界檢查。API 不允許修改原生設定，也不允許改變或移動 API 憑證。要透過 API 整源替換含憑證的主檔案，先在本地把憑證遷到專門的 include，然後重啟；這個遷移無法透過 API 完成。條目編輯不需要遷移。
 
 設定寫入被拒絕時，`details.reason` 給出原因，並與 `stage` 等其他 details 欄位合併。details 不是物件時，原值放在 `value` 中。`code`、`message` 與 HTTP 狀態都不變。
 
@@ -692,20 +694,20 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | --- | --- |
 | `writes_disabled` | 未啟用 `config_write`，或既未設定 secret 也未啟用 `password_auth` |
 | `configuration_unavailable` | 設定協調器未執行 |
-| `listener_secret_source` | 該來源宣告了原生或 Clash listener secret，或寫入後會宣告 |
-| `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值；資料庫模式下也包括來源路徑含有該值 |
+| `listener_secret_source` | 該來源宣告了原生或 Clash listener secret，寫入後會宣告，或條目編輯會改變其宣告 |
+| `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值，或條目編輯提交、移動、複製、測試或增加了一處該值；資料庫模式下也包括來源路徑含有該值 |
 | `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api`、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次寫入，或上次 reload 後的磁碟編輯，改變了宣告 listener secret 的來源；reload honk 後重試 |
 | `import_entry_changed` | `-c` 入口不是資料庫目前修訂的入口 |
 | `unsafe_path` | 儲存拒絕目標路徑 |
 
-這些原因會出現在這些回應中：來源 PUT、新建、import 與修訂啟用回傳的 `403 permission_denied`；群組 PATCH 以及節點、provider 寫入回傳的 `404 capability_not_supported`；節點、provider 的來源寫入被拒之後回傳的 `503`；儲存拒絕新建來源時回傳的 `400 invalid_request`。資料庫 import 如果在憑證欄位之外還有 listener secret 值，回傳 `422 unsupported_value`，原因為 `listener_secret_in_content`。來源寫入與管理寫入都先檢查 `writes_disabled`，再檢查 `configuration_unavailable`。
+這些原因會出現在這些回應中：來源 PUT、新建、import 與修訂啟用回傳的 `403 permission_denied`；寫入停用或不可用時，群組 PATCH、群組刪除以及節點、provider 寫入/刪除回傳的 `404 capability_not_supported`（`POST /groups` 在 `writes_disabled` 時回傳 `403 permission_denied`）；條目寫入或刪除遇到不安全目標路徑（`unsafe_path`）時回傳的 `503 temporarily_unavailable`；條目編輯被安全檢查拒絕時回傳的 `403 permission_denied`；群組重新命名觸及受保護設定或在另一來源中增加 listener secret 出現次數時回傳的 `422 unsupported_value`（原因為 `listener_settings_changed` 或 `listener_secret_in_content`）；儲存拒絕新建來源時回傳的 `400 invalid_request`。資料庫 import 如果在憑證欄位之外還有 listener secret 值，回傳 `422 unsupported_value`，原因為 `listener_secret_in_content`。來源寫入與管理寫入都先檢查 `writes_disabled`，再檢查 `configuration_unavailable`。
 
 候選設定依序檢查：憑證宣告、內容中的憑證值、憑證來源變化、listener 設定變化。其他拒絕不帶 `reason`。帶原因的拒絕會以 INFO 等級寫進請求日誌列，附帶 `reason`，不記錄路徑與內容。
 
 原生 `/logs` 會顯示這一列的 `reason` 與 `status`，其他請求列仍然不輸出。
 
-在 `GET /config` 中，`writable: false` 的來源用 `read_only_reason` 回報第一個未通過的檢查。可寫的來源省略這個欄位。這裡的原因只反映已接受的快照：
+在 `GET /config` 中，`writable: false` 的來源用 `read_only_reason` 回報第一個未通過的檢查。可寫的來源省略這個欄位。這兩個欄位只描述整源寫入。這裡的原因只反映已接受的快照：
 
 | 原因 | 說明 |
 | --- | --- |
@@ -714,7 +716,7 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | `listener_secret_source` | 來源宣告了 listener secret。 |
 | `listener_secret_in_content` | 來源包含 listener secret 值。 |
 
-來源中含 listener secret 值時保持唯讀，honk 照常執行。啟動時以及每次 reload 被接受之後，honk 都會為每個這樣的來源記錄一條 WARN 日誌，內容沒變的 reload 也一樣。宣告憑證的來源、以及停用設定寫入的情況，同樣照此處理。
+來源中含 listener secret 值時不能整源寫入，honk 照常執行。啟動時以及每次 reload 被接受之後，honk 都會為每個這樣的來源記錄一條 WARN 日誌，內容沒變的 reload 也一樣。宣告憑證的來源、以及停用設定寫入的情況，同樣照此處理。
 
 warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源中都沒有的憑證之後，這個來源就恢復可寫。
 
@@ -855,7 +857,7 @@ admission 的結果是 `{operation_id,kind,status,href}`。輪詢 `href` 回傳�
 以及解析時間戳記，再嚴格比較設定值。節點派生身分、endpoint、群組定義與訂閱抓取設定仍
 然必須一致。
 
-監聽密鑰與修訂分開儲存，通過認證的 HTTP 封存匯出可還原密鑰。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。含已儲存憑證值的來源也會被拒絕。
+監聽密鑰與修訂分開儲存，通過認證的 HTTP 封存匯出可還原密鑰。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。寫入後來源會含有已儲存的憑證值時，也會被拒絕。
 
 一般來源讀取與 CLI 的 `--without-secrets` 匯出都會遮蔽這兩個已儲存的值。資料庫模式下來源省略 `absolute_path` 欄位，來源路徑只是標籤，不對應任何檔案。`If-Match` 比較的是資料庫中儲存的來源位元組。
 
@@ -1246,7 +1248,7 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 
 回應不會回顯提交的名稱、連結或選項值，也不會寫入任何內容。`POST /api/v1/providers` 用同樣方式回報被拒絕的訂閱項目。其他拒絕仍然使用通用訊息。
 
-`resources.nodes.can_manage` 與 `resources.providers.can_manage` 要求來源協調器正在執行，已接受的主檔案可寫，且不含 API 憑證。建立節點提交 `{"name":"edge","link":"socks5://192.0.2.2:1080"}`。建立 provider 提交 `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`。
+`resources.nodes.can_manage` 與 `resources.providers.can_manage` 要求來源協調器正在執行，且設定寫入已啟用。已接受的主檔案可以含 listener secret，寫入前依[條目編輯的檢查](#設定來源驗證與操作)處理。建立節點提交 `{"name":"edge","link":"socks5://192.0.2.2:1080"}`。建立 provider 提交 `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`。
 
 `resources.providers.create_options` 列出省略 provider 欄位時實際生效的預設值：
 
@@ -1279,7 +1281,7 @@ DELETE 不接受請求內容與查詢參數：帶了任意一個就回傳 `400 i
 
 節點被群組的 `final`、`exit` 或鏈式節點參照時，刪除會回傳 `409 state_conflict`。`details.groups` 列出群組 ID，有鏈式參照時 `details.chains` 列出鏈 ID。其他仍被引用的項目要先改掉引用，否則寫入前的驗證會失敗。主檔案讀取之後又在磁碟上被改動時，回傳 `409 state_conflict`。
 
-`DELETE /api/v1/groups/{groupId}` 對請求內容、查詢參數與未知 ID 的處理與節點相同。它需要 `resources.groups.can_delete`，該欄位的條件與 `resources.nodes.can_manage` 一致；宣告可以位於任何來源，刪除時改寫宣告它的那個來源。沒有任何來源宣告該群組時回傳 `403 permission_denied`，`details.reason` 為 `not_source_owned`；宣告它的來源不可寫時也回傳 `403 permission_denied`，`details.reason` 為 `listener_secret_source` 或 `listener_secret_in_content`，意義與 `read_only_reason` 相同。同名群組宣告了多次時回傳 `409 state_conflict`，`details.reason` 為 `declared_more_than_once`，`details.sources` 列出宣告它的來源路徑，因為只刪一處宣告會讓另一處生效。路由規則、路由 fallback、DNS 上游、其他群組（`group('<name>')`、`final` 或 `default`）、下載路由（`assets.route`、`assets.geodata.route`、`assets.ui.route`，或 `/api/v1/runtime/settings` 中儲存的 geodata 路由 `geodata.download`）或訂閱的 `route` 仍引用該群組時，回傳 `409 state_conflict`，不刪除任何內容。`details.routing_fallback` 一律提供；其餘清單只在非空時出現：`details.routing_rules` 列出從 1 開始的規則序號，`details.dns_upstreams` 列出上游名稱，其中的 listener secret 值會被遮蔽，`details.groups` 列出群組 ID，`details.download_routes` 列出設定路徑，`details.providers` 列出 provider ID。未設定的 `assets.geodata.route`、`assets.ui.route` 或訂閱 `route` 繼承 `assets.route`，會與它一起列出。
+`DELETE /api/v1/groups/{groupId}` 對請求內容、查詢參數與未知 ID 的處理與節點相同。它需要 `resources.groups.can_delete`，該欄位的條件與 `resources.nodes.can_manage` 一致；宣告可以位於任何來源，刪除時改寫宣告它的那個來源。沒有任何來源宣告該群組時回傳 `403 permission_denied`，`details.reason` 為 `not_source_owned`。宣告它的來源可以含 listener secret，刪除時 secret 保持不變。同名群組宣告了多次時回傳 `409 state_conflict`，`details.reason` 為 `declared_more_than_once`，`details.sources` 列出宣告它的來源路徑，因為只刪一處宣告會讓另一處生效。路由規則、路由 fallback、DNS 上游、其他群組（`group('<name>')`、`final` 或 `default`）、下載路由（`assets.route`、`assets.geodata.route`、`assets.ui.route`，或 `/api/v1/runtime/settings` 中儲存的 geodata 路由 `geodata.download`）或訂閱的 `route` 仍引用該群組時，回傳 `409 state_conflict`，不刪除任何內容。`details.routing_fallback` 一律提供；其餘清單只在非空時出現：`details.routing_rules` 列出從 1 開始的規則序號，`details.dns_upstreams` 列出上游名稱，其中的 listener secret 值會被遮蔽，`details.groups` 列出群組 ID，`details.download_routes` 列出設定路徑，`details.providers` 列出 provider ID。未設定的 `assets.geodata.route`、`assets.ui.route` 或訂閱 `route` 繼承 `assets.route`，會與它一起列出。
 
 既有節點與訂閱 URL 透過來源 PUT 編輯。可用 `PATCH /api/v1/x-honk/providers/{provider_id}` 修改主檔案訂閱的其他支援欄位。
 

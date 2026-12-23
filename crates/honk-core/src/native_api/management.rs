@@ -333,15 +333,6 @@ pub(super) fn group_declared_more_than_once(sources: Vec<String>) -> ApiError {
     .with_details(json!({"reason":"declared_more_than_once","sources":sources}))
 }
 
-pub(super) fn group_read_only() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        ErrorCode::PermissionDenied,
-        "The source declaring this group is not writable",
-        None,
-    )
-}
-
 pub(super) fn group_not_source_owned() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
@@ -379,9 +370,9 @@ pub(super) fn activation_error(
 }
 
 /// The management error contract: every failure carries activation details, and
-/// anything but a conflict, a stale revision, a request-shaped rejection of a
-/// create or a group delete's refused source is retryable unavailability.
-fn contract_error(mut error: ApiError, deleting: bool, group: bool) -> ApiError {
+/// anything but a conflict, a stale revision, a refused edit or a request-shaped
+/// rejection of a create is retryable unavailability.
+fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
     let stage = match error.status {
         StatusCode::PRECONDITION_FAILED => "revision_conflict",
         StatusCode::UNPROCESSABLE_ENTITY => "validation",
@@ -398,9 +389,7 @@ fn contract_error(mut error: ApiError, deleting: bool, group: bool) -> ApiError 
         | StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNSUPPORTED_MEDIA_TYPE => !deleting,
-        StatusCode::FORBIDDEN => {
-            (group || !deleting) && error.reason() != Some(WriteRefusal::UnsafePath)
-        }
+        StatusCode::FORBIDDEN => error.reason() != Some(WriteRefusal::UnsafePath),
         _ => false,
     };
     if !keep_status {
@@ -428,8 +417,10 @@ pub(super) async fn mutate(
         return Err(config::denied().with_reason(WriteRefusal::WritesDisabled));
     }
     state.observation.configuration.manage_admission()?;
-    let group = matches!(action, Action::DeleteGroup(_));
-    let deleting = group || matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
+    let deleting = matches!(
+        action,
+        Action::DeleteGroup(_) | Action::DeleteNode(_) | Action::DeleteProvider(_)
+    );
     parse_query(request.uri(), &[], id)?;
     if !deleting {
         config::json_type(&request)?;
@@ -459,16 +450,25 @@ pub(super) async fn mutate(
                     patch.cache,
                     state.observation.providers.caches(),
                 )?;
+                let secrets = state.observation.configuration.current_secrets();
+                let interval = patch.update_interval.map(|seconds| format!("{seconds}s"));
+                if [
+                    patch.name.as_deref(),
+                    patch.user_agent.as_ref().and_then(Option::as_deref),
+                    patch.route.as_ref().and_then(Option::as_deref),
+                    interval.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| secrets.contains(value))
+                {
+                    return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
+                }
                 Mutation::EditProvider { id, patch }
             }
             Action::CreateGroup => {
                 let group: super::groups::GroupCreate = super::body::decode(&body, invalid)?;
-                if state
-                    .observation
-                    .configuration
-                    .current_secrets()
-                    .contains(&group.name)
-                {
+                if group.contains_secret(&state.observation.configuration.current_secrets()) {
                     return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
                 }
                 Mutation::CreateGroup(Box::new(group))
@@ -551,5 +551,5 @@ pub(super) async fn mutate(
         Ok(completion.response())
     }
     .await;
-    result.map_err(|error| contract_error(error, deleting, group))
+    result.map_err(|error| contract_error(error, deleting))
 }

@@ -127,7 +127,7 @@ impl ListenerSecrets {
             values.push(native_secret.to_owned());
         }
         for source in sources.iter().filter(|source| source.contains_api_secret) {
-            let parsed = visit_listener_secret_values(source, |value| {
+            let parsed = visit_listener_secret_values(source, |_, value| {
                 if value.len() >= MIN_MASKED_SECRET {
                     values.push(value.to_owned());
                 }
@@ -192,6 +192,12 @@ impl ListenerSecrets {
         self.spellings().any(|secret| text.contains(secret))
     }
 
+    /// Whether any spelling occurs more often in `after` than in `before`.
+    pub(crate) fn more_in(&self, before: &str, after: &str) -> bool {
+        self.spellings()
+            .any(|secret| occurrences(after, secret).count() > occurrences(before, secret).count())
+    }
+
     pub(crate) fn mask_borrowed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         if self.contains(text) {
             std::borrow::Cow::Owned(self.mask(text).0)
@@ -206,11 +212,8 @@ impl ListenerSecrets {
         }
         let mut hidden = vec![false; text.len()];
         for secret in self.spellings() {
-            let mut offset = 0;
-            while let Some(relative) = text[offset..].find(secret) {
-                let start = offset + relative;
+            for start in occurrences(text, secret) {
                 hidden[start..start + secret.len()].fill(true);
-                offset = start + text[start..].chars().next().unwrap().len_utf8();
             }
         }
         let mut masked = String::new();
@@ -309,6 +312,16 @@ impl ListenerSecrets {
     }
 }
 
+/// Start of every occurrence of the nonempty `secret`, overlapping ones included.
+fn occurrences<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = offset + text[offset..].find(secret)?;
+        offset = start + text[start..].chars().next()?.len_utf8();
+        Some(start)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +398,38 @@ mod tests {
             secrets.mask("ordinary content"),
             ("ordinary content".into(), false)
         );
+    }
+
+    #[test]
+    fn more_in_counts_raw_escaped_and_overlapping_occurrences() {
+        let raw = ListenerSecrets::new(&[], "listener-token");
+        for (before, after, expected) in [
+            ("plain", "listener-token", true),
+            ("listener-token", "listener-token", false),
+            ("listener-token", "listener-token listener-token", true),
+            ("listener-token listener-token", "listener-token", false),
+        ] {
+            assert_eq!(raw.more_in(before, after), expected, "{before} -> {after}");
+        }
+        let quoted = ListenerSecrets::new(&[], "quoted\"token");
+        let escaped = r#"quoted\"token"#;
+        let doubled = format!("{escaped} {escaped}");
+        for (before, after, expected) in [
+            ("plain", escaped, true),
+            (escaped, escaped, false),
+            (escaped, doubled.as_str(), true),
+        ] {
+            assert_eq!(
+                quoted.more_in(before, after),
+                expected,
+                "{before} -> {after}"
+            );
+        }
+        let overlapping = ListenerSecrets::new(&[], "abababab");
+        assert!(overlapping.more_in("abababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "abababab"));
+        let short = ListenerSecrets::new(&[], "short");
+        assert!(!short.more_in("", "short short"));
     }
 }

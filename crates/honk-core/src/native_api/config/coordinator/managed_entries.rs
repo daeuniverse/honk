@@ -317,9 +317,6 @@ fn plan_manage(
                 }
                 Err(GroupRemovalError::Source(_)) => return Err(management::unsupported()),
             };
-            if let Some(reason) = service.source_refusal(accepted, source) {
-                return Err(management::group_read_only().with_reason(reason));
-            }
             let references =
                 group_references(active, geodata.as_deref(), name, &identity.groups, &secrets);
             if !references.is_empty() {

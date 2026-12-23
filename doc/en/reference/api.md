@@ -40,7 +40,7 @@ Over the HTTP listener, source administration needs a captured `.dae` startup. W
 | GET | `/api/v1/nodes/{id}` | Node detail with recent successful probes in `health[].history`; unknown IDs return 404. |
 | DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node or chain. Returns `{deleted:0\|1}`. |
 | GET | `/api/v1/groups`, `/api/v1/groups/{groupId}` | Read-only group observations, direct members, config revision and captured health; the list follows configuration order. |
-| POST | `/api/v1/groups` | Create a group in the writable main source. Returns `201`, its `Location` and the committed group detail. |
+| POST | `/api/v1/groups` | Create a group in the main source. Returns `201`, its `Location` and the committed group detail. |
 | GET | `/api/v1/groups/{groupId}/config` | Read `{name,policy,config}` with the accepted revision as the `ETag`. |
 | PUT | `/api/v1/groups/{groupId}/selection` | Select one direct member for `tcp`, `udp` or `both`. |
 | DELETE | `/api/v1/groups/{groupId}/selection` | Clear an automatic group's pin for `tcp`, `udp` or `both`. |
@@ -439,11 +439,11 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 ### Nodes and groups
 
-When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `policy` (matching `kind` and `native`) and a nonempty `member_ids` array of distinct node or subgroup IDs. Optional `exit`, `default_member_id`, `final_outbound`, `tolerance`, `idle_timeout`, `interrupt_connections` and `check_url` use the same values as group configuration edits. For example: `{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`. An empty list returns 400; a group name already declared in any source returns 409. Writes disabled or protected content return 403; an unavailable or read-only main source returns 404. Creation is synchronous, without an idempotency key or operation to poll.
+When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `policy` (matching `kind` and `native`) and a nonempty `member_ids` array of distinct node or subgroup IDs. Optional `exit`, `default_member_id`, `final_outbound`, `tolerance`, `idle_timeout`, `interrupt_connections` and `check_url` use the same values as group configuration edits. For example: `{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`. An empty list returns 400; a group name already declared in any source returns 409. Writes disabled or protected content return 403; an unavailable main source returns 404. Creation is synchronous, without an idempotency key or operation to poll.
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `7d54845c399c0ca682f41b5da244894e9262c63d624954ac7f73d5b40faa4831`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -594,13 +594,13 @@ Removing a nullable scalar or setting it to null restores its dae default. `/nam
 | Missing precondition | 428 |
 | Stale revision | 412 |
 
-Patch availability and `mutable_config` depend on the source's write permission. Without it, `mutable_config` is empty and PATCH returns `404 capability_not_supported`. PATCH edits parser spans in the authorized source, then performs full offline admission, durable replacement and a 202 reload operation.
+Patch availability and `mutable_config` require configuration writes to be available. Without them, `mutable_config` is empty and PATCH returns `404 capability_not_supported`. The source may hold a listener secret; the [block edit guards](#accepted-configuration-and-reload-operations) apply. PATCH edits parser spans in the declaring source, then performs full offline admission, durable replacement and a 202 reload operation.
 
 It does not edit the group in memory. The accepted group and config revision is checked before writing and again under the reload lock before activation. Source disk hashes and dependency topology are independently fenced.
 
 A provider publication racing after the write can leave `written:true,committed:false`. No rollback is promised. A group ETag is not a source-file SHA-256.
 
-A rename rewrites parsed group declarations and references across accepted sources, including routing, DNS detours and other groups. A read-only referenced source or a protected detour requiring restart returns `422 unsupported_value` before any write. Use the new `group_id` from the completed operation.
+A rename rewrites parsed group declarations and references across accepted sources, including routing, DNS detours and other groups. Sources that hold a listener secret are rewritten too, without touching the secret. A protected detour requiring restart, or a rename that would add a listener-secret value to a referenced source, returns `422 unsupported_value` before any write. Use the new `group_id` from the completed operation.
 
 Writing `/config/member_ids` replaces all previous `filter:` lines, including `subtag` and regular expressions, with explicit filters for the requested members. Before writing, honk checks that the assembled direct membership matches the requested set and that the default is still valid. Edit the source for icons or dynamic filter expressions.
 
@@ -709,13 +709,15 @@ revision.
 
 Configuration reads return the accepted content. Admitted anonymous loopback requests read the same data as bearer-authenticated requests. Accepted content includes ordinary credentials, share links and paths. Only declared native and Clash listener-secret values are masked, including duplicate and overridden declarations and occurrences elsewhere in the source.
 
-Parser spans identify the secret values and preserve nonsecret text and line structure. A credential-bearing source stays read-only, and its hash covers the original bytes. A write whose content contains a masked value, in raw or JSON-escaped spelling, returns `403 permission_denied`.
+Parser spans identify the secret values and preserve nonsecret text and line structure. A source that declares or contains a listener secret cannot be replaced as a whole, and its hash covers the original bytes. A whole-source write whose content contains a masked value, in raw or JSON-escaped spelling, returns `403 permission_denied`.
+
+Block edits work in such a source, because honk reads the original bytes and rewrites only the parts the edit concerns: creating, editing, renaming or deleting a group, creating or deleting a node, and creating, editing or deleting a provider. A group rename also rewrites the references to the group. Before writing, honk refuses an edit that changes a listener-secret declaration or listener setting, adds an occurrence of a masked value to an edited source, or finds another secret-declaring source changed. The `writable` and `read_only_reason` fields describe whole-source writes only.
 
 A value shorter than eight bytes is neither masked nor refused. It can be written into an ordinary source and is read back unmasked. The required `secrets_redacted` boolean reports whether honk withheld listener-secret values. Masked content is never an editable round-trip payload.
 
-Native settings and listener credentials cannot be changed or moved through this API. Edit them locally and restart. To make a main file editable, first place listener credentials in a dedicated read-only include locally.
+Native settings and listener credentials cannot be changed or moved through this API. Edit them locally and restart. To replace a main file as a whole through the API, first move the listener credentials to a dedicated include locally. Block edits do not need this.
 
-With `config_write: true` and either a nonempty secret or `password_auth`, the accepted main source and all accepted includes are writable unless credential-bearing. Only accepted source IDs authorize replacement, and creation accepts only a new `.dae` path that an include pattern loads. Caller-supplied paths do not authorize arbitrary file writes.
+With `config_write: true` and either a nonempty secret or `password_auth`, the accepted main source and all accepted includes are writable as a whole unless they declare or contain a listener secret. Only accepted source IDs authorize replacement, and creation accepts only a new `.dae` path that an include pattern loads. Caller-supplied paths do not authorize arbitrary file writes.
 
 Subscription and generated sources are not writable. Ordinary include glob ordering, entry-root confinement, duplicate or cycle rejection and no-match semantics remain unchanged. Saving does not flatten or reformat other files.
 
@@ -729,8 +731,8 @@ Each response names the first failed check:
 | --- | --- |
 | `writes_disabled` | `config_write` is off, or neither a secret nor `password_auth` is configured |
 | `configuration_unavailable` | the configuration coordinator is not running |
-| `listener_secret_source` | the source declares a native or Clash listener secret, or the write would make it declare one |
-| `listener_secret_in_content` | the source or the written content contains a listener secret value, or in db mode a source path does |
+| `listener_secret_source` | the source declares a native or Clash listener secret, the write would make it declare one, or a block edit would change its declarations |
+| `listener_secret_in_content` | the source or the written content contains a listener secret value, a block edit submits, moves, copies, tests or adds an occurrence of one, or in db mode a source path contains one |
 | `listener_settings_changed` | the candidate changes `experimental.native_api`, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
 | `credential_sources_changed` | the write, or an edit on disk since the last reload, changes the sources that declare a listener secret; reload honk and retry |
 | `import_entry_changed` | the `-c` entry is not the entry of the db's active revision |
@@ -741,8 +743,10 @@ Write-refusal reasons appear on these responses:
 | Request or condition | Response |
 | --- | --- |
 | Source PUT or creation, import or revision activation | `403 permission_denied` |
-| Group PATCH or node or provider write | `404 capability_not_supported` |
-| Refused source write during a node or provider write | 503 |
+| Group PATCH, group delete, or node or provider write/delete when writes are disabled or unavailable | `404 capability_not_supported` (`POST /groups` returns `403 permission_denied` for `writes_disabled`) |
+| Unsafe target path during a managed entry write or delete | `503 temporarily_unavailable`, reason `unsafe_path` |
+| Block edit refused by a guard | `403 permission_denied` |
+| Group rename touching a protected reference or adding a secret occurrence in another source | `422 unsupported_value`, reason `listener_settings_changed` or `listener_secret_in_content` |
 | Store refuses a created source | `400 invalid_request` |
 | Database import leaves a secret outside its field after stripping | `422 unsupported_value`, reason `listener_secret_in_content` |
 
@@ -752,7 +756,7 @@ Candidate guards check secret declarations, secret content, credential-source ch
 
 Native `/logs` shows that line with `reason` and `status`, while other request lines stay withheld.
 
-A source listed by `GET /config` with `writable: false` names its first failed check in `read_only_reason`. Writable sources omit the field. The reason describes the accepted snapshot:
+A source listed by `GET /config` with `writable: false` names its first failed check in `read_only_reason`. Writable sources omit the field. Both fields describe whole-source writes. The reason describes the accepted snapshot:
 
 | Reason | Meaning |
 | --- | --- |
@@ -761,7 +765,7 @@ A source listed by `GET /config` with `writable: false` names its first failed c
 | `listener_secret_source` | The source declares a listener secret. |
 | `listener_secret_in_content` | The source contains a listener-secret value. |
 
-A source that contains a listener-secret value stays read-only, and honk keeps running. At startup and each accepted reload, including no-op reloads, honk logs one WARN per such source. This includes secret-declaring sources and applies even when configuration writes are disabled.
+A source that contains a listener-secret value stays read-only for whole-source writes, and honk keeps running. At startup and each accepted reload, including no-op reloads, honk logs one WARN per such source. This includes secret-declaring sources and applies even when configuration writes are disabled.
 
 The warning includes the source ID and the path masked as in the listing. A secret that no source contains makes the source writable again.
 
@@ -907,7 +911,7 @@ Db mode runs without the Clash API: a non-empty `experimental.clash_api.external
 
 Startup and API re-import compare configured values after restoring stripped credentials and reconciling parser-generated group and provider IDs and parse timestamps. Derived node identities, endpoints, group definitions and subscription fetch settings still participate in the strict comparison.
 
-Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A source that contains a stored secret value is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
+Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A write that would leave a stored secret value in a source is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
 
 In db mode source `absolute_path` is omitted, source paths are labels rather than files, and `If-Match` covers the stored source bytes.
 
@@ -1274,7 +1278,7 @@ Subscription IDs remain UUIDs.
 
 Submitted names, links and option values are never echoed, and nothing is written. `POST /api/v1/providers` reports a rejected subscription entry the same way. Other refusals keep the generic message.
 
-`resources.nodes.can_manage` and `resources.providers.can_manage` require a running source coordinator and a writable, non-credential-bearing accepted `main` source. Node creation accepts `{"name":"edge","link":"socks5://192.0.2.2:1080"}`. Provider creation accepts `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`.
+`resources.nodes.can_manage` and `resources.providers.can_manage` require a running source coordinator and configuration writes to be enabled. The accepted `main` source may hold a listener secret; the [block edit guards](#accepted-configuration-and-reload-operations) apply. Node creation accepts `{"name":"edge","link":"socks5://192.0.2.2:1080"}`. Provider creation accepts `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`.
 
 `resources.providers.create_options` lists the effective defaults for omitted provider fields:
 
@@ -1305,7 +1309,7 @@ Successful removal returns `{"deleted":1}` only after activation. A main-source 
 
 The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node referenced by a group's `final` or `exit`, or used as a chain hop, returns `409 state_conflict`. `details.groups` lists the groups and `details.chains` lists any referring chains. Other still-referenced entries fail validation before writing.
 
-`DELETE /api/v1/groups/{groupId}` handles bodies, queries and unknown IDs the same way. It requires `resources.groups.can_delete`, advertised on the same terms as `resources.nodes.can_manage`, and removes the declaration from whichever source declares it. A group no source declares returns `403 permission_denied` with `details.reason` set to `not_source_owned`; a declaring source the API cannot write returns the same status with `details.reason` set to `listener_secret_source` or `listener_secret_in_content`, as `read_only_reason` defines them. A group declared more than once returns `409 state_conflict` with `details.reason` set to `declared_more_than_once` and `details.sources` listing the declaring sources' paths, because removing one declaration would let another take effect. While a routing rule, the routing fallback, a DNS upstream, another group (`group('<name>')`, `final` or `default`), a download route (`assets.route`, `assets.geodata.route`, `assets.ui.route`, or the stored geodata route `geodata.download` in `/api/v1/runtime/settings`) or a subscription's `route` names the group, it returns `409 state_conflict` and removes nothing. `details.routing_fallback` is always present; each list appears only when it is not empty: `details.routing_rules` (1-based rule ordinals), `details.dns_upstreams` (upstream names, listener secrets masked), `details.groups` (group IDs), `details.download_routes` (setting paths) and `details.providers` (provider IDs). An unset `assets.geodata.route`, `assets.ui.route` or subscription `route` inherits `assets.route`, so it is listed alongside it.
+`DELETE /api/v1/groups/{groupId}` handles bodies, queries and unknown IDs the same way. It requires `resources.groups.can_delete`, advertised on the same terms as `resources.nodes.can_manage`, and removes the declaration from whichever source declares it. A group no source declares returns `403 permission_denied` with `details.reason` set to `not_source_owned`. The declaring source may hold a listener secret, which the deletion leaves in place. A group declared more than once returns `409 state_conflict` with `details.reason` set to `declared_more_than_once` and `details.sources` listing the declaring sources' paths, because removing one declaration would let another take effect. While a routing rule, the routing fallback, a DNS upstream, another group (`group('<name>')`, `final` or `default`), a download route (`assets.route`, `assets.geodata.route`, `assets.ui.route`, or the stored geodata route `geodata.download` in `/api/v1/runtime/settings`) or a subscription's `route` names the group, it returns `409 state_conflict` and removes nothing. `details.routing_fallback` is always present; each list appears only when it is not empty: `details.routing_rules` (1-based rule ordinals), `details.dns_upstreams` (upstream names, listener secrets masked), `details.groups` (group IDs), `details.download_routes` (setting paths) and `details.providers` (provider IDs). An unset `assets.geodata.route`, `assets.ui.route` or subscription `route` inherits `assets.route`, so it is listed alongside it.
 
 A main source changed on disk after it was read returns `409 state_conflict`. Edit existing nodes and subscription URLs through source PUT. `PATCH /api/v1/x-honk/providers/{provider_id}` edits the other supported main-source subscription fields.
 

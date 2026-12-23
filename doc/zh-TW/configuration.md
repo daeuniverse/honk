@@ -476,7 +476,7 @@ dns {
 ### 原生 API（doona）
 - **建置與認證：** 按需啟用，編譯需加 `--features native-api` 或 `native-ui`（full 與 `-native-api` 發行產物已包含）。設定 `experimental.native_api.enabled: true`，並三選一設定認證：bearer `secret`（請使用夠長的隨機值）、`password_auth: true`，或僅限本機開發的 loopback `allow_anonymous_loopback: true`。預設監聽 `127.0.0.1:9527`，所有生效欄位變更均須重新啟動。
 - **UI 與歷史：** `ui` 可指向含可讀 `index.html` 的目錄，或搭配 `--features native-ui` 使用 `ui: embedded` / `ui: embedded-lite`（輕量預覽版），內嵌固定版本 doona，執行階段不下載也不建置。觀測與有界歷史預設開啟（流量 3,600 點 / 3,600 秒，記憶體 600 點 / 600 秒）；將 `record_traffic` 或 `record_memory` 設為 `false` 並重新啟動可釋放對應緩衝。
-- **設定寫入與 `--store db`：** `config_write` 預設 `false`，需非空 `secret` 或 `password_auth` 才可開啟，涵蓋主檔案節點/訂閱增刪改、整源 PUT、受限群組 PATCH、非憑證 include 編輯及驗證後的 geodata 更新（啟用失敗後不自動回滾已寫入位元組，避免並行外部編輯）。讀取設定會遮蔽 listener secret，含憑證原始檔唯讀。使用 `--store db` 時執行資料庫目前修訂版，僅在庫空時匯入 `-c`。
+- **設定寫入與 `--store db`：** `config_write` 預設 `false`，需非空 `secret` 或 `password_auth` 才可開啟，涵蓋主檔案節點/訂閱增刪改、整源 PUT、受限群組 PATCH、非憑證 include 編輯及驗證後的 geodata 更新（啟用失敗後不自動回滾已寫入位元組，避免並行外部編輯）。讀取設定會遮蔽 listener secret，含 listener secret 的原始檔不能整源寫入，但可以編輯其中的群組、節點和 provider。使用 `--store db` 時執行資料庫目前修訂版，僅在庫空時匯入 `-c`。
 - 詳見[原生設定](./reference/experimental.md#native_api)、[API 契約](./reference/api.md#原生-api)、[設定來源與重載安全](./reference/api.md#設定來源驗證與操作)、[主檔案項目與 geodata 管理](./reference/api.md#主檔案項目與-geodata-管理)及[設定資料庫](./reference/api.md#設定資料庫--store-db)。
 
 ### Clash API

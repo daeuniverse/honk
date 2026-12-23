@@ -37,7 +37,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/nodes/{id}` | 返回节点详情，`health[].history` 列出最近成功的探测；未知 ID 返回 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 删除主源内联或链式节点，返回 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 只读的代理组观测，含直接成员、配置修订和捕获的健康数据；列表按配置中的声明顺序排列。 |
-| POST | `/api/v1/groups` | 在可写主源中创建代理组，返回 `201`、`Location` 和已生效的组详情。 |
+| POST | `/api/v1/groups` | 在主源中创建代理组，返回 `201`、`Location` 和已生效的组详情。 |
 | GET | `/api/v1/groups/{groupId}/config` | 读取 `{name,policy,config}`，`ETag` 为已接受的修订。 |
 | PUT | `/api/v1/groups/{groupId}/selection` | 按直接成员 ID 设置 `tcp`、`udp` 或 `both` 的选择。写入 Selector 会替换它的选择；写入自动代理组会固定成员。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自动代理组在 `tcp`、`udp` 或 `both` 上的固定成员。 |
@@ -422,13 +422,13 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 ### 节点与代理组
 
-`resources.groups.can_create` 为真时，`POST /groups` 接受 `name`、`policy`（`kind` 与 `native` 相同）及非空的 `member_ids` 数组，成员须为互不重复的节点或子组 ID。可选的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url` 与组配置编辑使用相同的值。空列表返回 `400`；与任何源中已有组同名返回 `409`。禁写或请求内容含受保护密钥返回 `403`，主源不可用或只读返回 `404`。创建是同步操作，不使用幂等键，无须轮询。
+`resources.groups.can_create` 为真时，`POST /groups` 接受 `name`、`policy`（`kind` 与 `native` 相同）及非空的 `member_ids` 数组，成员须为互不重复的节点或子组 ID。可选的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url` 与组配置编辑使用相同的值。空列表返回 `400`；与任何源中已有组同名返回 `409`。禁写或请求内容含受保护密钥返回 `403`，主源不可用返回 `404`。创建是同步操作，不使用幂等键，无须轮询。
 
 最简请求：`{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`。
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `7d54845c399c0ca682f41b5da244894e9262c63d624954ac7f73d5b40faa4831`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -568,11 +568,11 @@ PATCH 保存的是规范化之后的 URL，GET 显示的和探测实际发送的
 | 缺少前置条件 | 428 |
 | 修订已过期 | 412 |
 
-改名会重写所有已接受来源中解析到的组声明和引用，包括路由、DNS 上游绕行设置和其他组中的引用。被引用的来源只读，或改名会改变受保护、需重启的绕行设置时，在写入前返回 `422 unsupported_value`。操作完成后使用结果中的新 `group_id`。
+改名会重写所有已接受来源中解析到的组声明和引用，包括路由、DNS 上游绕行设置和其他组中的引用。含 listener secret 的来源也会改写，但 secret 保持不变。改名会改变受保护、需重启的绕行设置，或会让被引用的来源多出 listener secret 值时，在写入前返回 `422 unsupported_value`。操作完成后使用结果中的新 `group_id`。
 
 写入 `/config/member_ids` 会用请求成员的显式过滤器替换全部旧 `filter:` 行，包括 `subtag` 和正则。写入前会核对组装后的直接成员集合与请求完全相同，并校验默认成员仍有效。图标和动态过滤表达式需编辑源文件。
 
-源不可写时 `mutable_config` 为空，PATCH 返回 `404 capability_not_supported`。PATCH 只改解析器定位到的可写源片段，其他原文字节、注释和 include 结构都保留。权限、完整离线校验、耐久替换和操作幂等复用配置源协调器。
+配置写入不可用时 `mutable_config` 为空，PATCH 返回 `404 capability_not_supported`。声明该组的源可以含 listener secret，写入前按[条目编辑的检查](#配置来源校验与操作)处理。PATCH 只改解析器定位到的源片段，其他原文字节、注释和 include 结构都保留。权限、完整离线校验、耐久替换和操作幂等复用配置源协调器。
 
 这里的 `If-Match` 是已接受的组或配置修订，不是文件 SHA-256。写入前会校验修订，同时独立检查源字节 hash 和依赖拓扑；真正激活之前，还会在 reload lock 下再检查一次已接受修订。并发的 provider 发布可以让写入之后的激活被拒绝，这时返回 `written:true,committed:false`，磁盘不回滚。自动策略的 pin 和 clear 可用（`can_override: true`）。
 
@@ -676,13 +676,15 @@ reload 会刷新之前捕获的依赖指纹；来源和指纹都没变时，保�
 
 已放行的匿名 loopback 请求和 Bearer 认证请求读到同一份配置数据。已接受的正文里会有普通凭据、分享链接和路径。honk 只遮蔽声明的原生或 Clash listener secret 值，包括重复的声明、被覆盖的声明，以及这些值出现在源里其他位置的情况。
 
-honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构保持不变。凭据源仍然是只读的，hash 仍然对应原始字节。写入内容里含有被遮蔽的值时，无论原文还是 JSON 转义写法，都返回 `403 permission_denied`。
+honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构保持不变。声明或含有 listener secret 的源不能整源写入，hash 仍然对应原始字节。整源写入的内容里含有被遮蔽的值时，无论原文还是 JSON 转义写法，都返回 `403 permission_denied`。
+
+这样的源可以做条目编辑，因为 honk 会读取原始字节，只改写这次编辑涉及的部分。条目编辑包括：创建、修改、改名或删除组；创建或删除节点；创建、修改或删除 provider。组改名还会改写引用该组的地方。写入前，honk 会拒绝以下编辑：改变 listener secret 声明或 listener 设置；让被编辑的源多出被遮蔽的值；其他声明 listener secret 的源已有变化。`writable` 与 `read_only_reason` 只描述整源写入。
 
 不足八字节的值既不遮蔽，也不拒绝写入，可以写进普通源，读出来是原样。`secrets_redacted` 是必有字段，布尔值，表示这次有没有遮蔽 listener secret 值。遮蔽之后的正文不能拿去编辑再回写。
 
-启用 `config_write`、并配置了非空 secret 或 `password_auth` 时，已接受的、不含凭据的主文件和所有不含凭据的 include 都可以写。只有已接受的源 ID 才能授权替换；新建只接受由 include 模式加载的新 `.dae` 路径，调用方给的路径不能用来授权写任意文件。generated 和 subscription 来源不可写。
+启用 `config_write`、并配置了非空 secret 或 `password_auth` 时，已接受的、不含凭据的主文件和所有不含凭据的 include 都可以整源写入。只有已接受的源 ID 才能授权替换；新建只接受由 include 模式加载的新 `.dae` 路径，调用方给的路径不能用来授权写任意文件。generated 和 subscription 来源不可写。
 
-普通 include 仍然沿用原来的语义：入口相对 glob、排序、无匹配以及重复或越界检查。API 不允许修改原生设置，也不允许改变或移动 API 凭据。要编辑含凭据的主文件，先在本地把凭据迁到专门的只读 include，然后重启；这个迁移没法通过 API 完成。
+普通 include 仍然沿用原来的语义：入口相对 glob、排序、无匹配以及重复或越界检查。API 不允许修改原生设置，也不允许改变或移动 API 凭据。要通过 API 整源替换含凭据的主文件，先在本地把凭据迁到专门的 include，然后重启；这个迁移没法通过 API 完成。条目编辑不需要迁移。
 
 配置写入被拒绝时，`details.reason` 给出原因，并和 `stage` 等其他 details 字段合并。details 不是对象时，原值放在 `value` 里。`code`、`message` 和 HTTP 状态都不变。
 
@@ -692,20 +694,20 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | --- | --- |
 | `writes_disabled` | 未启用 `config_write`，或既未配置 secret 也未启用 `password_auth` |
 | `configuration_unavailable` | 配置协调器未运行 |
-| `listener_secret_source` | 该源声明了原生或 Clash listener secret，或写入后会声明 |
-| `listener_secret_in_content` | 该源或写入内容含有 listener secret 值；数据库模式下也包括源路径含有该值 |
+| `listener_secret_source` | 该源声明了原生或 Clash listener secret，写入后会声明，或条目编辑会改变其声明 |
+| `listener_secret_in_content` | 该源或写入内容含有 listener secret 值，或条目编辑提交、移动、复制、测试或增加了一处该值；数据库模式下也包括源路径含有该值 |
 | `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api`、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次写入，或上次 reload 后的磁盘编辑，改变了声明 listener secret 的源；reload honk 后重试 |
 | `import_entry_changed` | `-c` 入口不是数据库当前修订的入口 |
 | `unsafe_path` | 存储拒绝目标路径 |
 
-这些原因会出现在这些响应里：源 PUT、新建、import 和修订激活返回的 `403 permission_denied`；组 PATCH 以及节点、provider 写入返回的 `404 capability_not_supported`；节点、provider 的源写入被拒之后返回的 `503`；存储拒绝新建源时返回的 `400 invalid_request`。数据库 import 如果在凭据字段之外还有 listener secret 值，返回 `422 unsupported_value`，原因是 `listener_secret_in_content`。源写入和管理写入都先检查 `writes_disabled`，再检查 `configuration_unavailable`。
+这些原因会出现在这些响应里：源 PUT、新建、import 和修订激活返回的 `403 permission_denied`；写入禁用或不可用时，组 PATCH、组删除以及节点、provider 写入/删除返回的 `404 capability_not_supported`（`POST /groups` 在 `writes_disabled` 时返回 `403 permission_denied`）；条目写入或删除遇到不安全目标路径（`unsafe_path`）时返回的 `503 temporarily_unavailable`；条目编辑被安全检查拒绝时返回的 `403 permission_denied`；组改名触及受保护设置或在另一来源中增加 listener secret 出现次数时返回的 `422 unsupported_value`（原因为 `listener_settings_changed` 或 `listener_secret_in_content`）；存储拒绝新建源时返回的 `400 invalid_request`。数据库 import 如果在凭据字段之外还有 listener secret 值，返回 `422 unsupported_value`，原因是 `listener_secret_in_content`。源写入和管理写入都先检查 `writes_disabled`，再检查 `configuration_unavailable`。
 
 候选配置按顺序检查：凭据声明、正文里的凭据值、凭据源变化、listener 设置变化。其他拒绝不带 `reason`。带原因的拒绝会以 INFO 级别写进请求日志行，附带 `reason`，不记录路径和内容。
 
 原生 `/logs` 会显示这一行的 `reason` 和 `status`，其他请求行仍然不输出。
 
-在 `GET /config` 里，`writable: false` 的源用 `read_only_reason` 报出第一个没通过的检查。可写的源省略这个字段。这里的原因只反映已接受的快照：
+在 `GET /config` 里，`writable: false` 的源用 `read_only_reason` 报出第一个没通过的检查。可写的源省略这个字段。这两个字段只描述整源写入。这里的原因只反映已接受的快照：
 
 | 原因 | 含义 |
 | --- | --- |
@@ -714,7 +716,7 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | `listener_secret_source` | 源声明了 listener secret。 |
 | `listener_secret_in_content` | 源包含 listener secret 值。 |
 
-源里含 listener secret 值时保持只读，honk 照常运行。启动时以及每次 reload 被接受之后，honk 都会为每个这样的源记一条 WARN 日志，内容没变的 reload 也一样。声明凭据的源、以及禁用配置写入的情况，同样照此处理。
+源里含 listener secret 值时不能整源写入，honk 照常运行。启动时以及每次 reload 被接受之后，honk 都会为每个这样的源记一条 WARN 日志，内容没变的 reload 也一样。声明凭据的源、以及禁用配置写入的情况，同样照此处理。
 
 warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都没有的凭据之后，这个源就恢复可写。
 
@@ -855,7 +857,7 @@ admission 的结果是 `{operation_id,kind,status,href}`。轮询 `href` 返回�
 以及解析时间戳，再严格比较配置值。节点派生身份、endpoint、组定义和订阅抓取设置仍
 然必须一致。
 
-监听密钥与修订分开保存，经认证的 HTTP 归档导出可恢复密钥。写入不能改 listener secret、`native_api` 设置或 `global.data_dir`，否则返回 403。含已保存凭据值的源也会被拒绝。
+监听密钥与修订分开保存，经认证的 HTTP 归档导出可恢复密钥。写入不能改 listener secret、`native_api` 设置或 `global.data_dir`，否则返回 403。写入后源里会含有已保存的凭据值时，也会被拒绝。
 
 普通源读取和 CLI 的 `--without-secrets` 导出都会遮蔽这两个已保存的值。数据库模式下源省略 `absolute_path` 字段，源路径只是标签，不对应任何文件。`If-Match` 比较的是数据库里保存的源字节。
 
@@ -1246,7 +1248,7 @@ GET 和成功的 PATCH 响应里有只读的 `recording`：`flows`、`logs`、`d
 
 响应不会回显提交的名称、链接或选项值，也不会写入任何内容。`POST /api/v1/providers` 用同样方式报告被拒绝的订阅条目。其他拒绝仍然用通用消息。
 
-`resources.nodes.can_manage` 和 `resources.providers.can_manage` 要求源协调器正在运行，已接受的主文件可写，且不含 API 凭据。创建节点提交 `{"name":"edge","link":"socks5://192.0.2.2:1080"}`。创建 provider 提交 `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`。
+`resources.nodes.can_manage` 和 `resources.providers.can_manage` 要求源协调器正在运行，且配置写入已启用。已接受的主文件可以含 listener secret，写入前按[条目编辑的检查](#配置来源校验与操作)处理。创建节点提交 `{"name":"edge","link":"socks5://192.0.2.2:1080"}`。创建 provider 提交 `{"name":"feed","kind":"subscription","url":"https://example.net/sub"}`。
 
 `resources.providers.create_options` 列出省略 provider 字段时实际生效的默认值：
 
@@ -1279,7 +1281,7 @@ DELETE 不接受请求体和查询参数：带了任意一个就返回 `400 inva
 
 节点被组的 `final`、`exit` 或链式跳点引用时，删除返回 `409 state_conflict`。`details.groups` 列出组 ID，有链引用时 `details.chains` 列出链 ID。其他仍被引用的条目要先改掉引用，否则写入前的校验会失败。主文件读取之后又在磁盘上被改动时，返回 `409 state_conflict`。
 
-`DELETE /api/v1/groups/{groupId}` 对请求体、查询参数和未知 ID 的处理与节点相同。它要求 `resources.groups.can_delete`，该字段的条件与 `resources.nodes.can_manage` 一致；声明可以在任意来源里，删除时改写声明它的那个来源。没有任何来源声明该组时返回 `403 permission_denied`，`details.reason` 为 `not_source_owned`；声明它的来源不可写时也返回 `403 permission_denied`，`details.reason` 为 `listener_secret_source` 或 `listener_secret_in_content`，含义与 `read_only_reason` 相同。同名组声明了多次时返回 `409 state_conflict`，`details.reason` 为 `declared_more_than_once`，`details.sources` 列出声明它的来源路径，因为只删一处声明会让另一处生效。路由规则、路由 fallback、DNS 上游、其他组（`group('<name>')`、`final` 或 `default`）、下载路由（`assets.route`、`assets.geodata.route`、`assets.ui.route`，或 `/api/v1/runtime/settings` 中保存的 geodata 路由 `geodata.download`）或订阅的 `route` 仍引用该组时，返回 `409 state_conflict`，不删除任何内容。`details.routing_fallback` 总会给出；其余列表只在非空时出现：`details.routing_rules` 列出从 1 开始的规则序号，`details.dns_upstreams` 列出上游名称，其中的 listener secret 值会被遮蔽，`details.groups` 列出组 ID，`details.download_routes` 列出设置路径，`details.providers` 列出 provider ID。没有设置的 `assets.geodata.route`、`assets.ui.route` 或订阅 `route` 继承 `assets.route`，会和它一起列出。
+`DELETE /api/v1/groups/{groupId}` 对请求体、查询参数和未知 ID 的处理与节点相同。它要求 `resources.groups.can_delete`，该字段的条件与 `resources.nodes.can_manage` 一致；声明可以在任意来源里，删除时改写声明它的那个来源。没有任何来源声明该组时返回 `403 permission_denied`，`details.reason` 为 `not_source_owned`。声明它的来源可以含 listener secret，删除时 secret 保持不变。同名组声明了多次时返回 `409 state_conflict`，`details.reason` 为 `declared_more_than_once`，`details.sources` 列出声明它的来源路径，因为只删一处声明会让另一处生效。路由规则、路由 fallback、DNS 上游、其他组（`group('<name>')`、`final` 或 `default`）、下载路由（`assets.route`、`assets.geodata.route`、`assets.ui.route`，或 `/api/v1/runtime/settings` 中保存的 geodata 路由 `geodata.download`）或订阅的 `route` 仍引用该组时，返回 `409 state_conflict`，不删除任何内容。`details.routing_fallback` 总会给出；其余列表只在非空时出现：`details.routing_rules` 列出从 1 开始的规则序号，`details.dns_upstreams` 列出上游名称，其中的 listener secret 值会被遮蔽，`details.groups` 列出组 ID，`details.download_routes` 列出设置路径，`details.providers` 列出 provider ID。没有设置的 `assets.geodata.route`、`assets.ui.route` 或订阅 `route` 继承 `assets.route`，会和它一起列出。
 
 已有节点和订阅 URL 通过源 PUT 编辑。可用 `PATCH /api/v1/x-honk/providers/{provider_id}` 修改主源订阅的其他受支持字段。
 
