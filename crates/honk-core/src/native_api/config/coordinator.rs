@@ -547,7 +547,7 @@ impl Worker {
             .get(&patch.name)
             .ok_or_else(not_found)?
             .source_index;
-        if let Some(reason) = self.service.block_edit_refusal() {
+        if let Some(reason) = self.service.writes_disabled_refusal() {
             return Err(super::super::groups::read_only().with_reason(reason));
         }
         let check = self.candidate_check().await?;
@@ -774,7 +774,7 @@ impl Worker {
             .ok_or_else(not_found)?;
         let block_edit = matches!(condition, Precondition::Internal { .. });
         let refusal = if block_edit {
-            self.service.block_edit_refusal()
+            self.service.writes_disabled_refusal()
         } else {
             self.service.source_refusal(&accepted, index)
         };
@@ -1077,7 +1077,9 @@ type Prepared = (Config, SourceUpdate, Vec<DetailedDiagnostic>, Committed);
 enum Precondition {
     /// The client's `If-Match` over the stored content hash of the source.
     Source(IfMatch),
-    /// The accepted content hash and revision a management mutation was built from.
+    /// The accepted content hash and revision a server-side block edit was built from.
+    /// Exclusively used by server-side block edits; `prepare_replace` admits secret-bearing
+    /// sources only for this variant, guarded by `CandidateCheck::block_edit_refusal`.
     Internal { sha256: String, revision: String },
 }
 

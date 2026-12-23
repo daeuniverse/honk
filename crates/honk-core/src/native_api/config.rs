@@ -413,9 +413,9 @@ impl ConfigService {
         self.current_secrets().as_ref().clone().with_config(active)
     }
 
-    /// Why no block edit is admitted. A listener secret in the source is no reason: honk edits
-    /// the original bytes, and `CandidateCheck::validate` keeps every secret where it was.
-    fn block_edit_refusal(&self) -> Option<WriteRefusal> {
+    /// Why writes are disabled at listener policy level; unlike whole-source writes, block edits
+    /// in secret-bearing sources pass here and are guarded by `CandidateCheck::validate`.
+    fn writes_disabled_refusal(&self) -> Option<WriteRefusal> {
         (!self.profile.can_write(&self.settings)).then_some(WriteRefusal::WritesDisabled)
     }
 
@@ -432,15 +432,15 @@ impl ConfigService {
         secrets: &ListenerSecrets,
     ) -> Option<WriteRefusal> {
         let source = &accepted.update.sources[index];
-        if !self.profile.can_write(&self.settings) {
-            Some(WriteRefusal::WritesDisabled)
-        } else if source.contains_api_secret {
-            Some(WriteRefusal::ListenerSecretSource)
-        } else if secrets.contains(&source.content) {
-            Some(WriteRefusal::ListenerSecretInContent)
-        } else {
-            None
-        }
+        self.writes_disabled_refusal().or_else(|| {
+            if source.contains_api_secret {
+                Some(WriteRefusal::ListenerSecretSource)
+            } else if secrets.contains(&source.content) {
+                Some(WriteRefusal::ListenerSecretInContent)
+            } else {
+                None
+            }
+        })
     }
 
     /// Why the listed source at `index` is read-only in the accepted snapshot; `None` when it is
