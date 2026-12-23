@@ -218,6 +218,10 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
         None
     }
+    /// A fixed-target carrier may lose framing if a write is cancelled mid-packet.
+    fn fixed_frame_stream_torn(&self) -> bool {
+        false
+    }
     /// Maximum application datagram the carrier can accept for its relay target.
     fn max_payload_size(&self) -> u16 {
         65_507
@@ -260,6 +264,10 @@ pub trait PacketTransport: Send + Sync + Debug {
     /// A watchdog-confirmed stall, not a later close or an unrelated stream error.
     fn quic_stall_episode(&self) -> Option<u64> {
         self.quic_path().and_then(|path| path.0.stall_episode())
+    }
+    /// A local size refusal leaves the carrier ready for the next datagram.
+    fn size_rejection_is_packet_local(&self) -> bool {
+        false
     }
     /// Whether a driver send deadline is packet-local congestion rather than
     /// evidence that the tunnel died. Stream-framed transports keep the safe

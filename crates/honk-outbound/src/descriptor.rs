@@ -1,7 +1,7 @@
 //! Per-protocol facts: UDP support, pooling behavior, generation runtime
 //! ownership, and share-link schemes.
 
-use honk_config::node::{Node, VlessTcpPath, VlessUdpPath};
+use honk_config::node::{MAX_CHAIN_HOPS, Node, VlessTcpPath, VlessUdpPath};
 use honk_config::types::NodeProtocol;
 
 use crate::proxy::WarmRequirement;
@@ -234,8 +234,7 @@ static DESCRIPTORS: [ProtocolDescriptor; PROTOCOL_COUNT] = [
 ];
 
 /// How a node's UDP leaves: over its own protocol, or tunneled by `exit`,
-/// the last hop of a configured chain or a multi-hop route, over the stream
-/// the hops before it opened.
+/// the last hop of a configured chain or a multi-hop route.
 #[derive(Clone, Copy, Debug)]
 pub enum UdpPath<'a> {
     Own(&'a Node),
@@ -249,7 +248,8 @@ pub fn carries_udp(path: UdpPath<'_>) -> bool {
     match path {
         UdpPath::Own(node) => (descriptor(node.protocol()).supports_udp)(node),
         UdpPath::Tunneled { exit } => {
-            (exit.datagram_ingress() && exit.accepts_chain_ingress()
+            (exit.protocol() == NodeProtocol::SS
+                || exit.datagram_ingress() && exit.accepts_chain_ingress()
                 || exit.supports_tunneled_udp())
                 && (descriptor(exit.protocol()).supports_udp)(exit)
         }
@@ -270,28 +270,71 @@ pub fn node_carries_udp<'a>(
     builtin_udp_available(UdpPath::Own(node))
 }
 
-/// Stream-only UDP chains retain their original entry restrictions.
-pub(crate) fn tunneled_hops_carry_udp<'hops, 'node, T>(
+/// The last non-SS hop (or the physical entry) owns the UDP association.
+/// Each following SS server wraps a packet addressed to the next server.
+pub(crate) fn udp_carrier_index<'hops, 'node, T>(
     hops: &'hops [T],
     mut lookup: impl FnMut(&'hops T) -> Option<&'node Node>,
-) -> bool {
+) -> Option<usize> {
+    if !(2..=MAX_CHAIN_HOPS).contains(&hops.len()) {
+        return None;
+    }
     let mut nodes = hops.iter().map(&mut lookup);
-    let Some(Some(entry)) = nodes.next() else {
-        return false;
-    };
+    let entry = nodes.next()??;
     let mut prior = entry;
     let mut packet_chain = false;
+    let mut carrier = 0;
+    let mut usable = false;
     for (i, node) in nodes.enumerate() {
-        let Some(node) = node else { return false };
+        let node = node?;
         if !node.accepts_chain_from(prior, i == 0) {
-            return false;
+            return None;
         }
         packet_chain |= node.datagram_ingress();
+        if node.protocol() == NodeProtocol::SS {
+            if i == 0 {
+                usable = ss_udp_entry(entry, node.port);
+            } else {
+                usable &= udp_target_allowed(prior, node.port);
+            }
+        } else {
+            // A stream hop only needs TCP when a later hop frames UDP.
+            carrier = i + 1;
+            usable = carries_udp(UdpPath::Tunneled { exit: node });
+        }
         prior = node;
     }
-    hops.len() >= 2
-        && (packet_chain || entry.supports_tunneled_dial())
-        && carries_udp(UdpPath::Tunneled { exit: prior })
+    if prior.protocol() != NodeProtocol::SS {
+        usable &= packet_chain || entry.supports_tunneled_dial();
+    } else if carrier > 0 && !packet_chain {
+        // A stream prefix must not publish a multiplexed session before selection.
+        usable &= entry.supports_tunneled_dial()
+            || entry.datagram_ingress()
+            || entry.vless().is_some_and(|v| {
+                v.is_vision()
+                    && !entry.is_xhttp()
+                    && !v.is_encrypted()
+                    && v.tcp_path() == VlessTcpPath::Direct
+            });
+    }
+    usable.then_some(carrier)
+}
+
+/// The physical carrier must honor checked first sends to the first SS server.
+fn ss_udp_entry(entry: &Node, port: u16) -> bool {
+    carries_udp(UdpPath::Own(entry))
+        && match entry.protocol() {
+            NodeProtocol::SS | NodeProtocol::Socks5 => true,
+            NodeProtocol::Trojan | NodeProtocol::VMess => !entry.is_xhttp(),
+            NodeProtocol::VLess => entry.vless().is_some_and(|v| match v.udp_path(port) {
+                Some(VlessUdpPath::Xudp) => true,
+                Some(VlessUdpPath::Native | VlessUdpPath::UotV2) => {
+                    !entry.is_xhttp() && !v.is_vision() && !v.is_encrypted()
+                }
+                _ => false,
+            }),
+            _ => entry.datagram_ingress(),
+        }
 }
 
 /// Statically filter synthesized or configured UDP routes in the default build.
@@ -300,10 +343,11 @@ pub(crate) fn builtin_tunneled_udp_available<'a>(
     hops: &[uuid::Uuid],
     mut lookup: impl FnMut(&uuid::Uuid) -> Option<&'a Node>,
 ) -> bool {
-    tunneled_hops_carry_udp(hops, |hop| {
+    udp_carrier_index(hops, |hop| {
         lookup(hop)
             .filter(|node| crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()))
     })
+    .is_some()
 }
 
 pub(crate) fn builtin_udp_available(path: UdpPath<'_>) -> bool {

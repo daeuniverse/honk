@@ -474,7 +474,7 @@ impl ProxyRegistry {
     }
 
     /// Generation-pinned UDP over a route through group exits: its exit
-    /// tunnels UDP over the stream the earlier hops open. The exit answers
+    /// frames UDP over the prefix transport. The exit answers
     /// the destination-port policy, as the node that frames the UDP. A route
     /// never shares a source: its runtime is not a node of the generation.
     pub async fn dial_udp_route(
@@ -485,6 +485,53 @@ impl ProxyRegistry {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        let prepared = self
+            .prepare_route_transport(
+                generation.clone(),
+                route,
+                target,
+                target_domain,
+                connect_timeout,
+                false,
+            )
+            .await?;
+        let transport = prepared.commit().await?;
+        if generation.is_shutdown() {
+            anyhow::bail!("outbound runtime generation shut down during dial");
+        }
+        Ok(transport)
+    }
+
+    /// Defer publication of a physical carrier until this route wins selection.
+    pub async fn prepare_udp_route(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        route: &honk_config::route::Route,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        speculative: bool,
+    ) -> anyhow::Result<PreparedUdpTransport> {
+        self.prepare_route_transport(
+            generation,
+            route,
+            target,
+            target_domain,
+            connect_timeout,
+            speculative,
+        )
+        .await
+    }
+
+    async fn prepare_route_transport(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        route: &honk_config::route::Route,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        speculative: bool,
+    ) -> anyhow::Result<PreparedUdpTransport> {
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation is shut down");
         }
@@ -494,8 +541,13 @@ impl ProxyRegistry {
         let runtime = generation
             .route_runtime(route)
             .ok_or_else(|| anyhow::anyhow!("route is not in runtime generation"))?;
-        let dial =
-            std::pin::pin!(chain.dial_route_udp(&runtime, target, target_domain, connect_timeout));
+        let dial = std::pin::pin!(chain.prepare_route_udp(
+            &runtime,
+            target,
+            target_domain,
+            connect_timeout,
+            speculative
+        ));
         let result = generation
             .scope_dials(crate::runtime::scope_owner(None, dial))
             .await?;
@@ -620,8 +672,7 @@ impl ProxyRegistry {
     }
 
     /// [`Self::has_shared_source`] for a captured runtime. A chain shares
-    /// one association only through an exit registered as a tunneled shared
-    /// source; a chain without hops in its generation shares nothing.
+    /// one association only through an exit with a compatible shared source.
     pub fn has_shared_source_for(&self, runtime: &crate::runtime::NodeRuntime) -> bool {
         let protocol = runtime.node.protocol();
         if protocol != NodeProtocol::Chain {
@@ -630,6 +681,11 @@ impl ProxyRegistry {
         }
         runtime.udp_capable
             && runtime.chain_hops().last().is_some_and(|exit| {
+                if exit.node.protocol() == NodeProtocol::SS {
+                    return self
+                        .chain()
+                        .is_some_and(|chain| chain.ss_entry(runtime.chain_hops()).is_ok());
+                }
                 self.find(exit.node.protocol())
                     .is_some_and(|entry| entry.has_tunneled_shared())
             })

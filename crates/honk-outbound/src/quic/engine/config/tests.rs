@@ -1,7 +1,7 @@
 use super::*;
 use crate::quic::engine::testutil::{CLIENT, Peer, Pipe, SERVER, config, skip, tls};
 
-fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<u16>) -> u64 {
+fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<PacketMtu>) -> u64 {
     let client = cfg
         .connect(
             &quiche::ConnectionId::from_ref(b"client01"),
@@ -40,17 +40,31 @@ fn packet_override_restores_direct_advertisement() {
         );
         assert_eq!(cfg.discover_pmtu, !disable_pmtud);
         assert_eq!(cfg.max_udp_payload_size, 1252);
-        assert_eq!(advertised(&cfg, Some(1200)), 1200);
+        assert_eq!(advertised(&cfg, Some(PacketMtu::symmetric(1200))), 1200);
+        assert_eq!(
+            advertised(
+                &cfg,
+                Some(PacketMtu {
+                    send: 1252,
+                    recv: 1452
+                })
+            ),
+            1452
+        );
         assert_eq!(
             advertised(&cfg, None),
             65_527,
             "direct RX after packet connect"
         );
-        let rejected = cfg.with_packet_wire(1201, |_| Err::<(), _>(quiche::Error::InvalidState));
+        let rejected = cfg.with_packet_wire(PacketMtu::symmetric(1201), |_| {
+            Err::<(), _>(quiche::Error::InvalidState)
+        });
         assert_eq!(rejected, Err(quiche::Error::InvalidState));
         assert_eq!(advertised(&cfg, None), 65_527);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cfg.with_packet_wire(1202, |_| panic!("unwind during connection setup"));
+            cfg.with_packet_wire(PacketMtu::symmetric(1202), |_| {
+                panic!("unwind during connection setup")
+            });
         }));
         assert!(unwind.is_err());
         assert_eq!(advertised(&cfg, None), 65_527);
@@ -97,7 +111,7 @@ fn explicit_budget_limits_both_directions_and_salt_fits() {
                     &quiche::ConnectionId::from_ref(b"client01"),
                     CLIENT,
                     SERVER,
-                    Some(cfg.wire_budget),
+                    cfg.wire_budget.map(PacketMtu::symmetric),
                 )
                 .err()
                 .expect("raw packet budget must reject an undersized Initial");

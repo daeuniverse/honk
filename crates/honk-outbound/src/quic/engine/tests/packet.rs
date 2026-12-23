@@ -141,9 +141,16 @@ async fn packet_mtu_respects_the_framing_limit() {
     let remote = "127.0.0.1:443".parse().unwrap();
     let mut carrier = Carrier::new(remote).await;
     Arc::get_mut(&mut carrier).unwrap().max_payload = 8190;
-    let driver = DriverIo::packet(PacketTransportIo::new(carrier, remote, false).unwrap());
-    assert_eq!(driver.packet_mtu(9000), Some(8190));
-    assert_eq!(driver.packet_mtu(1252), Some(1252));
+    use super::super::config::PacketMtu;
+    let mtu = |send, recv| Some(PacketMtu { send, recv });
+    let direct = DriverIo::packet(PacketTransportIo::new(carrier.clone(), remote, false).unwrap());
+    assert_eq!(direct.packet_mtu(None), mtu(1252, 1252));
+    let mut routed = PacketTransportIo::new(carrier, remote, true).unwrap();
+    routed.outer_hop = Some(0);
+    let driver = DriverIo::packet(routed);
+    assert_eq!(driver.packet_mtu(None), mtu(1252, 8190));
+    assert_eq!(driver.packet_mtu(Some(9000)), mtu(8190, 8190));
+    assert_eq!(driver.packet_mtu(Some(1252)), mtu(1252, 1252));
 }
 
 impl PacketTransport for Carrier {

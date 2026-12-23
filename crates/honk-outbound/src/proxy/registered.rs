@@ -318,7 +318,9 @@ impl RegisteredProtocol {
             exit: &default_node,
         }) {
             assert!(
-                (default_node.datagram_ingress() || self.has_tunneled_packet())
+                (default_node.datagram_ingress()
+                    || matches!(self, Self::Shadowsocks)
+                    || self.has_tunneled_packet())
                     && self.has_packet(),
                 "protocol {} declares tunneled UDP without a packet handler",
                 protocol.as_str(),

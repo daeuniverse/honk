@@ -209,7 +209,7 @@ impl VLessHandler {
         Ok((ProxyStream::new(stream, target, target_domain), preparation))
     }
 
-    pub(super) async fn prepare_retained_mux_carrier(
+    pub(in crate::proxy) async fn prepare_retained_mux_carrier(
         &self,
         runtime: &Arc<crate::runtime::NodeRuntime>,
         timeout: std::time::Duration,

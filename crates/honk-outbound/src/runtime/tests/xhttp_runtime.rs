@@ -317,38 +317,94 @@ fn xhttp_node_at(protocol: NodeProtocol, address: std::net::SocketAddr) -> Node 
 #[cfg(feature = "rprx")]
 #[tokio::test]
 async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier() {
-    use crate::proxy::PacketOutbound;
+    use crate::alive::{IpVersion, ProbeDomain};
+    use crate::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+    use crate::proxy::{PacketOutbound, ProxyRegistry};
+    use honk_config::group::Group;
     use honk_config::node::VlessUdpEncoding;
-    for (encoding, source, h2_mux) in [
-        (None, false, false),
-        (Some(VlessUdpEncoding::Native), false, false),
-        (Some(VlessUdpEncoding::UotV2), false, false),
-        (Some(VlessUdpEncoding::Xudp), false, false),
-        (Some(VlessUdpEncoding::Xudp), true, false),
-        (Some(VlessUdpEncoding::Native), false, true),
+
+    enum Path {
+        Packet,
+        Source,
+        H2Mux,
+        SsExit,
+    }
+
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    for (encoding, path) in [
+        (None, Path::Packet),
+        (Some(VlessUdpEncoding::Native), Path::Packet),
+        (Some(VlessUdpEncoding::UotV2), Path::Packet),
+        (Some(VlessUdpEncoding::Xudp), Path::Packet),
+        (Some(VlessUdpEncoding::Xudp), Path::Source),
+        (Some(VlessUdpEncoding::Xudp), Path::SsExit),
+        (Some(VlessUdpEncoding::Native), Path::H2Mux),
     ] {
+        let h2_mux = matches!(path, Path::H2Mux);
         let (address, peer, mut opened, mut closed) = h2_preparation_peer(h2_mux).await;
         let protocol = if encoding.is_some() {
             NodeProtocol::VLess
         } else {
             NodeProtocol::Trojan
         };
-        let mut node = xhttp_node_at(protocol, address);
+        let mut entry = xhttp_node_at(protocol, address);
         if let Some(encoding) = encoding {
-            node.vless_mut().unwrap().udp_encoding = encoding;
-            node.id = node.derive_id();
+            entry.vless_mut().unwrap().udp_encoding = encoding;
         }
         if h2_mux {
-            node.vless_mut().unwrap().multiplex =
+            entry.vless_mut().unwrap().multiplex =
                 honk_config::node::VlessMultiplex::H2 { padding: false };
-            node.id = node.derive_id();
         }
-        let registry = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
-        let runtime = registry.get(&node.id).unwrap();
+        entry.id = entry.derive_id();
+        let entry_id = entry.id;
+        let mut nodes = vec![entry];
+        let route = if matches!(path, Path::SsExit) {
+            let mut exit = node("exit", NodeProtocol::SS);
+            let ss = exit.shadowsocks_mut().unwrap();
+            ss.encryption = Some("2022-blake3-aes-128-gcm".into());
+            ss.password = Some("AAECAwQFBgcICQoLDA0ODw==".into());
+            exit.id = exit.derive_id();
+            let hops = [entry_id, exit.id];
+            let group = Group {
+                name: "route".into(),
+                nodes: vec![entry_id],
+                exit: Some(exit.name.clone()),
+                ..Default::default()
+            };
+            nodes.push(exit);
+            let manager = GroupManager::new(&[group], &nodes);
+            let udp = ScoreSelectionContext::aggregate(
+                SelectionNetwork::Udp,
+                ProbeDomain::DataUdp,
+                IpVersion::V4,
+            );
+            let plan = manager.selection_plan_for_target("route", &udp);
+            let [candidate] = plan.entries.as_slice() else {
+                panic!("expected one UDP route through the SS exit")
+            };
+            let route = candidate.route.as_deref().unwrap();
+            assert_eq!(route.hops(), hops);
+            Some(*route)
+        } else {
+            None
+        };
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let runtime = generation.get(&entry_id).unwrap();
         let target = "127.0.0.1:53".parse().unwrap();
         for winner in [false, true] {
             let preparation = tokio::time::timeout(Duration::from_secs(3), async {
-                if protocol == NodeProtocol::Trojan {
+                if let Some(route) = &route {
+                    registry
+                        .prepare_udp_route(
+                            Arc::clone(&generation),
+                            route,
+                            target,
+                            None,
+                            Duration::from_secs(2),
+                            true,
+                        )
+                        .await
+                } else if protocol == NodeProtocol::Trojan {
                     crate::proxy::trojan::TrojanHandler::new()
                         .dial_udp_transport_speculative_runtime(
                             runtime.clone(),
@@ -357,7 +413,7 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
                             Duration::from_secs(2),
                         )
                         .await
-                } else if source {
+                } else if matches!(path, Path::Source) {
                     let prepared = crate::proxy::vless::VLessHandler::prepare_source_udp(
                         runtime.clone(),
                         target,
@@ -395,10 +451,14 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
             if winner {
                 let transport = preparation.commit().await.unwrap();
                 assert_eq!(runtime.warm_counts().sessions, 1 + usize::from(h2_mux));
+                if route.is_some() {
+                    assert_eq!(transport.relay_addr(), target);
+                }
                 drop(transport);
-                registry.shutdown().await;
+                generation.shutdown().await;
             } else {
                 drop(preparation);
+                assert_eq!(runtime.warm_counts().sessions, 0);
             }
             tokio::time::timeout(Duration::from_secs(3), closed.recv())
                 .await

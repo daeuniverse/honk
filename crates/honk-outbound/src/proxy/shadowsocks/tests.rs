@@ -1,3 +1,4 @@
+mod chain;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) mod native;
 pub(super) mod peer;

@@ -162,7 +162,7 @@ capability 拒絕，呼叫方可以繼續回退到設定中的冷候選。顯式
 | `anytls` | AnyTLS 邏輯 stream | UoT v2 邏輯 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每個用戶端來源一條長度分幀 QUIC bi stream，承載所有目的地 |
-| `chain` | 各跳使用前綴提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；設定鏈的 Trojan 或 VMess UoT v2 出口也支援共用來源 |
+| `chain` | 後續各跳使用前一跳提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Shadowsocks、Trojan、VMess UoT v2、原生 VLESS 和 QUIC。設定鏈使用 Shadowsocks、Trojan 或 VMess UoT v2 出口時支援共用來源關聯。 |
 
 Shadowsocks 的傳統 AEAD 和 2022 版本用一個 `MultiTargetTransport` 承載同一用戶端
 source 的所有目的地。它只有一個連到伺服器的帶 mark socket 和一份加密狀態。2022
@@ -1007,7 +1007,15 @@ runtime 准入會驗證這些繫結。`build_reusing_with_admission` 先建置�
 
 只有經隧道撥號的一跳回傳 `RealityMaskCertificate` 才會觸發整條鏈重撥。從入口重試一次，關閉 hybrid key share。失敗的嘗試會交還載體和它持有的實體撥號額度，下次嘗試獨立取得和持有額度，並沿用原始撥號的准入範圍、固定位址、開始時間、進度和絕對期限。入口本身的 REALITY 重試仍由它的 `dial_runtime` 處理。
 
-UDP 出口可在串流上使用 Trojan、VMess UoT v2 或原生 VLESS 封裝，也可在前綴 QUIC 連線上建立協定本身的 UDP 關聯。純串流鏈保留對入口的原有限制。設定鏈的 Trojan 或 VMess UoT v2 出口可共用來源關聯；群組出口多跳路由依流建立傳輸，單跳折疊沿用節點本身的規則。
+2–4 跳的 UDP 鏈支援 Shadowsocks 出口，出口前還可串聯多個 Shadowsocks 節點。`descriptor::udp_carrier_index` 決定由哪一跳向這組節點中的第一台伺服器傳送 UDP。整條鏈都使用 Shadowsocks 時，由入口向第二跳傳送 UDP。傳送節點依本身的 UDP 原則檢查下一台伺服器的連接埠。
+
+honk 從出口開始，沿鏈反向逐層封裝資料報。最內層寫入應用程式的目標位址，其餘各層寫入下一台伺服器的位址。未固定 IP 的伺服器網域名稱由前一跳解析。封裝後的資料報總長度包含各層標頭和填充，需符合傳送節點的承載上限。
+
+收到回覆後，honk 從外向內逐層核對伺服器連接埠並驗證資料。伺服器使用 IP 位址或固定位址時，還會核對來源 IP。各層驗證通過後，honk 將最內層的來源位址和連接埠傳給應用程式。
+
+Trojan、VMess UoT v2 和原生 VLESS 出口在現有串流上封裝 UDP。整條鏈都使用串流時，入口也需支援在現有串流上撥號。QUIC 出口利用前面各跳提供的連線建立 UDP 關聯。
+
+設定鏈使用 Shadowsocks、Trojan 或 VMess UoT v2 出口時，同一用戶端來源存取多個目的地可共用一個 UDP 關聯。群組出口組成的多跳路由依流建立傳輸。合併為單一節點時，使用該節點本身的 UDP 傳輸方式。
 
 UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備及傳送完成都不會提供 UDP 成功證據，回覆送達後才能確認路徑。型別化傳輸故障可以定位到實體跳點或有序前綴，見[出口存活](../reference/groups.md#出口存活)。
 

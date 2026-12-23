@@ -360,6 +360,7 @@ struct ScriptedPacketTransport {
     confirmed_sends: std::sync::atomic::AtomicUsize,
     send_progress: tokio::sync::Notify,
     allows_full_cone_replies: bool,
+    packet_local_size: bool,
     stall_episode: std::sync::OnceLock<u64>,
 }
 
@@ -381,6 +382,7 @@ impl ScriptedPacketTransport {
             confirmed_sends: std::sync::atomic::AtomicUsize::new(0),
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
+            packet_local_size: false,
             stall_episode: Default::default(),
         }
     }
@@ -420,6 +422,10 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
 
     fn allows_full_cone_replies(&self) -> bool {
         self.allows_full_cone_replies
+    }
+
+    fn size_rejection_is_packet_local(&self) -> bool {
+        self.packet_local_size
     }
 
     fn start_send<'a>(
@@ -2849,6 +2855,15 @@ async fn scripted_worker(
     followers: &[&[u8]],
     age: Duration,
 ) -> WorkerRun {
+    scripted_worker_with_size_policy(actions, followers, age, false).await
+}
+
+async fn scripted_worker_with_size_policy(
+    actions: impl IntoIterator<Item = DriverSendAction>,
+    followers: &[&[u8]],
+    age: Duration,
+    packet_local_size: bool,
+) -> WorkerRun {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -2858,7 +2873,10 @@ async fn scripted_worker(
     let (mut first, queue) =
         reserve_driver_packets(&pool, &stats, client, dst, b"first", followers);
     first.age_for_test(age);
-    let transport = Arc::new(ScriptedPacketTransport::new(relay, actions));
+    let transport = Arc::new(ScriptedPacketTransport {
+        packet_local_size,
+        ..ScriptedPacketTransport::new(relay, actions)
+    });
     let endpoint = driver_test_endpoint(transport.clone(), relay);
     let (tx, ack) = oneshot::channel();
     let worker = tokio::spawn(run_endpoint_driver(
@@ -3008,6 +3026,23 @@ async fn udp_endpoint_worker_keeps_first_packet_rejection_health_neutral() {
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
     ));
+}
+
+#[tokio::test]
+async fn udp_endpoint_worker_preserves_the_tail_after_packet_local_size_rejection() {
+    use DriverSendAction::{Ok, Rejected};
+    let run = scripted_worker_with_size_policy(
+        [Ok, Rejected, Ok],
+        &[b"oversize", b"tail"],
+        Duration::ZERO,
+        true,
+    )
+    .await;
+    run.ack.await.unwrap().unwrap();
+    run.transport.wait_for_send_count(3).await;
+    assert_eq!(run.transport.sent_packets().last().unwrap(), b"tail");
+    assert_eq!(run.endpoint.upload.load(Ordering::Acquire), 5 + 4);
+    run.worker.abort();
 }
 
 #[tokio::test]

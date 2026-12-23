@@ -205,9 +205,10 @@ impl ControlPlaneHandle {
                 let timeout = connect_timeout;
                 let transport = match target.dial_ref() {
                     DialRef::Route(route) => {
-                        registry
-                            .dial_udp_route(generation, route, dst, domain, timeout)
+                        return registry
+                            .prepare_udp_route(generation, route, dst, domain, timeout, cold)
                             .await
+                            .map(PreparedEndpointTransport::Flow);
                     }
                     DialRef::Node(id) if cold => {
                         return registry

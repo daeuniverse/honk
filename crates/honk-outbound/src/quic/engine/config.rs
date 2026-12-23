@@ -20,7 +20,7 @@ use crate::quic::{
 pub(super) const DGRAM_RECV_QUEUE_LEN: usize = 2048;
 pub(super) const DGRAM_SEND_QUEUE_LEN: usize = 1024;
 pub(crate) const DEFAULT_SEND_UDP_PAYLOAD_SIZE: u16 = 1252;
-const DEFAULT_RECV_UDP_PAYLOAD_SIZE: u16 = 65_527;
+pub(super) const DEFAULT_RECV_UDP_PAYLOAD_SIZE: u16 = 65_527;
 const SALAMANDER_SALT_OVERHEAD: u16 = 8;
 
 #[derive(Clone, Copy, Default)]
@@ -121,9 +121,25 @@ impl Default for TransportOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacketMtu {
+    pub(super) send: u16,
+    pub(super) recv: u16,
+}
+
+impl PacketMtu {
+    #[cfg(test)]
+    pub(super) fn symmetric(size: u16) -> Self {
+        Self {
+            send: size,
+            recv: size,
+        }
+    }
+}
+
 pub struct QuicClientConfig {
     pub(super) wire: parking_lot::RwLock<quiche::Config>,
-    pub(super) wire_budget: u16,
+    pub(super) wire_budget: Option<u16>,
     discover_pmtu: bool,
     pub(super) session: SessionPolicy,
     pub keep_alive: Option<Duration>,
@@ -216,7 +232,7 @@ impl QuicClientConfig {
         });
         Ok(Self {
             wire: parking_lot::RwLock::new(wire),
-            wire_budget,
+            wire_budget: options.max_udp_payload_size,
             discover_pmtu: !options.disable_pmtud && !options.obfuscated,
             session: tls.session,
             keep_alive: options.keep_alive,
@@ -251,15 +267,15 @@ impl QuicClientConfig {
         )?))
     }
 
-    fn with_packet_wire<T>(&self, mtu: u16, connect: impl FnOnce(&quiche::Config) -> T) -> T {
+    fn with_packet_wire<T>(&self, mtu: PacketMtu, connect: impl FnOnce(&quiche::Config) -> T) -> T {
         // quiche snapshots transport parameters at connect; concurrent direct dials keep their defaults.
         let mut guard = WireRestoreGuard {
             wire: self.wire.write(),
             config: self,
         };
         guard.wire.discover_pmtu(false);
-        guard.wire.set_max_recv_udp_payload_size(mtu.into());
-        guard.wire.set_max_send_udp_payload_size(mtu.into());
+        guard.wire.set_max_recv_udp_payload_size(mtu.recv.into());
+        guard.wire.set_max_send_udp_payload_size(mtu.send.into());
         connect(&guard.wire)
     }
 
@@ -268,7 +284,7 @@ impl QuicClientConfig {
         scid: &quiche::ConnectionId<'_>,
         local: SocketAddr,
         peer: SocketAddr,
-        packet_mtu: Option<u16>,
+        packet_mtu: Option<PacketMtu>,
     ) -> Result<QuicConnCore> {
         let ip = self.session.name.parse().ok();
         let server_name = ip.is_none().then_some(self.session.name.as_str());
@@ -281,21 +297,23 @@ impl QuicClientConfig {
                 wire,
             )
         };
-        let (mut conn, mtu) = if let Some(mtu) = packet_mtu {
-            if mtu < 1200 {
+        let mut conn = if let Some(mtu) = packet_mtu {
+            if mtu.send < 1200 || mtu.recv < 1200 {
                 return Err(
                     anyhow::Error::new(crate::proxy::PacketRejection::InvalidSize)
                         .context("packet carrier cannot fit a 1200-byte QUIC Initial"),
                 );
             }
-            (self.with_packet_wire(mtu, connect)?, mtu)
+            self.with_packet_wire(mtu, connect)?
         } else {
-            (connect(&self.wire.read())?, self.max_udp_payload_size)
+            connect(&self.wire.read())?
         };
         let offered = self.session.before_io(&mut conn, ip)?;
         let mut core = QuicConnCore::new(conn, self.clone(), offered);
-        core.max_udp_payload_size = mtu;
-        core.max_recv_udp_payload_size = packet_mtu.unwrap_or(self.max_recv_udp_payload_size);
+        if let Some(mtu) = packet_mtu {
+            core.max_udp_payload_size = mtu.send;
+            core.max_recv_udp_payload_size = mtu.recv;
+        }
         Ok(core)
     }
 }

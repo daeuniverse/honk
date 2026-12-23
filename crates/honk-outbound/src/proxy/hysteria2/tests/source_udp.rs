@@ -610,3 +610,163 @@ async fn paused_session_keeps_512_replies_without_drops() {
         .unwrap();
     testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }
+
+#[tokio::test]
+async fn chained_ss_udp_reuses_the_committed_quic_entry() {
+    use crate::proxy::{ProxyRegistry, SharedSourceContext};
+    let addr = start_server(TEST_PASSWORD).await;
+    let mut front = test_node(addr.port(), TEST_PASSWORD);
+    front.id = front.derive_id();
+    let exit = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
+    let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+    let id = via.id;
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&[via, front, exit]).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let target = "192.0.2.1:53".parse().unwrap();
+    let timeout = Duration::from_secs(5);
+    let flow = registry
+        .dial_udp_transport_runtime(generation.clone(), id, target, None, timeout)
+        .await
+        .unwrap();
+    let source = registry
+        .prepare_shared_source(
+            generation.get(&id).unwrap(),
+            target,
+            None,
+            timeout,
+            false,
+            SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert!(std::ptr::eq(
+        flow.quic_path().unwrap().0,
+        source.quic_path().unwrap().0
+    ));
+    generation.shutdown().await;
+}
+
+#[tokio::test]
+async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidates() {
+    use crate::proxy::ProxyRegistry;
+    use honk_config::group_graph::{Composed, compose};
+    use honk_config::node::Node;
+    use tokio::sync::mpsc;
+
+    let (endpoint, address) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(conn) = incoming.await else { continue };
+            accepted_tx.send(conn.stable_id()).unwrap();
+            tokio::spawn(handle_connection(
+                conn,
+                TEST_PASSWORD,
+                Duration::ZERO,
+                0,
+                true,
+            ));
+        }
+    });
+
+    let mut front = test_node(address.port(), TEST_PASSWORD);
+    front.name = "front".into();
+    front.id = front.derive_id();
+    let ss = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
+    let route = match compose(front.id, &[front.id], [ss.id]) {
+        Composed::Routed(route) => route,
+        other => panic!("expected an SS-exit route, got {other:?}"),
+    };
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&[front, ss]).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let target = "192.0.2.1:53".parse().unwrap();
+    let timeout = Duration::from_secs(5);
+
+    let first = registry
+        .prepare_udp_route(
+            Arc::clone(&generation),
+            &route,
+            target,
+            None,
+            timeout,
+            false,
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    tokio::time::timeout(timeout, accepted_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let first_connection = first.quic_path().unwrap().1.stable_id();
+
+    let second = registry
+        .prepare_udp_route(
+            Arc::clone(&generation),
+            &route,
+            target,
+            None,
+            timeout,
+            false,
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(second.quic_path().unwrap().1.stable_id(), first_connection);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
+            .await
+            .is_err()
+    );
+
+    let cold = registry
+        .prepare_udp_route(Arc::clone(&generation), &route, target, None, timeout, true)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    tokio::time::timeout(timeout, accepted_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(cold.quic_path().unwrap().1.stable_id(), first_connection);
+
+    let third = registry
+        .prepare_udp_route(
+            Arc::clone(&generation),
+            &route,
+            target,
+            None,
+            timeout,
+            false,
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(third.quic_path().unwrap().1.stable_id(), first_connection);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
+            .await
+            .is_err()
+    );
+
+    generation.shutdown().await;
+    server.abort();
+}

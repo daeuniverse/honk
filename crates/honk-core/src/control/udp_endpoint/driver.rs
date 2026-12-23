@@ -789,10 +789,9 @@ async fn send_followers(
 ) -> io::Result<()> {
     let source = endpoint.is_source();
     let native = endpoint.atomic_datagrams();
-    let drop_oversize = native.is_some()
-        && endpoint
-            .packet_transport()
-            .is_none_or(|p| p.quic_path().is_none());
+    let drop_oversize = endpoint.packet_transport().is_some_and(|p| {
+        p.size_rejection_is_packet_local() || (native.is_some() && p.quic_path().is_none())
+    });
     let mut burst = native.and_then(|io| source::SourceBurst::new(endpoint, io));
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
     let deadline =

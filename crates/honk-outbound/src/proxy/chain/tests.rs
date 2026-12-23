@@ -1876,6 +1876,44 @@ async fn composed_udp_refuses_every_non_tunneled_entry_before_dial() {
     }
 }
 
+#[tokio::test]
+async fn chained_ss_udp_refuses_a_tunneled_socks_association_before_dial() {
+    for first in [
+        socks5("front", "127.0.0.1", 1080),
+        shadowsocks("front", "127.0.0.1", 1081),
+    ] {
+        let middle = socks5("middle", "127.0.0.1", 1082);
+        let terminal = shadowsocks("exit", "127.0.0.1", 8080);
+        let via = chain(&[&first, &middle, &terminal]);
+        let route = route(&first, &[&first, &middle, &terminal]);
+        let id = via.id;
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(&[via, first, middle, terminal]).unwrap());
+        let registry = ProxyRegistry::default_resolver().unwrap();
+        assert!(!registry.has_shared_source_for(&generation.get(&id).unwrap()));
+        let timeout = Duration::from_secs(1);
+        for error in [
+            registry
+                .dial_udp_transport_runtime(Arc::clone(&generation), id, target(), None, timeout)
+                .await
+                .unwrap_err(),
+            registry
+                .dial_udp_route(Arc::clone(&generation), &route, target(), None, timeout)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                crate::proxy::packet_rejection(&error),
+                Some(PacketRejection::Policy)
+            );
+            assert_eq!(
+                dial_failure_scope(error.as_ref()),
+                DialFailureScope::LocalRejection
+            );
+        }
+    }
+}
+
 /// Shapes that require another connection must refuse before touching the carrier.
 #[tokio::test]
 async fn disallowed_later_hops_refuse_without_writing_to_the_carrier() {
@@ -2155,4 +2193,55 @@ async fn packet_prefix_mask_retry_releases_the_only_dial_credit() {
             .now_or_never()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn chained_ss_udp_attributes_a_refused_relay_beyond_the_carrier() {
+    let front = socks5("front", "127.0.0.1", 1080);
+    let relay = shadowsocks("relay", "127.0.0.1", 8080);
+    let exit = shadowsocks("exit", "127.0.0.1", 8081);
+    let via = chain(&[&front, &relay, &exit]);
+    let (id, refused) = (via.id, relay.id);
+    let generation = OutboundRuntimeRegistry::build(&[via, front, relay, exit]).unwrap();
+    let runtime = generation.get(&id).unwrap();
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let Some(RegisteredProtocol::Chain(handler)) = registry.find(NodeProtocol::Chain) else {
+        unreachable!()
+    };
+    let error = handler
+        .dial_chain::<(), _>(
+            runtime.chain_path().unwrap(),
+            1,
+            Duration::from_secs(1),
+            DialPurpose::Udp,
+            |_, _, _, _| async {
+                Err(IntermediateTargetFailure::dial(
+                    1,
+                    TargetFailure(anyhow::anyhow!("refused")).into(),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed_hop(&error).map(|f| (f.hop, f.node)),
+        Some((1, refused))
+    );
+    assert_eq!(
+        dial_failure_scope(error.as_ref()),
+        DialFailureScope::Prefix(1)
+    );
+}
+
+#[test]
+fn chained_ss_udp_refuses_an_xhttp_stream_prefix() {
+    let first = unsupported_tunneled_nodes()
+        .into_iter()
+        .find(Node::is_xhttp)
+        .unwrap();
+    let middle = trojan_exit("middle", "127.0.0.1", 8443);
+    let exit = shadowsocks("exit", "127.0.0.1", 8080);
+    let via = chain(&[&first, &middle, &exit]);
+    let generation = OutboundRuntimeRegistry::build(&[via.clone(), first, middle, exit]).unwrap();
+    assert!(!generation.udp_capable(&via));
 }
