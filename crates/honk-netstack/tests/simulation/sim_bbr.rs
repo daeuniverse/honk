@@ -685,8 +685,12 @@ fn bbr_mobile_dynamic_bandwidth_adapts_down_and_up() {
         "{p:?}"
     );
     assert!(m.spurious_retrans == 0 && m.rto_count <= 2, "{m:?}");
-    let (mc, pc) = run_dynamic(Bbr, 50_000_000, 5_000_000, 0.0, [2, 5, 10]);
-    assert!(pc[3] >= 38.0 && mc.rto_count == 0, "{pc:?} {mc:?}");
+}
+
+#[test]
+fn bbr_lossless_dynamic_bandwidth_recovers_rate() {
+    let (m, p) = run_dynamic(Bbr, 50_000_000, 5_000_000, 0.0, [2, 5, 10]);
+    assert!(p[3] >= 38.0 && m.rto_count == 0, "{p:?} {m:?}");
 }
 
 #[test]

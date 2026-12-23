@@ -634,11 +634,16 @@ impl Sent {
                 if d.flags & RETRANS != 0 {
                     r += n;
                 }
-                for &(lo, hi) in self.runs.iter().flat_map(|runs| &runs.spans) {
-                    assert!(
-                        d.flags & SACKED != 0 || !(seq::lt(lo, d.end_seq) && seq::lt(start, hi)),
-                        "a remembered SACK run covers only SACKed descriptors"
-                    );
+                // Plain loops: an unoptimised iterator chain here took most of a simulation's time.
+                if d.flags & SACKED == 0
+                    && let Some(runs) = &self.runs
+                {
+                    for &(lo, hi) in &runs.spans {
+                        assert!(
+                            !(seq::lt(lo, d.end_seq) && seq::lt(start, hi)),
+                            "a remembered SACK run covers only SACKed descriptors"
+                        );
+                    }
                 }
                 start = d.end_seq;
             }
