@@ -3,6 +3,7 @@ use super::*;
 use crate::proxy::packet::ReceivedBatch;
 use crate::proxy::{HopIoFailure, PacketPrefix, PacketRejection, SourceSendReadiness};
 use crate::runtime::NodeRuntime;
+use honk_config::node::MAX_CHAIN_HOPS;
 
 struct Layer {
     crypto: SsUdpCrypto,
@@ -17,33 +18,6 @@ struct Layer {
 impl Layer {
     fn overhead(&self) -> usize {
         self.crypto.overhead() + self.socks.len()
-    }
-
-    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
-        let (target, domain) = send.target(self.target, self.domain.as_deref());
-        let domain = addr::dialed_name(self.domain.as_deref(), domain);
-        let mut address = [0; MAX_SOCKS_ADDR_LEN];
-        let socks = if target == self.target && domain == self.domain.as_deref() {
-            &self.socks[..]
-        } else {
-            let len = encode_socks_addr(target, domain, &mut address)?;
-            &address[..len]
-        };
-        // DNS padding can push an otherwise valid packet past the entry's limit.
-        let padding = match self.crypto {
-            SsUdpCrypto::Legacy(_) => 0,
-            SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(target.port(), send.data.len()),
-        };
-        let size = self.crypto.overhead() + socks.len() + padding + send.data.len();
-        if size > limit {
-            return Err(PacketRejection::InvalidSize.into());
-        }
-        let mut wire = Vec::with_capacity(size);
-        match &self.crypto {
-            SsUdpCrypto::Legacy(c) => c.seal(&mut wire, socks, send.data)?,
-            SsUdpCrypto::V2022(s) => s.tx_batch()(&mut wire, socks, padding, send.data)?,
-        }
-        Ok(wire)
     }
 
     fn open(
@@ -73,7 +47,10 @@ impl SsExit {
         target: SocketAddr,
         domain: Option<&str>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(hops.len() >= 2, "SS exit requires a carrier and a server");
+        anyhow::ensure!(
+            (2..=MAX_CHAIN_HOPS).contains(&hops.len()),
+            "invalid SS exit hop count"
+        );
         let mut layers = Vec::with_capacity(hops.len() - 1);
         let (mut next, mut next_name) = (target, domain);
         for pair in hops.windows(2).rev() {
@@ -120,22 +97,51 @@ impl SsExit {
         })
     }
 
-    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
+    // None keeps an oversized packet in the inline rejection path, without boxing an I/O error.
+    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Option<Vec<u8>>> {
         let (last, relays) = self.layers.split_last().unwrap();
-        let mut limit = limit.saturating_sub(relays.iter().map(Layer::overhead).sum());
-        let mut wire = last.seal(send, limit)?;
-        for relay in relays.iter().rev() {
-            limit += relay.overhead();
-            wire = relay.seal(
-                PacketSend {
-                    destination: None,
-                    data: &wire,
-                    ..send
-                },
-                limit,
-            )?;
+        let (target, domain) = send.target(last.target, last.domain.as_deref());
+        let domain = addr::dialed_name(last.domain.as_deref(), domain);
+        let mut address = [0; MAX_SOCKS_ADDR_LEN];
+        let socks = if target == last.target && domain == last.domain.as_deref() {
+            &last.socks[..]
+        } else {
+            let len = encode_socks_addr(target, domain, &mut address)?;
+            &address[..len]
+        };
+        let layers = std::iter::once((last, socks, target.port())).chain(
+            relays
+                .iter()
+                .rev()
+                .map(|r| (r, r.socks.as_slice(), r.target.port())),
+        );
+        // Outer DNS padding can exhaust the budget. Sample it once before any
+        // layer allocates a frame or spends a packet ID.
+        let mut plan = [(0, 0); MAX_CHAIN_HOPS - 1];
+        let mut size = send.data.len();
+        for ((layer, socks, port), step) in layers.clone().zip(&mut plan) {
+            let padding = match layer.crypto {
+                SsUdpCrypto::Legacy(_) => 0,
+                SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(port, size),
+            };
+            size += layer.crypto.overhead() + socks.len() + padding;
+            *step = (size, padding);
         }
-        Ok(wire)
+        if size > limit {
+            return Ok(None);
+        }
+        let mut data = send.data;
+        let mut wire = Vec::new();
+        for ((layer, socks, _), (size, padding)) in layers.zip(plan) {
+            let mut frame = Vec::with_capacity(size);
+            match &layer.crypto {
+                SsUdpCrypto::Legacy(c) => c.seal(&mut frame, socks, data)?,
+                SsUdpCrypto::V2022(s) => s.tx_batch()(&mut frame, socks, padding, data)?,
+            }
+            wire = frame;
+            data = &wire;
+        }
+        Ok(Some(wire))
     }
 
     fn open(
@@ -228,7 +234,8 @@ impl PacketTransport for Chained {
             .exit
             .seal(send, self.carrier.max_payload_size() as usize)
         {
-            Ok(wire) => wire,
+            Ok(Some(wire)) => wire,
+            Ok(None) => return SendUdpFuture::Rejected(PacketRejection::InvalidSize),
             Err(error) => return SendUdpFuture::stateful(std::future::ready(Err(error))),
         };
         SendUdpFuture::stateful(async move {
