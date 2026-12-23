@@ -291,6 +291,30 @@ fn declared_secrets(source: &SourceSnapshot) -> Result<Vec<(String, String)>, So
     Ok(declared)
 }
 
+/// Whether credential-declaring sources changed in membership, order, or (outside `edited`) bytes.
+fn credential_sources_changed(
+    accepted: &[SourceSnapshot],
+    candidate: &[SourceSnapshot],
+    edited: Option<&HashMap<PathBuf, Arc<str>>>,
+) -> bool {
+    fn credentials<'a>(
+        sources: &'a [SourceSnapshot],
+        edited: Option<&'a HashMap<PathBuf, Arc<str>>>,
+    ) -> impl Iterator<Item = (&'a Path, Option<&'a str>)> {
+        sources
+            .iter()
+            .filter(|source| source.contains_api_secret)
+            .map(move |source| {
+                let kept = edited.is_none_or(|edited| !edited.contains_key(&source.path));
+                (
+                    source.path.as_path(),
+                    kept.then_some(source.content.as_ref()),
+                )
+            })
+    }
+    credentials(accepted, edited).ne(credentials(candidate, edited))
+}
+
 impl CandidateCheck {
     /// Why a block edit of the `edited` sources is refused: it may neither change a listener
     /// secret declaration nor add an occurrence of a secret value.
@@ -300,35 +324,34 @@ impl CandidateCheck {
         candidate: &[SourceSnapshot],
         edited: &HashMap<PathBuf, Arc<str>>,
     ) -> Option<WriteRefusal> {
-        for path in edited.keys() {
-            let before = accepted.iter().find(|source| source.path == *path);
-            let after = candidate.iter().find(|source| source.path == *path);
-            let (Some(before), Some(after)) = (before, after) else {
-                return Some(WriteRefusal::CredentialSourcesChanged);
-            };
-            match (declared_secrets(before), declared_secrets(after)) {
-                (Ok(before), Ok(after)) if before == after => {}
-                _ => return Some(WriteRefusal::ListenerSecretSource),
-            }
-            if self.secrets.more_in(&before.content, &after.content) {
-                return Some(WriteRefusal::ListenerSecretInContent);
-            }
-        }
-        // The same sources still declare secrets, and those not edited keep their bytes.
-        let credentials = |sources: &[SourceSnapshot]| -> Vec<_> {
-            sources
+        let pairs = || {
+            accepted
                 .iter()
-                .filter(|source| source.contains_api_secret)
-                .map(|source| {
-                    let kept = !edited.contains_key(&source.path);
-                    (
-                        source.path.clone(),
-                        kept.then(|| Arc::clone(&source.content)),
-                    )
+                .filter(|before| edited.contains_key(&before.path))
+                .filter_map(|before| {
+                    candidate
+                        .iter()
+                        .find(|after| after.path == before.path)
+                        .map(|after| (before, after))
                 })
-                .collect()
         };
-        (credentials(accepted) != credentials(candidate))
+        if pairs().any(|(before, after)| {
+            before.contains_api_secret != after.contains_api_secret
+                || !matches!(
+                    (declared_secrets(before), declared_secrets(after)),
+                    (Ok(before), Ok(after)) if before == after
+                )
+        }) {
+            return Some(WriteRefusal::ListenerSecretSource);
+        }
+        if pairs().any(|(before, after)| self.secrets.more_in(&before.content, &after.content)) {
+            return Some(WriteRefusal::ListenerSecretInContent);
+        }
+        let missing_edit = edited.keys().any(|path| {
+            !accepted.iter().any(|source| source.path == *path)
+                || !candidate.iter().any(|source| source.path == *path)
+        });
+        (missing_edit || credential_sources_changed(accepted, candidate, Some(edited)))
             .then_some(WriteRefusal::CredentialSourcesChanged)
     }
 
@@ -376,19 +399,6 @@ impl CandidateCheck {
             block_edits,
         }) = write
         {
-            let old_credentials: Vec<_> = accepted
-                .update
-                .sources
-                .iter()
-                .filter(|source| source.contains_api_secret)
-                .map(|source| (&source.path, &source.content))
-                .collect();
-            let new_credentials: Vec<_> = validated
-                .sources
-                .iter()
-                .filter(|source| source.contains_api_secret)
-                .map(|source| (&source.path, &source.content))
-                .collect();
             // The target's own declaration implies a changed credential set, so it goes first.
             let refusal = if let Some(edited) = block_edits {
                 self.block_edit_refusal(&accepted.update.sources, &validated.sources, edited)
@@ -401,7 +411,8 @@ impl CandidateCheck {
                 || (include_in && self.secrets.contains(&validated.sources[0].content))
             {
                 Some(WriteRefusal::ListenerSecretInContent)
-            } else if old_credentials != new_credentials {
+            } else if credential_sources_changed(&accepted.update.sources, &validated.sources, None)
+            {
                 Some(WriteRefusal::CredentialSourcesChanged)
             } else {
                 None
