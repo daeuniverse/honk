@@ -580,19 +580,16 @@ impl ChainHandler {
             return Err(PacketRejection::Policy.into());
         }
         if exit.protocol() == NodeProtocol::SS {
-            let prepared = self
-                .prepare_ss_exit(
+            return self
+                .prepare_ss_exit::<dyn PacketTransport>(
                     path,
                     handlers,
-                    target,
-                    target_domain,
+                    (target, target_domain),
                     connect_timeout,
                     speculative,
+                    |io| io,
                 )
-                .await?;
-            return Ok(PreparedUdpTransport::new(async move {
-                Ok(prepared.commit().await? as Arc<dyn PacketTransport>)
-            }));
+                .await;
         }
         self.dial_chain(
             path,
@@ -715,11 +712,16 @@ impl ChainHandler {
             .or_else(|| hop_io_failure(source))
             .or_else(|| super::failed_hop(&error).map(|f| f.hop))
             .unwrap_or(index);
-        let failure = ChainHopFailure {
-            hop,
-            node: hops[hop].node.id,
-            error,
-        };
+        Self::located_failure(purpose, hop, hops[hop].node.id, error)
+    }
+
+    fn located_failure(
+        purpose: DialPurpose,
+        hop: usize,
+        node: uuid::Uuid,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let failure = ChainHopFailure { hop, node, error };
         if purpose == DialPurpose::Udp && hop == 0 {
             UdpEntrySetupFailure(failure).into()
         } else {
@@ -727,15 +729,15 @@ impl ChainHandler {
         }
     }
 
-    async fn prepare_ss_exit(
+    async fn prepare_ss_exit<T: ?Sized + PacketTransport + 'static>(
         &self,
         path: &RouteRuntime,
         handlers: &[&RegisteredProtocol],
-        target: SocketAddr,
-        domain: Option<&str>,
+        (target, domain): (SocketAddr, Option<&str>),
         timeout: Duration,
         speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
+        project: fn(Arc<dyn MultiTargetTransport>) -> Arc<T>,
+    ) -> anyhow::Result<PreparedUdpTransport<T>> {
         let hops = path.hops();
         let index = handlers.len() - 1;
         let native_rx = matches!(
@@ -774,9 +776,19 @@ impl ChainHandler {
                 packet.map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
             },
         );
-        let prepared = without_target_milestones(Box::pin(dial)).await?;
+        let prepared = without_target_milestones(std::pin::pin!(dial)).await?;
+        let node = hops[index].node.id;
         Ok(PreparedUdpTransport::new(async move {
-            Ok(codec.attach(prepared.commit().await?, index, native_rx))
+            let carrier = prepared.commit().await.map_err(|error| {
+                if crate::fault::is_local_refusal(error.as_ref())
+                    || super::failed_hop(&error).is_some()
+                {
+                    return error;
+                }
+                let error = IntermediateTargetFailure::dial(index + 1, error);
+                Self::located_failure(DialPurpose::Udp, index, node, error)
+            })?;
+            Ok(project(codec.attach(carrier, index, native_rx)))
         }))
     }
 
@@ -906,10 +918,10 @@ impl SharedSourceOutbound for ChainHandler {
                 .prepare_ss_exit(
                     runtime.chain_path()?,
                     handlers,
-                    target,
-                    target_domain,
+                    (target, target_domain),
                     connect_timeout,
                     speculative,
+                    |io| io,
                 )
                 .await;
         }
