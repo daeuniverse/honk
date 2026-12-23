@@ -353,6 +353,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // terminal state under the registration lock before publication.
         let (sessions, provisional) = {
             let mut pool = self.pool.lock();
+            pool.initial_reservation = false;
             pool.dial_done = None;
             let sessions = pool.sessions.clone();
             let provisional = pool
@@ -362,6 +363,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 .collect::<Vec<_>>();
             (sessions, provisional)
         };
+        self.capacity_notify.notify_waiters();
         for session in provisional {
             session.close();
         }
@@ -450,6 +452,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // registration checks close late dial results safely.
         let sessions: Vec<Arc<S>> = {
             let mut pool = self.pool.lock();
+            pool.initial_reservation = false;
             pool.dial_done = None;
             let mut sessions = std::mem::take(&mut pool.sessions);
             sessions.extend(pool.provisional.drain().filter_map(|(_, session)| session));
