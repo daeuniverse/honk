@@ -666,6 +666,10 @@ pub(super) async fn run_endpoint_driver(
     let UdpDriverStart { first, followers } = initial;
     let send_timeout = tokio::time::sleep(TRANSPORT_SEND_TIMEOUT);
     tokio::pin!(send_timeout);
+    let drop_oversize = endpoint.packet_transport().is_some_and(|p| {
+        p.size_rejection_is_packet_local()
+            || (endpoint.atomic_datagrams().is_some() && p.quic_path().is_none())
+    });
     for (i, packet) in std::iter::once(first).chain(followers).enumerate() {
         let Err(failure) = send_one(
             &endpoint,
@@ -680,14 +684,15 @@ pub(super) async fn run_endpoint_driver(
         else {
             continue;
         };
-        if i != 0
-            && let PacketSendFailure::Congestion(error) = &failure
-        {
-            debug!(%error, "UDP endpoint packet dropped under send congestion");
+        let terminal = matches!(failure, PacketSendFailure::Transport(_));
+        let mut result = if i == 0 {
+            Err(failure.into_io_error())
+        } else {
+            failure.follower(drop_oversize)
+        };
+        if result.is_ok() {
             continue;
         }
-        let terminal = matches!(failure, PacketSendFailure::Transport(_));
-        let mut result = Err(failure.into_io_error());
         // Health reporting can synchronously retire the endpoint; capture Score first.
         let outcome = score_driver_outcome(&endpoint, &result);
         endpoint.finish_native_driver(&result);
@@ -705,6 +710,7 @@ pub(super) async fn run_endpoint_driver(
 
     let sender = send_followers(
         &endpoint,
+        drop_oversize,
         bare_idle,
         queue_rx,
         &stats,
@@ -781,6 +787,7 @@ pub(super) async fn reply_idle_elapsed(
 
 async fn send_followers(
     endpoint: &UdpEndpoint,
+    drop_oversize: bool,
     bare_idle: Option<ReplyIdle>,
     mut queue_rx: mpsc::Receiver<QueuedDatagram>,
     stats: &StatsManager,
@@ -789,9 +796,6 @@ async fn send_followers(
 ) -> io::Result<()> {
     let source = endpoint.is_source();
     let native = endpoint.atomic_datagrams();
-    let drop_oversize = endpoint.packet_transport().is_some_and(|p| {
-        p.size_rejection_is_packet_local() || (native.is_some() && p.quic_path().is_none())
-    });
     let mut burst = native.and_then(|io| source::SourceBurst::new(endpoint, io));
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
     let deadline =
