@@ -831,9 +831,15 @@ def named_client(transport, comm, source, target, port, payload, sport='0', rece
 
 
 def named_probe(fixture, argv0, comm, transport, source, destination, payload, *args):
-    return json.loads(tun.run('bash', '-c', 'exec -a "$0" "$@"', argv0, sys.executable, '-I', '-B',
-                             SCRIPTS / 'host-daemon-peer.py', 'named', fixture.manifest, fixture.manifest_sha,
-                             transport, comm, source, *destination, payload.hex(), *args, namespace='dut').stdout)
+    before = fixture.packets(), wg.counters(fixture.maps, 'honk_gw_stats', range(32))
+    try:
+        return json.loads(tun.run('bash', '-c', 'exec -a "$0" "$@"', argv0, sys.executable, '-I', '-B',
+                                 SCRIPTS / 'host-daemon-peer.py', 'named', fixture.manifest, fixture.manifest_sha,
+                                 transport, comm, source, *destination, payload.hex(), *args, namespace='dut').stdout)
+    except subprocess.CalledProcessError as error:
+        # A dropped packet leaves its reason in the counters and no other trace.
+        after = fixture.packets(), wg.counters(fixture.maps, 'honk_gw_stats', range(32))
+        raise AssertionError((argv0, comm, transport, destination, error.stderr[-600:], before, after)) from error
 
 
 def process_identity(fixture):
