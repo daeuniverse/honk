@@ -642,6 +642,7 @@ impl Worker {
                 if added_secret || check.secrets.more_in(&original[i].content, &doc.content) {
                     return Err(if i != index {
                         groups::protected_reference()
+                            .with_reason(WriteRefusal::ListenerSecretInContent)
                     } else {
                         denied().with_reason(WriteRefusal::ListenerSecretInContent)
                     });
