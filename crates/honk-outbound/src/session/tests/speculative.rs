@@ -393,7 +393,7 @@ async fn detached_batch_commit_publishes_all_sessions_once() {
         reservations.push(reservation);
     }
     assert_eq!(pool.live_session_count(), 0);
-    DetachedSessionReservation::commit_all(reservations).unwrap();
+    DetachedSessionReservation::commit_all(reservations, || None).unwrap();
     {
         let published = pool.pool.lock();
         assert_eq!(published.sessions.len(), 2);
@@ -434,7 +434,7 @@ async fn detached_batch_commit_publishes_draining_members_without_charging_capac
     let incumbent = ReservedTestSession::new(1);
     let incumbent_permit = incumbent.try_reserve().unwrap();
     pool.insert(&incumbent);
-    DetachedSessionReservation::commit_all(reservations).unwrap();
+    DetachedSessionReservation::commit_all(reservations, || None).unwrap();
     assert_eq!(pool.live_session_count(), 3);
     assert!(pool.pool.lock().provisional.is_empty());
     assert_eq!(sessions[0].state(), SessionState::Draining);
@@ -478,7 +478,7 @@ async fn detached_batch_commit_rejects_terminal_or_invalid_member_without_partia
         } else {
             sessions[1].close();
         }
-        assert!(DetachedSessionReservation::commit_all(reservations).is_err());
+        assert!(DetachedSessionReservation::commit_all(reservations, || None).is_err());
         assert_eq!(pool.live_session_count(), 0);
         assert!(pool.pool.lock().provisional.is_empty());
         assert!(sessions.iter().all(|session| session.is_closed()));
@@ -518,7 +518,7 @@ async fn detached_winners_at_capacity_publish_drain_only_without_disturbing_incu
             incumbents.push(incumbent);
         }
         if batch {
-            DetachedSessionReservation::commit_all(reservations).unwrap();
+            DetachedSessionReservation::commit_all(reservations, || None).unwrap();
         } else {
             for (reservation, winner) in reservations.into_iter().zip(&winners) {
                 assert!(Arc::ptr_eq(&reservation.commit().unwrap(), winner));

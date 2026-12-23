@@ -348,24 +348,22 @@ impl RequestContext<'_> {
         &self,
         lane: Option<&mut Arc<UploadLane>>,
     ) -> anyhow::Result<(Arc<XhttpSession>, RequestOwner)> {
-        let reserve = async || {
+        let reserve = || {
             self.preparation
                 .reserve(self.runtime, self.tcp.clone(), self.timeout)
-                .await
         };
         let Some(lane) = lane else {
             return reserve().await;
         };
         loop {
+            let mut replacement = None;
             if lane.session.reserved_lane_usable() {
                 let use_lane = |permit| {
-                    (
-                        lane.session.clone(),
-                        RequestOwner::Lane {
-                            _lane: lane.clone(),
-                            _use: permit,
-                        },
-                    )
+                    let owner = RequestOwner::Lane {
+                        _lane: lane.clone(),
+                        _use: permit,
+                    };
+                    (lane.session.clone(), owner)
                 };
                 if let Ok(permit) = lane.available.clone().try_acquire_owned() {
                     return Ok(use_lane(permit));
@@ -382,7 +380,10 @@ impl RequestContext<'_> {
                 };
                 tokio::select! {
                     biased;
-                    result = extra => return result,
+                    result = extra => match result {
+                        Ok(pair) if !lane.session.reserved_lane_usable() => replacement = Some(pair),
+                        result => return result,
+                    },
                     _ = lane.session.wait_until(|s| !s.reserved_lane_usable()) => {}
                     permit = lane.available.clone().acquire_owned() => {
                         return Ok(use_lane(permit.expect("an owned upload lane is never closed")));
@@ -391,7 +392,10 @@ impl RequestContext<'_> {
             }
             // Retained lanes must not pin unusable carriers inside the reusable cap.
             lane.session.begin_drain();
-            let (session, permit) = reserve().await?;
+            let (session, permit) = match replacement {
+                Some(request) => request,
+                None => reserve().await?,
+            };
             self.preparation
                 .replace_lane(lane, UploadLane::new(session, permit));
         }
@@ -411,7 +415,6 @@ impl RequestContext<'_> {
                 Err(OpenError::Draining(error)) => {
                     last_error = Some(error);
                     session.begin_drain();
-                    self.preparation.replaced(&session);
                 }
                 Err(OpenError::Session(error) | OpenError::Refused(error)) => return Err(error),
             }

@@ -110,12 +110,12 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
 }
 
 impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
-    pub(crate) fn supersede(&mut self) {
-        self.superseded = true;
+    pub(crate) fn set_superseded(&mut self, superseded: bool) {
+        self.superseded = superseded;
     }
 
-    // Replaced uploads may finish before commit. A GET sharing the carrier
-    // still needs it, even if the upload has moved to a new lane.
+    // Replaced lanes and extra POSTs can finish before commit. A shared GET
+    // or an outstanding response still needs the carrier.
     pub(crate) fn required(&self, session: &S) -> bool {
         !self.superseded || session.active_streams() != 0
     }
@@ -193,7 +193,11 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
     }
 
     /// Lock peers in address order, never a mix of parents and children.
-    pub(crate) fn commit_all(mut reservations: Vec<Self>) -> anyhow::Result<()> {
+    /// Check the candidate under those locks, before disarming any rollback slot.
+    pub(crate) fn commit_all(
+        mut reservations: Vec<Self>,
+        candidate_error: impl FnOnce() -> Option<std::io::Error>,
+    ) -> anyhow::Result<()> {
         reservations.sort_by_key(|r| Arc::as_ptr(&r.pool));
         anyhow::ensure!(
             reservations.iter().all(|r| r.pool.parent.is_some())
@@ -210,17 +214,17 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                 staged.push(Some(r.stage(pool, &mut active)?));
             }
         }
-        // Drain can close a member. Validate all final decisions while every
-        // slot is still armed; after this point publication cannot fail.
+        // Drain can close a member. Recheck the entire batch with rollback armed.
+        let mut failed = None;
         for (r, member) in reservations.iter().zip(&mut staged) {
-            if let Some(session) = member
-                && session.is_closed()
+            if let Some(session) = member.take_if(|s| s.is_closed())
+                && r.required(&session)
             {
-                if r.required(session) {
-                    return Err(session.stopped().into());
-                }
-                *member = None;
+                failed.get_or_insert_with(|| session.stopped());
             }
+        }
+        if let Some(error) = candidate_error().or(failed) {
+            return Err(error.into());
         }
         let mut staged = staged.into_iter();
         for (group, pool) in groups().zip(&mut pools) {

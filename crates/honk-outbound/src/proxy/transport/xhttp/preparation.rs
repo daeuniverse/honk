@@ -23,9 +23,9 @@ enum PhaseState {
 }
 
 impl PhaseState {
-    fn ensure_open(self) -> anyhow::Result<()> {
+    fn is_open(self) -> anyhow::Result<bool> {
         anyhow::ensure!(self != Self::Cancelled, "XHTTP preparation cancelled");
-        Ok(())
+        Ok(self == Self::Open)
     }
 }
 
@@ -37,6 +37,18 @@ struct State {
     // Only this candidate's requests and lanes clone these usage tokens.
     shared: Vec<(Arc<XhttpSession>, Arc<()>)>,
     upload: Option<Arc<XhttpSession>>,
+}
+
+impl State {
+    fn select(&mut self, carrier: &Arc<XhttpSession>) {
+        let old = self.upload.replace(carrier.clone());
+        for (session, slot) in &mut self.sessions {
+            let selected = Arc::ptr_eq(session, carrier);
+            if selected || old.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+                slot.set_superseded(!selected);
+            }
+        }
+    }
 }
 
 /// One candidate's unpublished physical sessions for one peer. Shared sessions remain pool-owned.
@@ -110,8 +122,7 @@ impl PreparationState {
             let phase = {
                 let lifecycle = self.transport.lifecycle.lock();
                 let mut state = self.state.lock();
-                state.phase.ensure_open()?;
-                if state.phase == PhaseState::Open {
+                if state.phase.is_open()? {
                     anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
                     // Once a GET is bound, a subsequent POST must not hide its death.
                     let bound = state.download_bound;
@@ -164,10 +175,11 @@ impl PreparationState {
         };
         let lifecycle = self.transport.lifecycle.lock();
         let mut state = self.state.lock();
-        state.phase.ensure_open()?;
-        if state.phase == PhaseState::Open {
+        if state.phase.is_open()? {
             anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
-            if let Some(slot) = private {
+            if let Some(mut slot) = private {
+                // After GET, new carriers are transient unless selected for upload.
+                slot.set_superseded(state.download_bound);
                 state.sessions.push((session.clone(), slot));
                 self.changed.notify_waiters();
             } else {
@@ -186,30 +198,21 @@ impl PreparationState {
                 return Ok((session, owner));
             }
         } else if let Some(slot) = private {
-            DetachedSessionReservation::commit_all(vec![slot])?;
+            slot.commit()?;
         }
         Ok((session, RequestOwner::Pool { _permit: permit }))
     }
 
     pub(super) fn select_upload(&self, carrier: &Arc<XhttpSession>) {
-        self.state.lock().upload = Some(carrier.clone());
+        self.state.lock().select(carrier);
     }
 
     pub(super) fn replace_lane(&self, lane: &mut Arc<UploadLane>, next: Arc<UploadLane>) {
-        self.replaced(&lane.session);
         let mut state = self.state.lock();
         if state.phase == PhaseState::Open {
-            state.upload = Some(next.session.clone());
+            state.select(&next.session);
         }
         *lane = next;
-    }
-
-    pub(super) fn replaced(&self, old: &Arc<XhttpSession>) {
-        for (session, reservation) in &mut self.state.lock().sessions {
-            if Arc::ptr_eq(session, old) {
-                reservation.supersede();
-            }
-        }
     }
 }
 
@@ -236,36 +239,29 @@ impl XhttpPreparation {
         let lifecycle = self.transport.lifecycle.lock();
         anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
         let mut states: Vec<_> = self.states.iter().map(|state| state.state.lock()).collect();
+        let mut reservations = Vec::new();
         let mut reused_upload = None;
         let mut failed_carrier = None;
-        for state in &states {
-            state.phase.ensure_open()?;
+        for state in &mut states {
+            anyhow::ensure!(state.phase.is_open()?, "XHTTP already committed");
+            reservations.extend(state.sessions.drain(..).map(|(_, slot)| slot));
+            let upload = state.upload.as_ref();
             for (session, usage) in &state.shared {
-                let selected = state
-                    .upload
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(s, session));
+                let selected = upload.is_some_and(|s| Arc::ptr_eq(s, session));
                 if selected {
                     reused_upload = Some(session.peer);
                 }
                 if session.is_failed_terminal() && (selected || Arc::strong_count(usage) > 1) {
-                    failed_carrier.get_or_insert(session);
+                    failed_carrier.get_or_insert_with(|| session.stopped());
                 }
             }
         }
-        // A failed POST may already have released its last shared usage token.
-        let failure = self.flow.as_deref().and_then(Flow::error);
-        if let Some(error) = failure.or_else(|| failed_carrier.map(|s| s.stopped())) {
-            return Err(error.into());
-        }
-        // One validation covers every peer: a dead carrier on either side publishes neither.
-        DetachedSessionReservation::commit_all(
-            states
-                .iter_mut()
-                .flat_map(|state| std::mem::take(&mut state.sessions))
-                .map(|(_, reservation)| reservation)
-                .collect(),
-        )?;
+        // A failing POST latches its error before releasing its last permit.
+        // Check the flow after both shared and private uses, before either peer publishes.
+        DetachedSessionReservation::commit_all(reservations, || {
+            let failure = self.flow.as_deref().and_then(Flow::error);
+            failure.or(failed_carrier)
+        })?;
         for (mut state, peer) in states.into_iter().zip(&self.states) {
             state.phase = PhaseState::Committed;
             state.shared.clear();
