@@ -62,7 +62,11 @@ impl SsUdpTransport {
                     for data in payloads.iter().take(width) {
                         let start = buf.len();
                         let result = match (&self.crypto, &mut batch) {
-                            (_, Some(seal)) => seal(buf, socks, target.port(), data),
+                            (_, Some(seal)) => {
+                                let padding =
+                                    Ss2022UdpSession::padding_len(target.port(), data.len());
+                                seal(buf, socks, padding, data)
+                            }
                             (SsUdpCrypto::Legacy(c), None) => c.seal(buf, socks, data),
                             _ => unreachable!(),
                         };

@@ -437,7 +437,7 @@ impl Ss2022UdpSession {
 
     /// Padding policy from sing-shadowsocks2: only DNS packets (port 53)
     /// shorter than 900 bytes get random padding.
-    fn padding_len(target_port: u16, payload_len: usize) -> usize {
+    pub(super) fn padding_len(target_port: u16, payload_len: usize) -> usize {
         if target_port == 53 && payload_len < MAX_PADDING_LENGTH {
             rand::rng().random_range(1..=(MAX_PADDING_LENGTH - payload_len))
         } else {
@@ -455,11 +455,10 @@ impl Ss2022UdpSession {
 
     pub(super) fn tx_batch(
         &self,
-    ) -> impl FnMut(&mut Vec<u8>, &[u8], u16, &[u8]) -> io::Result<()> + '_ {
+    ) -> impl FnMut(&mut Vec<u8>, &[u8], usize, &[u8]) -> io::Result<()> + '_ {
         let mut tx = self.tx.lock();
         let now = unix_timestamp();
-        move |wire, socks, target_port, payload| {
-            let padding = Self::padding_len(target_port, payload.len());
+        move |wire, socks, padding, payload| {
             reserve_frame(
                 wire,
                 self.header_len() + padding + socks.len() + TAG_LEN,
@@ -524,7 +523,8 @@ impl Ss2022UdpSession {
         target_port: u16,
         payload: &[u8],
     ) -> io::Result<()> {
-        self.tx_batch()(wire, socks, target_port, payload)
+        let padding = Self::padding_len(target_port, payload.len());
+        self.tx_batch()(wire, socks, padding, payload)
     }
 
     pub(super) fn rx_batch(

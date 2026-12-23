@@ -14,42 +14,33 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(
-        node: &Node,
-        peer: SocketAddr,
-        name: Option<&str>,
-        target: SocketAddr,
-        domain: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        Ok(Self {
-            crypto: SsUdpCrypto::new(node)?,
-            peer,
-            name: name.map(Into::into),
-            target,
-            domain: domain.map(Into::into),
-            socks: addr::encode_address(target, domain)?,
-            ports: Default::default(),
-        })
+    fn overhead(&self) -> usize {
+        self.crypto.overhead() + self.socks.len()
     }
 
     fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
         let (target, domain) = send.target(self.target, self.domain.as_deref());
         let domain = addr::dialed_name(self.domain.as_deref(), domain);
         let mut address = [0; MAX_SOCKS_ADDR_LEN];
-        let len = encode_socks_addr(target, domain, &mut address)?;
-        let size = self.crypto.overhead() + len + send.data.len();
+        let socks = if target == self.target && domain == self.domain.as_deref() {
+            &self.socks[..]
+        } else {
+            let len = encode_socks_addr(target, domain, &mut address)?;
+            &address[..len]
+        };
+        // DNS padding can push an otherwise valid packet past the entry's limit.
+        let padding = match self.crypto {
+            SsUdpCrypto::Legacy(_) => 0,
+            SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(target.port(), send.data.len()),
+        };
+        let size = self.crypto.overhead() + socks.len() + padding + send.data.len();
         if size > limit {
             return Err(PacketRejection::InvalidSize.into());
         }
         let mut wire = Vec::with_capacity(size);
-        let socks = &address[..len];
         match &self.crypto {
             SsUdpCrypto::Legacy(c) => c.seal(&mut wire, socks, send.data)?,
-            SsUdpCrypto::V2022(s) => s.tx_batch()(&mut wire, socks, target.port(), send.data)?,
-        }
-        // DNS padding can push an otherwise valid packet past the entry's limit.
-        if wire.len() > limit {
-            return Err(PacketRejection::InvalidSize.into());
+            SsUdpCrypto::V2022(s) => s.tx_batch()(&mut wire, socks, padding, send.data)?,
         }
         Ok(wire)
     }
@@ -87,7 +78,15 @@ impl SsExit {
         for pair in hops.windows(2).rev() {
             let node = &pair[1].node;
             let (peer, name) = PacketPrefix::peer(node.host(), node.port, pair[0].node.protocol())?;
-            layers.push(Layer::new(node, peer, name, next, next_name)?);
+            layers.push(Layer {
+                crypto: SsUdpCrypto::new(node)?,
+                peer,
+                name: name.map(Into::into),
+                target: next,
+                domain: next_name.map(Into::into),
+                socks: addr::encode_address(next, next_name)?,
+                ports: Default::default(),
+            });
             (next, next_name) = (peer, name);
         }
         layers.reverse();
@@ -120,8 +119,10 @@ impl SsExit {
 
     fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Vec<u8>> {
         let (last, relays) = self.layers.split_last().unwrap();
+        let mut limit = limit.saturating_sub(relays.iter().map(Layer::overhead).sum());
         let mut wire = last.seal(send, limit)?;
         for relay in relays.iter().rev() {
+            limit += relay.overhead();
             wire = relay.seal(
                 PacketSend {
                     destination: None,
@@ -192,13 +193,8 @@ impl PacketTransport for Chained {
         self.carrier.frame_stream_torn()
     }
     fn max_payload_size(&self) -> u16 {
-        (self.carrier.max_payload_size() as usize).saturating_sub(
-            self.exit
-                .layers
-                .iter()
-                .map(|l| l.crypto.overhead() + l.socks.len())
-                .sum(),
-        ) as u16
+        let overhead = self.exit.layers.iter().map(Layer::overhead).sum();
+        (self.carrier.max_payload_size() as usize).saturating_sub(overhead) as u16
     }
     fn size_rejection_is_packet_local(&self) -> bool {
         true
