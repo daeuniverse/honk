@@ -1455,10 +1455,16 @@ jobs:
           fi
           rustup target add aarch64-linux-android
           bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CC_aarch64_linux_android="$bin/aarch64-linux-android31-clang" \
-          CXX_aarch64_linux_android="$bin/aarch64-linux-android31-clang++" \
+          # boring-sys runs CMake twice with the toolchain file of ANDROID_NDK_HOME. The second run fails unless the
+          # compiler is the one that file names, so pass plain clang of the same NDK and the API level as a flag.
+          export ANDROID_NDK_HOME="$ndk"
+          CC_aarch64_linux_android="$bin/clang" \
+          CXX_aarch64_linux_android="$bin/clang++" \
+          CFLAGS_aarch64_linux_android="--target=aarch64-linux-android31" \
+          CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android31" \
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android31" \
           AR_aarch64_linux_android="$bin/llvm-ar" \
-          cargo check -p honk-core --no-default-features --features embedded,rprx --target aarch64-linux-android
+          cargo check -p honk-core --no-default-features --features embedded,rprx --target aarch64-linux-android --target-dir target/android
       - run: cargo check -p honk-tool
       - name: Test outbound without rprx
         run: |
