@@ -357,17 +357,20 @@ async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
     let (carrier, mut peer) = tokio::io::duplex(26);
     let handler = crate::proxy::RegisteredProtocol::VLess(Arc::new(VLessHandler::new()));
     let transport = handler
-        .dial_chain_packet(
+        .prepare_chain_packet(
             runtime,
-            Box::new(carrier),
-            target,
-            None,
+            Some(Box::new(carrier)),
+            (target, None),
             crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
             UdpExit {
                 index: 1,
                 tls_handoff: false,
             },
+            false,
         )
+        .await
+        .unwrap()
+        .commit()
         .await
         .unwrap();
     let current = AtomicBool::new(true);

@@ -41,14 +41,14 @@ pub(super) struct UdpExit {
 
 impl UdpExit {
     fn from_hops(hops: &[Arc<NodeRuntime>]) -> Self {
+        Self::new(hops.len() - 1, hops.iter().map(|h| &*h.node))
+    }
+
+    fn new<'a>(index: usize, hops: impl DoubleEndedIterator<Item = &'a Node>) -> Self {
         // Walk through pass-through writers to the first layer that takes custody.
-        let tls_handoff = hops
-            .iter()
-            .rev()
-            .find_map(|hop| udp_writer_handoff(&hop.node));
         Self {
-            index: hops.len() - 1,
-            tls_handoff: tls_handoff.unwrap_or(false),
+            index,
+            tls_handoff: hops.rev().find_map(udp_writer_handoff).unwrap_or(false),
         }
     }
 }
@@ -171,30 +171,28 @@ impl PacketPrefix {
             )
             .await?;
             let options = remaining(options, deadline);
-            let packet = match stream {
-                Some(stream) => handler.dial_chain_packet(
-                    last.clone(),
-                    stream,
-                    peer,
-                    domain,
-                    options,
-                    UdpExit {
-                        index,
-                        tls_handoff: self
-                            .legs
-                            .iter()
-                            .rev()
-                            .find_map(|(h, _)| udp_writer_handoff(&h.node))
-                            .unwrap_or(false),
-                    },
-                ),
-                None => handler.dial_packet_entry(
-                    last.clone(),
-                    peer,
-                    domain,
-                    options.connect_timeout,
-                    speculative,
-                ),
+            let packet = async {
+                let hop = last.clone();
+                let Some(stream) = stream else {
+                    let timeout = options.connect_timeout;
+                    return handler
+                        .dial_packet_entry(hop, peer, domain, timeout, speculative)
+                        .await;
+                };
+                // Unlike a terminal UDP exit, this carrier must run for the QUIC handshake.
+                let exit = UdpExit::new(index, self.legs.iter().map(|(h, _)| &*h.node));
+                handler
+                    .prepare_chain_packet(
+                        hop,
+                        Some(stream),
+                        (peer, domain),
+                        options,
+                        exit,
+                        speculative,
+                    )
+                    .await?
+                    .commit()
+                    .await
             };
             let packet = hop_scope(last, without_target_milestones(packet))
                 .await
@@ -940,7 +938,6 @@ impl SharedSourceOutbound for ChainHandler {
             },
         )
         .await
-        .map(PreparedUdpTransport::ready)
     }
 }
 

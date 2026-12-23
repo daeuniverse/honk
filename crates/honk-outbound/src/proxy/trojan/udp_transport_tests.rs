@@ -748,6 +748,9 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
             },
         ))
         .await
+        .unwrap()
+        .commit()
+        .await
         .unwrap();
     assert_eq!(
         crate::proxy::request_observation_support::milestones(

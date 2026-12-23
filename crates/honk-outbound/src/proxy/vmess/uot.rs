@@ -101,20 +101,20 @@ impl VmessHandler {
         }))
     }
 
-    pub(in crate::proxy) async fn open_uot_over(
+    pub(in crate::proxy) async fn prepare_uot_over(
         node: &Node,
         carrier: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
         domain: Option<&str>,
         options: TunnelDialOptions,
         exit: Option<chain::UdpExit>,
-    ) -> anyhow::Result<Arc<StreamUotTransport>> {
+    ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<Arc<StreamUotTransport>> + use<>> {
         if !node.supports_tunneled_udp() {
             return Err(TunnelUnsupported("vmess udp").into());
         }
         let request = UotRequest::new(node, target, domain, true)?;
         let carrier = transport::wrap_tunnel(node, carrier, options).await?;
-        request.start(carrier, None, exit, transport::TransportPreparation::none())
+        Ok(move || request.start(carrier, None, exit, transport::TransportPreparation::none()))
     }
 }
 
@@ -174,7 +174,9 @@ impl PacketOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
+        let start =
+            Self::prepare_uot_over(&runtime.node, carrier, target, domain, options, None).await?;
+        Ok(start()?)
     }
 }
 
@@ -208,6 +210,8 @@ impl SharedSourceOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
+        let start =
+            Self::prepare_uot_over(&runtime.node, carrier, target, domain, options, None).await?;
+        Ok(start()?)
     }
 }

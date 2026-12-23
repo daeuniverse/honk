@@ -1,4 +1,5 @@
-use super::chain::ChainHandler;
+use super::chain::{ChainHandler, UdpExit};
+use super::trojan::TrojanHandler;
 use super::{
     AsyncReadWrite, DirectMark, MultiTargetTransport, PacketOutbound, PacketTransport,
     PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceContext,
@@ -6,6 +7,7 @@ use super::{
     WarmableOutbound,
 };
 use crate::runtime::NodeRuntime;
+use crate::runtime::flow_observation::without_target_milestones;
 use futures_util::future::BoxFuture;
 use honk_config::{node::Node, types::NodeProtocol};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -235,96 +237,77 @@ impl RegisteredProtocol {
         carrier: Option<Box<dyn AsyncReadWrite>>,
         (target, domain): (SocketAddr, Option<&str>),
         options: TunnelDialOptions,
-        exit: super::chain::UdpExit,
+        exit: UdpExit,
         speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport> {
         // Only authoritative QUIC needs the existing generation client. Even
         // an authoritative XHTTP or VMess carrier must wait for UDP commit.
         let timeout = options.connect_timeout;
-        let packet = match carrier {
-            Some(stream) => self.dial_chain_packet(hop, stream, target, domain, options, exit),
-            None if !speculative && hop.node.datagram_ingress() => {
-                self.dial_udp_transport_runtime(hop, target, domain, timeout)
-            }
-            None => {
+        let Some(stream) = carrier else {
+            if !speculative && hop.node.datagram_ingress() {
                 return self
-                    .dial_udp_transport_speculative_runtime(hop, target, domain, timeout)
-                    .await;
+                    .dial_udp_transport_runtime(hop, target, domain, timeout)
+                    .await
+                    .map(PreparedUdpTransport::ready);
             }
+            return self
+                .dial_udp_transport_speculative_runtime(hop, target, domain, timeout)
+                .await;
         };
-        packet.await.map(PreparedUdpTransport::ready)
-    }
-
-    pub(super) fn dial_chain_packet<'a>(
-        &'a self,
-        runtime: Arc<NodeRuntime>,
-        carrier: Box<dyn AsyncReadWrite>,
-        target: SocketAddr,
-        domain: Option<&'a str>,
-        options: TunnelDialOptions,
-        exit: super::chain::UdpExit,
-    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn PacketTransport>>> {
+        // Keep large tunnel handshakes off each nested QUIC prefix's stack.
+        let exit = Some(exit);
         with_rprx! { chain if let Self::VLess(handler) = self {
-            return Box::pin(handler.dial_udp_hop(runtime, carrier, target, domain, options, Some(exit)));
+            return Box::pin(handler.dial_udp_hop(hop, stream, target, domain, options, exit))
+                .await.map(PreparedUdpTransport::ready);
         } }
         with_rprx! { chain if matches!(self, Self::VMess) {
-            return Box::pin(async move {
-                let packet = super::vmess::VmessHandler::open_uot_over(
-                    &runtime.node, carrier, target, domain, options, Some(exit),
-                ).await?;
-                Ok(packet as Arc<dyn PacketTransport>)
-            });
+            let open = super::vmess::VmessHandler::prepare_uot_over(
+                &hop.node, stream, target, domain, options, exit,
+            );
+            let start = Box::pin(open).await?;
+            return Ok(PreparedUdpTransport::new(async move {
+                Ok(start()? as Arc<dyn PacketTransport>)
+            }));
         } }
-        if matches!(self, Self::Trojan) {
-            return Box::pin(async move {
-                Ok(super::trojan::TrojanHandler::open_udp_over(
-                    &runtime.node,
-                    carrier,
-                    target,
-                    domain,
-                    options,
-                    Some(exit),
-                )
-                .await? as Arc<dyn PacketTransport>)
-            });
-        }
-        self.dial_udp_over(runtime, carrier, target, domain, options)
+        let io: Arc<dyn PacketTransport> = if matches!(self, Self::Trojan) {
+            let open =
+                TrojanHandler::open_udp_over(&hop.node, stream, target, domain, options, exit);
+            Box::pin(open).await?
+        } else {
+            self.dial_udp_over(hop, stream, target, domain, options)
+                .await?
+        };
+        Ok(PreparedUdpTransport::ready(io))
     }
 
-    pub(super) fn prepare_chain_source<'a>(
-        &'a self,
-        runtime: Arc<NodeRuntime>,
-        carrier: Box<dyn AsyncReadWrite>,
+    pub(super) async fn prepare_chain_source(
+        &self,
+        hop: Arc<NodeRuntime>,
+        stream: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
-        domain: Option<&'a str>,
+        domain: Option<&str>,
         options: TunnelDialOptions,
-        exit: super::chain::UdpExit,
-    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn MultiTargetTransport>>> {
+        exit: UdpExit,
+    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
+        let exit = Some(exit);
         with_rprx! { chain if matches!(self, Self::VMess) {
-            return Box::pin(async move {
-                let open = super::vmess::VmessHandler::open_uot_over(
-                    &runtime.node, carrier, target, domain, options, Some(exit),
-                );
-                let source = crate::runtime::flow_observation::without_target_milestones(open).await?;
-                Ok(source as Arc<dyn MultiTargetTransport>)
-            });
+            let open = super::vmess::VmessHandler::prepare_uot_over(
+                &hop.node, stream, target, domain, options, exit,
+            );
+            let start = without_target_milestones(Box::pin(open)).await?;
+            return Ok(PreparedUdpTransport::new(async move {
+                Ok(start()? as Arc<dyn MultiTargetTransport>)
+            }));
         } }
-        if matches!(self, Self::Trojan) {
-            return Box::pin(async move {
-                Ok(crate::runtime::flow_observation::without_target_milestones(
-                    super::trojan::TrojanHandler::open_udp_over(
-                        &runtime.node,
-                        carrier,
-                        target,
-                        domain,
-                        options,
-                        Some(exit),
-                    ),
-                )
-                .await? as Arc<dyn MultiTargetTransport>)
-            });
-        }
-        self.prepare_shared_source_over(runtime, carrier, target, domain, options)
+        let io: Arc<dyn MultiTargetTransport> = if matches!(self, Self::Trojan) {
+            let open =
+                TrojanHandler::open_udp_over(&hop.node, stream, target, domain, options, exit);
+            without_target_milestones(Box::pin(open)).await?
+        } else {
+            self.prepare_shared_source_over(hop, stream, target, domain, options)
+                .await?
+        };
+        Ok(PreparedUdpTransport::ready(io))
     }
 
     pub fn leaf_shared_source_key(&self, node: &Node, port: u16) -> Option<super::SharedSourceKey> {
