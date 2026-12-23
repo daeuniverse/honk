@@ -835,35 +835,6 @@ impl<T: ?Sized + Send + Sync + 'static> PreparedUdpTransport<T> {
         self.commit.await
     }
 }
-pub(super) async fn prepare_detached_quic_transport<T, P, F, Fut>(
-    runtime: Arc<crate::runtime::NodeRuntime>,
-    client: Arc<T>,
-    prepare: F,
-) -> anyhow::Result<PreparedUdpTransport<P>>
-where
-    T: crate::runtime::QuicRuntimeClient,
-    P: ?Sized + PacketTransport + 'static,
-    F: FnOnce(Arc<T>) -> Fut,
-    Fut: Future<Output = anyhow::Result<Arc<P>>>,
-{
-    if !matches!(runtime.runtime, crate::runtime::ProtocolRuntime::Quic(_)) {
-        anyhow::bail!("node '{}' has no QUIC runtime", runtime.node.name);
-    }
-    let task_scope = runtime.task_scope();
-    let transport = {
-        let operation = std::pin::pin!(prepare(Arc::clone(&client)));
-        runtime.scope_tasks(operation).await?
-    };
-    Ok(PreparedUdpTransport::new(task_scope.scope_owned(
-        async move {
-            let crate::runtime::ProtocolRuntime::Quic(quic) = &runtime.runtime else {
-                anyhow::bail!("node '{}' lost its QUIC runtime", runtime.node.name);
-            };
-            quic.publish_client(client).await?;
-            Ok(transport)
-        },
-    )))
-}
 
 // TCP streams and UDP views share the generation client. Only target views
 // own request observation. A speculative UDP exit publishes at commit.
@@ -926,9 +897,17 @@ macro_rules! quic_udp_outbound {
             ) -> anyhow::Result<super::PreparedUdpTransport<P>> {
                 let slot = runtime.quic()?;
                 let client = self.build_client(&runtime.node, Some((slot, true))).await?;
-                super::prepare_detached_quic_transport(runtime, client, |client| async move {
-                    self.udp_transport_via_client(client, target, domain, timeout, observe).await.map(project)
-                }).await
+                let transport = {
+                    let open = std::pin::pin!(self.udp_transport_via_client(
+                        Arc::clone(&client), target, domain, timeout, observe,
+                    ));
+                    project(runtime.scope_tasks(open).await?)
+                };
+                let scope = runtime.task_scope();
+                Ok(super::PreparedUdpTransport::new(scope.scope_owned(async move {
+                    runtime.quic()?.publish_client(client, |c| c.quic.promote()).await?;
+                    Ok(transport)
+                })))
             }
 
             $vis async fn prepare_udp_source(

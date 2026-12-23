@@ -225,7 +225,11 @@ impl QuicRuntime {
     /// the winning transport already owns its connection/state clones. There
     /// is no await after slot mutation, so cancellation cannot publish a
     /// client without completing the commit.
-    pub(crate) async fn publish_client<T>(&self, client: Arc<T>) -> anyhow::Result<()>
+    pub(crate) async fn publish_client<T>(
+        &self,
+        client: Arc<T>,
+        on_publish: fn(&T),
+    ) -> anyhow::Result<()>
     where
         T: QuicRuntimeClient,
     {
@@ -244,19 +248,17 @@ impl QuicRuntime {
                 .into_erased()
                 .downcast::<T>()
                 .map_err(|_| anyhow::anyhow!("QUIC client slot type mismatch"))?;
-            if state.metrics_enabled {
-                client
-                    .enable_metrics(Arc::clone(&self.transport_quality))
-                    .await;
-            }
-            return Ok(());
         }
         if state.metrics_enabled {
             client
                 .enable_metrics(Arc::clone(&self.transport_quality))
                 .await;
         }
-        state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        // The slot lock keeps reconnects from observing a still-detached winner.
+        if state.client.is_none() {
+            on_publish(&client);
+            state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        }
         Ok(())
     }
 

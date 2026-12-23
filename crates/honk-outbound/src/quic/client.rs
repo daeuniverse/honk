@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter, canonical_direct_peer};
@@ -42,7 +43,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             server_host: server_host.into(),
             server_port,
             config,
-            prefix: runtime.and_then(|(r, detached)| r.prefix.clone().map(|p| (p, detached))),
+            prefix: runtime
+                .and_then(|(r, detached)| r.prefix.clone().map(|p| (p, detached.into()))),
             udp_filter_factory: None,
             flow_control_profiles: runtime.map_or_else(
                 || Arc::new(AdaptiveFlowProfiles::default()),
@@ -59,6 +61,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 quality: None,
                 closed: false,
             }),
+        }
+    }
+
+    pub(crate) fn promote(&self) {
+        if let Some((_, detached)) = &self.prefix {
+            detached.store(false, Ordering::Release);
         }
     }
 
@@ -179,7 +187,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
                 let packet = prefix
-                    .open(remote, domain, connect_timeout, *detached)
+                    .open(
+                        remote,
+                        domain,
+                        connect_timeout,
+                        detached.load(Ordering::Acquire),
+                    )
                     .await?;
                 prefix.live()?;
                 let filter = self.udp_filter_factory.as_ref().map(|factory| factory());

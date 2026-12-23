@@ -46,7 +46,6 @@ pub use outbound::{
     PacketOutbound, ProbeableOutbound, SharedSourceContext, SharedSourceKey, SharedSourceOutbound,
     TcpOutbound, TunnelDialOptions, WarmOutcome, WarmRequirement, WarmableOutbound,
 };
-use packet::prepare_detached_quic_transport;
 pub use packet::{
     AtomicDatagrams, BatchSendError, DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport,
     PacketAuthority, PacketOperation, PacketSend, PacketSlots, PacketTransport,
