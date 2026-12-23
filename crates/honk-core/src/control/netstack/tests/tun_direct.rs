@@ -391,7 +391,8 @@ async fn direct_keeps_scatter_output_while_a_proxy_writes() {
         if progress == 8192 {
             break;
         }
-        tokio::task::yield_now().await;
+        // A runtime worker must poll epoll before the socket reads as ready.
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert_eq!(progress, 8192);
     assert_eq!(scope.0.protocol().unwrap().shared_apps, 1);
