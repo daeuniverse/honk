@@ -411,7 +411,9 @@ impl XhttpRuntime {
                     .await?;
                 let download = Upload::download(download);
                 // Reserve alongside GET so one-request peers cannot strand the upload.
-                let (session, permit) = preparation.reserve(runtime, tcp.clone(), timeout).await?;
+                let (session, permit) = preparation
+                    .reserve(runtime, tcp.clone(), timeout, false)
+                    .await?;
                 (download, Upload::Packet(UploadLane::new(session, permit)))
             }
         };

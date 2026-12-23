@@ -32,6 +32,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// detached dial is never spawned by the pool: aborting its caller drops
     /// the reservation and therefore the dial/session with it.
     pub async fn checkout_speculative(self: &Arc<Self>) -> anyhow::Result<SpeculativeCheckout<S>> {
+        self.checkout_with_parent_wait(false).await
+    }
+
+    pub(crate) async fn checkout_with_parent_wait(
+        self: &Arc<Self>,
+        wait_for_parent: bool,
+    ) -> anyhow::Result<SpeculativeCheckout<S>> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         loop {
             let capacity_changed = self.capacity_notify.notified();
@@ -45,16 +52,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 Detached(u64),
             }
             let step = self.admit(|pool, parent_full| {
-                let step = if let Some((session, permit)) =
-                    pool.sessions.iter().find_map(|session| {
-                        if session.state() != SessionState::Active {
-                            return None;
-                        }
-                        let session = Arc::clone(session);
-                        self.try_reserve(&session).map(|permit| (session, permit))
-                    }) {
-                    Step::Shared(session, permit)
-                } else if let Some((_, done)) = &pool.dial_done {
+                for session in &pool.sessions {
+                    if session.state() == SessionState::Active
+                        && let Some(permit) = self.try_reserve(session)
+                    {
+                        return Ok(Step::Shared(session.clone(), permit));
+                    }
+                }
+                let step = if let Some((_, done)) = &pool.dial_done {
                     // A normal offer already owns capacity for this dial;
                     // wait rather than oversubscribe the hard cap.
                     Step::Wait(done.subscribe())
@@ -64,7 +69,9 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     .filter(|wait| *wait > Duration::ZERO)
                 {
                     Step::Backoff(wait)
-                } else if pool.reserved_slots() >= self.config.max_sessions {
+                } else if pool.reserved_slots() >= self.config.max_sessions
+                    || (parent_full && wait_for_parent)
+                {
                     Step::Capacity
                 } else if parent_full {
                     return Err(crate::proxy::PacketRejection::Capacity.into());

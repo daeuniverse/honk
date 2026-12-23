@@ -9,7 +9,7 @@ use super::{MAX_CARRIERS, XhttpRuntime, XhttpSession};
 use crate::runtime::NodeRuntime;
 use crate::runtime::flow_observation::{self, FlowObserver};
 use crate::session::{
-    DetachedSessionReservation, ManagedSession, SessionPermit, SessionState, SpeculativeCheckout,
+    DetachedSessionReservation, ManagedSession, SessionPermit, SpeculativeCheckout,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl PreparationState {
         })
     }
 
-    async fn cancelled(&self) {
+    async fn cancellation_error(&self) -> anyhow::Error {
         loop {
             let changed = self.changed.notified();
             let lifecycle_changed = self.transport.lifecycle_changed.notified();
@@ -66,15 +66,11 @@ impl PreparationState {
                     || (lifecycle.is_retired() && state.phase != PhaseState::Committed)
                     || lifecycle.phase == Phase::ShuttingDown
                 {
-                    return;
+                    break;
                 }
             }
             tokio::select! { _ = changed => {}, _ = lifecycle_changed => {} }
         }
-    }
-
-    async fn cancellation_error(&self) -> anyhow::Error {
-        self.cancelled().await;
         anyhow::anyhow!("XHTTP preparation cancelled")
     }
 
@@ -83,6 +79,7 @@ impl PreparationState {
         runtime: &Arc<NodeRuntime>,
         tcp: Arc<Mutex<Option<TcpStream>>>,
         timeout: Duration,
+        optional: bool,
     ) -> anyhow::Result<(Arc<XhttpSession>, SessionPermit<XhttpSession>)> {
         loop {
             let changed = self.changed.notified();
@@ -98,15 +95,10 @@ impl PreparationState {
                 }
                 let closed: Vec<_> = state
                     .sessions
-                    .extract_if(.., |(session, _)| session.state() == SessionState::Closed)
+                    .extract_if(.., |(session, _)| session.is_closed())
                     .collect();
-                let sessions: [Option<Arc<XhttpSession>>; MAX_CARRIERS] =
-                    std::array::from_fn(|index| {
-                        state
-                            .sessions
-                            .get(index)
-                            .map(|(session, _)| session.clone())
-                    });
+                let mut live = state.sessions.iter().map(|(session, _)| session.clone());
+                let sessions: [_; MAX_CARRIERS] = std::array::from_fn(|_| live.next());
                 (committed, sessions, closed)
             };
             drop(closed);
@@ -124,14 +116,13 @@ impl PreparationState {
                 continue;
             }
             for session in sessions.iter().flatten() {
-                if session.state() == SessionState::Active
-                    && let Some(permit) = self.peer.pool.try_reserve(session)
-                {
+                if let Some(permit) = self.peer.pool.try_reserve(session) {
                     return Ok((session.clone(), permit));
                 }
             }
+            let checkout = self.peer.pool.checkout_with_parent_wait(optional);
             let checkout = tokio::select! {
-                result = flow_observation::without(self.peer.pool.checkout_speculative()) => result?,
+                result = flow_observation::without(checkout) => result?,
                 error = self.cancellation_error() => return Err(error),
                 _ = &mut changed => continue,
                 _ = wakeups.next(), if !wakeups.is_empty() => continue,

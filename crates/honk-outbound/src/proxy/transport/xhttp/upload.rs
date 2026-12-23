@@ -385,33 +385,34 @@ pub(super) struct RequestContext<'a> {
 }
 
 impl RequestContext<'_> {
-    async fn reserve(&self) -> anyhow::Result<(Arc<XhttpSession>, SessionPermit<XhttpSession>)> {
-        self.preparation
-            .reserve(self.runtime, self.tcp.clone(), self.timeout)
-            .await
-    }
     async fn reserve_request(
         &self,
         lane: Option<&mut Arc<UploadLane>>,
     ) -> anyhow::Result<(Arc<XhttpSession>, RequestOwner)> {
+        let reserve = async |optional| {
+            self.preparation
+                .reserve(self.runtime, self.tcp.clone(), self.timeout, optional)
+                .await
+        };
         let Some(lane) = lane else {
-            let (session, permit) = self.reserve().await?;
+            let (session, permit) = reserve(false).await?;
             return Ok((session, RequestOwner::Pool { _permit: permit }));
         };
         if !lane.session.reserved_lane_usable() {
             // Retained lanes must not pin unusable carriers inside the reusable cap.
             lane.session.begin_drain();
-            let (session, permit) = self.reserve().await?;
+            let (session, permit) = reserve(false).await?;
             *lane = UploadLane::new(session, permit);
         }
         let owner_lane = lane.clone();
-        // Race reservations, never HEADERS: losing admission has no bytes to replay.
+        // Only this extra reservation can wait for parent capacity: the lane
+        // may win instead. Race reservations, never accepted HEADERS.
         tokio::select! {
             biased;
             permit = owner_lane.available.clone().acquire_owned() => {
                 Ok((owner_lane.session.clone(), RequestOwner::Lane { _lane: owner_lane, _use: permit.expect("an owned upload lane is never closed") }))
             }
-            extra = self.reserve() => {
+            extra = reserve(true) => {
                 let (session, permit) = extra?;
                 Ok((session, RequestOwner::Pool { _permit: permit }))
             }
