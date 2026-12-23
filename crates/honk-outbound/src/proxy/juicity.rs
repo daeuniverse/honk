@@ -407,6 +407,10 @@ impl std::fmt::Debug for JuicityUdpTransport {
 }
 
 impl PacketTransport for JuicityUdpTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
         Some(self)
     }
@@ -461,10 +465,6 @@ impl MultiTargetTransport for JuicityUdpTransport {
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some(self.state._conn.remote_address())
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
     }
 }
 

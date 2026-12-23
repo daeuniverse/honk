@@ -187,6 +187,9 @@ impl PacketTransport for Chained {
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
+    fn frame_stream_torn(&self) -> bool {
+        self.carrier.frame_stream_torn()
+    }
     fn max_payload_size(&self) -> u16 {
         (self.carrier.max_payload_size() as usize).saturating_sub(
             self.exit
@@ -306,18 +309,8 @@ impl MultiTargetTransport for Chained {
     }
     fn send_usable(&self) -> SourceSendReadiness<'_> {
         self.entry().map_or_else(
-            || {
-                futures_util::future::Either::Left(std::future::ready(
-                    !self.carrier.fixed_frame_stream_torn(),
-                ))
-            },
+            || futures_util::future::Either::Left(std::future::ready(!self.frame_stream_torn())),
             |io| io.send_usable(),
-        )
-    }
-    fn frame_stream_torn(&self) -> bool {
-        self.entry().map_or_else(
-            || self.carrier.fixed_frame_stream_torn(),
-            |io| io.frame_stream_torn(),
         )
     }
 }

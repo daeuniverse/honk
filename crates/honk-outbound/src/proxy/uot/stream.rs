@@ -301,6 +301,10 @@ impl std::fmt::Debug for StreamUotTransport {
 }
 
 impl PacketTransport for StreamUotTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
         Some(self)
     }
@@ -377,10 +381,6 @@ impl MultiTargetTransport for StreamUotTransport {
         self.budget
             .as_ref()
             .is_some_and(|b| b.remaining.load(Ordering::Acquire) == 0)
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
     }
 }
 

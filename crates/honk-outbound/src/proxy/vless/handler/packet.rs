@@ -74,7 +74,7 @@ impl std::fmt::Debug for VlessConnectedTransport {
 }
 
 impl PacketTransport for VlessConnectedTransport {
-    fn fixed_frame_stream_torn(&self) -> bool {
+    fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }
 

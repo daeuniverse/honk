@@ -218,8 +218,9 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
         None
     }
-    /// A fixed-target carrier may lose framing if a write is cancelled mid-packet.
-    fn fixed_frame_stream_torn(&self) -> bool {
+    /// Whether a cancelled frame write has torn this transport's reliable
+    /// stream, so every later send fails with [`super::FrameInterrupted`].
+    fn frame_stream_torn(&self) -> bool {
         false
     }
     /// Maximum application datagram the carrier can accept for its relay target.
@@ -561,11 +562,6 @@ pub trait MultiTargetTransport: PacketTransport {
     fn carrier_addr(&self) -> Option<SocketAddr> {
         None
     }
-    /// Whether a cancelled frame write has torn this transport's reliable
-    /// stream, so every later send fails with [`super::FrameInterrupted`].
-    fn frame_stream_torn(&self) -> bool {
-        false
-    }
 }
 
 pub(super) const RETAINED_FRAME_BYTES: usize = 8 * 1024;
@@ -713,6 +709,12 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
     }
     fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
         self.inner.multi_target()
+    }
+    fn frame_stream_torn(&self) -> bool {
+        self.inner.frame_stream_torn()
+    }
+    fn size_rejection_is_packet_local(&self) -> bool {
+        self.inner.size_rejection_is_packet_local()
     }
     fn max_payload_size(&self) -> u16 {
         self.inner.max_payload_size()
