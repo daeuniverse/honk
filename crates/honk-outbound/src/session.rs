@@ -367,6 +367,7 @@ pub struct DetachedSessionReservation<S: ManagedSession + 'static> {
     pool: Arc<SessionPool<S>>,
     slot_id: u64,
     active: bool,
+    superseded: bool,
 }
 
 /// Pool state.
@@ -442,7 +443,11 @@ impl<S: ManagedSession> KeyPool<S> {
     }
 
     fn reserved_slots(&self) -> usize {
-        self.active_slots() + self.provisional.len()
+        let provisional = self.provisional.values().filter(|slot| {
+            slot.as_ref()
+                .is_none_or(|s| s.state() == SessionState::Active)
+        });
+        self.active_slots() + provisional.count()
     }
 
     fn min_idle(&self) -> usize {
@@ -600,6 +605,10 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             (config.dial_backoff.saturating_mul(1u32 << shift)).min(config.max_dial_backoff);
         pool.next_dial_at = Some(Instant::now() + backoff);
         backoff
+    }
+
+    pub(crate) fn capacity_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.capacity_notify.notified()
     }
 
     pub(crate) fn try_reserve(&self, session: &Arc<S>) -> Option<SessionPermit<S>> {

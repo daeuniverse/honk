@@ -3,8 +3,7 @@ use super::request::{RequestTemplate, ResolvedMode, sample};
 use super::session::connect;
 use super::stream::{Flow, FlowPermit, FlushBarriers, XhttpStream};
 use super::upload::{
-    RequestContext, Upload, UploadLane, UploadRequest, carrier_closed, packet_upload,
-    streaming_upload,
+    RequestContext, Upload, UploadLane, UploadRequest, packet_upload, streaming_upload,
 };
 use super::{MAX_CARRIERS, MAX_REQUESTS, STREAM_WRITE, XhttpPreparation, XhttpSession};
 use crate::proxy::{
@@ -392,29 +391,28 @@ impl XhttpRuntime {
                     .await?;
                 Upload::stream_one(request)
             }
-            ResolvedMode::StreamUp => {
+            ResolvedMode::StreamUp | ResolvedMode::PacketUp => {
                 let download = get_context
                     .request_with_retry(get.request(&session, None, false, None)?, true, None)
                     .await?;
                 let download = Upload::download(download);
-                let upload = context
-                    .request_with_retry(template.request(&session, None, true, None)?, false, None)
-                    .await?;
-                (
-                    download,
-                    Upload::Streaming(UploadRequest::from_request(upload)),
-                )
-            }
-            ResolvedMode::PacketUp => {
-                let download = get_context
-                    .request_with_retry(get.request(&session, None, false, None)?, true, None)
-                    .await?;
-                let download = Upload::download(download);
-                // Reserve alongside GET so one-request peers cannot strand the upload.
-                let (session, permit) = preparation
-                    .reserve(runtime, tcp.clone(), timeout, false)
-                    .await?;
-                (download, Upload::Packet(UploadLane::new(session, permit)))
+                preparation.bind_download();
+                let upload = if template.mode == ResolvedMode::PacketUp {
+                    // Reserve alongside GET so one-request peers cannot strand the upload.
+                    let (session, permit) =
+                        preparation.reserve(runtime, tcp.clone(), timeout).await?;
+                    Upload::Packet(UploadLane::new(session, permit))
+                } else {
+                    let request = context
+                        .request_with_retry(
+                            template.request(&session, None, true, None)?,
+                            false,
+                            None,
+                        )
+                        .await?;
+                    Upload::Streaming(UploadRequest::from_request(request))
+                };
+                (download, upload)
             }
         };
         anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
@@ -456,7 +454,9 @@ impl XhttpRuntime {
             };
             let result = tokio::select! {
                 result = upload => result,
-                error = carrier_closed(download_session) => Err(error),
+                // Clean GOAWAY preserves buffered GET EOF and other upload carriers.
+                // Explicit shutdown still publishes Closed and wakes this observer.
+                _ = download_session.wait_until(XhttpSession::is_failed_terminal) => Err(download_session.stopped()),
             };
             if let Err(error) = result {
                 driver_flow.fail(error);

@@ -4,6 +4,7 @@ use super::response::{ResponseReader, clone_error};
 use super::session::{QueueProgress, QueuedData, Request, RequestOwner};
 use super::stream::Flow;
 use super::{MAX_PIPELINE, XhttpSession};
+use crate::proxy::{PacketRejection, packet_rejection};
 use crate::runtime::NodeRuntime;
 use crate::session::{ManagedSession, OpenError, SessionPermit};
 use bytes::Bytes;
@@ -193,21 +194,6 @@ pub(super) async fn send_body(
     }
 }
 
-pub(super) async fn carrier_closed(session: Arc<XhttpSession>) -> io::Error {
-    loop {
-        let changed = session.progress.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        // A clean GOAWAY completion does not invalidate buffered GET EOF or
-        // uploads already using another carrier. Explicit shutdown still wakes
-        // this observer and publishes the ordinary Closed state.
-        if session.is_failed_terminal() {
-            return session.stopped();
-        }
-        changed.await;
-    }
-}
-
 pub(super) async fn drain_response(
     response: h2::client::ResponseFuture,
     session: Arc<XhttpSession>,
@@ -389,33 +375,42 @@ impl RequestContext<'_> {
         &self,
         lane: Option<&mut Arc<UploadLane>>,
     ) -> anyhow::Result<(Arc<XhttpSession>, RequestOwner)> {
-        let reserve = async |optional| {
+        let reserve = async || {
             self.preparation
-                .reserve(self.runtime, self.tcp.clone(), self.timeout, optional)
+                .reserve(self.runtime, self.tcp.clone(), self.timeout)
                 .await
         };
         let Some(lane) = lane else {
-            let (session, permit) = reserve(false).await?;
+            let (session, permit) = reserve().await?;
             return Ok((session, RequestOwner::Pool { _permit: permit }));
         };
-        if !lane.session.reserved_lane_usable() {
+        loop {
+            // Race reservations, never HEADERS. A capacity refusal at any layer
+            // leaves the lane in contention without retrying the failed expansion.
+            let extra = async {
+                match reserve().await {
+                    Err(e) if packet_rejection(&e) == Some(PacketRejection::Capacity) => {
+                        Err(self.preparation.cancellation_error().await)
+                    }
+                    result => result,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = lane.session.wait_until(|s| !s.reserved_lane_usable()) => {}
+                permit = lane.available.clone().acquire_owned() => {
+                    return Ok((lane.session.clone(), RequestOwner::Lane { _lane: lane.clone(), _use: permit.expect("an owned upload lane is never closed") }));
+                }
+                result = extra => {
+                    let (session, permit) = result?;
+                    return Ok((session, RequestOwner::Pool { _permit: permit }));
+                }
+            }
             // Retained lanes must not pin unusable carriers inside the reusable cap.
             lane.session.begin_drain();
-            let (session, permit) = reserve(false).await?;
+            let (session, permit) = reserve().await?;
+            self.preparation.replaced(&lane.session);
             *lane = UploadLane::new(session, permit);
-        }
-        let owner_lane = lane.clone();
-        // Only this extra reservation can wait for parent capacity: the lane
-        // may win instead. Race reservations, never accepted HEADERS.
-        tokio::select! {
-            biased;
-            permit = owner_lane.available.clone().acquire_owned() => {
-                Ok((owner_lane.session.clone(), RequestOwner::Lane { _lane: owner_lane, _use: permit.expect("an owned upload lane is never closed") }))
-            }
-            extra = reserve(true) => {
-                let (session, permit) = extra?;
-                Ok((session, RequestOwner::Pool { _permit: permit }))
-            }
         }
     }
     pub(super) async fn request_with_retry(
@@ -433,6 +428,7 @@ impl RequestContext<'_> {
                 Err(OpenError::Draining(error)) => {
                     last_error = Some(error);
                     session.begin_drain();
+                    self.preparation.replaced(&session);
                 }
                 Err(OpenError::Session(error) | OpenError::Refused(error)) => return Err(error),
             }

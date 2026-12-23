@@ -130,6 +130,17 @@ impl XhttpSession {
         self.state() == SessionState::Active
             && self.reservation_fits(self.peer_limit.load(Ordering::Acquire))
     }
+    pub(super) async fn wait_until(&self, ready: impl Fn(&Self) -> bool) {
+        loop {
+            let changed = self.progress.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if ready(self) {
+                return;
+            }
+            changed.await;
+        }
+    }
     pub(super) fn wake(&self) {
         self.progress.changed.notify_waiters();
         if let Some(notify) = self.capacity_notify.get() {

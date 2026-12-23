@@ -32,13 +32,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// detached dial is never spawned by the pool: aborting its caller drops
     /// the reservation and therefore the dial/session with it.
     pub async fn checkout_speculative(self: &Arc<Self>) -> anyhow::Result<SpeculativeCheckout<S>> {
-        self.checkout_with_parent_wait(false).await
-    }
-
-    pub(crate) async fn checkout_with_parent_wait(
-        self: &Arc<Self>,
-        wait_for_parent: bool,
-    ) -> anyhow::Result<SpeculativeCheckout<S>> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         loop {
             let capacity_changed = self.capacity_notify.notified();
@@ -69,12 +62,10 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     .filter(|wait| *wait > Duration::ZERO)
                 {
                     Step::Backoff(wait)
-                } else if pool.reserved_slots() >= self.config.max_sessions
-                    || (parent_full && wait_for_parent)
-                {
-                    Step::Capacity
                 } else if parent_full {
                     return Err(crate::proxy::PacketRejection::Capacity.into());
+                } else if pool.reserved_slots() >= self.config.max_sessions {
+                    Step::Capacity
                 } else {
                     pool.initial_reservation = false;
                     let slot_id = pool.next_provisional_id;
@@ -97,6 +88,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         pool: Arc::clone(self),
                         slot_id,
                         active: true,
+                        superseded: false,
                     }));
                 }
                 Step::Capacity => {
@@ -136,6 +128,16 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
 }
 
 impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
+    pub(crate) fn supersede(&mut self) {
+        self.superseded = true;
+    }
+
+    // Replaced uploads may finish before commit. A GET sharing the carrier
+    // still needs it, even if the upload has moved to a new lane.
+    pub(crate) fn required(&self, session: &S) -> bool {
+        !self.superseded || session.active_streams() != 0
+    }
+
     /// Wait until the captured pool generation begins retirement or shutdown.
     /// Callers race this against their detached physical dial so generation
     /// retirement cancels work that the pool deliberately does not own.
@@ -181,64 +183,41 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
     /// terminal pool removes the slot and closes the session instead of
     /// allowing a stale generation to repopulate it.
     pub fn commit(mut self) -> anyhow::Result<Arc<S>> {
-        let outcome = {
+        let session = {
             let mut pool = self.pool.pool.lock();
-            let session = pool.provisional.remove(&self.slot_id).flatten();
-            if self.pool.state() == PoolState::Running {
-                if let Some(session) = session {
-                    pool.sessions.retain(|existing| !existing.is_closed());
-                    let committed = Arc::clone(&session);
-                    let mut active = pool.active_slots();
-                    self.publish(&mut pool, session, &mut active);
-                    Ok(committed)
-                } else {
-                    Err(None)
-                }
-            } else {
-                Err(session)
+            // Leave terminal rollback to Drop, after unlocking the pool.
+            if self.pool.state() != PoolState::Running {
+                return Err(SessionPool::<S>::pool_closed_err());
             }
+            let session = pool
+                .provisional
+                .remove(&self.slot_id)
+                .flatten()
+                .ok_or_else(SessionPool::<S>::pool_closed_err)?;
+            pool.sessions.retain(|existing| !existing.is_closed());
+            let mut active = pool.active_slots();
+            self.publish(&mut pool, session.clone(), &mut active);
+            session
         };
         self.active = false;
         self.pool.capacity_notify.notify_waiters();
-        if outcome.is_ok() {
-            self.pool.work_notify.notify_one();
-        }
-        match outcome {
-            Ok(session) => Ok(session),
-            Err(session) => {
-                if let Some(session) = session {
-                    session.close();
-                }
-                Err(SessionPool::<S>::pool_closed_err())
-            }
-        }
+        self.pool.work_notify.notify_one();
+        Ok(session)
     }
 
     /// Publish one winner's physical sessions, which may span pools, while holding
     /// every owning pool lock. Every reservation is validated before any session
     /// becomes reusable.
     pub(crate) fn commit_all(mut reservations: Vec<Self>) -> anyhow::Result<()> {
-        let mut owners: Vec<Arc<SessionPool<S>>> = Vec::new();
-        for reservation in &reservations {
-            if !owners
-                .iter()
-                .any(|owner| Arc::ptr_eq(owner, &reservation.pool))
-            {
-                owners.push(Arc::clone(&reservation.pool));
-            }
-        }
-        // One XHTTP preparation owns either ordinary peers or private peers.
-        // Never lock a child here while snapshotting its parent's private slots.
-        if let Some(first) = owners.first() {
-            anyhow::ensure!(
-                owners
-                    .iter()
-                    .all(|p| p.parent.is_some() == first.parent.is_some()),
-                "mixed private and shared session publication"
-            );
-        }
         // A fixed lock order keeps concurrent multi-pool commits deadlock-free.
-        owners.sort_by_key(|owner| Arc::as_ptr(owner) as usize);
+        let mut owners: Vec<_> = reservations.iter().map(|r| r.pool.clone()).collect();
+        owners.sort_unstable_by_key(Arc::as_ptr);
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        // Never lock a child here while snapshotting its parent's private slots.
+        anyhow::ensure!(
+            owners.iter().all(|p| p.parent.is_some()) || owners.iter().all(|p| p.parent.is_none()),
+            "mixed private and shared session publication"
+        );
         let owner_of = |reservation: &Self| {
             owners
                 .iter()
@@ -259,10 +238,10 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                     .provisional
                     .get(&reservation.slot_id)
                     .and_then(Option::as_ref);
-                match session.map(|session| session.state()) {
-                    Some(SessionState::Active) if reservation.active => {}
-                    Some(SessionState::Draining) if reservation.active => {}
-                    _ => return Err(SessionPool::<S>::pool_closed_err()),
+                if !reservation.active
+                    || !session.is_some_and(|s| !s.is_closed() || !reservation.required(s))
+                {
+                    return Err(SessionPool::<S>::pool_closed_err());
                 }
             }
             let mut active: Vec<usize> = pools
@@ -279,7 +258,9 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                     .remove(&reservation.slot_id)
                     .flatten()
                     .expect("validated detached session");
-                reservation.publish(&mut pools[index], session, &mut active[index]);
+                if !session.is_closed() {
+                    reservation.publish(&mut pools[index], session, &mut active[index]);
+                }
                 reservation.active = false;
             }
         }

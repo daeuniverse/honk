@@ -150,7 +150,7 @@ async fn closed_private_upload_carrier_releases_its_slot_before_winner_commit() 
         let mut requests = Vec::new();
         for post in [false, true] {
             let (session, permit) = state
-                .reserve(&runtime, tcp.clone(), DEADLINE, false)
+                .reserve(&runtime, tcp.clone(), DEADLINE)
                 .await
                 .unwrap();
             let mut request = Some(
@@ -181,7 +181,7 @@ async fn closed_private_upload_carrier_releases_its_slot_before_winner_commit() 
         sessions[1].close();
         let (replacement, permit) = tokio::time::timeout(
             Duration::from_secs(1),
-            state.reserve(&runtime, tcp, DEADLINE, false),
+            state.reserve(&runtime, tcp, DEADLINE),
         )
         .await
         .expect("closed private carrier retained its provisional slot")
