@@ -86,9 +86,9 @@ macro_rules! catalog {
         Socks5 => Socks5, &super::socks5::Socks5Handler, [packet shared probeable tunneled_tcp];
         Shadowsocks => SS, &super::shadowsocks::ShadowsocksHandler, [packet shared probeable tunneled_tcp];
         Trojan => Trojan, &super::trojan::TrojanHandler, [packet shared probeable warmable tunneled_tcp tunneled_packet tunneled_shared];
-        Hysteria2 => Hysteria2, &super::hysteria2::Hysteria2Handler, [packet shared probeable warmable];
-        Tuic => Tuic, &super::tuic::TuicHandler, [packet shared probeable warmable];
-        Juicity => Juicity, &super::juicity::JuicityHandler, [packet shared probeable warmable];
+        Hysteria2 => Hysteria2, &super::hysteria2::Hysteria2Handler, [packet shared probeable warmable quic];
+        Tuic => Tuic, &super::tuic::TuicHandler, [packet shared probeable warmable quic];
+        Juicity => Juicity, &super::juicity::JuicityHandler, [packet shared probeable warmable quic];
         AnyTls => AnyTLS, &super::anytls::AnyTlsHandler, [packet shared probeable warmable];
         WireGuard => WireGuard, &super::wireguard::WireGuardHandler, [packet shared probeable warmable];
     }} };
@@ -133,6 +133,7 @@ macro_rules! declare {
 catalog!(declare());
 
 macro_rules! if_cap {
+    (quic [quic $($tail:ident)*], $yes:expr, $no:expr) => { $yes };
     (tcp $caps:tt, $yes:expr, $no:expr) => { $yes };
     (packet [packet $($tail:ident)*], $yes:expr, $no:expr) => { $yes };
     (shared [shared $($tail:ident)*], $yes:expr, $no:expr) => { $yes };
@@ -149,6 +150,9 @@ macro_rules! custom {
         let $h = $e.tcp.as_ref();
         $yes
     }};
+    (quic, $e:expr, $h:ident, $yes:expr, $no:expr) => {
+        $no
+    };
     (tunneled_tcp, $e:expr, $h:ident, $yes:expr, $no:expr) => {
         $no
     };
@@ -169,6 +173,46 @@ macro_rules! visit {
     };
 }
 impl RegisteredProtocol {
+    pub(super) fn dial_stream_entry<'a>(
+        &'a self,
+        hop: Arc<NodeRuntime>,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        timeout: Duration,
+        speculative: bool,
+    ) -> BoxFuture<'a, anyhow::Result<ProxyStream>> {
+        if speculative {
+            catalog!(visit(
+                self,
+                quic,
+                |handler| return Box::pin(handler.dial_detached_tcp(hop, target, domain, timeout)),
+                ()
+            ));
+        }
+        self.dial_runtime(hop, target, domain, timeout)
+    }
+
+    pub(super) fn dial_packet_entry<'a>(
+        &'a self,
+        hop: Arc<NodeRuntime>,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        timeout: Duration,
+        speculative: bool,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn PacketTransport>>> {
+        if speculative {
+            catalog!(visit(
+                self,
+                quic,
+                |handler| return Box::pin(
+                    handler.dial_detached_packet(hop, target, domain, timeout)
+                ),
+                ()
+            ));
+        }
+        self.dial_udp_transport_runtime(hop, target, domain, timeout)
+    }
+
     pub(super) fn dial_chain_stream<'a>(
         &'a self,
         runtime: Arc<NodeRuntime>,
@@ -183,6 +227,32 @@ impl RegisteredProtocol {
         } }
         let _ = routed;
         self.dial_over(runtime, carrier, target, domain, options)
+    }
+
+    pub(super) async fn prepare_chain_packet(
+        &self,
+        hop: Arc<NodeRuntime>,
+        carrier: Option<Box<dyn AsyncReadWrite>>,
+        (target, domain): (SocketAddr, Option<&str>),
+        options: TunnelDialOptions,
+        exit: super::chain::UdpExit,
+        speculative: bool,
+    ) -> anyhow::Result<PreparedUdpTransport> {
+        // Only authoritative QUIC needs the existing generation client. Even
+        // an authoritative XHTTP or VMess carrier must wait for UDP commit.
+        let timeout = options.connect_timeout;
+        let packet = match carrier {
+            Some(stream) => self.dial_chain_packet(hop, stream, target, domain, options, exit),
+            None if !speculative && hop.node.datagram_ingress() => {
+                self.dial_udp_transport_runtime(hop, target, domain, timeout)
+            }
+            None => {
+                return self
+                    .dial_udp_transport_speculative_runtime(hop, target, domain, timeout)
+                    .await;
+            }
+        };
+        packet.await.map(PreparedUdpTransport::ready)
     }
 
     pub(super) fn dial_chain_packet<'a>(

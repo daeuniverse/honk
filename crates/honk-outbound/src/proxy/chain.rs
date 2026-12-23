@@ -30,7 +30,7 @@ use crate::runtime::{NodeRuntime, RouteRuntime};
 enum DialPurpose {
     ConfiguredTcp,
     RoutedTcp,
-    Udp,
+    Udp(bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +140,7 @@ impl PacketPrefix {
         peer: SocketAddr,
         domain: Option<&str>,
         timeout: Duration,
+        speculative: bool,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         self.live()?;
         let deadline = Instant::now() + timeout;
@@ -151,7 +152,14 @@ impl PacketPrefix {
                 reality_key_shares,
             };
             let legs = self.legs.iter().map(|(hop, handler)| (hop, handler));
-            let stream = stream_carrier(legs, self.start, options, deadline, true).await?;
+            let stream = stream_carrier(
+                legs,
+                self.start,
+                options,
+                deadline,
+                DialPurpose::Udp(speculative),
+            )
+            .await?;
             let options = remaining(options, deadline);
             let packet = match stream {
                 Some(stream) => handler.dial_chain_packet(
@@ -170,11 +178,12 @@ impl PacketPrefix {
                             .unwrap_or(false),
                     },
                 ),
-                None => handler.dial_udp_transport_runtime(
+                None => handler.dial_packet_entry(
                     last.clone(),
                     peer,
                     domain,
                     options.connect_timeout,
+                    speculative,
                 ),
             };
             let packet = hop_scope(last, without_target_milestones(packet))
@@ -228,8 +237,9 @@ async fn stream_carrier<'a>(
     start: usize,
     options: TunnelDialOptions,
     deadline: Instant,
-    located: bool,
+    purpose: DialPurpose,
 ) -> Located<StreamCarrier> {
+    let located = purpose != DialPurpose::ConfiguredTcp;
     let mut prior = legs.next().expect("nonempty physical segment");
     let mut carrier = None;
     for (offset, next) in legs.enumerate() {
@@ -237,7 +247,13 @@ async fn stream_carrier<'a>(
         let (server, domain) = server_target(&next.0.node);
         let options = remaining(options, deadline);
         let dial = match carrier {
-            None => handler.dial_runtime(hop.clone(), server, domain, options.connect_timeout),
+            None => handler.dial_stream_entry(
+                hop.clone(),
+                server,
+                domain,
+                options.connect_timeout,
+                purpose == DialPurpose::Udp(true),
+            ),
             Some(stream) => {
                 handler.dial_chain_stream(hop.clone(), stream, server, domain, options, located)
             }
@@ -317,14 +333,7 @@ impl ChainHandler {
         let last = hops.len() - 1;
         let legs =
             (start..=last).map(|i| (if i == start { &entry } else { &hops[i] }, handlers[i]));
-        let carrier = stream_carrier(
-            legs,
-            start,
-            options,
-            deadline,
-            purpose != DialPurpose::ConfiguredTcp,
-        )
-        .await?;
+        let carrier = stream_carrier(legs, start, options, deadline, purpose).await?;
         let hop = if start == last { &entry } else { &hops[last] };
         hop_scope(
             hop,
@@ -595,26 +604,19 @@ impl ChainHandler {
             path,
             handlers,
             connect_timeout,
-            DialPurpose::Udp,
-            |packet, hop, carrier, options| match carrier {
-                Some(stream) => packet.dial_chain_packet(
+            DialPurpose::Udp(speculative),
+            |handler, hop, carrier, options| {
+                handler.prepare_chain_packet(
                     hop,
-                    stream,
-                    target,
-                    target_domain,
+                    carrier,
+                    (target, target_domain),
                     options,
                     UdpExit::from_hops(hops),
-                ),
-                None => packet.dial_udp_transport_runtime(
-                    hop,
-                    target,
-                    target_domain,
-                    options.connect_timeout,
-                ),
+                    speculative,
+                )
             },
         )
         .await
-        .map(PreparedUdpTransport::ready)
     }
 
     pub(super) fn udp_terminal<'a>(
@@ -722,7 +724,7 @@ impl ChainHandler {
         error: anyhow::Error,
     ) -> anyhow::Error {
         let failure = ChainHopFailure { hop, node, error };
-        if purpose == DialPurpose::Udp && hop == 0 {
+        if matches!(purpose, DialPurpose::Udp(_)) && hop == 0 {
             UdpEntrySetupFailure(failure).into()
         } else {
             failure.into()
@@ -741,8 +743,8 @@ impl ChainHandler {
         let hops = path.hops();
         let index = handlers.len() - 1;
         let native_rx = matches!(
-            hops[index].node.protocol(),
-            NodeProtocol::SS | NodeProtocol::Socks5
+            handlers[index],
+            RegisteredProtocol::Shadowsocks | RegisteredProtocol::Socks5
         );
         let codec = super::shadowsocks::SsExit::new(&hops[index..], target, domain)?;
         let (peer, name) = codec.server();
@@ -751,29 +753,12 @@ impl ChainHandler {
             path,
             handlers,
             timeout,
-            DialPurpose::Udp,
+            DialPurpose::Udp(speculative),
             |handler, hop, carrier, options| async move {
-                let packet = match carrier {
-                    Some(stream) => handler
-                        .dial_chain_packet(hop, stream, peer, name, options, exit)
-                        .await
-                        .map(PreparedUdpTransport::ready),
-                    None if !speculative && hop.node.datagram_ingress() => handler
-                        .dial_udp_transport_runtime(hop, peer, name, options.connect_timeout)
-                        .await
-                        .map(PreparedUdpTransport::ready),
-                    None => {
-                        handler
-                            .dial_udp_transport_speculative_runtime(
-                                hop,
-                                peer,
-                                name,
-                                options.connect_timeout,
-                            )
-                            .await
-                    }
-                };
-                packet.map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
+                handler
+                    .prepare_chain_packet(hop, carrier, (peer, name), options, exit, speculative)
+                    .await
+                    .map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
             },
         );
         let prepared = without_target_milestones(std::pin::pin!(dial)).await?;
@@ -786,7 +771,7 @@ impl ChainHandler {
                     return error;
                 }
                 let error = IntermediateTargetFailure::dial(index + 1, error);
-                Self::located_failure(DialPurpose::Udp, index, node, error)
+                Self::located_failure(DialPurpose::Udp(speculative), index, node, error)
             })?;
             Ok(project(codec.attach(carrier, index, native_rx)))
         }))
@@ -929,7 +914,7 @@ impl SharedSourceOutbound for ChainHandler {
             runtime.chain_path()?,
             handlers,
             connect_timeout,
-            DialPurpose::Udp,
+            DialPurpose::Udp(speculative),
             |shared, hop, carrier, options| {
                 shared.prepare_chain_source(
                     hop,

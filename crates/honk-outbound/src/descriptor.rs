@@ -307,7 +307,8 @@ pub(crate) fn udp_carrier_index<'hops, 'node, T>(
     if prior.protocol() != NodeProtocol::SS {
         usable &= packet_chain || entry.supports_tunneled_dial();
     } else if carrier > 0 && !packet_chain {
-        // A stream prefix must not publish a multiplexed session before selection.
+        // QUIC stream prefixes dial detached during selection. Other entries must
+        // be able to open a stream without publishing a multiplexed session.
         usable &= entry.supports_tunneled_dial()
             || entry.datagram_ingress()
             || entry.vless().is_some_and(|v| {

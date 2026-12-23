@@ -561,7 +561,7 @@ impl Hysteria2Handler {
     async fn build_client(
         &self,
         node: &Node,
-        slot: Option<&crate::runtime::QuicRuntime>,
+        slot: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> anyhow::Result<Arc<Hy2Client>> {
         let hy2 = node.hysteria2().unwrap();
         let obfs = hy2.obfs.as_deref().filter(|s| !s.is_empty());
@@ -620,16 +620,6 @@ impl Hysteria2Handler {
             rx_bytes_per_second: bytes_per_second(hy2.down_mbps),
             tx_bytes_per_second: bytes_per_second(hy2.up_mbps),
         }))
-    }
-
-    async fn client_for_runtime(
-        &self,
-        runtime: &crate::runtime::NodeRuntime,
-    ) -> anyhow::Result<Arc<Hy2Client>> {
-        let slot = runtime.quic()?;
-        runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
-            .await
     }
 }
 
@@ -722,45 +712,7 @@ impl Hysteria2Handler {
     }
 }
 
-super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport);
-
-#[async_trait]
-impl TcpOutbound for Hysteria2Handler {
-    async fn dial(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.build_client(node, None).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.client_for_runtime(&runtime).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_with_tcp(
-        &self,
-        _node: &Node,
-        _target: SocketAddr,
-        _target_domain: Option<&str>,
-        _tcp: tokio::net::TcpStream,
-        _connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        anyhow::bail!("Hysteria2 runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
+super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport, Hy2Client, "Hysteria2");
 
 #[async_trait]
 impl ProbeableOutbound for Hysteria2Handler {

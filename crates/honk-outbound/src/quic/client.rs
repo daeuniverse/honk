@@ -36,17 +36,17 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         server_host: impl Into<String>,
         server_port: u16,
         config: Arc<QuicClientConfig>,
-        runtime: Option<&crate::runtime::QuicRuntime>,
+        runtime: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> Self {
         Self {
             server_host: server_host.into(),
             server_port,
             config,
-            prefix: runtime.and_then(|r| r.prefix.clone()),
+            prefix: runtime.and_then(|(r, detached)| r.prefix.clone().map(|p| (p, detached))),
             udp_filter_factory: None,
             flow_control_profiles: runtime.map_or_else(
                 || Arc::new(AdaptiveFlowProfiles::default()),
-                |r| r.flow_control_profiles(),
+                |(r, _)| r.flow_control_profiles(),
             ),
             task_scope: crate::runtime::TaskScope::capture(),
             #[cfg(feature = "socket-protect")]
@@ -176,9 +176,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
 
         // Box the cold dial path so cached connection reuse does not copy it.
         Box::pin(async {
-            let (conn, socket, ipv6) = if let Some(prefix) = &self.prefix {
+            let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
-                let packet = prefix.open(remote, domain, connect_timeout).await?;
+                let packet = prefix
+                    .open(remote, domain, connect_timeout, *detached)
+                    .await?;
                 prefix.live()?;
                 let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
                 let conn = QuicConnection::start_packet(
@@ -311,7 +313,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             #[cfg(feature = "socket-protect")]
             let mut state = self.state.lock().await;
             epoch.check()?;
-            if let Some(prefix) = &self.prefix {
+            if let Some((prefix, _)) = &self.prefix {
                 prefix.live()?;
             }
             state.network_epoch = epoch;

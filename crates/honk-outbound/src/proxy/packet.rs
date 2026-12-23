@@ -865,17 +865,67 @@ where
     )))
 }
 
-// All three QUIC handlers open a target view or a shared association on the same client.
-// Only target views own request observation; speculative clients publish at commit.
+// TCP streams and UDP views share the generation client. Only target views
+// own request observation. A speculative UDP exit publishes at commit.
 macro_rules! quic_udp_outbound {
-    ($vis:vis $handler:ident, $packet:ty) => {
+    ($vis:vis $handler:ident, $packet:ty, $client:ty, $name:literal) => {
+        #[async_trait]
+        impl TcpOutbound for $handler {
+            async fn dial(
+                &self, node: &Node, target: SocketAddr, domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.build_client(node, None).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            async fn dial_runtime(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.client_for_runtime(&runtime).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            async fn dial_with_tcp(
+                &self, _node: &Node, _target: SocketAddr, _domain: Option<&str>,
+                _tcp: tokio::net::TcpStream, _timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                anyhow::bail!(concat!($name, " runs over QUIC; a bare TCP connection cannot be reused"))
+            }
+        }
+
         impl $handler {
+            async fn client_for_runtime(
+                &self, runtime: &crate::runtime::NodeRuntime,
+            ) -> anyhow::Result<Arc<$client>> {
+                let slot = runtime.quic()?;
+                runtime.quic_client(|| self.build_client(&runtime.node, Some((slot, false)))).await
+            }
+
+            // A winning prefix keeps TrackedState through its stream or datagram view,
+            // without ever installing the private client in the generation slot.
+            pub(super) async fn dial_detached_tcp(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.build_client(&runtime.node, Some((runtime.quic()?, true))).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            pub(super) async fn dial_detached_packet(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+                let client = self.build_client(&runtime.node, Some((runtime.quic()?, true))).await?;
+                Ok(self.udp_transport_via_client(client, target, domain, timeout, false).await?)
+            }
+
             async fn detached_udp<P: ?Sized + PacketTransport + 'static>(
                 &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
                 domain: Option<&str>, timeout: Duration, observe: bool, project: fn(Arc<$packet>) -> Arc<P>,
             ) -> anyhow::Result<super::PreparedUdpTransport<P>> {
                 let slot = runtime.quic()?;
-                let client = self.build_client(&runtime.node, Some(slot)).await?;
+                let client = self.build_client(&runtime.node, Some((slot, true))).await?;
                 super::prepare_detached_quic_transport(runtime, client, |client| async move {
                     self.udp_transport_via_client(client, target, domain, timeout, observe).await.map(project)
                 }).await

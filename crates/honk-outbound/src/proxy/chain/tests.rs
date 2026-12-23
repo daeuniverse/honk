@@ -2173,7 +2173,7 @@ async fn packet_prefix_mask_retry_releases_the_only_dial_credit() {
         timeout,
         fakes
             .generation
-            .scope_dials(prefix.open(target(), None, timeout)),
+            .scope_dials(prefix.open(target(), None, timeout, false)),
     )
     .await
     .expect("retry waited on its own physical credit")
@@ -2213,7 +2213,7 @@ async fn chained_ss_udp_attributes_a_refused_relay_beyond_the_carrier() {
             runtime.chain_path().unwrap(),
             &handler.tcp_handlers(runtime.chain_hops(), true).unwrap()[..1],
             Duration::from_secs(1),
-            DialPurpose::Udp,
+            DialPurpose::Udp(false),
             |_, _, _, _| async {
                 Err(IntermediateTargetFailure::dial(
                     1,

@@ -154,7 +154,7 @@ impl JuicityHandler {
     async fn build_client(
         &self,
         node: &Node,
-        slot: Option<&crate::runtime::QuicRuntime>,
+        slot: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> anyhow::Result<Arc<JuicityClient>> {
         let juicity = node.juicity().unwrap();
         let uuid_str = juicity
@@ -208,15 +208,6 @@ impl JuicityHandler {
             publish_request_sent();
         }
         Ok((send, recv))
-    }
-    async fn client_for_runtime(
-        &self,
-        runtime: &crate::runtime::NodeRuntime,
-    ) -> anyhow::Result<Arc<JuicityClient>> {
-        let slot = runtime.quic()?;
-        runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
-            .await
     }
 
     async fn dial_via_client(
@@ -320,45 +311,7 @@ impl WarmableOutbound for JuicityHandler {
     }
 }
 
-#[async_trait]
-impl TcpOutbound for JuicityHandler {
-    async fn dial(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.build_client(node, None).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.client_for_runtime(&runtime).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_with_tcp(
-        &self,
-        _node: &Node,
-        _target: SocketAddr,
-        _target_domain: Option<&str>,
-        _tcp: tokio::net::TcpStream,
-        _connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        anyhow::bail!("Juicity runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
-
-super::packet::quic_udp_outbound!(pub JuicityHandler, JuicityUdpTransport);
+super::packet::quic_udp_outbound!(pub JuicityHandler, JuicityUdpTransport, JuicityClient, "Juicity");
 
 #[async_trait]
 impl ProbeableOutbound for JuicityHandler {
