@@ -5,6 +5,7 @@ use tokio::{net::TcpStream, sync::Notify};
 
 use super::runtime::{Peer, Phase};
 use super::session::RequestOwner;
+use super::stream::Flow;
 use super::upload::UploadLane;
 use super::{XhttpRuntime, XhttpSession};
 use crate::runtime::NodeRuntime;
@@ -217,6 +218,7 @@ pub(crate) struct XhttpPreparation {
     transport: Arc<XhttpRuntime>,
     states: Vec<Arc<PreparationState>>,
     observer: Option<FlowObserver>,
+    pub(super) flow: Option<Arc<Flow>>,
 }
 
 impl XhttpPreparation {
@@ -226,6 +228,7 @@ impl XhttpPreparation {
             transport,
             states,
             observer: flow_observation::current(),
+            flow: None,
         }
     }
     pub(crate) fn commit(mut self) -> anyhow::Result<()> {
@@ -234,6 +237,7 @@ impl XhttpPreparation {
         anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
         let mut states: Vec<_> = self.states.iter().map(|state| state.state.lock()).collect();
         let mut reused_upload = None;
+        let mut failed_carrier = None;
         for state in &states {
             state.phase.ensure_open()?;
             for (session, usage) in &state.shared {
@@ -245,9 +249,14 @@ impl XhttpPreparation {
                     reused_upload = Some(session.peer);
                 }
                 if session.is_failed_terminal() && (selected || Arc::strong_count(usage) > 1) {
-                    return Err(session.stopped().into());
+                    failed_carrier.get_or_insert(session);
                 }
             }
+        }
+        // A failed POST may already have released its last shared usage token.
+        let failure = self.flow.as_deref().and_then(Flow::error);
+        if let Some(error) = failure.or_else(|| failed_carrier.map(|s| s.stopped())) {
+            return Err(error.into());
         }
         // One validation covers every peer: a dead carrier on either side publishes neither.
         DetachedSessionReservation::commit_all(

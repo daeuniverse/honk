@@ -325,7 +325,7 @@ impl XhttpRuntime {
             .download
             .as_ref()
             .map(|download| PreparationState::new(self.clone(), download.clone()));
-        let preparation = XhttpPreparation::new(
+        let mut preparation = XhttpPreparation::new(
             self.clone(),
             download.iter().cloned().chain([state.clone()]).collect(),
         );
@@ -340,6 +340,7 @@ impl XhttpRuntime {
                 .boxed(),
             )
             .await?;
+        preparation.flow = Some(stream.flow.clone());
         Ok((stream, preparation))
     }
 
@@ -350,7 +351,7 @@ impl XhttpRuntime {
         timeout: Duration,
         preparation: Arc<PreparationState>,
         download_preparation: Option<Arc<PreparationState>>,
-    ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
+    ) -> anyhow::Result<Box<XhttpStream>> {
         // GET plus its reserved upload lane are one logical admission unit.
         let admission_guard = self.admission.lock().await;
         anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");

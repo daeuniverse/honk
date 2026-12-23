@@ -46,17 +46,9 @@ pub(super) enum Upload {
 
 impl Upload {
     pub(super) fn stream_one(request: Request) -> (ResponseReader, Self) {
-        let Request {
-            response,
-            send,
-            permit,
-            session,
-        } = request;
-        let reader = ResponseReader::new(response, session.clone(), None);
-        (
-            reader,
-            Self::Streaming(UploadRequest::new(send, permit, session, None)),
-        )
+        let (response, upload) = UploadRequest::split(request);
+        let reader = ResponseReader::new(response, upload.session.clone(), None);
+        (reader, Self::Streaming(upload))
     }
     pub(super) fn download(request: Request) -> ResponseReader {
         let mut reader = ResponseReader::new(request.response, request.session, Some(request.send));
@@ -73,27 +65,20 @@ pub(super) struct UploadRequest {
     pub(super) pending: Arc<AtomicUsize>,
 }
 impl UploadRequest {
-    pub(super) fn new(
-        send: h2::SendStream<QueuedData>,
-        permit: RequestOwner,
-        session: Arc<XhttpSession>,
-        response: Option<h2::client::ResponseFuture>,
-    ) -> Self {
-        Self {
-            send,
-            _permit: permit,
-            session,
-            response,
+    fn split(request: Request) -> (h2::client::ResponseFuture, Self) {
+        let upload = Self {
+            send: request.send,
+            _permit: request.permit,
+            session: request.session,
+            response: None,
             pending: Arc::new(AtomicUsize::new(0)),
-        }
+        };
+        (request.response, upload)
     }
     pub(super) fn from_request(request: Request) -> Self {
-        Self::new(
-            request.send,
-            request.permit,
-            request.session,
-            Some(request.response),
-        )
+        let (response, mut upload) = Self::split(request);
+        upload.response = Some(response);
+        upload
     }
 }
 impl Drop for UploadRequest {
@@ -202,6 +187,22 @@ pub(super) async fn drain_response(
     Ok(())
 }
 
+// A ready refusal takes precedence over a simultaneous body flush.
+async fn flush_body(
+    body: impl Future<Output = io::Result<()>>,
+    drain: impl Future<Output = io::Result<()>>,
+) -> io::Result<bool> {
+    tokio::pin!(body);
+    tokio::select! {
+        biased;
+        result = drain => {
+            result?;
+            body.await.map(|()| true)
+        }
+        result = &mut body => result.map(|()| false),
+    }
+}
+
 pub(super) async fn streaming_upload(mut upload: UploadRequest, flow: Arc<Flow>) -> io::Result<()> {
     let response = upload.response.take();
     let session = upload.session.clone();
@@ -223,19 +224,8 @@ pub(super) async fn streaming_upload(mut upload: UploadRequest, flow: Arc<Flow>)
     };
     if let Some(response) = response {
         let drain = drain_response(response, session);
-        tokio::pin!(send, drain);
-        let drained = tokio::select! {
-            biased;
-            result = &mut drain => {
-                result?;
-                send.await?;
-                true
-            }
-            result = &mut send => {
-                result?;
-                false
-            }
-        };
+        tokio::pin!(drain);
+        let drained = flush_body(send, &mut drain).await?;
         flow.sent(0, true);
         if !drained {
             drain.await?;
@@ -257,11 +247,18 @@ pub(super) async fn packet_upload(
     first_upload: Arc<UploadLane>,
     preparation: Arc<PreparationState>,
 ) -> io::Result<()> {
-    let transport = runtime
-        .xhttp
-        .as_ref()
-        .expect("packet-up requires its XHTTP runtime");
-    let template = transport.upload.template().map_err(shared_io_error)?;
+    let template = preparation.peer.template().map_err(shared_io_error)?;
+    let context = RequestContext {
+        runtime: &runtime,
+        tcp,
+        timeout,
+        preparation: &preparation,
+    };
+    // Latch the cause before a failed body or response releases its request owner.
+    let fail = |error| {
+        flow.fail(error);
+        flow.error().expect("POST failure is retained")
+    };
     let mut responses = Responses::new();
     let mut lane = first_upload;
     let mut seq = 0;
@@ -290,12 +287,6 @@ pub(super) async fn packet_upload(
         let request = template
             .request(&session, Some(seq), true, Some(bytes.len()))
             .map_err(shared_io_error)?;
-        let context = RequestContext {
-            runtime: &runtime,
-            tcp: tcp.clone(),
-            timeout,
-            preparation: &preparation,
-        };
         let request = drive_with(&mut responses, async {
             context
                 .request_with_retry(request, false, Some(&mut lane))
@@ -305,34 +296,19 @@ pub(super) async fn packet_upload(
         .await?;
         last = Instant::now();
         seq += 1;
-        let Request {
-            response,
-            send,
-            permit,
-            session: response_session,
-        } = request;
-        let mut upload = UploadRequest::new(send, permit, response_session.clone(), None);
+        let (response, mut upload) = UploadRequest::split(request);
         // A response is drained concurrently while this body is still blocked by flow control.
         // The next POST is admitted after physical body flush, NOT after response completion.
-        let mut drain = Box::pin(drain_response(response, response_session));
-        let drained = drive_with(&mut responses, async {
-            let body = send_body(&mut upload, bytes, true);
-            tokio::pin!(body);
-            let mut drained = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut drain, if !drained => { result?; drained = true; }
-                    result = &mut body => { result?; return Ok(drained); }
-                }
-            }
-        })
-        .await?;
+        let mut drain = Box::pin(drain_response(response, upload.session.clone()));
+        let body = send_body(&mut upload, bytes, true);
+        let drained = drive_with(&mut responses, flush_body(body, &mut drain))
+            .await
+            .map_err(fail)?;
         flow.sent(count, false);
         if !drained {
             // Retain send/reset ownership and the request permit through response drain.
             responses.push(Box::pin(async move {
-                let result = drain.await;
+                let result = drain.await.map_err(fail);
                 drop(upload);
                 result
             }));
@@ -340,10 +316,10 @@ pub(super) async fn packet_upload(
     }
 }
 
-type Responses = FuturesUnordered<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>;
+type Responses<'a> = FuturesUnordered<Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>>;
 
 async fn drive_with<T>(
-    responses: &mut Responses,
+    responses: &mut Responses<'_>,
     future: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     tokio::pin!(future);
@@ -381,23 +357,37 @@ impl RequestContext<'_> {
             return reserve().await;
         };
         loop {
-            // Race reservations, never HEADERS. A capacity refusal at any layer
-            // leaves the lane in contention without retrying the failed expansion.
-            let extra = async {
-                match reserve().await {
-                    Err(e) if packet_rejection(&e) == Some(PacketRejection::Capacity) => {
-                        Err(self.preparation.cancellation_error().await)
+            if lane.session.reserved_lane_usable() {
+                let use_lane = |permit| {
+                    (
+                        lane.session.clone(),
+                        RequestOwner::Lane {
+                            _lane: lane.clone(),
+                            _use: permit,
+                        },
+                    )
+                };
+                if let Ok(permit) = lane.available.clone().try_acquire_owned() {
+                    return Ok(use_lane(permit));
+                }
+                // Race reservations, never HEADERS. Observe an already joined dial
+                // before lane recovery; only capacity can fall back to serial use.
+                let extra = async {
+                    match reserve().await {
+                        Err(e) if packet_rejection(&e) == Some(PacketRejection::Capacity) => {
+                            Err(self.preparation.cancellation_error().await)
+                        }
+                        result => result,
                     }
-                    result => result,
+                };
+                tokio::select! {
+                    biased;
+                    result = extra => return result,
+                    _ = lane.session.wait_until(|s| !s.reserved_lane_usable()) => {}
+                    permit = lane.available.clone().acquire_owned() => {
+                        return Ok(use_lane(permit.expect("an owned upload lane is never closed")));
+                    }
                 }
-            };
-            tokio::select! {
-                biased;
-                _ = lane.session.wait_until(|s| !s.reserved_lane_usable()) => {}
-                permit = lane.available.clone().acquire_owned() => {
-                    return Ok((lane.session.clone(), RequestOwner::Lane { _lane: lane.clone(), _use: permit.expect("an owned upload lane is never closed") }));
-                }
-                result = extra => return result,
             }
             // Retained lanes must not pin unusable carriers inside the reusable cap.
             lane.session.begin_drain();
