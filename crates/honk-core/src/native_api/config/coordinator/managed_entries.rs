@@ -2,9 +2,9 @@ use super::*;
 use crate::native_api::groups::MemberExpectation;
 use crate::native_api::management::{Completion, Mutation, NodeSource};
 use honk_config::parser::source_edit::{
-    SubscriptionEdit, append_chain_node_source, append_node_source, append_subscription_source,
-    edit_subscription_source, remove_chain_node_source, remove_node_source,
-    remove_subscription_source,
+    GroupRemovalError, SubscriptionEdit, append_chain_node_source, append_node_source,
+    append_subscription_source, edit_subscription_source, remove_chain_node_source,
+    remove_group_source, remove_node_source, remove_subscription_source,
 };
 use honk_config::subscription::Subscription;
 
@@ -14,6 +14,8 @@ enum Plan {
 }
 
 struct PlannedEdit {
+    /// The accepted source `content` replaces: the main source, or a group's declaring source.
+    source: usize,
     content: String,
     outcome: PlannedOutcome,
 }
@@ -104,14 +106,17 @@ impl PreparedOutcome {
 
 fn plan_manage(
     active: &Config,
-    main: &SourceSnapshot,
+    accepted: &Accepted,
+    service: &ConfigService,
     identity: &crate::observe::catalog::CatalogIdentity,
     mutation: Mutation,
 ) -> Result<Plan, ApiError> {
+    let main = &accepted.update.sources[0];
     let edit = match mutation {
         Mutation::CreateGroup(group) => {
             let (content, name, members) = group.append(main, active, identity)?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::CreateGroup { name, members },
             }
@@ -133,6 +138,7 @@ fn plan_manage(
                 )
             })?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::CreateNode { name },
             }
@@ -161,6 +167,7 @@ fn plan_manage(
                 )
             })?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::CreateProvider { name: input.name },
             }
@@ -210,6 +217,7 @@ fn plan_manage(
                 return Err(management::referenced(&groups, &chains));
             }
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::Delete,
             }
@@ -222,6 +230,7 @@ fn plan_manage(
                 .map_err(|_| management::unsupported())?
                 .ok_or_else(management::unsupported)?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::Delete,
             }
@@ -274,6 +283,7 @@ fn plan_manage(
                         .iter()
                         .any(|node| node.subscription_id == Some(subscription.id));
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::EditProvider {
                     target: Box::new(target),
@@ -281,8 +291,110 @@ fn plan_manage(
                 },
             }
         }
+        Mutation::DeleteGroup { id, geodata } => {
+            let Some(name) = identity
+                .groups
+                .iter()
+                .find(|(_, value)| **value == id)
+                .map(|(name, _)| name.as_str())
+                .filter(|name| active.groups.iter().any(|group| group.name == *name))
+            else {
+                return Ok(Plan::AlreadyDeleted);
+            };
+            let secrets = service.secrets_with(active);
+            let (source, content) = match remove_group_source(&accepted.update.sources, name) {
+                Ok(Some(found)) => found,
+                Ok(None) => return Err(management::group_not_source_owned()),
+                Err(GroupRemovalError::DeclaredMoreThanOnce(indices)) => {
+                    let sources = indices
+                        .into_iter()
+                        .map(|index| {
+                            let path = super::super::source_path(accepted, index);
+                            secrets.mask(&path.to_string_lossy()).0
+                        })
+                        .collect();
+                    return Err(management::group_declared_more_than_once(sources));
+                }
+                Err(GroupRemovalError::Source(_)) => return Err(management::unsupported()),
+            };
+            if let Some(reason) = service.source_refusal(accepted, source) {
+                return Err(management::group_read_only().with_reason(reason));
+            }
+            let references =
+                group_references(active, geodata.as_deref(), name, &identity.groups, &secrets);
+            if !references.is_empty() {
+                return Err(management::group_referenced(&references));
+            }
+            PlannedEdit {
+                source,
+                content,
+                outcome: PlannedOutcome::Delete,
+            }
+        }
     };
     Ok(Plan::Apply(edit))
+}
+
+/// Every setting that names `name` as an outbound, nested group, final,
+/// default or download route. `geodata` is the stored download route, in
+/// force instead of the file's when present; upstream names are masked.
+fn group_references(
+    active: &Config,
+    geodata: Option<&crate::native_api::geodata::Sources>,
+    name: &str,
+    ids: &HashMap<String, String>,
+    secrets: &ListenerSecrets,
+) -> management::GroupReferences {
+    let settings = &active.experimental.native_api;
+    let stored = geodata.is_some()
+        && crate::native_api::geodata::route(settings, geodata)
+            == crate::native_api::geodata::Route::Group(name.to_owned());
+    management::GroupReferences {
+        routing_fallback: active.routing.default_outbound == name,
+        routing_rules: (1..)
+            .zip(&active.routing.rules)
+            .filter_map(|(ordinal, rule)| (rule.outbound.as_str() == name).then_some(ordinal))
+            .collect(),
+        dns_upstreams: active
+            .dns
+            .upstream
+            .iter()
+            .filter(|upstream| upstream.outbound.as_deref() == Some(name))
+            .map(|upstream| secrets.mask(&upstream.name).0)
+            .collect(),
+        groups: active
+            .groups
+            .iter()
+            .filter(|group| {
+                group.name != name
+                    && (group.groups.iter().any(|nested| nested == name)
+                        || group.final_outbound.as_deref() == Some(name)
+                        || group.default.as_deref() == Some(name))
+            })
+            .filter_map(|group| ids.get(&group.name).cloned())
+            .collect(),
+        download_routes: [
+            ("assets.route", active.assets.route == name),
+            (
+                "assets.geodata.route",
+                settings.geodata_download_detour == name,
+            ),
+            ("geodata.download", stored),
+            (
+                "assets.ui.route",
+                active.experimental.clash_api.external_ui_download_detour == name,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(path, named)| named.then_some(path))
+        .collect(),
+        providers: active
+            .subscriptions
+            .iter()
+            .filter(|subscription| subscription.download_detour == name)
+            .map(|subscription| subscription.id.to_string())
+            .collect(),
+    }
 }
 
 fn editable_subscription<'a>(
@@ -333,7 +445,7 @@ impl Worker {
         let active = self.active.load().config.clone();
         let accepted = self.service.manage_admission()?;
         let identity = catalog.snapshot();
-        let edit = match plan_manage(&active, &accepted.update.sources[0], &identity, mutation)? {
+        let edit = match plan_manage(&active, &accepted, &self.service, &identity, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
             Plan::Apply(edit) => edit,
         };
@@ -350,13 +462,13 @@ impl Worker {
 
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
-        let main = &accepted.update.sources[0];
+        let source = &accepted.update.sources[edit.source];
         let ((candidate, sources, diagnostics, committed), prepared) = self
             .prepare_replace(
-                &accepted.ids[&main.path],
+                &accepted.ids[&source.path],
                 edit.content,
                 Precondition::Internal {
-                    sha256: accepted.hashes[0].clone(),
+                    sha256: accepted.hashes[edit.source].clone(),
                     revision: accepted.revision.clone(),
                 },
                 edit.outcome.new_provider(),
