@@ -729,29 +729,30 @@ mod tests {
         ) {
             return;
         }
-        let (mut s, ids, ctx, t) = setup();
+        let (mut s, ids, ctx, mut t) = setup();
         let [a, b, c, _] = ids;
         assert!(s.preview_calibration(ids.into_iter(), &ctx, t).is_none());
         assert!(s.live.tcp.is_none());
-        fund(&mut s, &ctx, t);
-        let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
-        let mut count = 0;
-        for n in 0..100 {
-            let now = t + Duration::from_secs(2 * n);
-            assert_eq!(s.rank(&ids, &ctx, now), Some(a));
-            assert_eq!(
-                s.preview_calibration(ids.into_iter(), &ctx, now).unwrap().0,
-                b
-            );
-            assert!(s.preview_calibration(ids.into_iter(), &ctx, now).is_none());
-            count += 1;
+        // The counters are process-wide and libtest's main thread can allocate inside a
+        // region; that only ever adds to a count. The fewest of several samples is the path's own.
+        let mut fewest = (usize::MAX, usize::MAX, usize::MAX);
+        for _ in 0..5 {
+            (s, _, _, t) = setup();
+            fund(&mut s, &ctx, t);
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            for n in 0..100 {
+                let now = t + Duration::from_secs(2 * n);
+                assert_eq!(s.rank(&ids, &ctx, now), Some(a));
+                assert_eq!(
+                    s.preview_calibration(ids.into_iter(), &ctx, now).unwrap().0,
+                    b
+                );
+                assert!(s.preview_calibration(ids.into_iter(), &ctx, now).is_none());
+            }
+            let d = region.change();
+            fewest = fewest.min((d.allocations, d.reallocations, d.bytes_allocated));
         }
-        let d = region.change();
-        assert_eq!(
-            (d.allocations, d.reallocations, d.bytes_allocated),
-            (0, 0, 0)
-        );
-        println!("rank/preview iterations={count} stats={d:?}");
+        assert_eq!(fewest, (0, 0, 0));
         for id in [b, c] {
             s.members.get_mut(&id).unwrap().retry_after = Some(t + FRESH);
         }
