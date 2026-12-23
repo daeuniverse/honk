@@ -758,7 +758,7 @@ impl ChainHandler {
             handlers[index],
             RegisteredProtocol::Shadowsocks | RegisteredProtocol::Socks5
         );
-        let codec = super::shadowsocks::SsExit::new(&hops[index..], target, domain)?;
+        let mut codec = super::shadowsocks::SsExit::new(&hops[index..], target, domain)?;
         let (peer, name) = codec.server();
         let exit = UdpExit::from_hops(&hops[..=index]);
         let dial = self.dial_chain(
@@ -767,13 +767,28 @@ impl ChainHandler {
             timeout,
             DialPurpose::Udp(speculative),
             |handler, hop, carrier, options| async move {
+                if matches!(handler, RegisteredProtocol::Shadowsocks) {
+                    let dial = super::shadowsocks::ShadowsocksHandler::udp_transport(
+                        &hop.node,
+                        peer,
+                        name,
+                        options.connect_timeout,
+                    );
+                    let io = Arc::new(Box::pin(dial).await?);
+                    return Ok((
+                        PreparedUdpTransport::ready(io.clone() as Arc<dyn PacketTransport>),
+                        Some(io),
+                    ));
+                }
                 handler
                     .prepare_chain_packet(hop, carrier, (peer, name), options, exit, speculative)
                     .await
+                    .map(|prepared| (prepared, None))
                     .map_err(|e| IntermediateTargetFailure::dial(index + 1, e))
             },
         );
-        let prepared = without_target_milestones(std::pin::pin!(dial)).await?;
+        let (prepared, entry) = without_target_milestones(std::pin::pin!(dial)).await?;
+        codec.entry = entry;
         let node = hops[index].node.id;
         Ok(PreparedUdpTransport::new(async move {
             let carrier = prepared.commit().await.map_err(|error| {

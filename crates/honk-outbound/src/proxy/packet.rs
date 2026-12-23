@@ -62,20 +62,15 @@ impl<'a> PacketSend<'a> {
 
     pub(super) fn poll_atomic(
         self,
-        cx: &mut Context<'_>,
-        io: &dyn AtomicDatagrams,
-        target: SocketAddr,
-        domain: Option<&str>,
+        submit: impl FnOnce() -> Poll<Result<usize, BatchSendError>>,
     ) -> Poll<io::Result<()>> {
         if self.current.is_some_and(|authority| !authority()) {
             return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
         }
-        let n = std::task::ready!(io.poll_send_batch(cx, target, domain, &[self.data])).map_err(
-            |e| match e {
-                BatchSendError::Io(e) => e,
-                BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
-            },
-        )?;
+        let n = std::task::ready!(submit()).map_err(|e| match e {
+            BatchSendError::Io(e) => e,
+            BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
+        })?;
         assert_eq!(n, 1, "invalid atomic UDP prefix");
         if let Some(admitted) = self.admitted {
             admitted.store(true, std::sync::atomic::Ordering::Release);
@@ -122,7 +117,9 @@ impl Future for SendUdpFuture<'_> {
         match unsafe { self.get_unchecked_mut() } {
             Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
             Self::Rejected(reason) => Poll::Ready(Err((*reason).into())),
-            Self::Atomic(io, target, domain, send) => send.poll_atomic(cx, *io, *target, *domain),
+            Self::Atomic(io, target, domain, send) => {
+                send.poll_atomic(|| io.poll_send_batch(cx, *target, *domain, &[send.data]))
+            }
         }
     }
 }
@@ -710,74 +707,58 @@ impl<T> std::fmt::Debug for RuntimeOwnedPacketTransport<T> {
     }
 }
 
-impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
-    fn relay_addr(&self) -> SocketAddr {
-        self.inner.relay_addr()
-    }
-    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
-        self.inner.multi_target()
-    }
-    fn frame_stream_torn(&self) -> bool {
-        self.inner.frame_stream_torn()
-    }
-    fn size_rejection_is_packet_local(&self) -> bool {
-        self.inner.size_rejection_is_packet_local()
-    }
-    fn max_payload_size(&self) -> u16 {
-        self.inner.max_payload_size()
-    }
-    fn allows_full_cone_replies(&self) -> bool {
-        self.inner.allows_full_cone_replies()
-    }
-    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
-        self.inner.quic_path()
-    }
-    fn send_timeout(&self) -> std::time::Duration {
-        self.inner.send_timeout()
-    }
-    fn record_quic_send_started(&self) -> QuicSendToken {
-        self.inner.record_quic_send_started()
-    }
-    fn record_quic_send_success(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_success(token);
-    }
-    fn record_quic_send_timeout(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_timeout(token);
-    }
-    fn record_quic_send_failure(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_failure(token);
-    }
-    fn quic_stall_episode(&self) -> Option<u64> {
-        self.inner.quic_stall_episode()
-    }
-    fn send_timeout_is_congestion(&self) -> bool {
-        self.inner.send_timeout_is_congestion()
-    }
+// Packet wrappers must preserve the carrier's receive credits, frame state and
+// QUIC watchdog tokens even when they change addressing and packet boundaries.
+macro_rules! forward_packet {
+    ($inner:ident; $($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),*) $(-> $out:ty)?;)*) => {
+        $(
+            $(#[$attr])*
+            fn $name(&self, $($arg: $ty),*) $(-> $out)? {
+                self.$inner.$name($($arg),*)
+            }
+        )*
+    };
+}
+pub(super) use forward_packet;
 
+macro_rules! forward_carrier {
+    ($inner:ident) => {
+        $crate::proxy::packet::forward_packet! {
+            $inner;
+            frame_stream_torn() -> bool;
+            quic_path() -> Option<crate::quic::QuicPathRef<'_>>;
+            send_timeout() -> std::time::Duration;
+            record_quic_send_started() -> crate::proxy::QuicSendToken;
+            record_quic_send_success(token: crate::proxy::QuicSendToken);
+            record_quic_send_timeout(token: crate::proxy::QuicSendToken);
+            record_quic_send_failure(token: crate::proxy::QuicSendToken);
+            quic_stall_episode() -> Option<u64>;
+            send_timeout_is_congestion() -> bool;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            receive_batch_width(funded: usize, credit: &Arc<honk_io::udp::BufferCharge>) -> usize;
+            release_receive_batch() -> bool;
+            continue_receive_burst() -> bool;
+            receive_backlog() -> bool;
+        }
+    };
+}
+pub(super) use forward_carrier;
+
+impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
+    forward_carrier!(inner);
+    forward_packet! {
+        inner;
+        relay_addr() -> SocketAddr;
+        multi_target() -> Option<&dyn MultiTargetTransport>;
+        size_rejection_is_packet_local() -> bool;
+        max_payload_size() -> u16;
+        allows_full_cone_replies() -> bool;
+    }
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
         self.inner.start_send(send)
     }
-
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
         self.inner.receive(slots)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
-        self.inner.receive_batch_width(funded, credit)
-    }
-    fn release_receive_batch(&self) -> bool {
-        self.inner.release_receive_batch()
-    }
-    fn continue_receive_burst(&self) -> bool {
-        self.inner.continue_receive_burst()
-    }
-    fn receive_backlog(&self) -> bool {
-        self.inner.receive_backlog()
     }
 }
 

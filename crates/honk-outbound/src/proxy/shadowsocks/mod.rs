@@ -505,7 +505,7 @@ impl PacketOutbound for ShadowsocksHandler {
 impl ProbeableOutbound for ShadowsocksHandler {}
 
 impl ShadowsocksHandler {
-    async fn udp_transport(
+    pub(super) async fn udp_transport(
         node: &Node,
         target: SocketAddr,
         target_domain: Option<&str>,
@@ -591,7 +591,7 @@ impl ShadowsocksHandler {
 /// salts, SS2022 session id, packet counter and server replay windows) is
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
-struct SsUdpTransport {
+pub(super) struct SsUdpTransport {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
     #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -37,6 +37,7 @@ impl Layer {
 }
 
 pub(in crate::proxy) struct SsExit {
+    pub(in crate::proxy) entry: Option<Arc<SsUdpTransport>>,
     // Wire order, starting at the server reached by the carrier.
     layers: Box<[Layer]>,
 }
@@ -69,6 +70,7 @@ impl SsExit {
         }
         layers.reverse();
         Ok(Self {
+            entry: None,
             layers: layers.into_boxed_slice(),
         })
     }
@@ -98,7 +100,7 @@ impl SsExit {
     }
 
     // None keeps an oversized packet in the inline rejection path, without boxing an I/O error.
-    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    fn seal(&self, send: PacketSend<'_>, limit: usize) -> io::Result<Option<(Vec<u8>, usize)>> {
         let (last, relays) = self.layers.split_last().unwrap();
         let (target, domain) = send.target(last.target, last.domain.as_deref());
         let domain = addr::dialed_name(last.domain.as_deref(), domain);
@@ -127,7 +129,12 @@ impl SsExit {
             size += layer.crypto.overhead() + socks.len() + padding;
             *step = (size, padding);
         }
-        if size > limit {
+        // The native carrier already deducted its fixed header from limit.
+        let padding = self.entry.as_ref().map_or(0, |io| match io.crypto {
+            SsUdpCrypto::Legacy(_) => 0,
+            SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(io.target.port(), size),
+        });
+        if size + padding > limit {
             return Ok(None);
         }
         let mut data = send.data;
@@ -141,7 +148,7 @@ impl SsExit {
             wire = frame;
             data = &wire;
         }
-        Ok(Some(wire))
+        Ok(Some((wire, padding)))
     }
 
     fn open(
@@ -209,9 +216,7 @@ impl PacketTransport for Chained {
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
-    fn frame_stream_torn(&self) -> bool {
-        self.carrier.frame_stream_torn()
-    }
+    crate::proxy::packet::forward_carrier!(carrier);
     fn max_payload_size(&self) -> u16 {
         let overhead = self.exit.layers.iter().map(Layer::overhead).sum();
         (self.carrier.max_payload_size() as usize).saturating_sub(overhead) as u16
@@ -219,22 +224,15 @@ impl PacketTransport for Chained {
     fn size_rejection_is_packet_local(&self) -> bool {
         true
     }
-    fn send_timeout_is_congestion(&self) -> bool {
-        self.carrier.send_timeout_is_congestion()
-    }
-    fn receive_backlog(&self) -> bool {
-        self.carrier.receive_backlog()
-    }
-
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
         if let Some(reason) = send.refusal(true) {
             return SendUdpFuture::Rejected(reason);
         }
-        let wire = match self
+        let (wire, padding) = match self
             .exit
             .seal(send, self.carrier.max_payload_size() as usize)
         {
-            Ok(Some(wire)) => wire,
+            Ok(Some(plan)) => plan,
             Ok(None) => return SendUdpFuture::Rejected(PacketRejection::InvalidSize),
             Err(error) => return SendUdpFuture::stateful(std::future::ready(Err(error))),
         };
@@ -250,7 +248,13 @@ impl PacketTransport for Chained {
             if self.native_udp
                 && let Some(io) = self.entry().and_then(|e| e.atomic_datagrams())
             {
-                std::future::poll_fn(|cx| send.poll_atomic(cx, io, target, domain)).await
+                std::future::poll_fn(|cx| {
+                    send.poll_atomic(|| match &self.exit.entry {
+                        Some(ss) => ss.poll_batch(cx, target, domain, &[send.data], |_, _| padding),
+                        None => io.poll_send_batch(cx, target, domain, &[send.data]),
+                    })
+                })
+                .await
             } else {
                 // A pending frame owns its writer command until completion or cancellation.
                 Box::pin(self.carrier.start_send(send)).await
@@ -259,24 +263,6 @@ impl PacketTransport for Chained {
         })
     }
 
-    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
-        self.carrier.quic_path()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
-        self.carrier.receive_batch_width(funded, credit)
-    }
-    fn release_receive_batch(&self) -> bool {
-        self.carrier.release_receive_batch()
-    }
-    fn continue_receive_burst(&self) -> bool {
-        self.carrier.continue_receive_burst()
-    }
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
         RecvUdpFuture::new(async move {
             let out = match slots {
