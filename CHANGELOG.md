@@ -203,6 +203,7 @@ Entries live in [changes/](changes/) until release.
 - Clash and sing-box imports support ECH. Invalid explicit ECH lists reject the affected node; malformed discovery replies are cached as misses for five minutes. (#483)
 - Named DNS upstreams share positive bootstrap addresses within one pool. Network changes and a full DNS cache flush invalidate them. Bootstrap retries share the execution's 12-attempt limit. (#483)
 - Bracketed DNS upstream hosts must be IPv6 literals. Bootstrap accepts only matching replies and addresses owned by the requested name or its CNAME target. (#483)
+- Full builds embed doona 0.1.0-rc.10. (#657)
 
 ### Fixed
 
