@@ -164,7 +164,7 @@ async fn closed_private_upload_carrier_releases_its_slot_before_winner_commit() 
             requests.push(
                 session
                     .clone()
-                    .request(RequestOwner::Pool { _permit: permit }, &mut request, true)
+                    .request(permit, &mut request, true)
                     .await
                     .unwrap_or_else(|_| panic!("private request was not admitted")),
             );
@@ -197,7 +197,7 @@ async fn closed_private_upload_carrier_releases_its_slot_before_winner_commit() 
         );
         let request = replacement
             .clone()
-            .request(RequestOwner::Pool { _permit: permit }, &mut request, true)
+            .request(permit, &mut request, true)
             .await
             .unwrap_or_else(|_| panic!("replacement POST was not admitted"));
         let mut replaced_upload = peer.next().await;

@@ -6,7 +6,7 @@ use super::stream::Flow;
 use super::{MAX_PIPELINE, XhttpSession};
 use crate::proxy::{PacketRejection, packet_rejection};
 use crate::runtime::NodeRuntime;
-use crate::session::{ManagedSession, OpenError, SessionPermit};
+use crate::session::{ManagedSession, OpenError};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
@@ -25,15 +25,12 @@ use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 
 pub(super) struct UploadLane {
     pub(super) session: Arc<XhttpSession>,
-    _permit: SessionPermit<XhttpSession>,
+    _permit: RequestOwner,
     available: Arc<Semaphore>,
 }
 
 impl UploadLane {
-    pub(super) fn new(
-        session: Arc<XhttpSession>,
-        permit: SessionPermit<XhttpSession>,
-    ) -> Arc<Self> {
+    pub(super) fn new(session: Arc<XhttpSession>, permit: RequestOwner) -> Arc<Self> {
         Arc::new(Self {
             session,
             _permit: permit,
@@ -381,8 +378,7 @@ impl RequestContext<'_> {
                 .await
         };
         let Some(lane) = lane else {
-            let (session, permit) = reserve().await?;
-            return Ok((session, RequestOwner::Pool { _permit: permit }));
+            return reserve().await;
         };
         loop {
             // Race reservations, never HEADERS. A capacity refusal at any layer
@@ -401,16 +397,13 @@ impl RequestContext<'_> {
                 permit = lane.available.clone().acquire_owned() => {
                     return Ok((lane.session.clone(), RequestOwner::Lane { _lane: lane.clone(), _use: permit.expect("an owned upload lane is never closed") }));
                 }
-                result = extra => {
-                    let (session, permit) = result?;
-                    return Ok((session, RequestOwner::Pool { _permit: permit }));
-                }
+                result = extra => return result,
             }
             // Retained lanes must not pin unusable carriers inside the reusable cap.
             lane.session.begin_drain();
             let (session, permit) = reserve().await?;
-            self.preparation.replaced(&lane.session);
-            *lane = UploadLane::new(session, permit);
+            self.preparation
+                .replace_lane(lane, UploadLane::new(session, permit));
         }
     }
     pub(super) async fn request_with_retry(

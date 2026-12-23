@@ -365,6 +365,10 @@ pub(super) enum RequestOwner {
     Pool {
         _permit: SessionPermit<XhttpSession>,
     },
+    Shared {
+        _permit: SessionPermit<XhttpSession>,
+        _usage: Arc<()>,
+    },
     Lane {
         _lane: Arc<UploadLane>,
         _use: tokio::sync::OwnedSemaphorePermit,

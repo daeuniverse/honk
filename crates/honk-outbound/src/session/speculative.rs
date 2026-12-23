@@ -40,7 +40,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             enum Step<S: ManagedSession + 'static> {
                 Shared(Arc<S>, SessionPermit<S>),
                 Wait(tokio::sync::watch::Receiver<DialSignal>),
-                Backoff(Duration),
                 Capacity,
                 Detached(u64),
             }
@@ -61,7 +60,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     .and_then(|at| at.checked_duration_since(Instant::now()))
                     .filter(|wait| *wait > Duration::ZERO)
                 {
-                    Step::Backoff(wait)
+                    // Like offer(), fail fast instead of parking during backoff.
+                    return Err(anyhow!("session dial backing off ({wait:?} remaining)"));
                 } else if parent_full {
                     return Err(crate::proxy::PacketRejection::Capacity.into());
                 } else if pool.reserved_slots() >= self.config.max_sessions {
@@ -96,11 +96,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         _ = &mut capacity_changed => {}
                         _ = shutdown_rx.changed() => return Err(Self::pool_closed_err()),
                     }
-                }
-                Step::Backoff(wait) => {
-                    // Same fast-fail contract as offer(): speculative callers
-                    // are exploratory by definition and must not park.
-                    return Err(anyhow!("session dial backing off ({wait:?} remaining)"));
                 }
                 Step::Wait(rx) => match DialSignal::wait(rx, &mut shutdown_rx).await {
                     DialSignal::Closed => return Err(Self::pool_closed_err()),
@@ -162,102 +157,89 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
             })
     }
 
-    /// Promote the attached session exactly once into the captured pool. A
-    /// terminal pool removes the slot and closes the session instead of
-    /// allowing a stale generation to repopulate it.
+    /// Stage against the reusable cap without releasing the rollback slot.
+    fn stage(&self, pool: &KeyPool<S>, active: &mut usize) -> anyhow::Result<Arc<S>> {
+        let session = pool
+            .provisional
+            .get(&self.slot_id)
+            .and_then(Option::as_ref)
+            .filter(|_| self.active && self.pool.state() == PoolState::Running)
+            .ok_or_else(SessionPool::<S>::pool_closed_err)?;
+        // Normal offers can fill the pool while these sessions are private.
+        if session.state() == SessionState::Active {
+            if *active >= self.pool.config.max_sessions {
+                session.begin_drain();
+            } else {
+                *active += 1;
+            }
+        }
+        Ok(session.clone())
+    }
+
     pub fn commit(mut self) -> anyhow::Result<Arc<S>> {
-        let session = {
-            let mut pool = self.pool.pool.lock();
-            // Leave terminal rollback to Drop, after unlocking the pool.
-            if self.pool.state() != PoolState::Running {
-                return Err(SessionPool::<S>::pool_closed_err());
-            }
-            let session = pool
-                .provisional
-                .remove(&self.slot_id)
-                .flatten()
-                .ok_or_else(SessionPool::<S>::pool_closed_err)?;
-            if !self.publish(&mut pool, session.clone()) {
-                return Err(session.stopped().into());
-            }
-            session
-        };
+        let mut pool = self.pool.pool.lock();
+        let session = self.stage(&pool, &mut pool.active_slots())?;
+        if session.is_closed() {
+            return Err(session.stopped().into());
+        }
+        pool.provisional.remove(&self.slot_id);
         self.active = false;
+        pool.sessions.retain(|s| !s.is_closed());
+        pool.sessions.push(session.clone());
+        drop(pool);
         self.pool.capacity_notify.notify_waiters();
         self.pool.work_notify.notify_one();
         Ok(session)
     }
 
-    /// Publish one winner's physical sessions, which may span pools, while holding
-    /// every owning pool lock. Every reservation is validated before any session
-    /// becomes reusable.
+    /// Lock peers in address order, never a mix of parents and children.
     pub(crate) fn commit_all(mut reservations: Vec<Self>) -> anyhow::Result<()> {
-        // A fixed lock order keeps concurrent multi-pool commits deadlock-free.
-        let mut owners: Vec<_> = reservations.iter().map(|r| r.pool.clone()).collect();
-        owners.sort_unstable_by_key(Arc::as_ptr);
-        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        // Never lock a child here while snapshotting its parent's private slots.
+        reservations.sort_by_key(|r| Arc::as_ptr(&r.pool));
         anyhow::ensure!(
-            owners.iter().all(|p| p.parent.is_some()) || owners.iter().all(|p| p.parent.is_none()),
+            reservations.iter().all(|r| r.pool.parent.is_some())
+                || reservations.iter().all(|r| r.pool.parent.is_none()),
             "mixed private and shared session publication"
         );
-        let owner_of = |reservation: &Self| {
-            owners
-                .iter()
-                .position(|owner| Arc::ptr_eq(owner, &reservation.pool))
-                .expect("reservation owner")
-        };
-        {
-            let mut pools: Vec<_> = owners.iter().map(|owner| owner.pool.lock()).collect();
-            if owners
-                .iter()
-                .any(|owner| owner.state() != PoolState::Running)
-            {
-                return Err(SessionPool::<S>::pool_closed_err());
-            }
-            // Validate the entire winner before exposing any member to other flows.
-            for reservation in &reservations {
-                let session = pools[owner_of(reservation)]
-                    .provisional
-                    .get(&reservation.slot_id)
-                    .and_then(Option::as_ref);
-                if !reservation.active
-                    || !session.is_some_and(|s| !s.is_closed() || !reservation.required(s))
-                {
-                    return Err(SessionPool::<S>::pool_closed_err());
-                }
-            }
-            for reservation in &mut reservations {
-                let index = owner_of(reservation);
-                let session = pools[index]
-                    .provisional
-                    .remove(&reservation.slot_id)
-                    .flatten()
-                    .expect("validated detached session");
-                reservation.publish(&mut pools[index], session);
-                reservation.active = false;
+        let groups = || reservations.chunk_by(|a, b| Arc::ptr_eq(&a.pool, &b.pool));
+        let owners: Vec<_> = groups().map(|group| group[0].pool.clone()).collect();
+        let mut pools: Vec<_> = owners.iter().map(|owner| owner.pool.lock()).collect();
+        let mut staged = Vec::with_capacity(reservations.len());
+        for (group, pool) in groups().zip(&pools) {
+            let mut active = pool.active_slots();
+            for r in group {
+                staged.push(Some(r.stage(pool, &mut active)?));
             }
         }
-        for owner in &owners {
+        // Drain can close a member. Validate all final decisions while every
+        // slot is still armed; after this point publication cannot fail.
+        for (r, member) in reservations.iter().zip(&mut staged) {
+            if let Some(session) = member
+                && session.is_closed()
+            {
+                if r.required(session) {
+                    return Err(session.stopped().into());
+                }
+                *member = None;
+            }
+        }
+        let mut staged = staged.into_iter();
+        for (group, pool) in groups().zip(&mut pools) {
+            pool.sessions.retain(|s| !s.is_closed());
+            for r in group {
+                pool.provisional.remove(&r.slot_id);
+            }
+            pool.sessions
+                .extend(staged.by_ref().take(group.len()).flatten());
+        }
+        for r in &mut reservations {
+            r.active = false;
+        }
+        drop(pools);
+        for owner in owners {
             owner.capacity_notify.notify_waiters();
             owner.work_notify.notify_one();
         }
         Ok(())
-    }
-
-    fn publish(&self, pool: &mut KeyPool<S>, session: Arc<S>) -> bool {
-        pool.sessions.retain(|existing| !existing.is_closed());
-        // Normal offers may fill the pool while these already-admitted streams are private.
-        if session.state() == SessionState::Active
-            && pool.active_slots() >= self.pool.config.max_sessions
-        {
-            session.begin_drain();
-        }
-        if session.is_closed() {
-            return false;
-        }
-        pool.sessions.push(session);
-        true
     }
 }
 
