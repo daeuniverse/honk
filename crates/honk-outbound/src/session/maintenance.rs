@@ -19,14 +19,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             if self.state() != PoolState::Running {
                 return 0;
             }
-            let min_live = pool
-                .base_min_idle
-                .max(if pool.warm_retained { 1 } else { 0 });
-            let mut remaining = pool
-                .sessions
-                .iter()
-                .filter(|session| session.state() == SessionState::Active)
-                .count();
+            let min_live = pool.min_idle();
+            let mut remaining = pool.active_sessions();
             let mut to_close = Vec::new();
             let mut capacity_changed = false;
             pool.sessions.retain(|session| {
@@ -152,9 +146,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     if self.state() != PoolState::Running {
                         return;
                     }
-                    let min_idle = pool
-                        .base_min_idle
-                        .max(if pool.warm_retained { 1 } else { 0 });
+                    let min_idle = pool.min_idle();
                     if pool.sessions.is_empty() {
                         idle_since.clear();
                         drain_at.clear();
@@ -192,13 +184,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 let mut to_close = Vec::new();
                 idle_since.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
                 drain_at.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
-                let min_idle = pool
-                    .base_min_idle
-                    .max(if pool.warm_retained { 1 } else { 0 });
-                let mut remaining_active = live
-                    .iter()
-                    .filter(|session| session.state() == SessionState::Active)
-                    .count();
+                let min_idle = pool.min_idle();
+                let mut remaining_active = pool.active_sessions();
                 let initial_active = remaining_active;
                 for s in live {
                     let ptr = Arc::as_ptr(s) as usize;
@@ -247,21 +234,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             }
             // Prewarm to the explicit or runtime-pinned floor while the pool
             // remains live.
-            let (current, min_idle) = {
+            let below_floor = {
                 let pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     return;
                 }
-                (
-                    pool.sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count(),
-                    pool.base_min_idle
-                        .max(if pool.warm_retained { 1 } else { 0 }),
-                )
+                pool.active_sessions() < pool.min_idle()
             };
-            if current < min_idle {
+            if below_floor {
                 let admission = self
                     .dial_admission()
                     .unwrap_or_else(crate::runtime::capture_dial_admission);

@@ -419,6 +419,19 @@ impl<S> Default for KeyPool<S> {
     }
 }
 
+impl<S: ManagedSession> KeyPool<S> {
+    fn active_sessions(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| session.state() == SessionState::Active)
+            .count()
+    }
+
+    fn min_idle(&self) -> usize {
+        self.base_min_idle.max(usize::from(self.warm_retained))
+    }
+}
+
 /// RAII cleanup for the dial leader: if the leader's future is dropped
 /// (caller cancellation or unwind) before completion, the inflight entry
 /// is cleared — but only when it still matches this guard's id, so a
@@ -561,12 +574,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     }
 
     fn active_slots(pool: &KeyPool<S>) -> usize {
-        pool.sessions
-            .iter()
-            .filter(|s| s.state() == SessionState::Active)
-            .count()
-            + pool.private
-            + usize::from(pool.dial_done.is_some())
+        pool.active_sessions() + pool.private + usize::from(pool.dial_done.is_some())
     }
 
     pub(crate) fn try_reserve(&self, session: &Arc<S>) -> Option<SessionPermit<S>> {
@@ -674,12 +682,10 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         .min_by_key(|s| s.active_streams());
                     // Private prefixes hold real carrier leases. Ordinary provisional
                     // dials can hang without publishing, so never park offers on them.
-                    let occupied_slots =
-                        Self::active_slots(&pool) - usize::from(pool.dial_done.is_some());
-                    // Rechecked per pass: a concurrent dial may already have
-                    // met the floor this replenishment was started for.
-                    let below_floor = replenish
-                        && occupied_slots < pool.base_min_idle.max(usize::from(pool.warm_retained));
+                    let active = pool.active_sessions();
+                    let occupied_slots = active + pool.private;
+                    // Only sessions reusable by this pool can satisfy its standby floor.
+                    let below_floor = replenish && active < pool.min_idle();
                     // A caller whose dial is spent cannot open another session,
                     // so it takes the busy candidate rather than spreading.
                     let should_spread = dial.is_some()
