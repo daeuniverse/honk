@@ -167,6 +167,11 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 ] }
 stats_alloc = "0.1.10"
 
+# Unoptimised, the scans in this crate make single tests run for more than a minute.
+# Debug assertions and overflow checks stay on.
+[profile.dev.package.honk-netstack]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = true
