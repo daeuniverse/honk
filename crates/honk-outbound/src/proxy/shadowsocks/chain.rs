@@ -302,6 +302,9 @@ impl MultiTargetTransport for Chained {
         )
     }
     fn reuse_attachment(&self) -> Option<Option<SocketAddr>> {
+        if self.index > 0 {
+            return Some(None);
+        }
         self.entry().map_or(Some(None), |io| io.reuse_attachment())
     }
     fn budget_exhausted(&self) -> bool {
