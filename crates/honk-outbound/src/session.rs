@@ -373,6 +373,7 @@ pub struct DetachedSessionReservation<S: ManagedSession + 'static> {
 struct KeyPool<S> {
     /// Dedicated prefix carriers consume capacity but cannot serve other flows.
     private: usize,
+    leased: usize,
     sessions: Vec<Arc<S>>,
     /// Caller-owned speculative dial slots. The `Option` is filled after a
     /// detached dial succeeds so shutdown and Drop can synchronously close
@@ -403,6 +404,7 @@ impl<S> Default for KeyPool<S> {
     fn default() -> Self {
         Self {
             private: 0,
+            leased: 0,
             sessions: Vec::new(),
             provisional: HashMap::new(),
             next_provisional_id: 0,
@@ -476,7 +478,8 @@ impl<S: ManagedSession + 'static> std::fmt::Debug for SessionPool<S> {
 impl<S: ManagedSession + 'static> Drop for SessionPool<S> {
     fn drop(&mut self) {
         if let Some(parent) = &self.parent {
-            parent.pool.lock().private -= 1;
+            let leased = self.pool.lock().leased;
+            parent.pool.lock().private -= leased;
             parent.capacity_notify.notify_waiters();
         }
     }
@@ -506,21 +509,32 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         Self::active_slots(&self.pool.lock())
     }
 
-    /// Lease a single non-shareable slot for a live speculative QUIC prefix.
     pub(crate) fn private(self: &Arc<Self>) -> anyhow::Result<Arc<Self>> {
-        let mut pool = self.pool.lock();
-        if self.state() != PoolState::Running {
+        let mut child = Self::new(self.config.clone());
+        child.parent = Some(self.clone());
+        child.fund_dial(&mut child.pool.lock())?;
+        Ok(Arc::new(child))
+    }
+
+    // Reserve the first private carrier before any I/O. A one-stream XHTTP
+    // peer may need another for upload. Only children lock their parent.
+    fn fund_dial(&self, child: &mut KeyPool<S>) -> anyhow::Result<()> {
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        if Self::active_slots(child) + child.provisional.len() < child.leased {
+            return Ok(());
+        }
+        let mut pool = parent.pool.lock();
+        if parent.state() != PoolState::Running {
             return Err(Self::pool_closed_err());
         }
-        if Self::active_slots(&pool) + pool.provisional.len() >= self.config.max_sessions {
+        if Self::active_slots(&pool) + pool.provisional.len() >= parent.config.max_sessions {
             return Err(crate::proxy::PacketRejection::Capacity.into());
         }
         pool.private += 1;
-        drop(pool);
-        let mut child = Self::new(self.config.clone());
-        child.config.max_sessions = 1;
-        child.parent = Some(self.clone());
-        Ok(Arc::new(child))
+        child.leased += 1;
+        Ok(())
     }
 
     /// Record one establishment failure and arm the redial backoff. A session
@@ -658,12 +672,10 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                 && s.has_capacity()
                         })
                         .min_by_key(|s| s.active_streams());
-                    // Normal offers are bounded by real sessions only:
-                    // provisional slots belong to caller-owned speculative
-                    // dials that may never publish — counting them here once
-                    // let hung speculative work park normal dials with no
-                    // timeout of their own.
-                    let occupied_slots = Self::active_slots(&pool);
+                    // Private prefixes hold real carrier leases. Ordinary provisional
+                    // dials can hang without publishing, so never park offers on them.
+                    let occupied_slots =
+                        Self::active_slots(&pool) - usize::from(pool.dial_done.is_some());
                     // Rechecked per pass: a concurrent dial may already have
                     // met the floor this replenishment was started for.
                     let below_floor = replenish
@@ -694,6 +706,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     {
                         candidate.map_or(Step::Capacity, |session| Step::Have(Arc::clone(session)))
                     } else {
+                        self.fund_dial(&mut pool)?;
                         let id = pool.next_inflight_id;
                         pool.next_inflight_id += 1;
                         let (tx, _) = tokio::sync::watch::channel(DialSignal::Pending);

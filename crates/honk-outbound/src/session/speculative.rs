@@ -74,6 +74,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     {
                         Step::Capacity
                     } else {
+                        self.fund_dial(&mut pool)?;
                         let slot_id = pool.next_provisional_id;
                         pool.next_provisional_id += 1;
                         pool.provisional.insert(slot_id, None);

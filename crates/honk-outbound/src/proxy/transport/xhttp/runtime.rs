@@ -134,12 +134,9 @@ impl XhttpRuntime {
                 ..p.clone()
             })
         };
+        let upload = lease(&self.upload)?;
         let download = self.download.as_ref().map(lease).transpose()?;
-        Ok(Self::with_peers(
-            lease(&self.upload)?,
-            download,
-            Some(self.clone()),
-        ))
+        Ok(Self::with_peers(upload, download, Some(self.clone())))
     }
 
     fn with_peers(
