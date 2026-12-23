@@ -218,13 +218,13 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 只有在启动时真正加载 `.dae` 文件，才能捕获配置来源。程序里构造的配置和 serde 加载都没有这种来源快照。
 
 - 读取操作返回已接受的正文，只遮蔽声明过的 listener secret 值。重复声明的、已被覆盖的，以及同一值在别处出现的，也一并遮蔽。通过检查的匿名 loopback 请求和 Bearer 认证请求读到的是同一份已遮蔽数据；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已认证凭据。
-- 含凭据的源文件保持只读，hash 仍按原始字节计算。
+- 声明或含有 listener secret 的源文件不能整源写入，hash 仍按原始字节计算。组、节点和 provider 的条目编辑仍可用，因为 honk 改写的是原始字节；会改变 secret 声明或多写入一处 secret 值的编辑会被拒绝。
 - 源的 `path` 是相对入口目录的名字，`absolute_path` 给出规范化后的绝对路径。
-- 如果主文件要通过 API 编辑，先在本地把凭据移进一个专用的只读 `include`，然后重启。API 无法修改或迁移 API 凭据和原生设置，这些只能由管理员在本地改完重启。
+- 如果要通过 API 整源替换主文件，先在本地把凭据移进一个专用的 `include`，然后重启。API 无法修改或迁移 API 凭据和原生设置，这些只能由管理员在本地改完重启。
 
-启用 `config_write` 后，所有已接受的非凭据 `include` 都可写；普通 `include` 的 glob、排序和无匹配语义都不变。已接受的源和依赖共用同一个 admission 额度：32 个来源、8 MiB；同一个依赖被引用多次时，每次引用都各占一份。HTTP JSON 正文仍最多 64 KiB，`POST /api/v1/config/validate` 为 1 MiB。
+启用 `config_write` 后，所有已接受的非凭据 `include` 都可以整源写入；普通 `include` 的 glob、排序和无匹配语义都不变。已接受的源和依赖共用同一个 admission 额度：32 个来源、8 MiB；同一个依赖被引用多次时，每次引用都各占一份。HTTP JSON 正文仍最多 64 KiB，`POST /api/v1/config/validate` 为 1 MiB。
 
-能不能读正文和能不能写入是两件事。含凭据的源可以读，但正文被遮蔽，遮蔽后的正文不能回写。Selector 写入、受限组 PATCH，以及主文件的创建和删除，都走同一套来源写权限。自动策略里的固定成员只在运行时生效，不写回来源。
+能不能读正文和能不能写入是两件事。含凭据的源可以读，但正文被遮蔽，遮蔽后的正文不能回写。受限组 PATCH，组和节点的创建与删除，以及 provider 的创建、修改与删除，都不使用遮蔽后的正文，因此在这样的源里也可用。自动策略里的固定成员只在运行时生效，不写回来源。
 
 源 PUT 的 `If-Match` 按磁盘字节的 SHA-256 求值，遵循 RFC 9110：strong tag、列表或多个 field line、`*` 都能匹配，weak tag 永不匹配。写完后还要执行真正的 reload 操作。写入完成不等于激活成功；不与其他编辑者协调的外部编辑器仍可能抢在最后一次检查和改名之间写入。受限组 PATCH 复用同一套来源事务，但要求已接受的组 ETag 或配置 ETag，并在写入前和激活前各检查一次；源和依赖分别检查，这个 revision 不是磁盘 hash。失败后如何恢复，见 [API 契约](./api.md#配置来源校验与操作)。
 

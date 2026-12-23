@@ -2,7 +2,6 @@ use super::*;
 
 const GROUPS: &str = "/api/v1/groups";
 const STATE_CONFLICT: (StatusCode, &str) = (StatusCode::CONFLICT, "state_conflict");
-const PERMISSION_DENIED: (StatusCode, &str) = (StatusCode::FORBIDDEN, "permission_denied");
 const NOT_SUPPORTED: (StatusCode, &str) = (StatusCode::NOT_FOUND, "capability_not_supported");
 
 async fn fixture_with(access: Access, sources: &[(&'static str, &str)]) -> Fixture {
@@ -186,12 +185,15 @@ async fn a_group_declared_twice_is_kept_and_the_conflict_names_its_sources() {
 }
 
 #[tokio::test]
-async fn a_group_in_a_read_only_source_is_refused_without_writing() {
+async fn deleting_a_group_keeps_a_listener_secret_elsewhere_in_its_source() {
     let source = format!("# {SECRET}\ngroup {{ pinned {{ filter: name(keyword:pinned) }} }}\n");
     let fixture = fixture_with(Access::Admin, &[("locked.dae", source.as_str())]).await;
-    let details = &refuse(&fixture, "pinned", PERMISSION_DENIED).await["error"]["details"];
-    assert_eq!(details["reason"], "listener_secret_in_content");
-    assert_eq!(details["written"], false);
+    let path = group_path(&fixture, "pinned").await;
+    assert_eq!(deleted(&fixture, &path).await, json!({"deleted":1}));
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("locked.dae")).unwrap(),
+        source.replace("pinned { filter: name(keyword:pinned) }", "")
+    );
     fixture.shutdown().await;
 }
 

@@ -333,15 +333,6 @@ pub(super) fn group_declared_more_than_once(sources: Vec<String>) -> ApiError {
     .with_details(json!({"reason":"declared_more_than_once","sources":sources}))
 }
 
-pub(super) fn group_read_only() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        ErrorCode::PermissionDenied,
-        "The source declaring this group is not writable",
-        None,
-    )
-}
-
 pub(super) fn group_not_source_owned() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,

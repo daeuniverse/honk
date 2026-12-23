@@ -177,3 +177,93 @@ async fn stored_listener_secret_is_refused_in_written_content_in_db_mode() {
     assert_eq!(store.head().unwrap(), Some(1));
     fixture.shutdown().await;
 }
+
+/// One main file that declares the listener secret beside a group, a node and a provider.
+async fn single_file_fixture() -> Fixture {
+    Fixture::new_custom(Access::Admin, false, |_, files| {
+        let auth = files
+            .insert("auth.dae", "# Moved into main.\n".into())
+            .unwrap();
+        let main = files.get_mut("main.dae").unwrap();
+        main.push_str(&auth);
+        main.push_str("node {\n keep: 'socks5://127.0.0.1:11079'\n}\ngroup {\n gone { filter: name('keep') }\n}\nsubscription {\n feed: 'http://127.0.0.1:9/sub'\n}\n");
+    })
+    .await
+}
+
+/// The id of the item called `name` in the listing at `path`.
+async fn item_id(fixture: &Fixture, path: &str, rows: &str, name: &str) -> String {
+    let listing = fixture.get(path).await;
+    let rows = listing.get(rows).unwrap_or(&listing).as_array().unwrap();
+    let row = rows.iter().find(|row| row["name"] == name).unwrap();
+    row["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn block_edits_keep_the_secret_of_a_single_file_and_a_whole_write_is_refused() {
+    let fixture = single_file_fixture().await;
+    let resources = fixture.get("/api/v1/capabilities").await["resources"].clone();
+    for (resource, capability) in [
+        ("nodes", "can_manage"),
+        ("providers", "can_manage"),
+        ("groups", "can_create"),
+        ("groups", "can_delete"),
+    ] {
+        assert_eq!(resources[resource][capability], true, "{capability}");
+    }
+    let group = item_id(&fixture, "/api/v1/groups", "groups", "gone").await;
+    let path = format!("/api/v1/groups/{group}");
+    ok(fixture.request(Method::DELETE, &path).send().await.unwrap()).await;
+    let node = created(
+        create_node(&fixture, "added", LINK).send().await.unwrap(),
+        "nodes",
+    )
+    .await;
+    assert_eq!(node["name"], "added");
+    let provider = item_id(&fixture, PROVIDERS, "providers", "feed").await;
+    let path = format!("/api/v1/x-honk/providers/{provider}");
+    let edited = fixture
+        .request(Method::PATCH, &path)
+        .json(&json!({"name":"renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok(edited).await["provider"]["name"], "renamed");
+
+    let expected = fixture.originals["main.dae"]
+        .replace(" gone { filter: name('keep') }\n", "")
+        .replace(" feed: ", " renamed: ")
+        .replace(":11079'\n", &format!(":11079'\n    added: '{LINK}'\n"));
+    let main = std::fs::read_to_string(fixture.path("main.dae")).unwrap();
+    assert_eq!(main, expected);
+
+    let config = fixture.get(CONFIG).await;
+    assert!(!config.to_string().contains(SECRET));
+    let row = source(&config, &main);
+    assert_eq!(row["writable"], false);
+    assert_eq!(row["read_only_reason"], "listener_secret_source");
+    refused(&fixture, fixture.replace(row, &main)).await;
+    let masked = row["content"].as_str().unwrap();
+    refused(&fixture, fixture.replace(row, masked)).await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn block_edits_cannot_copy_the_secret_of_a_single_file() {
+    let fixture = single_file_fixture().await;
+    let link = format!("socks5://user:{SECRET}@127.0.0.1:11080");
+    refused(&fixture, create_node(&fixture, SECRET, LINK)).await;
+    refused(&fixture, create_node(&fixture, "leak", &link)).await;
+    let url = format!("http://127.0.0.1:9/{SECRET}");
+    let body = json!({"kind":"subscription","name":"leak","url":url});
+    let create = fixture.request(Method::POST, PROVIDERS).json(&body);
+    refused(&fixture, create).await;
+    let provider = item_id(&fixture, PROVIDERS, "providers", "feed").await;
+    let path = format!("/api/v1/x-honk/providers/{provider}");
+    let edit = fixture
+        .request(Method::PATCH, &path)
+        .json(&json!({"name":SECRET}));
+    refused(&fixture, edit).await;
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}

@@ -144,22 +144,27 @@ fn candidate_secret_refusals_precede_listener_settings_changes() {
             &mut Vec::new(),
         )
         .unwrap();
-        let error = check
-            .validate(
-                candidate,
-                &mut Vec::new(),
-                Some(validation::SourceWrite {
-                    accepted: &accepted,
-                    target: (&entry, &content),
-                    include_in: false,
-                }),
-                None,
-                None,
-            )
-            .err()
-            .unwrap();
-        assert_eq!(error.status, StatusCode::FORBIDDEN);
-        assert_eq!(error.into_details(), Some(json!({"reason":reason})));
+        // A block edit that got this far is refused for the same reasons as a whole-source write.
+        let edited = HashMap::from([(entry.clone(), Arc::<str>::from(content.as_str()))]);
+        for block_edits in [None, Some(&edited)] {
+            let error = check
+                .validate(
+                    candidate.clone(),
+                    &mut Vec::new(),
+                    Some(validation::SourceWrite {
+                        accepted: &accepted,
+                        target: (&entry, &content),
+                        include_in: false,
+                        block_edits,
+                    }),
+                    None,
+                    None,
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            assert_eq!(error.into_details(), Some(json!({"reason":reason})));
+        }
     }
 }
 

@@ -1,5 +1,8 @@
 use super::*;
-use honk_config::parser::{SourceAccess, load_indexed_dae_sources, parse_dae_sources};
+use honk_config::parser::{
+    SourceAccess, load_indexed_dae_sources, parse_dae_sources,
+    source_edit::{SourceEditError, visit_listener_secret_values},
+};
 
 pub(in crate::native_api::config) struct LiveValidation {
     active: Arc<Config>,
@@ -273,9 +276,62 @@ pub(super) struct SourceWrite<'a> {
     pub(super) target: (&'a Path, &'a str),
     /// Include creation also requires the candidate entry to remain writable.
     pub(super) include_in: bool,
+    /// The sources a block edit of honk itself rewrites; `None` when a caller supplied `target`.
+    pub(super) block_edits: Option<&'a HashMap<PathBuf, Arc<str>>>,
+}
+
+/// Each listener secret `source` declares, as its API and value in order.
+fn declared_secrets(source: &SourceSnapshot) -> Result<Vec<(String, String)>, SourceEditError> {
+    let mut declared = Vec::new();
+    if source.contains_api_secret {
+        visit_listener_secret_values(source, |api, value| {
+            declared.push((api.to_owned(), value.to_owned()));
+        })?;
+    }
+    Ok(declared)
 }
 
 impl CandidateCheck {
+    /// Why a block edit of the `edited` sources is refused: it may neither change a listener
+    /// secret declaration nor add an occurrence of a secret value.
+    fn block_edit_refusal(
+        &self,
+        accepted: &[SourceSnapshot],
+        candidate: &[SourceSnapshot],
+        edited: &HashMap<PathBuf, Arc<str>>,
+    ) -> Option<WriteRefusal> {
+        for path in edited.keys() {
+            let before = accepted.iter().find(|source| source.path == *path);
+            let after = candidate.iter().find(|source| source.path == *path);
+            let (Some(before), Some(after)) = (before, after) else {
+                return Some(WriteRefusal::CredentialSourcesChanged);
+            };
+            match (declared_secrets(before), declared_secrets(after)) {
+                (Ok(before), Ok(after)) if before == after => {}
+                _ => return Some(WriteRefusal::ListenerSecretSource),
+            }
+            if self.secrets.more_in(&before.content, &after.content) {
+                return Some(WriteRefusal::ListenerSecretInContent);
+            }
+        }
+        // The same sources still declare secrets, and those not edited keep their bytes.
+        let credentials = |sources: &[SourceSnapshot]| -> Vec<_> {
+            sources
+                .iter()
+                .filter(|source| source.contains_api_secret)
+                .map(|source| {
+                    let kept = !edited.contains_key(&source.path);
+                    (
+                        source.path.clone(),
+                        kept.then(|| Arc::clone(&source.content)),
+                    )
+                })
+                .collect()
+        };
+        (credentials(accepted) != credentials(candidate))
+            .then_some(WriteRefusal::CredentialSourcesChanged)
+    }
+
     /// Validate once over the whole candidate, including every source this write owns.
     pub(super) fn validate(
         &self,
@@ -317,6 +373,7 @@ impl CandidateCheck {
             accepted,
             target: (target, content),
             include_in,
+            block_edits,
         }) = write
         {
             let old_credentials: Vec<_> = accepted
@@ -333,7 +390,9 @@ impl CandidateCheck {
                 .map(|source| (&source.path, &source.content))
                 .collect();
             // The target's own declaration implies a changed credential set, so it goes first.
-            let refusal = if validated.sources.iter().any(|source| {
+            let refusal = if let Some(edited) = block_edits {
+                self.block_edit_refusal(&accepted.update.sources, &validated.sources, edited)
+            } else if validated.sources.iter().any(|source| {
                 (source.path == target || (include_in && source.parent.is_none()))
                     && source.contains_api_secret
             }) {

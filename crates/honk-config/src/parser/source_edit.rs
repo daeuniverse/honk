@@ -739,9 +739,11 @@ pub fn strip_listener_secrets(content: &str) -> Result<String, SourceEditError> 
     Ok(output)
 }
 
+/// Visit every declared `secret:` as its API (`native_api` or `clash_api`) and
+/// unquoted value, in source order.
 pub fn visit_listener_secret_values(
     source: &SourceSnapshot,
-    mut visit: impl FnMut(&str),
+    mut visit: impl FnMut(&str, &str),
 ) -> Result<(), SourceEditError> {
     let document = Document::parse_attempt(
         Source::new(&source.content, source.source.clone()),
@@ -749,12 +751,12 @@ pub fn visit_listener_secret_values(
         true,
     )
     .map_err(|_| SourceEditError::default())?;
-    for (_, block) in listener_blocks(&document) {
+    for (api, block) in listener_blocks(&document) {
         for field in block.body().into_iter().flatten() {
             if let Some((key, value)) = Text::segment(&field).kv()
                 && key.raw() == "secret"
             {
-                visit(value.unquote().raw());
+                visit(api, value.unquote().raw());
             }
         }
     }

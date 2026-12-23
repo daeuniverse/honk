@@ -421,7 +421,7 @@ Open `http://127.0.0.1:9527/ui/` after startup.
 
 - `enabled` starts the native API listener; `listen` sets its address and port.
 - `password_auth` enables password login. Follow doona's [First sign-in](https://daeuniverse.org/doona/first-sign-in) to create the administrator account; honk stores it under `data_dir` in `state/honk.db`, not in the configuration file.
-- `config_write` permits authenticated configuration writes and reloads. Sources containing listener credentials remain read-only.
+- `config_write` permits authenticated configuration writes and reloads. Sources containing listener credentials cannot be replaced as a whole; group, node and provider edits still work in them.
 - `ui: 'embedded'` serves the standard doona bundled in the binary; it does not download a dashboard at startup.
 
 **doona lite.** The embedded example uses the same build requirements, address and login procedure. This lighter edition is a preview. Choose this block instead of the standard doona block:

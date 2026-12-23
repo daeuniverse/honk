@@ -547,7 +547,7 @@ impl Worker {
             .get(&patch.name)
             .ok_or_else(not_found)?
             .source_index;
-        if let Some(reason) = self.service.source_refusal(&accepted, index) {
+        if let Some(reason) = self.service.block_edit_refusal() {
             return Err(super::super::groups::read_only().with_reason(reason));
         }
         let check = self.candidate_check().await?;
@@ -633,17 +633,11 @@ impl Worker {
                 if edited_bytes > MAX_SOURCE_BYTES {
                     return Err(too_large());
                 }
-                if i != index
-                    && let Some(reason) =
-                        service.source_refusal_with_secrets(&accepted, i, &check.secrets)
-                {
-                    return Err(groups::protected_reference().with_reason(reason));
-                }
                 if protected_setting {
                     return Err(groups::protected_reference()
                         .with_reason(WriteRefusal::ListenerSettingsChanged));
                 }
-                if check.secrets.contains(&doc.content) {
+                if check.secrets.more_in(&original[i].content, &doc.content) {
                     return Err(if i != index {
                         groups::protected_reference()
                     } else {
@@ -702,6 +696,7 @@ impl Worker {
                     accepted: &accepted,
                     target: (&target.path, &target.content),
                     include_in: false,
+                    block_edits: Some(&overlay),
                 }),
                 Some(source_id),
                 Some(&accepted.ids),
@@ -774,7 +769,13 @@ impl Worker {
             .iter()
             .position(|source| accepted.ids[&source.path] == source_id)
             .ok_or_else(not_found)?;
-        if let Some(reason) = self.service.source_refusal(&accepted, index) {
+        let block_edit = matches!(condition, Precondition::Internal { .. });
+        let refusal = if block_edit {
+            self.service.block_edit_refusal()
+        } else {
+            self.service.source_refusal(&accepted, index)
+        };
+        if let Some(reason) = refusal {
             return Err(denied().with_reason(reason));
         }
         let target = accepted.update.sources[index].path.clone();
@@ -848,6 +849,7 @@ impl Worker {
                     accepted: &accepted,
                     target: (&target, &content),
                     include_in: false,
+                    block_edits: block_edit.then_some(&overlay),
                 }),
                 Some(&source_id),
                 Some(&accepted.ids),
@@ -1000,6 +1002,7 @@ impl Worker {
                     accepted,
                     target: (&target, &content),
                     include_in: parent_pin.is_some(),
+                    block_edits: None,
                 }),
                 Some(main),
                 Some(&ids),

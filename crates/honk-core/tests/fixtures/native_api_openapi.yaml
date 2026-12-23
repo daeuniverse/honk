@@ -3501,7 +3501,7 @@ paths:
     post:
       operationId: createHonkGroup
       tags: [Groups]
-      summary: Create a group in the writable main source
+      summary: Create a group in the main source
       description: Requires resources.groups.can_create. The request uses explicit direct node or subgroup IDs. Success follows activation and supervisor reconciliation. No operation or idempotency replay is created.
       x-permission: control
       security: [{bearerAuth: []}, {}]
@@ -3733,7 +3733,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
-          description: No source declares the group (permission_denied, details.reason not_source_owned), or the source declaring it is not writable (permission_denied, details.reason listener_secret_source or listener_secret_in_content, as read_only_reason defines them); nothing is removed.
+          description: No source declares the group (permission_denied, details.reason not_source_owned), or the edit would change the sources that hold a listener secret (permission_denied, details.reason as for a refused configuration write). A listener secret elsewhere in the declaring source does not prevent the delete. Nothing is removed.
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -7032,7 +7032,7 @@ paths:
     patch:
       operationId: editHonkProvider
       tags: [Providers]
-      summary: Edit a subscription declaration in the writable main source
+      summary: Edit a subscription declaration in the main source
       x-permission: control
       security: [{bearerAuth: []}, {}]
       parameters:
@@ -8964,7 +8964,7 @@ components:
                   type: boolean
                 can_manage:
                   type: boolean
-                  description: POST /nodes and DELETE /nodes/{node_id} are implemented for inline nodes; the engine owns a writable main source.
+                  description: POST /nodes and DELETE /nodes/{node_id} are implemented for inline nodes; the engine owns a managed main source, which may hold a listener secret.
             providers:
               type: object
               required:
@@ -8986,7 +8986,7 @@ components:
                   description: Refresh is implemented; individual provider kinds may still be unsupported. Requires operations.available.
                 can_manage:
                   type: boolean
-                  description: Supports creating subscription providers and deleting subscription or file providers from a writable managed main source.
+                  description: Supports creating subscription providers and deleting subscription or file providers from a managed main source, which may hold a listener secret.
                 create_unfetched:
                   type: boolean
                   description: A created provider is not fetched until POST /providers/{provider_id}/refresh; it starts with node_count 0, updated_at null and status stale. False or absent means the engine may fetch it during activation and reports its actual state.
@@ -9028,7 +9028,7 @@ components:
                   type: boolean
                 can_create:
                   type: boolean
-                  description: The accepted main source is writable for synchronous group administration.
+                  description: The accepted main source takes synchronous group administration. It may hold a listener secret.
                 config_patch:
                   type: boolean
                   description: PATCH /groups/{group_id}/config is implemented. A group patch is a configuration write, so true requires resources.config.writable.
@@ -9667,7 +9667,8 @@ components:
                 writes until the head revision is activated again.
                 listener_secret_source: the source declares a native or Clash listener
                 secret. listener_secret_in_content: the source text contains a
-                listener secret value.
+                listener secret value. The last two refuse replacement of the whole
+                source only; group, node and provider edits remain available.
             loaded_at:
               $ref: '#/components/schemas/Timestamp'
               description: Time these source bytes were accepted, not the current file modification time.
