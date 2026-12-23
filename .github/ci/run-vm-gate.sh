@@ -8,6 +8,8 @@ lane=${1:?usage: run-vm-gate.sh <floor|recent> [all|host-ct-reply|host-pname|raw
 host_selection=${2:-all}
 [[ $# -le 2 && ( $lane == floor || $lane == recent ) ]]
 case $host_selection in all|host-ct-reply|host-pname|rawip-host-egress|tunnel-host-egress) ;; *) exit 2 ;; esac
+part=${HONK_CI_VM_PART:-all}
+case $part in all|daemon-smoke|other) ;; *) exit 2 ;; esac
 prefix="KERNEL_${lane^^}"
 declare -n base="${prefix}_BASE" image="${prefix}_IMAGE" modules="${prefix}_MODULES"
 declare -n image_sha256="${prefix}_IMAGE_SHA256" modules_sha256="${prefix}_MODULES_SHA256"
@@ -69,6 +71,7 @@ vng -r "$kernel_dir/root/boot/vmlinuz-$release" \
     CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
     RUST_BACKTRACE=1 \
     HONK_CI_VM_LANE="$lane" \
+    HONK_CI_VM_PART="$part" \
     HONK_CI_EXPECTED_KERNEL="$release" \
     HONK_CI_HOST_INPUTS="$host_inputs" \
     HONK_CI_HOST_INPUTS_SHA256="${host_inputs_sha%% *}" \
@@ -81,7 +84,7 @@ fi
 # The guest writes gates.tsv into the shared workspace beside its other output.
 if test -f "$log_dir/gates.tsv"; then
   {
-    printf '\n### Real-kernel gates (%s)\n\n| gate | result | seconds | ran after a failure |\n| --- | --- | ---: | --- |\n' "$lane"
+    printf '\n### Real-kernel gates (%s, %s)\n\n| gate | result | seconds | ran after a failure |\n| --- | --- | ---: | --- |\n' "$lane" "$part"
     awk -F'\t' 'NR > 1 { printf "| %s | %s | %s | %s |\n", $1, ($2 == 0 ? "pass" : "FAIL (" $2 ")"), $3, $4 }' "$log_dir/gates.tsv"
   } >> "$GITHUB_STEP_SUMMARY"
 fi

@@ -12,6 +12,10 @@ mkdir -p "$GITHUB_WORKSPACE/target"
 # Real-kernel fixtures bound busy polling to 1 ms intervals; on Linux 6.12 the unoptimized
 # test build never completed a round inside them, so the adaptive fixture counted no probe.
 export CARGO_PROFILE_DEV_OPT_LEVEL=2
+# Tests inherit this profile: with one debug setting the daemon and the test binaries share
+# the workspace crates instead of compiling them twice.
+export CARGO_PROFILE_DEV_DEBUG=0
+unset CARGO_PROFILE_TEST_DEBUG
 {
   cargo build -p honk-core --features ebpf,native-api --bin honk-core --message-format=json
   cargo test -p honk-core --features ebpf,native-api --lib --test ebpf_datapath_test --no-run --message-format=json

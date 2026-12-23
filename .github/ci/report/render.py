@@ -54,8 +54,8 @@ SELECTION_JOBS = {
     "parser": "dae-config parser (conformance + fuzz replay)",
     "smoke": "DNS smoke (release honk-core)",
     "ebpf-check": "eBPF feature compile guard",
-    "ebpf": "eBPF object + real VM kernel tests",
-    "ebpf-recent": "eBPF real VM tests (recent kernel)",
+    "ebpf": "eBPF real VM tests (floor, other)",
+    "ebpf-recent": "eBPF real VM tests (recent, other)",
     "aarch64": "cargo nextest (aarch64)",
     "features": "Independent feature sets",
     "cross-musl": "x86_64 musl release path",
@@ -64,6 +64,8 @@ SELECTION_JOBS = {
 
 REPORT_JOBS = {
     **{lane: job for lane, job in SELECTION_JOBS.items() if lane != "review-bot"},
+    "ebpf-daemon-smoke": "eBPF real VM tests (floor, daemon-smoke)",
+    "ebpf-recent-daemon-smoke": "eBPF real VM tests (recent, daemon-smoke)",
     "review": "mechanical PR review",
     "reload": "compare-main",
 }
