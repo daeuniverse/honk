@@ -742,7 +742,7 @@ impl ChainHandler {
     ) -> anyhow::Result<PreparedUdpTransport<T>> {
         let hops = path.hops();
         let index = handlers.len() - 1;
-        let native_rx = matches!(
+        let native_udp = matches!(
             handlers[index],
             RegisteredProtocol::Shadowsocks | RegisteredProtocol::Socks5
         );
@@ -773,7 +773,7 @@ impl ChainHandler {
                 let error = IntermediateTargetFailure::dial(index + 1, error);
                 Self::located_failure(DialPurpose::Udp(speculative), index, node, error)
             })?;
-            Ok(project(codec.attach(carrier, index, native_rx)))
+            Ok(project(codec.attach(carrier, index, native_udp)))
         }))
     }
 

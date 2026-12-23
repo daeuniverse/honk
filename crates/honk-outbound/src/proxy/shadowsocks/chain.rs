@@ -109,13 +109,13 @@ impl SsExit {
         self,
         carrier: Arc<dyn PacketTransport>,
         index: usize,
-        native_rx: bool,
+        native_udp: bool,
     ) -> Arc<dyn MultiTargetTransport> {
         Arc::new(Chained {
             exit: self,
             carrier,
             index,
-            native_rx,
+            native_udp,
             scratch: Default::default(),
         })
     }
@@ -157,7 +157,7 @@ struct Chained {
     exit: SsExit,
     carrier: Arc<dyn PacketTransport>,
     index: usize,
-    native_rx: bool,
+    native_udp: bool,
     scratch: tokio::sync::Mutex<Vec<u8>>,
 }
 
@@ -177,7 +177,7 @@ impl Chained {
     async fn read(&self, mut slots: PacketSlots<'_>) -> io::Result<ReceivedBatch> {
         // Only the stock connected sockets keep all receive state across Pending
         // in the socket or GRO queue. Stream decoders need one pinned operation.
-        if self.native_rx {
+        if self.native_udp {
             std::future::poll_fn(|cx| {
                 let slots = match &mut slots {
                     PacketSlots::One(out) => PacketSlots::One(out),
@@ -238,8 +238,9 @@ impl PacketTransport for Chained {
                 data: &wire,
                 ..send
             };
-            // QUIC can fragment one packet across multiple writer polls.
-            if self.quic_path().is_none()
+            // Only SS and SOCKS5 use the same atomic path for checked and confirmed
+            // sends. Other carriers can require writer custody or QUIC fragmentation.
+            if self.native_udp
                 && let Some(io) = self.entry().and_then(|e| e.atomic_datagrams())
             {
                 std::future::poll_fn(|cx| send.poll_atomic(cx, io, target, domain)).await
