@@ -191,14 +191,6 @@ impl Chained {
         }
         .map_err(|e| HopIoFailure::io(self.index, e, true))
     }
-
-    fn atomic(&self) -> bool {
-        // QUIC can fragment one packet across multiple writer polls.
-        self.carrier.quic_path().is_none()
-            && self
-                .entry()
-                .is_some_and(|io| io.atomic_datagrams().is_some())
-    }
 }
 
 impl PacketTransport for Chained {
@@ -239,26 +231,22 @@ impl PacketTransport for Chained {
             Ok(wire) => wire,
             Err(error) => return SendUdpFuture::stateful(std::future::ready(Err(error))),
         };
-        let destination = self.entry().map(|_| self.exit.server());
-        if self.atomic() {
-            return SendUdpFuture::stateful(std::future::poll_fn(move |cx| {
-                std::pin::pin!(self.carrier.start_send(PacketSend {
-                    destination,
-                    data: &wire,
-                    ..send
-                }))
-                .poll(cx)
-                .map_err(|e| HopIoFailure::io(self.index, e, true))
-            }));
-        }
-        // A pending frame owns its writer command until completion or cancellation.
         SendUdpFuture::stateful(async move {
-            Box::pin(self.carrier.start_send(PacketSend {
-                destination,
+            let (target, domain) = self.exit.server();
+            let send = PacketSend {
+                destination: self.entry().map(|_| (target, domain)),
                 data: &wire,
                 ..send
-            }))
-            .await
+            };
+            // QUIC can fragment one packet across multiple writer polls.
+            if self.quic_path().is_none()
+                && let Some(io) = self.entry().and_then(|e| e.atomic_datagrams())
+            {
+                std::future::poll_fn(|cx| send.poll_atomic(cx, io, target, domain)).await
+            } else {
+                // A pending frame owns its writer command until completion or cancellation.
+                Box::pin(self.carrier.start_send(send)).await
+            }
             .map_err(|e| HopIoFailure::io(self.index, e, true))
         })
     }

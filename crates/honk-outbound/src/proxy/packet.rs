@@ -60,6 +60,29 @@ impl<'a> PacketSend<'a> {
         self.destination.unwrap_or((addr, domain))
     }
 
+    pub(super) fn poll_atomic(
+        self,
+        cx: &mut Context<'_>,
+        io: &dyn AtomicDatagrams,
+        target: SocketAddr,
+        domain: Option<&str>,
+    ) -> Poll<io::Result<()>> {
+        if self.current.is_some_and(|authority| !authority()) {
+            return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+        }
+        let n = std::task::ready!(io.poll_send_batch(cx, target, domain, &[self.data])).map_err(
+            |e| match e {
+                BatchSendError::Io(e) => e,
+                BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
+            },
+        )?;
+        assert_eq!(n, 1, "invalid atomic UDP prefix");
+        if let Some(admitted) = self.admitted {
+            admitted.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn fixed(data: &'a [u8], confirmed: bool) -> Self {
         Self {
             destination: None,
@@ -95,27 +118,11 @@ impl<'a> SendUdpFuture<'a> {
 impl Future for SendUdpFuture<'_> {
     type Output = io::Result<()>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        use std::task::{Poll, ready};
         // SAFETY: inline operations stay pinned in their variant; no arm is moved or replaced.
         match unsafe { self.get_unchecked_mut() } {
             Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
             Self::Rejected(reason) => Poll::Ready(Err((*reason).into())),
-            Self::Atomic(io, target, domain, send) => {
-                if send.current.is_some_and(|authority| !authority()) {
-                    return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
-                }
-                let n = ready!(io.poll_send_batch(cx, *target, *domain, &[send.data])).map_err(
-                    |e| match e {
-                        BatchSendError::Io(e) => e,
-                        BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
-                    },
-                )?;
-                assert_eq!(n, 1, "invalid atomic UDP prefix");
-                if let Some(admitted) = send.admitted {
-                    admitted.store(true, std::sync::atomic::Ordering::Release);
-                }
-                Poll::Ready(Ok(()))
-            }
+            Self::Atomic(io, target, domain, send) => send.poll_atomic(cx, *io, *target, *domain),
         }
     }
 }
