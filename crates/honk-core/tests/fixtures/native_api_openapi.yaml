@@ -213,7 +213,7 @@ paths:
                         create: true
                         max_bytes: 61440
                         max_sources: 32
-                        x-honk: {store: file, create_include_in: true, compatibility: true, max_compatibility_items: 128}
+                        x-honk: {store: file, create_include_in: true, section_edit: [routing, dns], compatibility: true, max_compatibility_items: 128}
                       config_validate:
                         available: true
                         modes:
@@ -7273,6 +7273,66 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/sources/{source_id}/sections/{section}:
+    parameters:
+      - name: source_id
+        in: path
+        required: true
+        description: Opaque ID of an accepted source.
+        schema: {type: string, minLength: 1}
+      - name: section
+        in: path
+        required: true
+        description: Any other name returns 404 resource_not_found.
+        schema: {type: string, enum: [routing, dns]}
+    put:
+      operationId: replaceHonkConfigSection
+      summary: Replace one top-level section of a source and reload
+      description: |
+        Replaces only the bytes of the named section in the stored source, or
+        appends the section when the source has none. Every other rule follows
+        PUT /config/sources/{source_id}, except that a source holding a listener
+        secret is accepted: the source's writable field does not apply. The write
+        must leave listener-secret declarations unchanged and add no occurrence of
+        a masked value.
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [content]
+              properties:
+                content: {type: string, description: "The complete section, header and braces included. Only whitespace may surround it, and it is dropped."}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Forbidden'
+          description: Editing is disabled, or a listener-secret guard refuses the edit. A stored section that holds a masked value returns details.reason listener_secret_in_content.
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          $ref: '#/components/responses/Conflict'
+          description: state_conflict with details.reason declared_more_than_once when the source declares the section more than once, or without a reason when the configuration changed during the write; idempotency_conflict when an Idempotency-Key is reused with different bytes.
+        '412':
+          $ref: '#/components/responses/ErrorResponseCommon'
+          description: stale_revision; the condition does not match the stored source bytes.
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+          description: Content is not exactly one section of the requested name (details.field is content), or full validation of the edited configuration failed. Nothing is stored.
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/exit-ip:
     post:
       operationId: queryHonkExitIp
@@ -8374,6 +8434,7 @@ components:
                 - config_import
                 - config_revisions
                 - config_revision
+                - config_section_edit
                 - node_share_link
                 - node_link_preview
                 - provider_edit
@@ -8391,6 +8452,8 @@ components:
                   const: /api/v1/x-honk/config/revisions
                 config_revision:
                   const: /api/v1/x-honk/config/revisions/{number}
+                config_section_edit:
+                  const: /api/v1/x-honk/config/sources/{source_id}/sections/{section}
                 node_share_link:
                   const: /api/v1/x-honk/nodes/{node_id}/share-link
                 node_link_preview:
@@ -8684,6 +8747,7 @@ components:
                 - config_import
                 - config_revisions
                 - config_revision
+                - config_section_edit
                 - node_share_link
                 - node_link_preview
                 - provider_edit
@@ -8714,6 +8778,9 @@ components:
                   properties:
                     available: {type: boolean}
                     can_rename: {type: boolean}
+                config_section_edit:
+                  $ref: '#/components/schemas/AvailableResource'
+                  description: The configuration is editable; resources.config.x-honk.section_edit lists the sections.
                 node_share_link:
                   $ref: '#/components/schemas/AvailableResource'
                   description: The engine can export a share link for a representable node.
@@ -8797,6 +8864,7 @@ components:
                   properties:
                     store: {enum: [db, file]}
                     create_include_in: {type: boolean, description: The store is editable and the accepted entry source is writable.}
+                    section_edit: {const: [routing, dns], description: The sections that can be replaced on their own. Present only when the configuration is editable.}
                     compatibility: {const: true}
                     max_compatibility_items: {const: 128}
                 max_bytes:
@@ -9670,7 +9738,7 @@ components:
                 listener_secret_source: the source declares a native or Clash listener
                 secret. listener_secret_in_content: the source text contains a
                 listener secret value. The last two refuse replacement of the whole
-                source only; group, node and provider edits remain available.
+                source only; group, node, provider and section edits remain available.
             loaded_at:
               $ref: '#/components/schemas/Timestamp'
               description: Time these source bytes were accepted, not the current file modification time.

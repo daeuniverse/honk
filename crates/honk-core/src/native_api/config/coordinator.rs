@@ -16,7 +16,10 @@ use super::*;
 use crate::configuration::{Activation, ActivationRequest};
 use crate::control::{ControlCommand, LogFiles, StartupDowngrades};
 use crate::subscription::SubscriptionSupervisorHandle;
-use honk_config::parser::LoadedConfig;
+use honk_config::parser::{
+    LoadedConfig,
+    source_edit::{replace_section_source, section_range},
+};
 use tokio::sync::watch;
 use validation::not_included;
 #[cfg(all(feature = "embedded", packet_datapath))]
@@ -221,16 +224,21 @@ impl Worker {
             }
             Work::Replace {
                 source_id,
+                section,
                 content,
                 if_match,
                 reservation,
             } => {
                 let id = reservation.id.clone();
+                let condition = match section {
+                    Some(name) => Precondition::Section { name, if_match },
+                    None => Precondition::Source(if_match),
+                };
                 match self
                     .prepare_replace(
                         &source_id,
                         content,
-                        Precondition::Source(if_match),
+                        condition,
                         None,
                         &reservation.principal,
                         |_| Ok(()),
@@ -774,7 +782,7 @@ impl Worker {
             .iter()
             .position(|source| accepted.ids[&source.path] == source_id)
             .ok_or_else(not_found)?;
-        let block_edit = matches!(condition, Precondition::Internal { .. });
+        let block_edit = !matches!(condition, Precondition::Source(_));
         let refusal = if block_edit {
             self.service.writes_disabled_refusal()
         } else {
@@ -801,7 +809,7 @@ impl Worker {
             if !condition.holds(&pin.sha256()) {
                 return Err(moved());
             }
-            if let Some(revision) = condition.revision() {
+            if let Some(revision) = condition.revision(&accepted) {
                 if service.sources.revision().as_deref() != Some(revision) {
                     return Err(moved());
                 }
@@ -813,6 +821,20 @@ impl Worker {
                     return Err(moved());
                 }
             }
+            let content = if let Precondition::Section { name, .. } = &condition {
+                // The edit starts from the accepted text, so the pinned bytes must be the same.
+                if pin.sha256() != accepted.hashes[index] {
+                    return Err(moved());
+                }
+                edit_section(
+                    &accepted.update.sources[index],
+                    name,
+                    &content,
+                    &check.secrets,
+                )?
+            } else {
+                content
+            };
             let mut overlay = HashMap::new();
             overlay.insert(target.clone(), Arc::<str>::from(content.as_str()));
             let mut diagnostics = Vec::new();
@@ -866,7 +888,7 @@ impl Worker {
                     hook();
                 }
                 if condition
-                    .revision()
+                    .revision(&accepted)
                     .is_some_and(|revision| service.sources.revision().as_deref() != Some(revision))
                 {
                     return Err(WriteError::Conflict);
@@ -1064,6 +1086,38 @@ impl Worker {
     }
 }
 
+/// The text of `source` with its section `name` replaced by `content`.
+fn edit_section(
+    source: &SourceSnapshot,
+    name: &str,
+    content: &str,
+    secrets: &ListenerSecrets,
+) -> Result<String, ApiError> {
+    let range = section_range(source, name).map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::StateConflict,
+            "The source declares this section more than once",
+            None,
+        )
+        .with_details(json!({"reason":"declared_more_than_once"}))
+    })?;
+    // The client saw such a section only masked and would write the mask back.
+    if range.is_some_and(|range| secrets.overlaps(&source.content, range)) {
+        return Err(denied().with_reason(WriteRefusal::ListenerSecretInContent));
+    }
+    replace_section_source(source, name, content).map_err(|error| {
+        if error.is_size_limit() {
+            too_large()
+        } else {
+            management::unsupported_value(
+                "Content must be exactly one section of the requested name",
+                json!({"field":"content"}),
+            )
+        }
+    })
+}
+
 fn prepared(
     validated: offline::ValidatedConfig,
     diagnostics: Vec<DetailedDiagnostic>,
@@ -1079,8 +1133,14 @@ type Prepared = (Config, SourceUpdate, Vec<DetailedDiagnostic>, Committed);
 enum Precondition {
     /// The client's `If-Match` over the stored content hash of the source.
     Source(IfMatch),
-    /// The accepted content hash and revision a server-side block edit was built from;
-    /// `prepare_replace` admits secret-bearing sources only for this variant, under `block_edit_refusal`.
+    /// The client's `If-Match`, for content that replaces only the section `name`.
+    /// `prepare_replace` admits secret-bearing sources only for this variant and `Internal`,
+    /// under `block_edit_refusal`.
+    Section {
+        name: &'static str,
+        if_match: IfMatch,
+    },
+    /// The accepted content hash and revision a server-side block edit was built from.
     Internal { sha256: String, revision: String },
 }
 
@@ -1088,14 +1148,16 @@ impl Precondition {
     /// Whether the pinned source still has the content this write expects.
     fn holds(&self, sha256: &str) -> bool {
         match self {
-            Self::Source(if_match) => if_match.matches(sha256),
+            Self::Source(if_match) | Self::Section { if_match, .. } => if_match.matches(sha256),
             Self::Internal { sha256: pinned, .. } => pinned == sha256,
         }
     }
 
-    fn revision(&self) -> Option<&str> {
+    /// The accepted revision a block edit was built from.
+    fn revision<'a>(&'a self, accepted: &'a Accepted) -> Option<&'a str> {
         match self {
             Self::Source(_) => None,
+            Self::Section { .. } => Some(&accepted.revision),
             Self::Internal { revision, .. } => Some(revision),
         }
     }
@@ -1110,7 +1172,7 @@ impl Precondition {
         conflict: impl FnOnce() -> ApiError,
     ) -> ApiError {
         let still = match self {
-            Self::Source(if_match) => store
+            Self::Source(if_match) | Self::Section { if_match, .. } => store
                 .pin(target)
                 .ok()
                 .is_some_and(|pin| if_match.matches(&pin.sha256())),

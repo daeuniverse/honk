@@ -81,6 +81,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/config/sources/{source_id}` | 認證後回傳單一已接受來源的中繼資料與內容；只遮蔽 listener secret 值。 |
 | POST | `/api/v1/config/validate` | `syntax` 或離線 `full` 驗證；不寫入磁碟，也不 reload。 |
 | PUT | `/api/v1/config/sources/{source_id}` | 在 RFC 9110 `If-Match` 保護下替換單一來源的原文。寫入磁碟後排入實際 reload，並回傳對應操作。 |
+| PUT | `/api/v1/x-honk/config/sources/{source_id}/sections/{section}` | 在 RFC 9110 `If-Match` 保護下只替換來源中的 `routing` 或 `dns` 區段，再排入實際 reload，並回傳對應操作。 |
 | POST | `/api/v1/config/sources` | 新建一個由 include 模式載入的 `.dae` 檔案；寫入磁碟後排入 reload 並回傳操作。 |
 | POST | `/api/v1/operations/reload` | 從磁碟 reload，回傳常駐程式持有的操作。內容留空或為 `{}`。 |
 | POST | `/api/v1/operations/suspend`、`/api/v1/operations/resume` | 已註冊但不可用，回傳 `404 capability_not_supported`。 |
@@ -272,7 +273,7 @@ HTTP 傳輸邊界：Hyper 可能在應用處理之前就以 400/414/431 或斷�
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`node_share_link`、`node_link_preview`、`provider_edit`、`runtime_usage`、`runtime_mode`、`dns_stats`、`dns_upstreams`、`exit_ip`。token 模式下 `auth_*` 連結為 `null`。
+`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`config_section_edit`、`node_share_link`、`node_link_preview`、`provider_edit`、`runtime_usage`、`runtime_mode`、`dns_stats`、`dns_upstreams`、`exit_ip`。token 模式下 `auth_*` 連結為 `null`。
 
 `GET /version` 回傳：
 
@@ -428,7 +429,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `253c0830afb080be8d0c39841149a4ce6dad5904ec5361b7c7b9bf010d0f35d7`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -678,7 +679,9 @@ reload 會重新整理之前擷取的依賴指紋；來源與指紋都沒變時�
 
 honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構保持不變。宣告或含有 listener secret 的來源不能整源寫入，hash 仍然對應原始位元組。整源寫入的內容中含有被遮蔽的值時，無論原文還是 JSON 轉義寫法，都回傳 `403 permission_denied`。
 
-這樣的來源可以做條目編輯，因為 honk 會讀取原始位元組，只改寫這次編輯涉及的部分。條目編輯包括：建立、修改、重新命名或刪除群組；建立或刪除節點；建立、修改或刪除 provider。群組重新命名還會改寫參照該群組的地方。寫入前，honk 會拒絕以下編輯：改變 listener secret 宣告或 listener 設定；讓被編輯的來源多出被遮蔽的值；其他宣告 listener secret 的來源已有變化。`writable` 與 `read_only_reason` 只描述整源寫入。
+這樣的來源可以做條目編輯，因為 honk 會讀取原始位元組，只改寫這次編輯涉及的部分。條目編輯包括：建立、修改、重新命名或刪除群組；建立或刪除節點；建立、修改或刪除 provider；替換單一區段。群組重新命名還會改寫參照該群組的地方。寫入前，honk 會拒絕以下編輯：改變 listener secret 宣告或 listener 設定；讓被編輯的來源多出被遮蔽的值；其他宣告 listener secret 的來源已有變化。`writable` 與 `read_only_reason` 只描述整源寫入。
+
+`PUT /api/v1/x-honk/config/sources/{source_id}/sections/{section}` 只替換 `routing` 或 `dns` 區段，其他區段名稱回傳 404。請求內容是 `{"content":"routing { ... }"}`，內容必須恰好是一個完整的同名區段，區段外只能有空白，否則回傳 `422 unsupported_value`。來源中沒有該區段時，honk 會把它附加到末尾；同一個來源多次宣告該區段時，回傳 `409 state_conflict`。原有區段含有被遮蔽的值時回傳 403，原因為 `listener_secret_in_content`。`If-Match`、`Idempotency-Key`、大小限制與操作回應和來源 PUT 相同。`resources.config.x-honk.section_edit` 列出可替換的區段，僅在設定可編輯時出現。
 
 不足八位元組的值既不遮蔽，也不拒絕寫入，可以寫進一般來源，讀出來是原樣。`secrets_redacted` 是必備欄位，布林值，表示這次有沒有遮蔽 listener secret 值。遮蔽之後的內容不能拿去編輯再回寫。
 
@@ -879,6 +882,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 | `config_import` | `available, replace_required` |
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
+| `config_section_edit` | `available` |
 | `node_share_link` | `available` |
 | `node_link_preview` | `available`, `max_bytes`, `max_lines` |
 | `dns_upstreams` | `available` |

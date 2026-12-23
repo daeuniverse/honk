@@ -81,6 +81,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/config/sources/{source_id}` | 认证后返回单个已接受源的元数据和正文；只遮蔽 listener secret 值。 |
 | POST | `/api/v1/config/validate` | `syntax` 或离线 `full` 校验；不写盘，也不 reload。 |
 | PUT | `/api/v1/config/sources/{source_id}` | 在 RFC 9110 `If-Match` 保护下替换单个源的原文。写盘后排队真实 reload，并返回对应操作。 |
+| PUT | `/api/v1/x-honk/config/sources/{source_id}/sections/{section}` | 在 RFC 9110 `If-Match` 保护下只替换源中的 `routing` 或 `dns` 段，再排队真实 reload，并返回对应操作。 |
 | POST | `/api/v1/config/sources` | 新建一个由 include 模式加载的 `.dae` 文件；写盘后排队 reload 并返回操作。 |
 | POST | `/api/v1/operations/reload` | 从磁盘 reload，返回守护进程持有的操作。正文留空或为 `{}`。 |
 | POST | `/api/v1/operations/suspend`、`/api/v1/operations/resume` | 已注册但不可用，返回 `404 capability_not_supported`。 |
@@ -272,7 +273,7 @@ HTTP 传输边界：Hyper 可能在应用处理之前就用 400/414/431 或断�
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` 还包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`node_share_link`、`node_link_preview`、`provider_edit`、`runtime_usage`、`runtime_mode`、`dns_stats`、`dns_upstreams`、`exit_ip`。token 模式下 `auth_*` 链接为 `null`。
+`links` 还包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`config_section_edit`、`node_share_link`、`node_link_preview`、`provider_edit`、`runtime_usage`、`runtime_mode`、`dns_stats`、`dns_upstreams`、`exit_ip`。token 模式下 `auth_*` 链接为 `null`。
 
 `GET /version` 返回：
 
@@ -428,7 +429,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `253c0830afb080be8d0c39841149a4ce6dad5904ec5361b7c7b9bf010d0f35d7`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -678,7 +679,9 @@ reload 会刷新之前捕获的依赖指纹；来源和指纹都没变时，保�
 
 honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构保持不变。声明或含有 listener secret 的源不能整源写入，hash 仍然对应原始字节。整源写入的内容里含有被遮蔽的值时，无论原文还是 JSON 转义写法，都返回 `403 permission_denied`。
 
-这样的源可以做条目编辑，因为 honk 会读取原始字节，只改写这次编辑涉及的部分。条目编辑包括：创建、修改、改名或删除组；创建或删除节点；创建、修改或删除 provider。组改名还会改写引用该组的地方。写入前，honk 会拒绝以下编辑：改变 listener secret 声明或 listener 设置；让被编辑的源多出被遮蔽的值；其他声明 listener secret 的源已有变化。`writable` 与 `read_only_reason` 只描述整源写入。
+这样的源可以做条目编辑，因为 honk 会读取原始字节，只改写这次编辑涉及的部分。条目编辑包括：创建、修改、改名或删除组；创建或删除节点；创建、修改或删除 provider；替换单个段。组改名还会改写引用该组的地方。写入前，honk 会拒绝以下编辑：改变 listener secret 声明或 listener 设置；让被编辑的源多出被遮蔽的值；其他声明 listener secret 的源已有变化。`writable` 与 `read_only_reason` 只描述整源写入。
+
+`PUT /api/v1/x-honk/config/sources/{source_id}/sections/{section}` 只替换 `routing` 或 `dns` 段，其他段名返回 404。请求体是 `{"content":"routing { ... }"}`，内容必须恰好是一个完整的同名段，段外只能有空白，否则返回 `422 unsupported_value`。源中没有该段时，honk 把它追加到末尾；同一个源多次声明该段时，返回 `409 state_conflict`。原有段含有被遮蔽的值时返回 403，原因是 `listener_secret_in_content`。`If-Match`、`Idempotency-Key`、大小限制和操作响应与源 PUT 相同。`resources.config.x-honk.section_edit` 列出可替换的段，仅在配置可编辑时出现。
 
 不足八字节的值既不遮蔽，也不拒绝写入，可以写进普通源，读出来是原样。`secrets_redacted` 是必有字段，布尔值，表示这次有没有遮蔽 listener secret 值。遮蔽之后的正文不能拿去编辑再回写。
 
@@ -879,6 +882,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 | `config_import` | `available, replace_required` |
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
+| `config_section_edit` | `available` |
 | `node_share_link` | `available` |
 | `node_link_preview` | `available`, `max_bytes`, `max_lines` |
 | `dns_upstreams` | `available` |

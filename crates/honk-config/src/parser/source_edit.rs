@@ -353,6 +353,57 @@ pub fn append_include_source(
     ))
 }
 
+/// The bytes of the only root section called `name`; `None` when the source has none.
+/// More than one is an error.
+pub fn section_range(
+    source: &SourceSnapshot,
+    name: &str,
+) -> Result<Option<Range<usize>>, SourceEditError> {
+    let document = managed_document(source)?;
+    let mut sections = document.sections().filter(|root| root.header() == name);
+    let range = sections
+        .next()
+        .map(|root| root.span().start..root.span().end);
+    if sections.next().is_some() {
+        return Err(SourceEditError::default());
+    }
+    Ok(range)
+}
+
+/// Replace the only root section called `name`, or add it at EOF. `section` must hold exactly
+/// that section; surrounding whitespace is dropped.
+pub fn replace_section_source(
+    source: &SourceSnapshot,
+    name: &str,
+    section: &str,
+) -> Result<String, SourceEditError> {
+    let section = section.trim();
+    let document = plain_document(section)?;
+    let root = document
+        .sections()
+        .next()
+        .filter(|root| root.header() == name)
+        .ok_or_else(SourceEditError::default)?;
+    if root.span().start != 0 || root.span().end != section.len() {
+        return Err(SourceEditError::default());
+    }
+    let content: &str = &source.content;
+    let mut splices = Splices::default();
+    if let Some(range) = section_range(source, name)? {
+        splices.push((range, section.to_owned()))?;
+    } else {
+        let newline = line_ending(content);
+        let start = if content.is_empty() || content.ends_with('\n') {
+            ""
+        } else {
+            newline
+        };
+        let end = content.len();
+        splices.push((end..end, format!("{start}{section}{newline}")))?;
+    }
+    splices.apply(content)
+}
+
 /// Append one validated, explicitly named node without expanding includes.
 /// Duplicate names or derived node identities in this source are rejected.
 pub fn append_node_source(
