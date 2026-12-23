@@ -127,7 +127,7 @@ impl ProxyRegistry {
             let terminal = self
                 .chain()
                 .ok_or(MissingProtocolHandler(protocol))?
-                .udp_terminal(runtime.chain_hops(), runtime.udp_capable)?;
+                .udp_terminal(runtime.chain_hops())?;
             return Ok((packet, terminal));
         }
         if !generation.udp_capable(node) {
@@ -155,7 +155,7 @@ impl ProxyRegistry {
                 let terminal = self
                     .chain()
                     .ok_or(MissingProtocolHandler(NodeProtocol::Chain))?
-                    .udp_terminal(runtime.hops(), runtime.udp_capable())?;
+                    .udp_terminal(runtime.hops())?;
                 Ok(&generation
                     .get_ref(&terminal.id)
                     .ok_or(PacketRejection::Cancelled)?
@@ -486,7 +486,7 @@ impl ProxyRegistry {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let prepared = self
-            .prepare_route_transport(
+            .prepare_udp_route(
                 generation.clone(),
                 route,
                 target,
@@ -504,26 +504,6 @@ impl ProxyRegistry {
 
     /// Defer publication of a physical carrier until this route wins selection.
     pub async fn prepare_udp_route(
-        &self,
-        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
-        route: &honk_config::route::Route,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport> {
-        self.prepare_route_transport(
-            generation,
-            route,
-            target,
-            target_domain,
-            connect_timeout,
-            speculative,
-        )
-        .await
-    }
-
-    async fn prepare_route_transport(
         &self,
         generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
         route: &honk_config::route::Route,
@@ -682,9 +662,9 @@ impl ProxyRegistry {
         runtime.udp_capable
             && runtime.chain_hops().last().is_some_and(|exit| {
                 if exit.node.protocol() == NodeProtocol::SS {
-                    return self
-                        .chain()
-                        .is_some_and(|chain| chain.ss_entry(runtime.chain_hops()).is_ok());
+                    return self.chain().is_some_and(|chain| {
+                        chain.udp_handlers(runtime.chain_hops(), true).is_ok()
+                    });
                 }
                 self.find(exit.node.protocol())
                     .is_some_and(|entry| entry.has_tunneled_shared())

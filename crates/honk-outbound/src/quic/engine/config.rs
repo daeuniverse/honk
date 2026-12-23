@@ -127,16 +127,6 @@ pub(crate) struct PacketMtu {
     pub(super) recv: u16,
 }
 
-impl PacketMtu {
-    #[cfg(test)]
-    pub(super) fn symmetric(size: u16) -> Self {
-        Self {
-            send: size,
-            recv: size,
-        }
-    }
-}
-
 pub struct QuicClientConfig {
     pub(super) wire: parking_lot::RwLock<quiche::Config>,
     pub(super) wire_budget: Option<u16>,
@@ -208,20 +198,15 @@ impl QuicClientConfig {
         });
         let datagrams = matches!(options.usage, Usage::Proxy { datagrams: true });
         wire.enable_dgram(datagrams, DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN);
-        let wire_budget = options
-            .max_udp_payload_size
-            .unwrap_or(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
         let max_cap = if options.obfuscated {
             DEFAULT_RECV_UDP_PAYLOAD_SIZE - SALAMANDER_SALT_OVERHEAD
         } else {
             DEFAULT_RECV_UDP_PAYLOAD_SIZE
         };
         let clamp_capped = |m| clamp_quic_payload_size(m).min(max_cap);
-        let send_mtu = clamp_capped(wire_budget);
-        let recv_mtu = options
-            .max_udp_payload_size
-            .map(clamp_capped)
-            .unwrap_or(max_cap);
+        let mtu = options.max_udp_payload_size.map(clamp_capped);
+        let send_mtu = mtu.unwrap_or(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
+        let recv_mtu = mtu.unwrap_or(max_cap);
         wire.set_max_recv_udp_payload_size(recv_mtu.into());
         wire.set_max_send_udp_payload_size(send_mtu.into());
         wire.discover_pmtu(!options.disable_pmtud && !options.obfuscated);

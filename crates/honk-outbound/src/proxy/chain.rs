@@ -77,6 +77,7 @@ pub(super) fn native_udp_writer_handoff(node: &Node) -> Option<bool> {
     Some(udp_writer_handoff(node).unwrap_or(false))
 }
 
+type Handlers<'a> = [&'a RegisteredProtocol; MAX_CHAIN_HOPS];
 type StreamCarrier = Option<Box<dyn AsyncReadWrite>>;
 type Located<T> = Result<T, (usize, anyhow::Error)>;
 
@@ -528,16 +529,19 @@ impl ChainHandler {
         connect_timeout: Duration,
         routed: bool,
     ) -> anyhow::Result<ProxyStream> {
+        let hops = path.hops();
+        let purpose = if routed {
+            DialPurpose::RoutedTcp
+        } else {
+            DialPurpose::ConfiguredTcp
+        };
+        let handlers = self.tcp_handlers(hops, false)?;
         let mut result = self
             .dial_chain(
                 path,
-                path.hops().len(),
+                &handlers[..hops.len()],
                 connect_timeout,
-                if routed {
-                    DialPurpose::RoutedTcp
-                } else {
-                    DialPurpose::ConfiguredTcp
-                },
+                purpose,
                 |handler, hop, carrier, options| match carrier {
                     Some(stream) => handler.dial_chain_stream(
                         hop,
@@ -569,13 +573,22 @@ impl ChainHandler {
         speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport> {
         let hops = path.hops();
-        let (exit, packet) = self.udp_packet_exit(hops, path.udp_capable())?;
+        let (index, handlers) = self.udp_handlers(hops, false)?;
+        let exit = &hops.last().unwrap().node;
+        let handlers = &handlers[..=index];
         if !crate::descriptor::udp_target_allowed(exit, target.port()) {
             return Err(PacketRejection::Policy.into());
         }
         if exit.protocol() == NodeProtocol::SS {
             let prepared = self
-                .prepare_ss_exit(path, target, target_domain, connect_timeout, speculative)
+                .prepare_ss_exit(
+                    path,
+                    handlers,
+                    target,
+                    target_domain,
+                    connect_timeout,
+                    speculative,
+                )
                 .await?;
             return Ok(PreparedUdpTransport::new(async move {
                 Ok(prepared.commit().await? as Arc<dyn PacketTransport>)
@@ -583,10 +596,10 @@ impl ChainHandler {
         }
         self.dial_chain(
             path,
-            hops.len(),
+            handlers,
             connect_timeout,
             DialPurpose::Udp,
-            |_, hop, carrier, options| match carrier {
+            |packet, hop, carrier, options| match carrier {
                 Some(stream) => packet.dial_chain_packet(
                     hop,
                     stream,
@@ -610,62 +623,55 @@ impl ChainHandler {
     pub(super) fn udp_terminal<'a>(
         &self,
         hops: &'a [Arc<NodeRuntime>],
-        udp_capable: bool,
     ) -> anyhow::Result<&'a Node> {
-        let (exit, _) = self.udp_packet_exit(hops, udp_capable)?;
-        self.tcp_handlers(hops, DialPurpose::Udp)?;
-        Ok(exit)
+        self.udp_handlers(hops, false)?;
+        Ok(&hops.last().unwrap().node)
     }
 
-    fn udp_packet_exit<'a>(
-        &self,
-        hops: &'a [Arc<NodeRuntime>],
-        udp_capable: bool,
-    ) -> anyhow::Result<(&'a Node, &RegisteredProtocol)> {
-        let (exit, terminal) = self.udp_exit(hops, udp_capable)?;
-        if exit.protocol() == NodeProtocol::SS {
-            self.ss_entry(hops)?;
-            return Ok((exit, terminal));
-        }
-        let packet = (terminal.has_tunneled_packet()
-            || exit.datagram_ingress() && terminal.has_packet())
-        .then_some(terminal)
-        .ok_or(TunnelUnsupported(terminal.protocol().as_str()))?;
-        Ok((exit, packet))
-    }
-
-    fn udp_exit<'a>(
-        &self,
-        hops: &'a [Arc<NodeRuntime>],
-        udp_capable: bool,
-    ) -> anyhow::Result<(&'a Node, &RegisteredProtocol)> {
-        let exit = hops
-            .last()
-            .filter(|_| udp_capable)
-            .ok_or(PacketRejection::Policy)?;
-        Ok((
-            &exit.node,
-            self.handler(exit.node.protocol())
-                .ok_or(MissingProtocolHandler(exit.node.protocol()))?,
-        ))
-    }
-
-    fn tcp_handlers(
+    pub(super) fn udp_handlers(
         &self,
         hops: &[Arc<NodeRuntime>],
-        purpose: DialPurpose,
-    ) -> anyhow::Result<[&RegisteredProtocol; MAX_CHAIN_HOPS]> {
+        shared: bool,
+    ) -> anyhow::Result<(usize, Handlers<'_>)> {
+        let index = crate::descriptor::udp_carrier_index(hops, |hop| Some(&hop.node))
+            .ok_or(PacketRejection::Policy)?;
+        let handlers = self.tcp_handlers(hops, true)?;
+        let entry = handlers[index];
+        let ss = index + 1 < hops.len();
+        let supported = if ss && matches!(entry, RegisteredProtocol::Custom(_)) {
+            false
+        } else if !ss && shared {
+            entry.has_tunneled_shared()
+        } else if index == 0 || hops[index].node.datagram_ingress() {
+            entry.has_packet()
+        } else {
+            entry.has_tunneled_packet()
+        };
+        if !supported {
+            return Err(TunnelUnsupported(entry.protocol().as_str()).into());
+        }
+        for relay in &handlers[index + 1..hops.len()] {
+            if !matches!(relay, RegisteredProtocol::Shadowsocks) {
+                return Err(TunnelUnsupported(relay.protocol().as_str()).into());
+            }
+        }
+        Ok((index, handlers))
+    }
+
+    // A missing backend is knowable before any prefix traffic. Use the
+    // same frozen handlers for both attempts; no allocation is needed.
+    fn tcp_handlers(&self, hops: &[Arc<NodeRuntime>], udp: bool) -> anyhow::Result<Handlers<'_>> {
         let handler = |hop: &Arc<NodeRuntime>| {
             let protocol = hop.node.protocol();
             self.handler(protocol)
                 .ok_or(MissingProtocolHandler(protocol))
         };
         let mut handlers = [handler(&hops[0])?; MAX_CHAIN_HOPS];
-        for (index, (slot, hop)) in handlers[1..].iter_mut().zip(&hops[1..]).enumerate() {
+        for (index, pair) in hops.windows(2).enumerate() {
+            let (prev, hop) = (&pair[0], &pair[1]);
             let protocol = hop.node.protocol();
             let entry = handler(hop)?;
-            let prev = &hops[index];
-            if !hop.node.accepts_chain_from(&prev.node, index == 0)
+            if (!udp && !hop.node.accepts_chain_from(&prev.node, index == 0))
                 || (hop.node.datagram_ingress()
                     && !matches!(
                         entry,
@@ -677,7 +683,7 @@ impl ChainHandler {
                 return Err(TunnelUnsupported(protocol.as_str()).into());
             }
             if hop.node.datagram_ingress() {
-                let front = handler(prev)?;
+                let front = handlers[index];
                 let supported = if index == 0 || prev.node.datagram_ingress() {
                     front.has_packet()
                 } else {
@@ -686,13 +692,10 @@ impl ChainHandler {
                 if !supported {
                     return Err(TunnelUnsupported(prev.node.protocol().as_str()).into());
                 }
-            } else if purpose == DialPurpose::Udp
-                && index + 2 < hops.len()
-                && !entry.has_tunneled_tcp()
-            {
+            } else if udp && index + 2 < hops.len() && !entry.has_tunneled_tcp() {
                 return Err(TunnelUnsupported(protocol.as_str()).into());
             }
-            *slot = entry;
+            handlers[index + 1] = entry;
         }
         Ok(handlers)
     }
@@ -724,38 +727,17 @@ impl ChainHandler {
         }
     }
 
-    pub(super) fn ss_entry(&self, hops: &[Arc<NodeRuntime>]) -> anyhow::Result<usize> {
-        let index = crate::descriptor::udp_carrier_index(hops, |hop| Some(&hop.node))
-            .filter(|&i| i + 1 < hops.len())
-            .ok_or(PacketRejection::Policy)?;
-        let handlers = self.tcp_handlers(hops, DialPurpose::Udp)?;
-        for (i, handler) in handlers.iter().enumerate().take(hops.len()).skip(index) {
-            let supported = if i > index {
-                matches!(handler, RegisteredProtocol::Shadowsocks)
-            } else if matches!(handler, RegisteredProtocol::Custom(_)) {
-                false
-            } else if i == 0 || hops[i].node.datagram_ingress() {
-                handler.has_packet()
-            } else {
-                handler.has_tunneled_packet()
-            };
-            if !supported {
-                return Err(TunnelUnsupported(hops[i].node.protocol().as_str()).into());
-            }
-        }
-        Ok(index)
-    }
-
     async fn prepare_ss_exit(
         &self,
         path: &RouteRuntime,
+        handlers: &[&RegisteredProtocol],
         target: SocketAddr,
         domain: Option<&str>,
         timeout: Duration,
         speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let hops = path.hops();
-        let index = self.ss_entry(hops)?;
+        let index = handlers.len() - 1;
         let native_rx = matches!(
             hops[index].node.protocol(),
             NodeProtocol::SS | NodeProtocol::Socks5
@@ -765,7 +747,7 @@ impl ChainHandler {
         let exit = UdpExit::from_hops(&hops[..=index]);
         let dial = self.dial_chain(
             path,
-            index + 1,
+            handlers,
             timeout,
             DialPurpose::Udp,
             |handler, hop, carrier, options| async move {
@@ -808,7 +790,7 @@ impl ChainHandler {
     async fn dial_chain<'a, T, Fut>(
         &'a self,
         path: &RouteRuntime,
-        hop_count: usize,
+        handlers: &[&'a RegisteredProtocol],
         connect_timeout: Duration,
         purpose: DialPurpose,
         exit: impl Fn(&'a RegisteredProtocol, Arc<NodeRuntime>, StreamCarrier, TunnelDialOptions) -> Fut,
@@ -816,17 +798,13 @@ impl ChainHandler {
     where
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        let hops = &path.hops()[..hop_count];
         let deadline = Instant::now() + connect_timeout * 3;
-        // A missing backend is knowable before any prefix traffic. Use the
-        // same frozen handlers for both attempts; no allocation is needed.
-        let handlers = self.tcp_handlers(hops, purpose)?;
         let scope = crate::runtime::capture_dial_scope();
         let attempt = |reality_key_shares| {
             // Retain physical dial credits through this attempt's handshakes.
             // A serial retry drops the failed carrier and owns fresh credits.
             scope.physical_setup().scope(Self::dial_hops(
-                &handlers[..hop_count],
+                handlers,
                 path,
                 TunnelDialOptions {
                     connect_timeout,
@@ -917,7 +895,9 @@ impl SharedSourceOutbound for ChainHandler {
         _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let hops = runtime.chain_hops();
-        let (exit, terminal) = self.udp_exit(hops, runtime.udp_capable)?;
+        let (index, handlers) = self.udp_handlers(hops, true)?;
+        let exit = &hops.last().unwrap().node;
+        let handlers = &handlers[..=index];
         if !crate::descriptor::udp_target_allowed(exit, target.port()) {
             return Err(PacketRejection::Policy.into());
         }
@@ -925,6 +905,7 @@ impl SharedSourceOutbound for ChainHandler {
             return self
                 .prepare_ss_exit(
                     runtime.chain_path()?,
+                    handlers,
                     target,
                     target_domain,
                     connect_timeout,
@@ -932,16 +913,12 @@ impl SharedSourceOutbound for ChainHandler {
                 )
                 .await;
         }
-        let shared = terminal
-            .has_tunneled_shared()
-            .then_some(terminal)
-            .ok_or(TunnelUnsupported(terminal.protocol().as_str()))?;
         self.dial_chain(
             runtime.chain_path()?,
-            hops.len(),
+            handlers,
             connect_timeout,
             DialPurpose::Udp,
-            |_, hop, carrier, options| {
+            |shared, hop, carrier, options| {
                 shared.prepare_chain_source(
                     hop,
                     carrier.expect("only tunneled stream exits register a shared chain source"),

@@ -2211,7 +2211,7 @@ async fn chained_ss_udp_attributes_a_refused_relay_beyond_the_carrier() {
     let error = handler
         .dial_chain::<(), _>(
             runtime.chain_path().unwrap(),
-            1,
+            &handler.tcp_handlers(runtime.chain_hops(), true).unwrap()[..1],
             Duration::from_secs(1),
             DialPurpose::Udp,
             |_, _, _, _| async {

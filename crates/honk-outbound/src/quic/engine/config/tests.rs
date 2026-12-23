@@ -1,6 +1,15 @@
 use super::*;
 use crate::quic::engine::testutil::{CLIENT, Peer, Pipe, SERVER, config, skip, tls};
 
+impl PacketMtu {
+    pub(in crate::quic::engine) fn symmetric(size: u16) -> Self {
+        Self {
+            send: size,
+            recv: size,
+        }
+    }
+}
+
 fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<PacketMtu>) -> u64 {
     let client = cfg
         .connect(
