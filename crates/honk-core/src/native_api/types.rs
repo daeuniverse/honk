@@ -527,7 +527,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "max_json_body_bytes": super::security::MAX_BODY_BYTES,
         },
         "resources": {
-            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":can_manage,"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit}},
+            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":config.can_include_in(),"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit}},
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
@@ -552,7 +552,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "nodes": {"available": true, "can_manage":can_manage},
             "providers": providers,
             "geodata": geodata,
-            "groups": {"available": true, "can_create":can_manage, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
+            "groups": {"available": true, "can_create":can_manage, "can_delete":can_manage, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
             "probes": state.observation.probes.capability(),
             "connections": {
                 "available": true,

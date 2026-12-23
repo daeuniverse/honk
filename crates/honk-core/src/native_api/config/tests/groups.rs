@@ -485,7 +485,7 @@ async fn group_patch_without_writable_source_is_unsupported() {
 }
 
 #[tokio::test]
-async fn group_patch_in_credential_source_is_unsupported() {
+async fn group_patch_in_credential_source_keeps_the_declaration() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
         files
             .get_mut("auth.dae")
@@ -497,24 +497,23 @@ async fn group_patch_in_credential_source_is_unsupported() {
     let detail = fixture
         .get(&format!("/api/v1/groups/{}", group["id"].as_str().unwrap()))
         .await;
-    assert_eq!(detail["capabilities"]["mutable_config"], json!([]));
-    let refused = error(
+    assert_ne!(detail["capabilities"]["mutable_config"], json!([]));
+    let operation = accepted(
         patch(
             &fixture,
             group,
             detail["config_revision"].as_str().unwrap(),
-            &json!([{"op":"replace","path":"/config/tolerance","value":100}]),
+            &json!([{"op":"replace","path":"/config/final_outbound","value":"block"}]),
         )
         .send()
         .await
         .unwrap(),
-        StatusCode::NOT_FOUND,
-        "capability_not_supported",
     )
     .await;
+    assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
     assert_eq!(
-        refused["error"]["details"],
-        json!({"reason":"listener_secret_source"})
+        std::fs::read_to_string(fixture.path("auth.dae")).unwrap(),
+        fixture.originals["auth.dae"].replace("final: direct", "final: 'block'")
     );
     fixture.shutdown().await;
 }
@@ -1064,23 +1063,41 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
         files
             .get_mut("locked.dae")
             .unwrap()
-            .push_str("experimental { clash_api { secret: 'short' } }\n");
+            .push_str("experimental { clash_api { secret: 'clash-secret-token' } }\n");
+    })
+    .await;
+    let old = named_group(&fixture, "Old").await;
+    let op = accepted(group_edit(&fixture, &old, rename("New")).await).await;
+    assert_eq!(fixture.terminal(&op).await["status"], "succeeded");
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("locked.dae")).unwrap(),
+        fixture.originals["locked.dae"]
+            .replace("download_detour: Old", "download_detour: New")
+            .replace("-> Old", "-> New")
+    );
+    fixture.shutdown().await;
+
+    let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
+        setup(root, files);
+        files
+            .get_mut("locked.dae")
+            .unwrap()
+            .push_str("experimental { clash_api { secret: 'detour: NewProxy' } }\n");
     })
     .await;
     let old = named_group(&fixture, "Old").await;
     let original = disk(fixture.directory.path());
-    let denied = error(
-        group_edit(&fixture, &old, rename("New")).await,
+    let refused = error(
+        group_edit(&fixture, &old, rename("NewProxy")).await,
         StatusCode::UNPROCESSABLE_ENTITY,
         "unsupported_value",
     )
     .await;
     assert_eq!(
-        denied["error"]["details"]["reason"],
-        "listener_secret_source"
+        refused["error"]["details"],
+        json!({"field":"name","reason":"listener_secret_in_content"})
     );
     assert_eq!(disk(fixture.directory.path()), original);
-    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 
     let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
@@ -1392,19 +1409,23 @@ async fn create_group_respects_main_source_permissions_and_revision_fence() {
     .await;
     assert_eq!(
         fixture.get("/api/v1/capabilities").await["resources"]["groups"]["can_create"],
-        false
+        true
     );
-    error(
+    created(
         fixture
             .request(Method::POST, GROUPS)
             .json(&body)
             .send()
             .await
             .unwrap(),
-        StatusCode::NOT_FOUND,
-        "capability_not_supported",
+        "groups",
     )
     .await;
+    assert!(
+        std::fs::read_to_string(fixture.path("main.dae"))
+            .unwrap()
+            .starts_with(&fixture.originals["main.dae"])
+    );
     fixture.shutdown().await;
 }
 

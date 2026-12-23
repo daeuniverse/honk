@@ -120,7 +120,7 @@ fn archive_body(service: &ConfigService, sources: &[SourceSnapshot]) -> Result<S
         // An anonymous listener can have a Clash key or superseded declarations in file sources.
         let mut contains_secret = stored.is_some() || !service.clash_secret.is_empty();
         for source in sources.iter().filter(|source| source.contains_api_secret) {
-            visit_listener_secret_values(source, |value| contains_secret |= !value.is_empty())
+            visit_listener_secret_values(source, |_, value| contains_secret |= !value.is_empty())
                 .map_err(|_| unavailable())?;
         }
         if contains_secret {

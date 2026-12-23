@@ -310,7 +310,13 @@ impl ConfigService {
         self.manage_admission().is_ok()
     }
 
-    /// The refusal managed entry writes get while the main source cannot take them.
+    /// Whether creation may edit the entry through `include_in`, which needs it wholly writable.
+    pub(crate) fn can_include_in(&self) -> bool {
+        self.manage_admission()
+            .is_ok_and(|accepted| self.source_refusal(&accepted, 0).is_none())
+    }
+
+    /// The refusal managed entry writes get while the configuration cannot take them.
     pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
@@ -319,9 +325,6 @@ impl ConfigService {
         let accepted = accepted.ok_or_else(|| {
             super::management::unsupported().with_reason(WriteRefusal::ConfigurationUnavailable)
         })?;
-        if let Some(reason) = self.source_refusal(&accepted, 0) {
-            return Err(super::management::unsupported().with_reason(reason));
-        }
         if self.store_blocked() {
             return Err(super::management::unsupported());
         }
@@ -410,11 +413,13 @@ impl ConfigService {
         self.current_secrets().as_ref().clone().with_config(active)
     }
 
-    fn source_writable(&self, accepted: &Accepted, index: usize) -> bool {
-        self.source_refusal(accepted, index).is_none()
+    /// Why writes are disabled at listener policy level; unlike whole-source writes, block edits
+    /// in secret-bearing sources pass here and are guarded by `CandidateCheck::validate`.
+    fn writes_disabled_refusal(&self) -> Option<WriteRefusal> {
+        (!self.profile.can_write(&self.settings)).then_some(WriteRefusal::WritesDisabled)
     }
 
-    /// Why the accepted source at `index` takes no write; `None` when it does.
+    /// Why the accepted source at `index` takes no whole-source write; `None` when it does.
     fn source_refusal(&self, accepted: &Accepted, index: usize) -> Option<WriteRefusal> {
         let secrets = self.secrets(Some(accepted));
         self.source_refusal_with_secrets(accepted, index, &secrets)
@@ -427,15 +432,15 @@ impl ConfigService {
         secrets: &ListenerSecrets,
     ) -> Option<WriteRefusal> {
         let source = &accepted.update.sources[index];
-        if !self.profile.can_write(&self.settings) {
-            Some(WriteRefusal::WritesDisabled)
-        } else if source.contains_api_secret {
-            Some(WriteRefusal::ListenerSecretSource)
-        } else if secrets.contains(&source.content) {
-            Some(WriteRefusal::ListenerSecretInContent)
-        } else {
-            None
-        }
+        self.writes_disabled_refusal().or_else(|| {
+            if source.contains_api_secret {
+                Some(WriteRefusal::ListenerSecretSource)
+            } else if secrets.contains(&source.content) {
+                Some(WriteRefusal::ListenerSecretInContent)
+            } else {
+                None
+            }
+        })
     }
 
     /// Why the listed source at `index` is read-only in the accepted snapshot; `None` when it is
@@ -488,11 +493,7 @@ impl ConfigService {
                 .accepted
                 .read()
                 .as_ref()
-                .is_some_and(|accepted| {
-                    accepted.index.groups.get(name).is_some_and(|location| {
-                        self.source_writable(accepted, location.source_index)
-                    })
-                })
+                .is_some_and(|accepted| accepted.index.groups.contains_key(name))
     }
 
     pub(super) fn enqueue_group_patch(

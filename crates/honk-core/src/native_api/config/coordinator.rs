@@ -547,14 +547,14 @@ impl Worker {
             .get(&patch.name)
             .ok_or_else(not_found)?
             .source_index;
-        if let Some(reason) = self.service.source_refusal(&accepted, index) {
+        if let Some(reason) = self.service.writes_disabled_refusal() {
             return Err(super::super::groups::read_only().with_reason(reason));
         }
         let check = self.candidate_check().await?;
         let service = Arc::clone(&self.service);
         let principal = principal.to_owned();
         tokio::task::spawn_blocking(move || {
-            let changes = patch.changes()?;
+            let changes = patch.changes(&check.secrets)?;
             let store = &check.store;
             let moved = || {
                 if service
@@ -598,6 +598,7 @@ impl Worker {
             let mut edited_bytes = 0;
             for (i, doc) in documents.iter_mut().enumerate() {
                 let mut protected_setting = false;
+                let mut added_secret = false;
                 if let Some(rename) = &rename
                     && let Some(edit) = rename.edit(doc).map_err(|e| {
                         if e.is_size_limit() {
@@ -608,6 +609,7 @@ impl Worker {
                     })?
                 {
                     protected_setting = edit.native_settings_changed;
+                    added_secret = check.secrets.more_in(&original[i].content, &edit.content);
                     doc.content = Arc::from(edit.content);
                 }
                 if i == index && (!changes.fields.is_empty() || changes.members.is_some()) {
@@ -633,19 +635,16 @@ impl Worker {
                 if edited_bytes > MAX_SOURCE_BYTES {
                     return Err(too_large());
                 }
-                if i != index
-                    && let Some(reason) =
-                        service.source_refusal_with_secrets(&accepted, i, &check.secrets)
-                {
-                    return Err(groups::protected_reference().with_reason(reason));
-                }
                 if protected_setting {
                     return Err(groups::protected_reference()
                         .with_reason(WriteRefusal::ListenerSettingsChanged));
                 }
-                if check.secrets.contains(&doc.content) {
+                if added_secret
+                    || (i == index && check.secrets.more_in(&original[i].content, &doc.content))
+                {
                     return Err(if i != index {
                         groups::protected_reference()
+                            .with_reason(WriteRefusal::ListenerSecretInContent)
                     } else {
                         denied().with_reason(WriteRefusal::ListenerSecretInContent)
                     });
@@ -702,6 +701,7 @@ impl Worker {
                     accepted: &accepted,
                     target: (&target.path, &target.content),
                     include_in: false,
+                    block_edits: Some(&overlay),
                 }),
                 Some(source_id),
                 Some(&accepted.ids),
@@ -774,7 +774,13 @@ impl Worker {
             .iter()
             .position(|source| accepted.ids[&source.path] == source_id)
             .ok_or_else(not_found)?;
-        if let Some(reason) = self.service.source_refusal(&accepted, index) {
+        let block_edit = matches!(condition, Precondition::Internal { .. });
+        let refusal = if block_edit {
+            self.service.writes_disabled_refusal()
+        } else {
+            self.service.source_refusal(&accepted, index)
+        };
+        if let Some(reason) = refusal {
             return Err(denied().with_reason(reason));
         }
         let target = accepted.update.sources[index].path.clone();
@@ -848,6 +854,7 @@ impl Worker {
                     accepted: &accepted,
                     target: (&target, &content),
                     include_in: false,
+                    block_edits: block_edit.then_some(&overlay),
                 }),
                 Some(&source_id),
                 Some(&accepted.ids),
@@ -1000,6 +1007,7 @@ impl Worker {
                     accepted,
                     target: (&target, &content),
                     include_in: parent_pin.is_some(),
+                    block_edits: None,
                 }),
                 Some(main),
                 Some(&ids),
@@ -1071,7 +1079,8 @@ type Prepared = (Config, SourceUpdate, Vec<DetailedDiagnostic>, Committed);
 enum Precondition {
     /// The client's `If-Match` over the stored content hash of the source.
     Source(IfMatch),
-    /// The accepted content hash and revision a management mutation was built from.
+    /// The accepted content hash and revision a server-side block edit was built from;
+    /// `prepare_replace` admits secret-bearing sources only for this variant, under `block_edit_refusal`.
     Internal { sha256: String, revision: String },
 }
 

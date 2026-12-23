@@ -492,6 +492,23 @@ impl<'a> StaticMembers<'a> {
     }
 }
 
+fn value_contains_secret(value: &Value, secrets: &super::secrets::ListenerSecrets) -> bool {
+    match value {
+        Value::String(text) => secrets.contains(text),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_contains_secret(item, secrets)),
+        Value::Object(map) => map
+            .values()
+            .any(|item| value_contains_secret(item, secrets)),
+        _ => false,
+    }
+}
+
+fn secret_refusal() -> ApiError {
+    config::denied().with_reason(super::types::WriteRefusal::ListenerSecretInContent)
+}
+
 impl GroupPatch {
     fn resolve_default_member(&self, value: &Value) -> Result<String, ApiError> {
         let id = value.as_str().ok_or_else(invalid)?;
@@ -521,7 +538,10 @@ impl GroupPatch {
         Ok(name.clone())
     }
 
-    pub(super) fn changes(&self) -> Result<GroupChanges<'_>, ApiError> {
+    pub(super) fn changes(
+        &self,
+        secrets: &super::secrets::ListenerSecrets,
+    ) -> Result<GroupChanges<'_>, ApiError> {
         let policy = serde_json::to_value(self.group.policy).map_err(|_| invalid())?;
         let default = self
             .group
@@ -569,12 +589,24 @@ impl GroupPatch {
             let path = *path;
             materialize |= path == PatchField::Members && !matches!(op, PatchOp::Test(_));
             match op {
-                PatchOp::Add(value) | PatchOp::Replace(value) | PatchOp::Test(value) => {
-                    let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
+                PatchOp::Add(raw) | PatchOp::Replace(raw) | PatchOp::Test(raw) => {
+                    let value = normalized(path, raw).ok_or_else(|| rejected(op, path))?;
                     if !matches!(op, PatchOp::Add(_)) && values[path.index()].is_none() {
                         return Err(invalid());
                     }
+                    if (matches!(op, PatchOp::Test(_)) || path != PatchField::Name)
+                        && (value_contains_secret(raw, secrets)
+                            || value_contains_secret(&value, secrets))
+                    {
+                        return Err(secret_refusal());
+                    }
                     if matches!(op, PatchOp::Test(_)) {
+                        if values[path.index()]
+                            .as_ref()
+                            .is_some_and(|current| value_contains_secret(current, secrets))
+                        {
+                            return Err(secret_refusal());
+                        }
                         if values[path.index()].as_ref() != Some(&value) {
                             return Err(ApiError::new(
                                 StatusCode::CONFLICT,
@@ -604,6 +636,9 @@ impl GroupPatch {
                         return Err(unsupported_value(from));
                     }
                     let value = values[from.index()].as_ref().ok_or_else(invalid)?;
+                    if from != path && value_contains_secret(value, secrets) {
+                        return Err(secret_refusal());
+                    }
                     let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
                     if matches!(op, PatchOp::Move(_)) {
                         values[from.index()] = None;
@@ -688,6 +723,22 @@ impl GroupPatch {
                 Some(mapped.map(|value| (source_field, value)))
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
+        if fields
+            .iter()
+            .any(|(_, value)| value.as_deref().is_some_and(|v| secrets.contains(v)))
+            || members.as_ref().is_some_and(|members| {
+                members.filters.iter().any(|member| match member {
+                    StaticGroupMember::Node(name)
+                    | StaticGroupMember::Inline(name)
+                    | StaticGroupMember::Group(name) => secrets.contains(name),
+                    StaticGroupMember::Subscription { tag, name } => {
+                        secrets.contains(tag) || secrets.contains(name)
+                    }
+                })
+            })
+        {
+            return Err(secret_refusal());
+        }
         Ok(GroupChanges {
             fields,
             rename,
@@ -713,6 +764,19 @@ pub(super) struct GroupCreate {
 }
 
 impl GroupCreate {
+    pub(super) fn contains_secret(&self, secrets: &super::secrets::ListenerSecrets) -> bool {
+        [
+            Some(self.name.as_str()),
+            self.exit.as_deref(),
+            self.final_outbound.as_deref(),
+            self.check_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| secrets.contains(value))
+            || value_contains_secret(&self.policy, secrets)
+    }
+
     pub(super) fn append(
         self,
         main: &honk_config::parser::SourceSnapshot,
@@ -1012,8 +1076,13 @@ impl From<NetworkChoice> for honk_outbound::group::SelectorNetworks {
 
 #[cfg(test)]
 mod tests {
+    use super::super::secrets::ListenerSecrets;
     use super::*;
     use crate::observe::catalog::Catalog;
+
+    fn changes(patch: &GroupPatch) -> Result<GroupChanges<'_>, ApiError> {
+        patch.changes(&ListenerSecrets::empty())
+    }
 
     fn request(operations: Value) -> GroupPatch {
         let active = Arc::new(Config::default());
@@ -1047,7 +1116,7 @@ mod tests {
             {"op":"add","path":"/config/default_member_id","value":"node"}
         ]));
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![
                 (GroupField::Default, Some("A".into())),
                 (GroupField::IdleTimeout, None)
@@ -1064,7 +1133,7 @@ mod tests {
                 33
             ]),
         ] {
-            assert!(request(operations).changes().is_err());
+            assert!(changes(&request(operations)).is_err());
         }
     }
 
@@ -1077,7 +1146,7 @@ mod tests {
             {"op":"replace","path":"/config/tolerance","value":60,"x":null}
         ]));
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![
                 (GroupField::Final, None),
                 (GroupField::Tolerance, Some("60".into())),
@@ -1089,7 +1158,7 @@ mod tests {
             json!([{"op":"copy","path":"/config/idle_timeout","value":1}]),
         ] {
             assert_eq!(
-                request(operations).changes().unwrap_err().status,
+                changes(&request(operations)).unwrap_err().status,
                 StatusCode::BAD_REQUEST
             );
         }
@@ -1169,7 +1238,7 @@ mod tests {
                 json!({"field":"default_member_id"}),
             ),
         ] {
-            let error = serde_json::to_value(patch.changes().unwrap_err()).unwrap();
+            let error = serde_json::to_value(changes(&patch).unwrap_err()).unwrap();
             assert_eq!(error["error"]["code"], "unsupported_value");
             assert_eq!(error["error"]["message"], message);
             assert_eq!(error["error"]["details"], details);
@@ -1180,9 +1249,10 @@ mod tests {
     #[test]
     fn check_url_patch_accepts_safe_http_urls_and_null() {
         let change = |value: Value| {
-            request(json!([{"op":"replace","path":"/config/check_url","value":value}]))
-                .changes()
-                .map(|c| c.fields)
+            changes(&request(
+                json!([{"op":"replace","path":"/config/check_url","value":value}]),
+            ))
+            .map(|c| c.fields)
         };
         for (url, written) in [
             ("https://www.gstatic.com/generate_204", None),
@@ -1231,13 +1301,13 @@ mod tests {
         ]));
         patch.group.check_url = Some("example.test".into());
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![(GroupField::CheckUrl, None)]
         );
         patch.operations = operation_list(
             json!([{"op":"replace","path":"/config/check_url","value":"http://example.test/"}]),
         );
-        assert!(patch.changes().unwrap().fields.is_empty());
+        assert!(changes(&patch).unwrap().fields.is_empty());
     }
 
     #[test]
@@ -1245,7 +1315,7 @@ mod tests {
         let score = |operations: Value| {
             let mut patch = request(operations);
             patch.group.policy = honk_config::group::GroupPolicy::Score;
-            patch.changes().map(|c| c.fields)
+            changes(&patch).map(|c| c.fields)
         };
         let to_score =
             json!({"op":"replace","path":"/policy","value":{"kind":"score","native":"score"}});
@@ -1261,10 +1331,11 @@ mod tests {
             vec![(GroupField::Tolerance, None)]
         );
         assert_eq!(
-            request(json!([to_score, {"op":"remove","path":"/config/tolerance"}]))
-                .changes()
-                .unwrap()
-                .fields,
+            changes(&request(
+                json!([to_score, {"op":"remove","path":"/config/tolerance"}])
+            ))
+            .unwrap()
+            .fields,
             vec![
                 (GroupField::Policy, Some("score".into())),
                 (GroupField::Tolerance, None)
@@ -1281,9 +1352,10 @@ mod tests {
         for patch in [
             score(json!([{"op":"replace","path":"/config/tolerance","value":100}])),
             score(json!([{"op":"add","path":"/config/tolerance","value":0}])),
-            request(json!([to_score, {"op":"replace","path":"/config/tolerance","value":100}]))
-                .changes()
-                .map(|c| c.fields),
+            changes(&request(
+                json!([to_score, {"op":"replace","path":"/config/tolerance","value":100}]),
+            ))
+            .map(|c| c.fields),
         ] {
             assert!(patch.is_err());
         }

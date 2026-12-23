@@ -1067,21 +1067,24 @@ fn listener_secret_values_are_visited_unquoted_and_unparsable_sources_fail() {
     let content = "experimental {\n    native_api {\n        secret: 'first token'\n        secret: \"quoted\\\"token\" # comment\n        secret: bare-token\n    }\n    clash_api { secret: clash-token }\n}\nglobal { log_level: info }\n";
     let loaded = managed_source(content);
     let mut values = Vec::new();
-    visit_listener_secret_values(&loaded.sources[0], |value| values.push(value.to_owned()))
-        .unwrap();
+    visit_listener_secret_values(&loaded.sources[0], |api, value| {
+        values.push((api.to_owned(), value.to_owned()))
+    })
+    .unwrap();
     assert_eq!(
         values,
         [
-            "first token",
-            "quoted\\\"token",
-            "bare-token",
-            "clash-token"
+            ("native_api", "first token"),
+            ("native_api", "quoted\\\"token"),
+            ("native_api", "bare-token"),
+            ("clash_api", "clash-token"),
         ]
+        .map(|(api, value)| (api.to_owned(), value.to_owned()))
     );
     let mut broken = loaded.sources[0].clone();
     broken.content = Arc::from("experimental { native_api { secret: 'unfinished\n");
     let mut visited = false;
-    assert!(visit_listener_secret_values(&broken, |_| visited = true).is_err());
+    assert!(visit_listener_secret_values(&broken, |_, _| visited = true).is_err());
     assert!(!visited);
 }
 
@@ -1378,4 +1381,49 @@ dns {
         )
         .is_err()
     );
+}
+
+#[test]
+fn group_deletion_removes_the_whole_block_from_its_declaring_source_only() {
+    let main = "include { 'child.dae' }\r\ngroup { keep { policy: fallback } }\r\n";
+    let child = "# untouched\r\ngroup {\r\n  G {\r\n    policy: fallback # gone\r\n  }\r\n  sibling { policy: fallback }\r\n}\r\n";
+    let loaded = parse_dae_sources(
+        &[
+            (PathBuf::from("main.dae"), Arc::from(main)),
+            (PathBuf::from("child.dae"), Arc::from(child)),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let (index, edited) = remove_group_source(&loaded.sources, "G").unwrap().unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(
+        edited,
+        "# untouched\r\ngroup {\r\n  sibling { policy: fallback }\r\n}\r\n"
+    );
+    let config = crate::parser::parse_dae_config(&edited).unwrap();
+    assert_eq!(config.groups.len(), 1);
+    assert_eq!(config.groups[0].name, "sibling");
+    assert!(
+        remove_group_source(&loaded.sources, "missing")
+            .unwrap()
+            .is_none()
+    );
+    let repeated = parse_dae_sources(
+        &[
+            (
+                PathBuf::from("main.dae"),
+                Arc::from("include { 'child.dae' }\ngroup { G { policy: fallback } }\n"),
+            ),
+            (PathBuf::from("child.dae"), Arc::from(child)),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        remove_group_source(&repeated.sources, "G"),
+        Err(GroupRemovalError::DeclaredMoreThanOnce(indices)) if indices == [0, 1]
+    ));
 }

@@ -158,7 +158,7 @@ experimental {
 
 ### `native_api.config_write`
 
-允許整份來源替換並 reload 已接受的主檔案和每個已接受的 `include`，也允許新建由 `include` 載入的 `.dae` 檔案。含 listener secret 的來源除外。本鍵要求 `secret` 非空或 `password_auth: true`。
+允許整份來源替換並 reload 已接受的主檔案和每個已接受的 `include`，也允許新建由 `include` 載入的 `.dae` 檔案。含 listener secret 的來源不能整源寫入，但仍允許受保護的伺服器端條目編輯（群組、節點和 provider）。本鍵要求 `secret` 非空或 `password_auth: true`。
 
 ### 認證模式
 
@@ -218,13 +218,13 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 只有在啟動時真正載入 `.dae` 檔案，才能擷取設定來源。在程式碼裡建構的設定和 serde 載入都沒有這種來源快照。
 
 - 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份已遮蔽資料；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已認證憑證。
-- 含認證資訊的來源檔案保持唯讀，hash 仍依原始位元組計算。
+- 宣告或含有 listener secret 的來源檔案不能整源寫入，hash 仍依原始位元組計算。群組、節點和 provider 的條目編輯仍可用，因為 honk 改寫的是原始位元組；會改變 secret 宣告或多寫入一處 secret 值的編輯會被拒絕。
 - 來源的 `path` 是相對入口目錄的名稱，`absolute_path` 給出正規化後的絕對路徑。
-- 如果主檔案要透過 API 編輯，先在本機把認證資訊移進一個專用的唯讀 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
+- 如果要透過 API 整源替換主檔案，先在本機把認證資訊移進一個專用的 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
 
-啟用 `config_write` 後，所有已接受的非認證資訊 `include` 都可寫；普通 `include` 的 glob、排序和無符合語意都不變。已接受的來源和依賴共用同一個 admission 額度：32 個來源、8 MiB；同一個依賴被引用多次時，每次引用都各佔一份。HTTP JSON 內容仍最多 64 KiB，`POST /api/v1/config/validate` 為 1 MiB。
+啟用 `config_write` 後，所有已接受的非認證資訊 `include` 都可以整源寫入；普通 `include` 的 glob、排序和無符合語意都不變。已接受的來源和依賴共用同一個 admission 額度：32 個來源、8 MiB；同一個依賴被引用多次時，每次引用都各佔一份。HTTP JSON 內容仍最多 64 KiB，`POST /api/v1/config/validate` 為 1 MiB。
 
-能不能讀內容和能不能寫入是兩件事。含認證資訊的來源可以讀，但內容被遮蔽，遮蔽後的內容不能回寫。Selector 寫入、受限群組 PATCH，以及主檔案的建立和刪除，都走同一套來源寫入權限。自動策略裡的固定成員只在執行時生效，不寫回來源。
+能不能讀內容和能不能寫入是兩件事。含認證資訊的來源可以讀，但內容被遮蔽，遮蔽後的內容不能回寫。受限群組 PATCH，群組和節點的建立與刪除，以及 provider 的建立、修改與刪除，都不使用遮蔽後的內容，因此在這樣的來源裡也可用。自動策略裡的固定成員只在執行時生效，不寫回來源。
 
 來源 PUT 的 `If-Match` 依磁碟位元組的 SHA-256 求值，遵循 RFC 9110：strong tag、清單或多個 field line、`*` 都能比對，weak tag 永不比對。寫完後還要執行真正的 reload 操作。寫入完成不等於啟用成功；不與其他編輯者協調的外部編輯器仍可能搶在最後一次檢查和改名之間寫入。受限群組 PATCH 重用同一套來源交易，但要求已接受的群組 ETag 或設定 ETag，並在寫入前和啟用前各檢查一次；來源和依賴分別檢查，這個 revision 不是磁碟 hash。失敗後如何復原，見 [API 契約](./api.md#設定來源驗證與操作)。
 
