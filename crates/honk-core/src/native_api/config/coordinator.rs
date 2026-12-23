@@ -554,7 +554,7 @@ impl Worker {
         let service = Arc::clone(&self.service);
         let principal = principal.to_owned();
         tokio::task::spawn_blocking(move || {
-            let changes = patch.changes()?;
+            let changes = patch.changes(&check.secrets)?;
             let store = &check.store;
             let moved = || {
                 if service
@@ -598,6 +598,7 @@ impl Worker {
             let mut edited_bytes = 0;
             for (i, doc) in documents.iter_mut().enumerate() {
                 let mut protected_setting = false;
+                let mut added_secret = false;
                 if let Some(rename) = &rename
                     && let Some(edit) = rename.edit(doc).map_err(|e| {
                         if e.is_size_limit() {
@@ -608,6 +609,7 @@ impl Worker {
                     })?
                 {
                     protected_setting = edit.native_settings_changed;
+                    added_secret = check.secrets.more_in(&original[i].content, &edit.content);
                     doc.content = Arc::from(edit.content);
                 }
                 if i == index && (!changes.fields.is_empty() || changes.members.is_some()) {
@@ -637,7 +639,7 @@ impl Worker {
                     return Err(groups::protected_reference()
                         .with_reason(WriteRefusal::ListenerSettingsChanged));
                 }
-                if check.secrets.more_in(&original[i].content, &doc.content) {
+                if added_secret || check.secrets.more_in(&original[i].content, &doc.content) {
                     return Err(if i != index {
                         groups::protected_reference()
                     } else {
