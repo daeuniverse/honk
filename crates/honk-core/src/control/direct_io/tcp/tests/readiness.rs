@@ -380,6 +380,59 @@ fn shared_unblocked_upload_leaves_epollout_unarmed() {
     assert_eq!(epoll.wait(&mut events, 0u8).unwrap(), 0);
 }
 
+#[tokio::test]
+async fn output_ready_before_its_first_watch_resumes_the_upload() {
+    let (mut client, client_id, mut server, id, mut now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(!reactor.poll_ready(&mut cx).unwrap());
+    let (attach, _observer, mut peer, counts) = constrained_socket(&budget);
+    let socket = attach.socket.as_raw_fd();
+    let handle = attach_flow(&mut reactor, id, attach, now);
+    // A level-triggered report leaves the socket on the inner ready list.
+    peer.write_all(b"r").unwrap();
+    wait_readable(&reactor).await;
+    assert!(reactor.poll_ready(&mut cx).unwrap());
+    reactor.service(&mut server, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), 1);
+    assert!(!reactor.poll_remaining(&mut cx, now, false, false).unwrap());
+
+    let request = [0x5a; 64 << 10];
+    assert_eq!(client.tcp_write(client_id, &request), Ok(request.len()));
+    for _ in 0..BATCH {
+        now += Duration::from_millis(10);
+        transfer(&mut client, &mut server, now);
+        let pump = reactor.slots[0].pump.as_mut().unwrap();
+        pump.drive(&mut server, now, false).unwrap();
+        if pump.wants_write_epoll() {
+            break;
+        }
+        transfer(&mut server, &mut client, now);
+    }
+    // The peer drains the socket after EAGAIN but before EPOLLOUT is requested.
+    let snapshot = &reactor.slots[0].pump.as_ref().unwrap().progress.snapshot;
+    let sent = snapshot.upload as usize;
+    assert!(sent > 0 && sent < request.len());
+    peer.read_exact(&mut vec![0; sent]).unwrap();
+    wait_for_fd(socket, libc::POLLOUT);
+    reactor.mark_ready(handle);
+    reactor.service(&mut server, now).unwrap();
+    assert!(reactor.slots[0].epoll_out_armed);
+
+    let ready = poll_fn(
+        |cx| match reactor.poll_remaining(cx, now, false, false).unwrap() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), ready)
+        .await
+        .expect("lost writable edge");
+    reactor.service(&mut server, now).unwrap();
+    peer.read_exact(&mut [0]).unwrap();
+}
+
 #[test]
 fn shared_second_mod_preserves_epollout_and_resumes_upload() {
     let (mut client, client_id, mut server, id, mut now) = connected();
@@ -406,7 +459,7 @@ fn shared_second_mod_preserves_epollout_and_resumes_upload() {
     assert!(reactor.slots[0].epoll_et);
     // The second MOD must keep existing writable interest without a new request.
     reactor.slots[0]
-        .modify_watch(&reactor.epoll, 0, false)
+        .modify_watch(&mut reactor.epoll, 0, false)
         .unwrap();
     assert!(reactor.slots[0].epoll_out_armed);
     assert!(!reactor.has_pending_work());
@@ -491,7 +544,7 @@ fn shared_mod_failure_finishes_and_releases_the_absent_watch() {
     assert_eq!(client.tcp_write(client_id, &request), Ok(request.len()));
     let slot = &mut reactor.slots[0];
     assert_eq!(
-        slot.modify_watch(&reactor.epoll, 0, true)
+        slot.modify_watch(&mut reactor.epoll, 0, true)
             .unwrap_err()
             .raw_os_error(),
         Some(libc::ENOENT)

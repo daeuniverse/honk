@@ -177,16 +177,18 @@ pub(crate) async fn before_resolution<T>(
 
 pub(crate) async fn bootstrap_reply(socket: &tokio::net::UdpSocket, ips: &[std::net::IpAddr]) {
     let mut buf = [0; 512];
-    let (n, peer) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        socket.recv_from(&mut buf),
-    )
+    let (n, peer, context) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            // A test in another process may still send to this port's previous owner.
+            if let Ok(context) = honk_dns::query::QueryContext::parse(&buf[..n]) {
+                return (n, peer, context);
+            }
+        }
+    })
     .await
-    .expect("missing bootstrap packet")
-    .unwrap();
-    let q = &buf[..n];
-    let context = honk_dns::query::QueryContext::parse(q).unwrap();
-    let response = honk_dns::response::make_address_response(q, &context, ips, 60);
+    .expect("missing bootstrap packet");
+    let response = honk_dns::response::make_address_response(&buf[..n], &context, ips, 60);
     socket.send_to(&response, peer).await.unwrap();
 }
 

@@ -50,7 +50,7 @@ struct Slot {
 impl Slot {
     fn drive(
         &mut self,
-        epoll: &ReactorEpoll,
+        epoll: &mut ReactorEpoll,
         index: usize,
         stack: &mut Stack,
         now: Instant,
@@ -71,7 +71,7 @@ impl Slot {
 
     fn modify_watch(
         &mut self,
-        epoll: &ReactorEpoll,
+        epoll: &mut ReactorEpoll,
         index: usize,
         arm_write: bool,
     ) -> io::Result<()> {
@@ -86,6 +86,11 @@ impl Slot {
         epoll.control(libc::EPOLL_CTL_MOD, &pump.socket, Some(&mut event))?;
         self.epoll_et = true;
         self.epoll_out_armed = out_armed;
+        // After a level-triggered report the socket is still on the inner ready list, so
+        // MOD queues an already writable socket without notifying the outer poll.
+        if arm_write && let ReactorEpoll::Owned { kernel_ready, .. } = epoll {
+            *kernel_ready = true;
+        }
         Ok(())
     }
 }
@@ -751,7 +756,7 @@ impl DirectReactor {
                 pump.progress.snapshot.upload,
                 pump.progress.snapshot.download,
             );
-            let result = slot.drive(&self.epoll, index, stack, now);
+            let result = slot.drive(&mut self.epoll, index, stack, now);
             let pump = slot.pump.as_ref().expect("active Direct socket");
             let outcome = match result {
                 Err(error) => {
