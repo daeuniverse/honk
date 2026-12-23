@@ -322,18 +322,21 @@ pub(crate) fn udp_carrier_index<'hops, 'node, T>(
 
 /// The physical carrier must honor checked first sends to the first SS server.
 fn ss_udp_entry(entry: &Node, port: u16) -> bool {
+    use NodeProtocol::*;
     carries_udp(UdpPath::Own(entry))
         && match entry.protocol() {
-            NodeProtocol::SS | NodeProtocol::Socks5 => true,
-            NodeProtocol::Trojan | NodeProtocol::VMess => !entry.is_xhttp(),
-            NodeProtocol::VLess => entry.vless().is_some_and(|v| match v.udp_path(port) {
+            SS | Socks5 => true,
+            Trojan | VMess => !entry.is_xhttp(),
+            VLess => entry.vless().is_some_and(|v| match v.udp_path(port) {
                 Some(VlessUdpPath::Xudp) => true,
                 Some(VlessUdpPath::Native | VlessUdpPath::UotV2) => {
                     !entry.is_xhttp() && !v.is_vision() && !v.is_encrypted()
                 }
-                _ => false,
+                Some(VlessUdpPath::H2 | VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate)
+                | None => false,
             }),
-            _ => entry.datagram_ingress(),
+            Hysteria2 | Tuic | Juicity => true,
+            AnyTLS | WireGuard | Direct | Block | Chain => false,
         }
 }
 

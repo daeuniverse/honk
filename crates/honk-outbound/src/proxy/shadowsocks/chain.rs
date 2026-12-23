@@ -81,6 +81,7 @@ impl SsExit {
         target: SocketAddr,
         domain: Option<&str>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(hops.len() >= 2, "SS exit requires a carrier and a server");
         let mut layers = Vec::with_capacity(hops.len() - 1);
         let (mut next, mut next_name) = (target, domain);
         for pair in hops.windows(2).rev() {
