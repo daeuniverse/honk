@@ -399,4 +399,37 @@ mod tests {
             ("ordinary content".into(), false)
         );
     }
+
+    #[test]
+    fn more_in_counts_raw_escaped_and_overlapping_occurrences() {
+        let raw = ListenerSecrets::new(&[], "listener-token");
+        for (before, after, expected) in [
+            ("plain", "listener-token", true),
+            ("listener-token", "listener-token", false),
+            ("listener-token", "listener-token listener-token", true),
+            ("listener-token listener-token", "listener-token", false),
+        ] {
+            assert_eq!(raw.more_in(before, after), expected, "{before} -> {after}");
+        }
+        let quoted = ListenerSecrets::new(&[], "quoted\"token");
+        let escaped = r#"quoted\"token"#;
+        let doubled = format!("{escaped} {escaped}");
+        for (before, after, expected) in [
+            ("plain", escaped, true),
+            (escaped, escaped, false),
+            (escaped, doubled.as_str(), true),
+        ] {
+            assert_eq!(
+                quoted.more_in(before, after),
+                expected,
+                "{before} -> {after}"
+            );
+        }
+        let overlapping = ListenerSecrets::new(&[], "abababab");
+        assert!(overlapping.more_in("abababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "abababab"));
+        let short = ListenerSecrets::new(&[], "short");
+        assert!(!short.more_in("", "short short"));
+    }
 }

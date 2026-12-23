@@ -1063,7 +1063,7 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
         files
             .get_mut("locked.dae")
             .unwrap()
-            .push_str("experimental { clash_api { secret: 'short' } }\n");
+            .push_str("experimental { clash_api { secret: 'clash-secret-token' } }\n");
     })
     .await;
     let old = named_group(&fixture, "Old").await;
@@ -1075,6 +1075,29 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
             .replace("download_detour: Old", "download_detour: New")
             .replace("-> Old", "-> New")
     );
+    fixture.shutdown().await;
+
+    let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
+        setup(root, files);
+        files
+            .get_mut("locked.dae")
+            .unwrap()
+            .push_str("experimental { clash_api { secret: 'detour: NewProxy' } }\n");
+    })
+    .await;
+    let old = named_group(&fixture, "Old").await;
+    let original = disk(fixture.directory.path());
+    let refused = error(
+        group_edit(&fixture, &old, rename("NewProxy")).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["details"],
+        json!({"field":"name","reason":"listener_secret_in_content"})
+    );
+    assert_eq!(disk(fixture.directory.path()), original);
     fixture.shutdown().await;
 
     let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {

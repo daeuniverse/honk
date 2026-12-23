@@ -318,7 +318,7 @@ fn credential_sources_changed(
 impl CandidateCheck {
     /// Why a block edit of the `edited` sources is refused: it may neither change a listener
     /// secret declaration nor add an occurrence of a secret value.
-    fn block_edit_refusal(
+    pub(super) fn block_edit_refusal(
         &self,
         accepted: &[SourceSnapshot],
         candidate: &[SourceSnapshot],
