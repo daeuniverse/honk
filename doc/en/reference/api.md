@@ -443,7 +443,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `4a5ed7fad93271651248a155e745742ef5a9776a0cc9303bfa93e1231caad72f`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -732,7 +732,7 @@ Each response names the first failed check:
 | `writes_disabled` | `config_write` is off, or neither a secret nor `password_auth` is configured |
 | `configuration_unavailable` | the configuration coordinator is not running |
 | `listener_secret_source` | the source declares a native or Clash listener secret, the write would make it declare one, or a block edit would change its declarations |
-| `listener_secret_in_content` | the source or the written content contains a listener secret value, a block edit would add an occurrence of one, or in db mode a source path contains one |
+| `listener_secret_in_content` | the source or the written content contains a listener secret value, a block edit submits, moves, copies, tests or adds an occurrence of one, or in db mode a source path contains one |
 | `listener_settings_changed` | the candidate changes `experimental.native_api`, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
 | `credential_sources_changed` | the write, or an edit on disk since the last reload, changes the sources that declare a listener secret; reload honk and retry |
 | `import_entry_changed` | the `-c` entry is not the entry of the db's active revision |
@@ -743,9 +743,10 @@ Write-refusal reasons appear on these responses:
 | Request or condition | Response |
 | --- | --- |
 | Source PUT or creation, import or revision activation | `403 permission_denied` |
-| Group PATCH or node or provider write | `404 capability_not_supported` |
-| Refused source write during a node or provider write | 503 |
-| Block edit refused by a candidate guard | `403 permission_denied` |
+| Group PATCH, group delete, or node or provider write/delete when writes are disabled or unavailable | `404 capability_not_supported` (`POST /groups` returns `403 permission_denied` for `writes_disabled`) |
+| Unsafe target path during a managed entry write or delete | `503 temporarily_unavailable`, reason `unsafe_path` |
+| Block edit refused by a guard | `403 permission_denied` |
+| Group rename touching a protected reference or adding a secret occurrence in another source | `422 unsupported_value`, reason `listener_settings_changed` or `listener_secret_in_content` |
 | Store refuses a created source | `400 invalid_request` |
 | Database import leaves a secret outside its field after stripping | `422 unsupported_value`, reason `listener_secret_in_content` |
 

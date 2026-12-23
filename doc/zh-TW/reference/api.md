@@ -428,7 +428,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `4a5ed7fad93271651248a155e745742ef5a9776a0cc9303bfa93e1231caad72f`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -695,19 +695,19 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | `writes_disabled` | 未啟用 `config_write`，或既未設定 secret 也未啟用 `password_auth` |
 | `configuration_unavailable` | 設定協調器未執行 |
 | `listener_secret_source` | 該來源宣告了原生或 Clash listener secret，寫入後會宣告，或條目編輯會改變其宣告 |
-| `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值，或條目編輯會多寫入一處該值；資料庫模式下也包括來源路徑含有該值 |
+| `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值，或條目編輯提交、移動、複製、測試或增加了一處該值；資料庫模式下也包括來源路徑含有該值 |
 | `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api`、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次寫入，或上次 reload 後的磁碟編輯，改變了宣告 listener secret 的來源；reload honk 後重試 |
 | `import_entry_changed` | `-c` 入口不是資料庫目前修訂的入口 |
 | `unsafe_path` | 儲存拒絕目標路徑 |
 
-這些原因會出現在這些回應中：來源 PUT、新建、import 與修訂啟用回傳的 `403 permission_denied`；群組 PATCH 以及節點、provider 寫入回傳的 `404 capability_not_supported`；節點、provider 的來源寫入被拒之後回傳的 `503`；條目編輯未通過候選設定檢查時回傳的 `403 permission_denied`；儲存拒絕新建來源時回傳的 `400 invalid_request`。資料庫 import 如果在憑證欄位之外還有 listener secret 值，回傳 `422 unsupported_value`，原因為 `listener_secret_in_content`。來源寫入與管理寫入都先檢查 `writes_disabled`，再檢查 `configuration_unavailable`。
+這些原因會出現在這些回應中：來源 PUT、新建、import 與修訂啟用回傳的 `403 permission_denied`；寫入停用或不可用時，群組 PATCH、群組刪除以及節點、provider 寫入/刪除回傳的 `404 capability_not_supported`（`POST /groups` 在 `writes_disabled` 時回傳 `403 permission_denied`）；條目寫入或刪除遇到不安全目標路徑（`unsafe_path`）時回傳的 `503 temporarily_unavailable`；條目編輯被安全檢查拒絕時回傳的 `403 permission_denied`；群組重新命名觸及受保護設定或在另一來源中增加 listener secret 出現次數時回傳的 `422 unsupported_value`（原因為 `listener_settings_changed` 或 `listener_secret_in_content`）；儲存拒絕新建來源時回傳的 `400 invalid_request`。資料庫 import 如果在憑證欄位之外還有 listener secret 值，回傳 `422 unsupported_value`，原因為 `listener_secret_in_content`。來源寫入與管理寫入都先檢查 `writes_disabled`，再檢查 `configuration_unavailable`。
 
 候選設定依序檢查：憑證宣告、內容中的憑證值、憑證來源變化、listener 設定變化。其他拒絕不帶 `reason`。帶原因的拒絕會以 INFO 等級寫進請求日誌列，附帶 `reason`，不記錄路徑與內容。
 
 原生 `/logs` 會顯示這一列的 `reason` 與 `status`，其他請求列仍然不輸出。
 
-在 `GET /config` 中，`writable: false` 的來源用 `read_only_reason` 回報第一個未通過的檢查。可寫的來源省略這個欄位。這裡的原因只反映已接受的快照：
+在 `GET /config` 中，`writable: false` 的來源用 `read_only_reason` 回報第一個未通過的檢查。可寫的來源省略這個欄位。這兩個欄位只描述整源寫入。這裡的原因只反映已接受的快照：
 
 | 原因 | 說明 |
 | --- | --- |

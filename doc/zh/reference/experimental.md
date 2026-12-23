@@ -158,7 +158,7 @@ experimental {
 
 ### `native_api.config_write`
 
-允许整源替换并 reload 已接受的主文件和每个已接受的 `include`，也允许新建由 `include` 加载的 `.dae` 文件。含 listener secret 的源除外。本键要求 `secret` 非空或 `password_auth: true`。
+允许整源替换并 reload 已接受的主文件和每个已接受的 `include`，也允许新建由 `include` 加载的 `.dae` 文件。含 listener secret 的源不能整源写入，但仍允许受保护的服务器端条目编辑（组、节点和 provider）。本键要求 `secret` 非空或 `password_auth: true`。
 
 ### 认证模式
 

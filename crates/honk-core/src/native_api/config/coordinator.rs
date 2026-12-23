@@ -1077,9 +1077,8 @@ type Prepared = (Config, SourceUpdate, Vec<DetailedDiagnostic>, Committed);
 enum Precondition {
     /// The client's `If-Match` over the stored content hash of the source.
     Source(IfMatch),
-    /// The accepted content hash and revision a server-side block edit was built from.
-    /// Exclusively used by server-side block edits; `prepare_replace` admits secret-bearing
-    /// sources only for this variant, guarded by `CandidateCheck::block_edit_refusal`.
+    /// The accepted content hash and revision a server-side block edit was built from;
+    /// `prepare_replace` admits secret-bearing sources only for this variant, under `block_edit_refusal`.
     Internal { sha256: String, revision: String },
 }
 

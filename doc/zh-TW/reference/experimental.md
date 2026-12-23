@@ -158,7 +158,7 @@ experimental {
 
 ### `native_api.config_write`
 
-允許整份來源替換並 reload 已接受的主檔案和每個已接受的 `include`，也允許新建由 `include` 載入的 `.dae` 檔案。含 listener secret 的來源除外。本鍵要求 `secret` 非空或 `password_auth: true`。
+允許整份來源替換並 reload 已接受的主檔案和每個已接受的 `include`，也允許新建由 `include` 載入的 `.dae` 檔案。含 listener secret 的來源不能整源寫入，但仍允許受保護的伺服器端條目編輯（群組、節點和 provider）。本鍵要求 `secret` 非空或 `password_auth: true`。
 
 ### 認證模式
 

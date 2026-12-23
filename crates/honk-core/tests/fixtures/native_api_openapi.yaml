@@ -2907,6 +2907,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+          description: The edit would change listener-secret declarations or add a listener-secret occurrence in the main source (permission_denied, details.reason as for a refused configuration write). A listener secret elsewhere in the main source does not prevent the delete. Nothing is removed.
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -3198,6 +3199,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+          description: The edit would change listener-secret declarations or add a listener-secret occurrence in the main source (permission_denied, details.reason as for a refused configuration write). A listener secret elsewhere in the main source does not prevent the delete. Nothing is removed.
         '404':
           $ref: '#/components/responses/NotFound'
         '409':

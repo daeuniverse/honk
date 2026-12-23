@@ -158,7 +158,7 @@ experimental {
 
 ### `native_api.config_write`
 
-Allow whole-source replacement and reload of the accepted main file and of every accepted include, and allow creating new `.dae` files that an include loads. Listener-credential-bearing sources are excluded. The key requires a nonempty `secret` or `password_auth: true`.
+Allow whole-source replacement and reload of the accepted main file and of every accepted include, and allow creating new `.dae` files that an include loads. Listener-credential-bearing sources are excluded from whole-source writes, while guarded server-side block edits (groups, nodes and providers) remain allowed. The key requires a nonempty `secret` or `password_auth: true`.
 
 ### Authentication modes
 
@@ -224,7 +224,7 @@ Configuration metadata, validation and reload operations require a genuine `.dae
 
 With `config_write: true`, every accepted noncredential include is writable as a whole, and ordinary `include` glob, ordering and no-match semantics remain unchanged. Accepted sources and their dependencies share one admission budget of 32 sources and 8 MiB, and a dependency referenced more than once is charged once per reference. HTTP JSON bodies stay capped at 64 KiB, except 1 MiB for `POST /api/v1/config/validate`.
 
-Reading a body and writing it are separate permissions. A credential-bearing source stays readable with its secrets masked, and its masked body cannot be written back. Restricted Group PATCH and the creation and deletion of groups and nodes, and the creation, editing and deletion of providers never use the masked body, so they also work in that source. Fixed members from automatic policies apply only at runtime and are never written back to a source.
+Reading a body and writing it are separate permissions. A credential-bearing source stays readable with its secrets masked, and its masked body cannot be written back. Restricted Group PATCH, group and node creation and deletion, and provider creation, editing and deletion never use the masked body, so they also work in that source. Fixed members from automatic policies apply only at runtime and are never written back to a source.
 
 To save a source, send its opaque source ID with an RFC 9110 `If-Match` header over the disk-content SHA-256, then run the real reload operation. The header accepts strong tags, a list or multiple field lines, or `*`. Weak tags never match. A successful write does not mean activation succeeded, and an editor that does not coordinate externally can still race the final check and rename. Restricted Group PATCH uses the same source transaction, but it requires the accepted group or config ETag, checked before writing and again before activation, with the source and its dependencies checked separately. That revision is not the disk hash. See [source safety and failure semantics](./api.md#accepted-configuration-and-reload-operations).
 

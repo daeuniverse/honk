@@ -247,7 +247,6 @@ fn block_edit_refusal_enforces_declarations_and_deterministic_precedence() {
         doc.contains_api_secret = contains_secret;
         docs
     };
-    // Declaration mutations on already secret-declaring or secret-flag-flipping sources.
     for (label, path, content, contains_secret) in [
         (
             "api swap",

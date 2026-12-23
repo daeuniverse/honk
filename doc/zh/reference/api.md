@@ -428,7 +428,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `4a5ed7fad93271651248a155e745742ef5a9776a0cc9303bfa93e1231caad72f`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -695,19 +695,19 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | `writes_disabled` | 未启用 `config_write`，或既未配置 secret 也未启用 `password_auth` |
 | `configuration_unavailable` | 配置协调器未运行 |
 | `listener_secret_source` | 该源声明了原生或 Clash listener secret，写入后会声明，或条目编辑会改变其声明 |
-| `listener_secret_in_content` | 该源或写入内容含有 listener secret 值，或条目编辑会多写入一处该值；数据库模式下也包括源路径含有该值 |
+| `listener_secret_in_content` | 该源或写入内容含有 listener secret 值，或条目编辑提交、移动、复制、测试或增加了一处该值；数据库模式下也包括源路径含有该值 |
 | `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api`、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次写入，或上次 reload 后的磁盘编辑，改变了声明 listener secret 的源；reload honk 后重试 |
 | `import_entry_changed` | `-c` 入口不是数据库当前修订的入口 |
 | `unsafe_path` | 存储拒绝目标路径 |
 
-这些原因会出现在这些响应里：源 PUT、新建、import 和修订激活返回的 `403 permission_denied`；组 PATCH 以及节点、provider 写入返回的 `404 capability_not_supported`；节点、provider 的源写入被拒之后返回的 `503`；条目编辑未通过候选配置检查时返回的 `403 permission_denied`；存储拒绝新建源时返回的 `400 invalid_request`。数据库 import 如果在凭据字段之外还有 listener secret 值，返回 `422 unsupported_value`，原因是 `listener_secret_in_content`。源写入和管理写入都先检查 `writes_disabled`，再检查 `configuration_unavailable`。
+这些原因会出现在这些响应里：源 PUT、新建、import 和修订激活返回的 `403 permission_denied`；写入禁用或不可用时，组 PATCH、组删除以及节点、provider 写入/删除返回的 `404 capability_not_supported`（`POST /groups` 在 `writes_disabled` 时返回 `403 permission_denied`）；条目写入或删除遇到不安全目标路径（`unsafe_path`）时返回的 `503 temporarily_unavailable`；条目编辑被安全检查拒绝时返回的 `403 permission_denied`；组改名触及受保护设置或在另一来源中增加 listener secret 出现次数时返回的 `422 unsupported_value`（原因为 `listener_settings_changed` 或 `listener_secret_in_content`）；存储拒绝新建源时返回的 `400 invalid_request`。数据库 import 如果在凭据字段之外还有 listener secret 值，返回 `422 unsupported_value`，原因是 `listener_secret_in_content`。源写入和管理写入都先检查 `writes_disabled`，再检查 `configuration_unavailable`。
 
 候选配置按顺序检查：凭据声明、正文里的凭据值、凭据源变化、listener 设置变化。其他拒绝不带 `reason`。带原因的拒绝会以 INFO 级别写进请求日志行，附带 `reason`，不记录路径和内容。
 
 原生 `/logs` 会显示这一行的 `reason` 和 `status`，其他请求行仍然不输出。
 
-在 `GET /config` 里，`writable: false` 的源用 `read_only_reason` 报出第一个没通过的检查。可写的源省略这个字段。这里的原因只反映已接受的快照：
+在 `GET /config` 里，`writable: false` 的源用 `read_only_reason` 报出第一个没通过的检查。可写的源省略这个字段。这两个字段只描述整源写入。这里的原因只反映已接受的快照：
 
 | 原因 | 含义 |
 | --- | --- |
