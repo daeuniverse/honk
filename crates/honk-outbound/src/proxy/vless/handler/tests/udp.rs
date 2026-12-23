@@ -556,7 +556,7 @@ async fn chained_ss_udp_retires_a_torn_native_frame() {
     let codec = crate::proxy::shadowsocks::SsExit::new(runtime.chain_hops(), target, None).unwrap();
     let (client, _peer) = tokio::io::duplex(1);
     let carrier = VlessConnectedTransport::new(Box::new(client), codec.server().0, Some(false));
-    let io = codec.attach(Arc::new(carrier), 0);
+    let io = codec.attach(Arc::new(carrier), 0, false);
     let admitted = AtomicBool::new(false);
     {
         let mut send =

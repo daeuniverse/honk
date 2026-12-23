@@ -756,6 +756,10 @@ impl ChainHandler {
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let hops = path.hops();
         let index = self.ss_entry(hops)?;
+        let native_rx = matches!(
+            hops[index].node.protocol(),
+            NodeProtocol::SS | NodeProtocol::Socks5
+        );
         let codec = super::shadowsocks::SsExit::new(&hops[index..], target, domain)?;
         let (peer, name) = codec.server();
         let exit = UdpExit::from_hops(&hops[..=index]);
@@ -790,7 +794,7 @@ impl ChainHandler {
         );
         let prepared = without_target_milestones(Box::pin(dial)).await?;
         Ok(PreparedUdpTransport::new(async move {
-            Ok(codec.attach(prepared.commit().await?, index))
+            Ok(codec.attach(prepared.commit().await?, index, native_rx))
         }))
     }
 

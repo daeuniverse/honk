@@ -1,5 +1,6 @@
 //! Consecutive Shadowsocks hops share a UDP association to the first server.
 use super::*;
+use crate::proxy::packet::ReceivedBatch;
 use crate::proxy::{HopIoFailure, PacketPrefix, PacketRejection, SourceSendReadiness};
 use crate::runtime::NodeRuntime;
 
@@ -108,11 +109,13 @@ impl SsExit {
         self,
         carrier: Arc<dyn PacketTransport>,
         index: usize,
+        native_rx: bool,
     ) -> Arc<dyn MultiTargetTransport> {
         Arc::new(Chained {
             exit: self,
             carrier,
             index,
+            native_rx,
             scratch: Default::default(),
         })
     }
@@ -139,10 +142,10 @@ impl SsExit {
         &self,
         mut from: SocketAddr,
         wire: &mut [u8],
+        mut body: std::ops::Range<usize>,
     ) -> Option<(std::ops::Range<usize>, SocketAddr)> {
-        let mut body = 0..wire.len();
         for layer in &self.layers {
-            let (range, peer) = layer.open(from, &mut wire[body.clone()])?;
+            let (range, peer) = layer.open(from, wire.get_mut(body.clone())?)?;
             body = body.start + range.start..body.start + range.end;
             from = peer;
         }
@@ -154,7 +157,8 @@ struct Chained {
     exit: SsExit,
     carrier: Arc<dyn PacketTransport>,
     index: usize,
-    scratch: tokio::sync::Mutex<Option<Box<[u8]>>>,
+    native_rx: bool,
+    scratch: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl fmt::Debug for Chained {
@@ -168,6 +172,24 @@ impl fmt::Debug for Chained {
 impl Chained {
     fn entry(&self) -> Option<&dyn MultiTargetTransport> {
         self.carrier.multi_target()
+    }
+
+    async fn read(&self, mut slots: PacketSlots<'_>) -> io::Result<ReceivedBatch> {
+        // Only the stock connected sockets keep all receive state across Pending
+        // in the socket or GRO queue. Stream decoders need one pinned operation.
+        if self.native_rx {
+            std::future::poll_fn(|cx| {
+                let slots = match &mut slots {
+                    PacketSlots::One(out) => PacketSlots::One(out),
+                    PacketSlots::Batch(batch) => PacketSlots::Batch(batch),
+                };
+                std::pin::pin!(self.carrier.receive(slots)).poll(cx)
+            })
+            .await
+        } else {
+            Box::pin(self.carrier.receive(slots)).await
+        }
+        .map_err(|e| HopIoFailure::io(self.index, e, true))
     }
 
     fn atomic(&self) -> bool {
@@ -245,44 +267,63 @@ impl PacketTransport for Chained {
         self.carrier.quic_path()
     }
 
-    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn receive_batch_width(
+        &self,
+        funded: usize,
+        credit: &Arc<honk_io::udp::BufferCharge>,
+    ) -> usize {
+        self.carrier.receive_batch_width(funded, credit)
+    }
+    fn release_receive_batch(&self) -> bool {
+        self.carrier.release_receive_batch()
+    }
+    fn continue_receive_burst(&self) -> bool {
+        self.carrier.continue_receive_burst()
+    }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
         RecvUdpFuture::new(async move {
-            let out = slots.first()?;
-            let mut guard;
-            let (wire, mut short) = if out.len() < UDP_PACKET_BUFFER_SIZE {
-                guard = self.scratch.lock().await;
-                (
-                    guard
-                        .get_or_insert_with(|| vec![0; UDP_PACKET_BUFFER_SIZE].into_boxed_slice())
-                        .as_mut(),
-                    Some(out),
-                )
+            let out = match slots {
+                PacketSlots::Batch(batch) => {
+                    let (n, _) = self.read(PacketSlots::Batch(batch)).await?;
+                    for slot in &mut batch[..n] {
+                        slot.packet = std::mem::replace(&mut slot.packet, Ok(None))
+                            .map(|packet| {
+                                packet.and_then(|(range, from)| {
+                                    self.exit.open(from, &mut slot.wire, range)
+                                })
+                            })
+                            .map_err(|e| HopIoFailure::io(self.index, e, true));
+                    }
+                    return Ok((n, None));
+                }
+                PacketSlots::One(out) => out,
+            };
+            let mut scratch = if out.len() < UDP_PACKET_BUFFER_SIZE {
+                Some(self.scratch.lock().await)
             } else {
-                (out, None)
+                None
+            };
+            let (wire, mut short) = match &mut scratch {
+                Some(buf) => {
+                    buf.resize(UDP_PACKET_BUFFER_SIZE, 0);
+                    (buf.as_mut_slice(), Some(out))
+                }
+                None => (out, None),
             };
             loop {
-                let (n, from) = if self.atomic() {
-                    std::future::poll_fn(|cx| {
-                        std::pin::pin!(self.carrier.recv_packet(wire)).poll(cx)
-                    })
-                    .await
-                } else {
-                    Box::pin(self.carrier.recv_packet(wire)).await
+                tokio::task::consume_budget().await;
+                let (_, packet) = self.read(PacketSlots::One(wire)).await?;
+                let (n, from) = packet.expect("scalar receive reports its peer");
+                if let Some((range, peer)) = self.exit.open(from, wire, 0..n) {
+                    let n = range.len();
+                    match &mut short {
+                        Some(out) if n > out.len() => continue,
+                        Some(out) => out[..n].copy_from_slice(&wire[range]),
+                        None => wire.copy_within(range, 0),
+                    }
+                    return Ok((1, Some((n, peer))));
                 }
-                .map_err(|e| HopIoFailure::io(self.index, e, true))?;
-                let Some((range, peer)) = self.exit.open(from, &mut wire[..n]) else {
-                    continue;
-                };
-                let n = range.len();
-                if let Some(out) = short.as_deref_mut() {
-                    let Some(dst) = out.get_mut(..n) else {
-                        continue;
-                    };
-                    dst.copy_from_slice(&wire[range]);
-                } else {
-                    wire.copy_within(range, 0);
-                }
-                return Ok(slots.filled((n, peer)));
             }
         })
     }

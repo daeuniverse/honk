@@ -251,7 +251,9 @@ async fn chained_ss_udp_keeps_size_refusals_local_and_charges_xudp_faults_to_the
         .unwrap();
     let hops = [exit_node("192.0.2.3", 8000), exit_node("192.0.2.1", 9000)]
         .map(|node| crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap());
-    let transport = SsExit::new(&hops, target, None).unwrap().attach(io, 0);
+    let transport = SsExit::new(&hops, target, None)
+        .unwrap()
+        .attach(io, 0, false);
     let limit = transport.max_payload_size() as usize;
     assert_eq!(limit, cool::MAX_SINGLE_XUDP_PACKET_SIZE - 50);
     let admitted = AtomicBool::new(false);
