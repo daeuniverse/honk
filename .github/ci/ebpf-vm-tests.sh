@@ -59,6 +59,27 @@ stop_watchdog() {
 }
 trap stop_watchdog EXIT
 
+# CI runs the gates in two guests at once; every gate belongs to exactly one part, and a new
+# one lands in "other" without being listed anywhere. A local run takes all of them.
+part=${HONK_CI_VM_PART:-all}
+in_part() {
+  local owner=other
+  case $1 in xdp-daemon-smoke|tun-daemon-smoke) owner=daemon-smoke ;; esac
+  [[ $part == all || $part == "$owner" ]]
+}
+# Tell the unrun report which ignored tests a gate of the other part selects.
+note_other_part() {
+  local log bin
+  case $1 in
+    run_ignored) log=$2 bin=$3; shift 3 ;;
+    marked_test) log="$log_dir/$4.log" bin=$2; set -- "$3" --exact ;;
+    *) return 0 ;;
+  esac
+  printf '%s\t%s\n' "$bin" "$log" >> "$log_owners"
+  { "$bin" "$@" --ignored --list --format terse || true; } |
+    sed -n 's/^\(.*\): test$/test \1 ... runs in the other part/p' >> "$log"
+}
+
 # Run one gate to completion whatever it prints or returns, and record it. The body runs
 # in a subshell with errexit and pipefail so it stops at its own first failing command
 # but never ends the run; leftover state is why gates after a failure are marked.
@@ -68,6 +89,10 @@ failed_gates=0
 gate() {
   local name=$1 status after=no started=$SECONDS
   shift
+  if ! in_part "$name"; then
+    note_other_part "$@"
+    return 0
+  fi
   if test "$failed_gates" -gt 0; then after=yes; fi
   printf '::group::gate %s\n' "$name"
   start_watchdog "$name"
@@ -318,4 +343,5 @@ tun_daemon_smoke() {
 }
 gate tun-daemon-smoke tun_daemon_smoke
 gate host-smoke host_smoke
-finish report
+# xdp-daemon-smoke picks its ignored tests itself, so only its part can tell what no gate ran.
+if test "$part" = other; then finish; else finish report; fi
