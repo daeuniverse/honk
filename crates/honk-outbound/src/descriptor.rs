@@ -279,62 +279,65 @@ pub(crate) fn udp_carrier_index<'hops, 'node, T>(
     if !(2..=MAX_CHAIN_HOPS).contains(&hops.len()) {
         return None;
     }
-    let mut nodes = hops.iter().map(&mut lookup);
-    let entry = nodes.next()??;
-    let mut prior = entry;
-    let mut packet_chain = false;
-    let (mut carrier, mut carrier_node, mut ss_port) = (0, entry, None);
-    for (i, node) in nodes.enumerate() {
-        let node = node?;
-        if !node.accepts_chain_from(prior, i == 0) {
-            return None;
+    let entry = lookup(&hops[0])?;
+    let (mut prior, mut packet_chain) = (entry, false);
+    // End the array lifetime before the non-SS capability tail call.
+    {
+        let mut nodes = [entry; MAX_CHAIN_HOPS];
+        for i in 1..hops.len() {
+            let node = lookup(&hops[i])?;
+            if !node.accepts_chain_from(prior, i == 1) {
+                return None;
+            }
+            nodes[i] = node;
+            packet_chain |= node.datagram_ingress();
+            prior = node;
         }
-        packet_chain |= node.datagram_ingress();
-        if node.protocol() == NodeProtocol::SS {
-            ss_port.get_or_insert(node.port);
-        } else {
-            (carrier, carrier_node, ss_port) = (i + 1, node, None);
+        if prior.protocol() == NodeProtocol::SS {
+            return ss_carrier_index(&nodes[..hops.len()], packet_chain);
         }
-        prior = node;
     }
+    ((packet_chain || entry.supports_tunneled_dial())
+        && (packet_chain && prior.datagram_ingress() && prior.accepts_chain_ingress()
+            || prior.supports_tunneled_udp())
+        && carries_udp(UdpPath::Own(prior)))
+    .then_some(hops.len() - 1)
+}
+
+#[inline(never)]
+fn ss_carrier_index(nodes: &[&Node], packet_chain: bool) -> Option<usize> {
+    use NodeProtocol::*;
+    use VlessUdpPath::*;
+    let entry = nodes[0];
+    let carrier = nodes.iter().rposition(|n| n.protocol() != SS).unwrap_or(0);
+    let port = nodes[carrier + 1].port;
     if carrier == 0 {
-        return ss_udp_entry(entry, ss_port?).then_some(0);
+        // The physical carrier must honor checked first sends to the first SS server.
+        let checked = match entry.protocol() {
+            SS | Socks5 | Hysteria2 | Tuic | Juicity => true,
+            Trojan | VMess => !entry.is_xhttp(),
+            VLess => entry.vless().is_some_and(|v| match v.udp_path(port) {
+                Some(Xudp) => true,
+                Some(Native | UotV2) => !entry.is_xhttp() && !v.is_vision() && !v.is_encrypted(),
+                Some(H2 | CoolShared | CoolSeparate) | None => false,
+            }),
+            AnyTLS | WireGuard | Direct | Block | Chain => false,
+        };
+        return (checked && carries_udp(UdpPath::Own(entry))).then_some(0);
     }
     // For an SS suffix, QUIC dials detached and direct Vision needs no pooled session.
     let can_dial = packet_chain
         || entry.supports_tunneled_dial()
-        || ss_port.is_some()
-            && (entry.datagram_ingress()
-                || entry.vless().is_some_and(|v| {
-                    v.is_vision()
-                        && !entry.is_xhttp()
-                        && !v.is_encrypted()
-                        && v.tcp_path() == VlessTcpPath::Direct
-                }));
-    (can_dial
-        && carries_udp(UdpPath::Tunneled { exit: carrier_node })
-        && ss_port.is_none_or(|port| udp_target_allowed(carrier_node, port)))
-    .then_some(carrier)
-}
-
-/// The physical carrier must honor checked first sends to the first SS server.
-fn ss_udp_entry(entry: &Node, port: u16) -> bool {
-    use NodeProtocol::*;
-    carries_udp(UdpPath::Own(entry))
-        && match entry.protocol() {
-            SS | Socks5 => true,
-            Trojan | VMess => !entry.is_xhttp(),
-            VLess => entry.vless().is_some_and(|v| match v.udp_path(port) {
-                Some(VlessUdpPath::Xudp) => true,
-                Some(VlessUdpPath::Native | VlessUdpPath::UotV2) => {
-                    !entry.is_xhttp() && !v.is_vision() && !v.is_encrypted()
-                }
-                Some(VlessUdpPath::H2 | VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate)
-                | None => false,
-            }),
-            Hysteria2 | Tuic | Juicity => true,
-            AnyTLS | WireGuard | Direct | Block | Chain => false,
-        }
+        || entry.datagram_ingress()
+        || entry.vless().is_some_and(|v| {
+            v.is_vision()
+                && !entry.is_xhttp()
+                && !v.is_encrypted()
+                && v.tcp_path() == VlessTcpPath::Direct
+        });
+    let exit = nodes[carrier];
+    (can_dial && carries_udp(UdpPath::Tunneled { exit }) && udp_target_allowed(exit, port))
+        .then_some(carrier)
 }
 
 /// Statically filter synthesized or configured UDP routes in the default build.
