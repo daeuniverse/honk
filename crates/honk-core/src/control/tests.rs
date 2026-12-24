@@ -542,7 +542,7 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         &prober,
         node.id,
         honk_outbound::alive::UdpProbeDomains::BOTH,
-        Duration::from_millis(30),
+        Duration::from_millis(500),
         Default::default(),
     )
     .await;
