@@ -80,6 +80,33 @@ fn transport_over<S: AsyncReadWrite + 'static>(
     )
 }
 
+impl TrojanHandler {
+    pub(crate) async fn relay_udp(mut stream: tokio::io::DuplexStream, server: SocketAddr) {
+        let mut header = [0; 56 + 2 + 1 + 7 + 2];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[58], CMD_UDP);
+        assert_eq!(&header[59..66], wire_addr(server));
+        let io = transport_over(stream, server, None);
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.connect(server).await.unwrap();
+        let mut up = vec![0; 65536];
+        let mut down = vec![0; 65536];
+        tokio::select! {
+            _ = async {
+                while let Ok((n, addr)) = io.recv_packet(&mut up).await {
+                    assert_eq!(addr, server);
+                    udp.send(&up[..n]).await.unwrap();
+                }
+            } => {}
+            _ = async {
+                while let Ok(n) = udp.recv(&mut down).await {
+                    if io.send_packet(&down[..n]).await.is_err() { break; }
+                }
+            } => {}
+        }
+    }
+}
+
 #[tokio::test]
 async fn warm_frame_io() {
     use crate::test_support::stream_frame::measure;
@@ -631,6 +658,27 @@ async fn drop_releases_the_stream() {
     assert_eq!(server.read(&mut byte).await.unwrap(), 0);
 }
 
+fn assert_no_opener(events: &crate::proxy::request_observation_support::Events) {
+    use crate::proxy::request_observation_support::milestones;
+    use crate::runtime::flow_observation::Milestone::TargetRequestSent;
+    assert_eq!(
+        milestones(&events.lock(), TargetRequestSent),
+        0,
+        "shared association is not an opener request"
+    );
+}
+
+async fn send_pair(transport: &dyn MultiTargetTransport, first: SocketAddr, second: SocketAddr) {
+    transport
+        .send_to_checked(first, None, b"one", None, &|| true)
+        .await
+        .unwrap();
+    transport
+        .send_to(second, None, b"two", false, None)
+        .await
+        .unwrap();
+}
+
 /// Real loopback TCP through the production preparation: the associate
 /// request names the first destination, later frames name their own, and
 /// a third peer can answer first.
@@ -685,22 +733,8 @@ async fn plain_tcp_association_serves_every_destination() {
         .await
         .unwrap();
     let transport = prepared.commit().await.unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0,
-        "shared association is not an opener request"
-    );
-    transport
-        .send_to_checked(first, None, b"one", None, &|| true)
-        .await
-        .unwrap();
-    transport
-        .send_to(second, None, b"two", false, None)
-        .await
-        .unwrap();
+    assert_no_opener(&events);
+    send_pair(&*transport, first, second).await;
     let mut buf = [0u8; 64];
     let (n, peer) = transport.recv_packet(&mut buf).await.unwrap();
     assert_eq!((peer, &buf[..n]), (stranger, &b"hi"[..]));
@@ -752,13 +786,7 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
         .commit()
         .await
         .unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0
-    );
+    assert_no_opener(&events);
     let (carrier, _peer) = tokio::io::duplex(4096);
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let _standalone = opener
@@ -771,13 +799,7 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
         ))
         .await
         .unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0
-    );
+    assert_no_opener(&events);
 
     // hex(sha224("tunnel-secret")) | CRLF | UDP ASSOCIATE | first | CRLF.
     let mut expected = b"e18a99df762a533a40db57010c34dde76778a0ca43091577bf581b2b\r\n\x03".to_vec();
@@ -787,14 +809,7 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
     server.read_exact(&mut request).await.unwrap();
     assert_eq!(request, expected);
 
-    transport
-        .send_to_checked(first, None, b"one", None, &|| true)
-        .await
-        .unwrap();
-    transport
-        .send_to(second, None, b"two", false, None)
-        .await
-        .unwrap();
+    send_pair(&*transport, first, second).await;
     assert_eq!(read_frame(&mut server).await, (first, b"one".to_vec()));
     assert_eq!(read_frame(&mut server).await, (second, b"two".to_vec()));
 

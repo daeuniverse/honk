@@ -1,10 +1,19 @@
 use super::peer::{METHODS_2022, Peer2022};
 use super::*;
-use crate::proxy::{PacketRejection, ProxyRegistry, SharedSourceContext, io_packet_rejection};
+use crate::proxy::{
+    AtomicDatagrams, BatchSendError, PacketRejection, ProxyRegistry, SharedSourceContext,
+    io_packet_rejection,
+};
 use crate::runtime::OutboundRuntimeRegistry;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Context, Poll};
 
 async fn step<T>(op: impl std::future::Future<Output = io::Result<T>>) -> T {
     tokio::time::timeout(STEP, op).await.unwrap().unwrap()
+}
+
+fn assert_invalid_size(err: &io::Error) {
+    assert_eq!(io_packet_rejection(err), Some(PacketRejection::InvalidSize));
 }
 
 fn exit_node(host: &str, port: u16) -> Node {
@@ -222,10 +231,7 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
     assert!(transport.size_rejection_is_packet_local());
     let oversize = vec![0; transport.max_payload_size() as usize + 1];
     let err = transport.send_packet(&oversize).await.unwrap_err();
-    assert_eq!(
-        io_packet_rejection(&err),
-        Some(PacketRejection::InvalidSize)
-    );
+    assert_invalid_size(&err);
     let outer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
     let inner = Peer2022::new(METHODS_2022[0].0);
     let mut buf = vec![0; 65536];
@@ -342,10 +348,7 @@ async fn chained_ss_udp_keeps_size_refusals_local_and_charges_xudp_faults_to_the
         .send_to_checked(target, None, &oversize, Some(&admitted), &|| true)
         .await
         .unwrap_err();
-    assert_eq!(
-        io_packet_rejection(&err),
-        Some(PacketRejection::InvalidSize)
-    );
+    assert_invalid_size(&err);
     assert_eq!(dial_failure_scope(&err), DialFailureScope::LocalRejection);
     assert!(!admitted.load(Ordering::Acquire));
     transport
@@ -388,17 +391,28 @@ fn chained_ss_udp_requires_stock_handlers_for_both_hops() {
 
 #[tokio::test]
 async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
+    for mixed in [false, true] {
+        four_hops(mixed).await;
+    }
+}
+
+async fn four_hops(mixed: bool) {
     let (socket, entry) = entry().await;
     let peers: [SocketAddr; 3] =
         ["192.0.2.1:8081", "192.0.2.2:8082", "192.0.2.3:8083"].map(|s| s.parse().unwrap());
-    let (via, generation) = configured(vec![
-        entry,
-        exit_node("192.0.2.1", 8081),
-        server("192.0.2.2", 8082, METHODS_2022[1]),
-        server("192.0.2.3", 8083, (LEGACY_METHODS[0], "tail")),
-    ]);
-    let front = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
-    let tail = LegacyPeer::new(LEGACY_METHODS[0], "tail");
+    let legacy = (LEGACY_METHODS[0], PASSWORD);
+    let keys = if mixed {
+        [METHODS_2022[0], METHODS_2022[1], (legacy.0, "tail")]
+    } else {
+        [legacy; 3]
+    };
+    let mut nodes = vec![entry];
+    for (addr, key) in peers.into_iter().zip(keys) {
+        nodes.push(server(&addr.ip().to_string(), addr.port(), key));
+    }
+    let (via, generation) = configured(nodes);
+    let front = LegacyPeer::new(legacy.0, legacy.1);
+    let tail = LegacyPeer::new(keys[2].0, keys[2].1);
     let [first, second] = [0, 1].map(|i| Peer2022::new(METHODS_2022[i].0));
     let registry = ProxyRegistry::default_resolver().unwrap();
     assert!(generation.udp_capable(&via));
@@ -410,17 +424,15 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
         .unwrap();
     let io = prepared.commit().await.unwrap();
     let transport = io.multi_target().unwrap();
-    let overhead = 16 + 16 + 7;
-    assert_eq!(
-        transport.max_payload_size() as usize,
-        65507 - 2 * overhead - first.client_overhead() - second.client_overhead()
-    );
+    let budget = if mixed {
+        65507 - 2 * 39 - first.client_overhead() - second.client_overhead()
+    } else {
+        65507 - 4 * 39
+    };
+    assert_eq!(transport.max_payload_size() as usize, budget);
     let oversized = vec![0; transport.max_payload_size() as usize + 1];
     let err = transport.send_packet(&oversized).await.unwrap_err();
-    assert_eq!(
-        io_packet_rejection(&err),
-        Some(PacketRejection::InvalidSize)
-    );
+    assert_invalid_size(&err);
     let mut buf = vec![0; 65536];
     let strip = |body: &[u8], addr| body.strip_prefix(&wire_addr(addr)[..]).unwrap().to_vec();
     for (id, dest) in [(0, target), (1, "[2001:db8::8]:123".parse().unwrap())] {
@@ -429,13 +441,18 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
             .await
             .unwrap();
         let (n, client) = step(socket.recv_from(&mut buf)).await;
-        let a = first.open(&strip(&front.open(&buf[..n]), peers[0]));
-        let b = second.open(&strip(&a.rest, peers[1]));
-        assert_eq!((a.packet_id, b.packet_id), (id, id));
-        assert_eq!(
-            strip(&tail.open(&strip(&b.rest, peers[2])), dest),
-            b"request"
-        );
+        let open = |peer: &Peer2022, frame: Vec<u8>| {
+            if mixed {
+                let msg = peer.open(&frame);
+                assert_eq!(msg.packet_id, id);
+                (msg.rest, Some(msg.session_id))
+            } else {
+                (front.open(&frame), None)
+            }
+        };
+        let (a, session_a) = open(&first, strip(&front.open(&buf[..n]), peers[0]));
+        let (b, session_b) = open(&second, strip(&a, peers[1]));
+        assert_eq!(strip(&tail.open(&strip(&b, peers[2])), dest), b"request");
         let seal = |peer: &LegacyPeer, addr, body: &[u8]| {
             peer.seal(&[wire_addr(addr).as_slice(), body].concat())
         };
@@ -445,63 +462,47 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
                 .await
                 .unwrap();
         };
-        let seq = id * 16;
+        let layer = |peer: &Peer2022, session, server, n, addr, body: &[u8]| match session {
+            Some(client) => peer.seal(client, server, id * 16 + n, &wire_addr(addr), body),
+            None => seal(&front, addr, body),
+        };
+        let inner = |n, addr, body: &[u8]| layer(&second, session_b, 42, n, addr, body);
+        let outer = |n, addr, body: &[u8]| layer(&first, session_a, 43, n, addr, body);
         let wrong = seal(&tail, dest, b"wrong");
         for i in 0..3 {
             let mut sources = peers;
             sources[i].set_port(9999);
-            let inner = second.seal(
-                b.session_id,
-                42,
-                seq + i as u64,
-                &wire_addr(sources[2]),
-                &wrong,
-            );
-            send(
-                sources[0],
-                first.seal(
-                    a.session_id,
-                    43,
-                    seq + i as u64,
-                    &wire_addr(sources[1]),
-                    &inner,
-                ),
-            )
-            .await;
+            let n = i as u64;
+            let frame = inner(n, sources[2], &wrong);
+            send(sources[0], outer(n, sources[1], &frame)).await;
         }
-        let wrap =
-            |n, body: &[u8]| first.seal(a.session_id, 43, seq + n, &wire_addr(peers[1]), body);
-        let inner = second.seal(b.session_id, 42, seq + 3, &wire_addr(peers[2]), &wrong);
-        for (n, mut frame) in [
-            inner.clone(),
-            inner.clone(),
-            wrap(3, &inner),
-            wrap(4, &inner),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let wrap = |n, body: &[u8]| outer(n, peers[1], body);
+        let invalid = inner(3, peers[2], &wrong);
+        for n in 0..4 {
+            let mut frame = if n < 2 {
+                invalid.clone()
+            } else {
+                wrap(n + 1, &invalid)
+            };
             if n % 2 == 0 {
                 frame[0] ^= 1;
             } else {
                 frame.truncate(10);
             }
-            send(
-                peers[0],
-                if n < 2 {
-                    wrap(5 + n as u64, &frame)
-                } else {
-                    frame
-                },
-            )
-            .await;
+            if n < 2 {
+                frame = wrap(5 + n, &frame);
+            }
+            send(peers[0], frame).await;
         }
         let last = seal(&tail, dest, b"reply");
-        let valid = second.seal(b.session_id, 42, seq + 7, &wire_addr(peers[2]), &last);
+        let valid = inner(7, peers[2], &last);
         let reply = wrap(7, &valid);
         send(peers[0], reply.clone()).await;
         let (n, from) = step(transport.recv_packet(&mut buf)).await;
         assert_eq!((from, &buf[..n]), (dest, b"reply".as_slice()));
+        if !mixed {
+            continue;
+        }
         // A new outer frame cannot make a spent inner packet fresh again.
         send(peers[0], reply).await;
         send(peers[0], wrap(8, &valid)).await;
@@ -517,16 +518,22 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
 struct BatchCarrier {
     addr: SocketAddr,
     budget: std::sync::atomic::AtomicU16,
-    sent: std::sync::Mutex<Vec<u8>>,
+    sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    starts: AtomicUsize,
+    atomic: bool,
+    polls: AtomicUsize,
 }
 
 impl BatchCarrier {
-    fn new(addr: SocketAddr) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
             addr,
             budget: 1500.into(),
             sent: Default::default(),
-        })
+            starts: 0.into(),
+            atomic: false,
+            polls: 0.into(),
+        }
     }
 }
 
@@ -547,8 +554,12 @@ impl PacketTransport for BatchCarrier {
         self.budget.load(Ordering::Relaxed)
     }
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
-        self.sent.lock().unwrap().extend_from_slice(send.data);
-        SendUdpFuture::stateful(std::future::ready(Ok(())))
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        SendUdpFuture::stateful(async move {
+            tokio::task::yield_now().await;
+            self.sent.lock().unwrap().push(send.data.to_vec());
+            Ok(())
+        })
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn receive_batch_width(&self, funded: usize, _: &Arc<honk_io::udp::BufferCharge>) -> usize {
@@ -568,7 +579,29 @@ impl PacketTransport for BatchCarrier {
     }
 }
 
+impl AtomicDatagrams for BatchCarrier {
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        _: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, BatchSendError>> {
+        assert_eq!(target, self.addr);
+        assert_eq!(payloads.len(), 1);
+        if self.polls.fetch_add(1, Ordering::Relaxed) == 0 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.sent.lock().unwrap().push(payloads[0].to_vec());
+        Poll::Ready(Ok(1))
+    }
+}
+
 impl MultiTargetTransport for BatchCarrier {
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        self.atomic.then_some(self)
+    }
     fn enable_dialed_domain_reply_ports(&self) {}
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some(self.addr)
@@ -576,14 +609,64 @@ impl MultiTargetTransport for BatchCarrier {
 }
 
 #[tokio::test]
-async fn chained_batch_preserves_valid_slots_and_forwards_carrier_state() {
+async fn chained_send_keeps_authority_and_writer_across_pending() {
+    let (relay, target, hops) = batch_path();
+    for (native, keep) in [(true, false), (true, true), (false, true)] {
+        let carrier = Arc::new(BatchCarrier {
+            atomic: true,
+            ..BatchCarrier::new(relay)
+        });
+        let io = SsExit::new(&hops, target, None)
+            .unwrap()
+            .attach(carrier.clone(), 1, native);
+        let admitted = AtomicBool::new(false);
+        let live = AtomicBool::new(true);
+        let current = || live.load(Ordering::Relaxed);
+        let mut send =
+            std::pin::pin!(io.send_to_checked(target, None, b"one", Some(&admitted), &current));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(!admitted.load(Ordering::Acquire));
+        assert!(carrier.sent.lock().unwrap().is_empty());
+        assert_eq!(carrier.polls.load(Ordering::Relaxed), usize::from(native));
+        assert_eq!(carrier.starts.load(Ordering::Relaxed), usize::from(!native));
+        live.store(keep, Ordering::Relaxed);
+        let Poll::Ready(result) = futures_util::poll!(&mut send) else {
+            panic!("second poll did not finish the original send");
+        };
+        if keep {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                io_packet_rejection(&result.unwrap_err()),
+                Some(PacketRejection::Cancelled)
+            );
+        }
+        assert_eq!(admitted.load(Ordering::Acquire), native && keep);
+        assert_eq!(carrier.sent.lock().unwrap().len(), usize::from(keep));
+        assert_eq!(carrier.starts.load(Ordering::Relaxed), usize::from(!native));
+        let polls = carrier.polls.load(Ordering::Relaxed);
+        assert_eq!(polls, if native { 1 + usize::from(keep) } else { 0 });
+    }
+}
+
+fn batch_path() -> (
+    SocketAddr,
+    SocketAddr,
+    [Arc<crate::runtime::NodeRuntime>; 2],
+) {
     let relay: SocketAddr = "192.0.2.1:9000".parse().unwrap();
     let target = "192.0.2.2:80".parse().unwrap();
     let mut exit = legacy_node(relay, LEGACY_METHODS[0]);
     exit.host = relay.ip().to_string();
     let hops = [exit_node("192.0.2.3", 8000), exit]
         .map(|node| crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap());
-    let owner = crate::proxy::packet_transport_with_owner(BatchCarrier::new(relay), ());
+    (relay, target, hops)
+}
+
+#[tokio::test]
+async fn chained_batch_preserves_valid_slots_and_forwards_carrier_state() {
+    let (relay, target, hops) = batch_path();
+    let owner = crate::proxy::packet_transport_with_owner(Arc::new(BatchCarrier::new(relay)), ());
     assert!(owner.frame_stream_torn() && owner.size_rejection_is_packet_local());
     assert_eq!(
         owner.multi_target().unwrap().reuse_attachment(),
@@ -651,7 +734,7 @@ async fn dns_padding_rejection_spends_no_inner_packet_id() {
                     .unwrap(),
             ));
         }
-        let carrier = BatchCarrier::new(relay);
+        let carrier = Arc::new(BatchCarrier::new(relay));
         let transport = exit.attach(carrier.clone(), 0, native);
         // The fixed headers fit exactly; even the smallest DNS padding cannot.
         let overhead = inner.client_overhead() * (hops.len() - 1);
@@ -660,14 +743,13 @@ async fn dns_padding_rejection_spends_no_inner_packet_id() {
             .store((overhead + 1) as u16, Ordering::Relaxed);
         assert_eq!(transport.max_payload_size(), 1);
         let err = transport.send_packet(b"x").await.unwrap_err();
-        assert_eq!(
-            io_packet_rejection(&err),
-            Some(PacketRejection::InvalidSize)
-        );
+        assert_invalid_size(&err);
         assert!(carrier.sent.lock().unwrap().is_empty());
         carrier.budget.store(1500, Ordering::Relaxed);
         transport.send_packet(b"y").await.unwrap();
-        let mut wire = carrier.sent.lock().unwrap().clone();
+        let mut sent = carrier.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let mut wire = sent.pop().unwrap();
         if !native {
             let middle = inner.open(&wire);
             assert!(middle.padding > 0);

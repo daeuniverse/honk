@@ -1,5 +1,42 @@
 use super::*;
-use crate::proxy::SharedSourceOutbound as _;
+use crate::proxy::{MultiTargetTransport, SharedSourceContext, SharedSourceOutbound as _};
+
+fn source_context() -> SharedSourceContext {
+    SharedSourceContext {
+        domain_id: 0,
+        client: "127.0.0.1:4567".parse().unwrap(),
+        reply_destination: None,
+        packet_source: None,
+    }
+}
+
+async fn shared(
+    runtime: Arc<crate::runtime::NodeRuntime>,
+    speculative: bool,
+) -> Arc<dyn MultiTargetTransport> {
+    let target = "192.0.2.1:53".parse().unwrap();
+    Hysteria2Handler::new()
+        .prepare_shared_source(
+            runtime,
+            target,
+            None,
+            Duration::from_secs(5),
+            speculative,
+            source_context(),
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap()
+}
+
+async fn receive(transport: &dyn PacketTransport, buf: &mut [u8]) -> (usize, SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(buf))
+        .await
+        .unwrap()
+        .unwrap()
+}
 
 async fn accept_udp_wire_peer(server: &Endpoint) -> crate::quic::QuicConnection {
     let conn = server.accept().await.unwrap().await.unwrap();
@@ -85,25 +122,7 @@ async fn application_batch_prefix_under_quic_pressure() {
         let mut node = test_node(address.port(), TEST_PASSWORD);
         node.id = node.derive_id();
         let mut runtime = crate::runtime::NodeRuntime::try_ephemeral_guarded(&node).unwrap();
-        let source = Hysteria2Handler::new()
-            .prepare_shared_source(
-                runtime.runtime(),
-                "192.0.2.1:53".parse().unwrap(),
-                None,
-                Duration::from_secs(5),
-                false,
-                crate::proxy::SharedSourceContext {
-                    domain_id: 0,
-                    client: "127.0.0.1:4567".parse().unwrap(),
-                    reply_destination: None,
-                    packet_source: None,
-                },
-            )
-            .await
-            .unwrap()
-            .commit()
-            .await
-            .unwrap();
+        let source = shared(runtime.runtime(), false).await;
         source
             .quic_path()
             .unwrap()
@@ -279,11 +298,7 @@ async fn udp_reply_source_survives_reassembly() {
                     .unwrap();
             }
             let mut buf = [0; 32];
-            let (n, source) =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (n, source) = receive(&*transport, &mut buf).await;
             assert_eq!(
                 (source, &buf[..n]),
                 (expected_peer.parse().unwrap(), expected)
@@ -308,10 +323,7 @@ async fn udp_fragments_reject_conflicting_sources() {
             .unwrap();
     }
     let mut buf = [0; 32];
-    let (n, peer) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
+    let (n, peer) = receive(&*transport, &mut buf).await;
     assert_eq!(
         (peer, &buf[..n]),
         ("192.0.2.99:5353".parse().unwrap(), b"headtail".as_slice())
@@ -319,10 +331,7 @@ async fn udp_fragments_reject_conflicting_sources() {
     conn.send_datagram(reply_frame(session, 2, 0, 1, "192.0.2.88:5353", b"next"))
         .await
         .unwrap();
-    let (n, peer) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
+    let (n, peer) = receive(&*transport, &mut buf).await;
     assert_eq!(
         (peer, &buf[..n]),
         ("192.0.2.88:5353".parse().unwrap(), b"next".as_slice())
@@ -350,11 +359,7 @@ async fn udp_domain_reply_requires_exact_captured_target() {
                 .unwrap();
         }
         let mut buf = [0; 32];
-        let (n, source) =
-            tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (n, source) = receive(&*transport, &mut buf).await;
         assert_eq!(source, target);
         assert_eq!(
             &buf[..n],
@@ -405,25 +410,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
         let transport = {
             let prepare = async {
                 if let Some(speculative) = speculative {
-                    handler
-                        .prepare_shared_source(
-                            runtime.runtime(),
-                            target,
-                            None,
-                            Duration::from_secs(5),
-                            speculative,
-                            crate::proxy::SharedSourceContext {
-                                domain_id: 0,
-                                client: "127.0.0.1:4567".parse().unwrap(),
-                                reply_destination: None,
-                                packet_source: None,
-                            },
-                        )
-                        .await
-                        .unwrap()
-                        .commit()
-                        .await
-                        .unwrap()
+                    shared(runtime.runtime(), speculative).await
                 } else {
                     let client = handler
                         .client_for_runtime(&runtime.runtime())
@@ -457,11 +444,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
             .await
             .unwrap();
         let mut buf = [0; 32];
-        let (n, peer) =
-            tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (n, peer) = receive(&*transport, &mut buf).await;
         assert_eq!((peer, &buf[..n]), (other, b"unobserved".as_slice()));
         if speculative.is_some() {
             assert!(events.lock().is_empty());
@@ -473,11 +456,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                 .scope(transport.send_to(peer, None, b"observed", false, None))
                 .await
                 .unwrap();
-            let (n, source) =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (n, source) = receive(&*transport, &mut buf).await;
             assert_eq!((source, &buf[..n]), (peer, b"observed".as_slice()));
         }
         let expected: Vec<_> = speculative
@@ -507,20 +486,24 @@ async fn only_single_target_udp_captures_the_request_observer() {
     }
 }
 
-#[tokio::test]
-async fn udp_source_send_to_tracks_physical_admission() {
+async fn loopback_udp(target: SocketAddr) -> Arc<Hy2UdpTransport> {
     let address = start_server(TEST_PASSWORD).await;
     let handler = Hysteria2Handler::new();
     let client = handler
         .build_client(&test_node(address.port(), TEST_PASSWORD), None)
         .await
         .unwrap();
-    let target = "192.0.2.1:53".parse().unwrap();
-    let other = "192.0.2.2:5353".parse().unwrap();
-    let transport = handler
+    handler
         .udp_transport_via_client(client, target, None, Duration::from_secs(5), true)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn udp_source_send_to_tracks_physical_admission() {
+    let target = "192.0.2.1:53".parse().unwrap();
+    let other = "192.0.2.2:5353".parse().unwrap();
+    let transport = loopback_udp(target).await;
     let admitted = AtomicBool::new(false);
     assert!(
         transport
@@ -541,10 +524,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
         .unwrap();
     assert!(admitted.load(Ordering::Acquire));
     let mut buf = [0; 32];
-    let (n, source) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
+    let (n, source) = receive(&*transport, &mut buf).await;
     assert_eq!((source, &buf[..n]), (other, b"other target".as_slice()));
     assert_eq!(transport.relay_addr(), target);
     admitted.store(false, Ordering::Release);
@@ -592,28 +572,13 @@ async fn paused_session_keeps_512_replies_without_drops() {
     ) {
         return;
     }
-    let address = start_server(TEST_PASSWORD).await;
-    let handler = Hysteria2Handler::new();
-    let client = handler
-        .build_client(&test_node(address.port(), TEST_PASSWORD), None)
-        .await
-        .unwrap();
-    let transport = handler
-        .udp_transport_via_client(
-            client,
-            "192.0.2.1:53".parse().unwrap(),
-            None,
-            Duration::from_secs(5),
-            true,
-        )
-        .await
-        .unwrap();
+    let transport = loopback_udp("192.0.2.1:53".parse().unwrap()).await;
     testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }
 
 #[tokio::test]
 async fn chained_ss_udp_reuses_the_committed_quic_entry() {
-    use crate::proxy::{ProxyRegistry, SharedSourceContext};
+    use crate::proxy::ProxyRegistry;
     let addr = start_server(TEST_PASSWORD).await;
     let mut front = test_node(addr.port(), TEST_PASSWORD);
     front.id = front.derive_id();
@@ -636,12 +601,7 @@ async fn chained_ss_udp_reuses_the_committed_quic_entry() {
             None,
             timeout,
             false,
-            SharedSourceContext {
-                domain_id: 0,
-                client: "127.0.0.1:4567".parse().unwrap(),
-                reply_destination: None,
-                packet_source: None,
-            },
+            source_context(),
         )
         .await
         .unwrap()
@@ -683,6 +643,7 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
     front.id = front.derive_id();
     let ss = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
     let relay = crate::proxy::shadowsocks::ShadowsocksHandler::quic_relay(address).await;
+    let (xhttp, peer, mut closed) = crate::proxy::trojan::TrojanHandler::xhttp_relay(address).await;
     let mut trojan = Node::from_share_link("trojan://secret@127.0.0.1:4443#middle").unwrap();
     trojan.tls_mut().unwrap().enabled = false;
     trojan.id = trojan.derive_id();
@@ -698,6 +659,7 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
     for nodes in [
         vec![front.clone(), trojan, ss.clone()],
         vec![relay, front.clone()],
+        vec![xhttp, front.clone()],
         vec![front, ss],
     ] {
         let id = nodes[0].id;
@@ -711,6 +673,7 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
                 .await
                 .unwrap()
         };
+        let prefix = generation.get(&id).unwrap();
         let loser = prepare(true).await;
         let conn = accepted().await;
         let nested = nodes[1].hysteria2().is_some();
@@ -721,14 +684,25 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
                 .quic_hop(1, |_| unreachable!())
                 .unwrap()
         } else {
-            generation.get(&id).unwrap()
+            prefix.clone()
         };
         assert_eq!(runtime.warm_counts().clients, Some(0));
+        assert_eq!(prefix.warm_counts().sessions, 0);
         drop(loser);
-        tokio::time::timeout(timeout, conn.closed())
-            .await
-            .expect("loser kept its QUIC connection");
+        if nodes[0].is_xhttp() {
+            // Dropping a private H2 session can discard the final QUIC close packet.
+            tokio::time::timeout(timeout, closed.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            conn.close(0, b"carrier gone");
+        } else {
+            tokio::time::timeout(timeout, conn.closed())
+                .await
+                .expect("loser kept its QUIC connection");
+        }
         assert_eq!(runtime.warm_counts().clients, Some(0));
+        assert_eq!(prefix.warm_counts().sessions, 0);
         if nodes.len() == 2 {
             let first = prepare(nested).await.commit().await.unwrap();
             let incumbent = accepted().await;
@@ -750,8 +724,25 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
                 }
                 assert!(incumbent.close_reason().is_none());
             }
+            if nodes[0].is_xhttp() {
+                assert_eq!(prefix.warm_counts().sessions, 0);
+                // Only a redial reads the promoted client's prefix mode again.
+                incumbent.close(0, b"force redial");
+                tokio::time::timeout(timeout, first.quic_path().unwrap().1.closed())
+                    .await
+                    .unwrap();
+                let next = prepare(false).await.commit().await.unwrap();
+                accepted().await;
+                assert_ne!(connection, next.quic_path().unwrap().1.stable_id());
+                assert_eq!(
+                    prefix.warm_counts().sessions,
+                    1,
+                    "redial must publish the XHTTP prefix"
+                );
+            }
         }
         generation.shutdown().await;
     }
+    peer.abort();
     server.abort();
 }
