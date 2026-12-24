@@ -761,18 +761,22 @@ fn assert_budget(stack: &Stack, limit: usize) {
 #[test]
 fn exhausted_shared_pool_preserves_each_admitted_flows_request_response_floor() {
     let mut cfg = config();
-    cfg.max_flows = 4;
-    cfg.memory_limit = cfg.max_flows as usize * 2 * CHUNK;
+    // Above what the whole limit could fund, so only the withheld half leaves shared chunks.
+    cfg.max_flows = 8;
+    // Three floors and six shared chunks: two full initial windows, then a bare floor.
+    cfg.memory_limit = 200 * 1024;
     let limit = cfg.memory_limit;
     let mut now = Instant::now();
     let mut stack = Stack::new(cfg, now);
     let mut peers = Vec::new();
+    let mut syn_windows = Vec::new();
     // Metadata is also truesize: admission may reject before max_flows, never after acceptance.
     for port in 443..447 {
         let dst = SocketAddr::new(remote(false).ip(), port);
         match stack.tcp_connect(now, dst) {
             Ok(id) => {
                 let syn = pull(&mut stack, now).unwrap();
+                syn_windows.push(usize::from(syn.h.window));
                 let peer = Peer {
                     id,
                     local: SocketAddr::new(syn.ip.src, syn.h.src_port),
@@ -799,7 +803,8 @@ fn exhausted_shared_pool_preserves_each_admitted_flows_request_response_floor() 
         }
         assert_budget(&stack, limit);
     }
-    assert!(!peers.is_empty());
+    assert_eq!(syn_windows, [65_535, 65_535, CHUNK]);
+    assert_eq!(peers.len(), 3);
     let bytes = pattern(CHUNK);
     for peer in &peers {
         assert_eq!(

@@ -154,7 +154,8 @@
 //! Chunk storage is 16 KiB in [`Mode::Endpoint`] and 4 KiB in [`Mode::Transparent`]
 //! ([`Config::tcp_chunk`] overrides it, 4 to 64 KiB). Admission reserves one TX and one RX chunk
 //! plus a minimum send-descriptor capacity per TCP flow; excess chunks and descriptor capacity share
-//! the configured budget. The initial window too is committed before its SYN or SYN-ACK advertises
+//! the configured budget. An Endpoint stack withholds half of `memory_limit`, at most 32 MiB, from
+//! those floors so windows can grow. The initial window too is committed before its SYN or SYN-ACK advertises
 //! it (`tcp_connect` / `tcp_accept` may consume shared space immediately), so admitting an idle flow
 //! need not commit only its floor. Physical chunks are allocated lazily. A ring that empties
 //! (everything read or acknowledged) returns all its chunks, and descriptor storage is released

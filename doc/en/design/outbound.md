@@ -1422,16 +1422,19 @@ end by idling out, and production only reaches it through dials that carry no ru
 ### Limits
 
 Per-flow limits are the `Stack` defaults: 8 MiB receive and 6 MiB send buffers; an idle flow holds at most one lazily
-allocated chunk per direction. The stack's `max_flows` (4096, shared by TCP and UDP) is further bounded by the
-per-flow floors (about 33 KiB each) that fit in the process budget. The outer output buffer carries at most 256
+allocated chunk per direction. The stack's `max_flows` (4096) is shared by TCP and UDP. TCP flows are further bounded
+by the per-flow floors (about 33 KiB each) that fit in the process budget after the stack withholds
+`min(budget / 2, 32 MiB)` for window growth: about 1,000 per tunnel at 64 MiB. The outer output buffer carries at most 256
 datagrams per pass and is capped at 256 KiB, so a jumbo MTU does not pin megabytes per tunnel.
 
 Memory is bounded process-wide. honk-core sets the share once at startup (`proxy::wireguard::init_memory_share`,
 from `ResourceBudget.wireguard_memory`: one eighth of RAM, within 64 MiB..4 GiB, 256 MiB if RAM is unknown). The
 share becomes one `honk_netstack::MemoryBudget` that every tunnel's stack uses (`Config::shared_budget`), and each
 stack's own `memory_limit` is the share too: flows are charged lock-free to the budget wherever they are, so one busy
-tunnel may use all of it while many idle ones cost only their floors, and the stacks' commitments together never
-exceed the share. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;
+tunnel may use all of it, and the stacks' commitments together never exceed the share. An idle connection holds its
+floor (33,536 bytes) and, while the budget lasts, up to 49,152 bytes more for its initial window. The part withheld for
+windows is not reserved per tunnel in the shared budget: at 64 MiB, about 810 idle connections spread over several
+tunnels use up the budget. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;
 a new flow then fails with a local `Capacity` rejection.
 
 What the budget cannot see is a tunnel's fixed cost, so the registry also bounds live tunnels at `share / 4 MiB`,

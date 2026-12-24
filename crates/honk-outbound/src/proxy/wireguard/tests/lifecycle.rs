@@ -862,6 +862,26 @@ async fn many_tunnels_live_under_one_budget_that_their_commitments_never_exceed(
 }
 
 #[tokio::test]
+async fn a_small_share_still_funds_window_growth() {
+    let limits = Limits::new(64 << 20);
+    let template = TunnelConfig::from_node(&Fixture::new().await.node).unwrap();
+    let registry = Registry::new();
+    let tunnel = silent(&template, &registry, &limits).await.unwrap();
+    let (committed, chunk) = tunnel.0.with(|inner| {
+        let id = inner
+            .stack
+            .tcp_connect(std::time::Instant::now(), endpoint(PEER_IP, ECHO))
+            .unwrap();
+        let stats = inner.stack.tcp_stats(id).unwrap();
+        (stats.receive_committed, inner.stack.tcp_chunk_size())
+    });
+    assert!(
+        committed > chunk,
+        "the receive window is stuck at its floor: {committed} bytes"
+    );
+}
+
+#[tokio::test]
 async fn a_flow_admitted_under_shared_pressure_still_progresses() {
     let fixture = Fixture::new().await;
     let limits = Limits::new(64 << 20);
@@ -888,10 +908,14 @@ async fn a_flow_admitted_under_shared_pressure_still_progresses() {
         .expect("tunnel is live")
         .unwrap();
 
-    // Other tunnels take every flow the budget has room for.
+    // Other tunnels take every flow the budget has room for; one alone stops at its own floors.
     let template = TunnelConfig::from_node(&fixture.node).unwrap();
-    let hog = silent(&template, &registry, &limits).await.unwrap();
-    while connect_once(&hog).is_ok() {}
+    let mut hogs = Vec::new();
+    for _ in 0..3 {
+        let hog = silent(&template, &registry, &limits).await.unwrap();
+        while connect_once(&hog).is_ok() {}
+        hogs.push(hog);
+    }
     let refused = tunnel
         .dial_tcp(0, endpoint(PEER_IP, ECHO), deadline)
         .await
