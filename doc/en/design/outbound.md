@@ -1317,8 +1317,8 @@ A group [`exit`](../reference/groups.md#exit) turns a selected leaf into a route
 selection path, innermost first. Only adjacent equal hops collapse. A route is a
 selection result, not a configured node, so it has no `NodeRuntime`.
 `ProxyRegistry::dial_ref` sends `DialRef::Route` to
-`ChainHandler::dial_route_tcp`, and `ProxyRegistry::dial_udp_route` sends UDP to
-`ChainHandler::dial_route_udp`, both over a `RouteRuntime`
+`ChainHandler::dial_route_tcp`, and `ProxyRegistry::prepare_udp_route` sends UDP to
+`ChainHandler::prepare_route_udp`, both over a `RouteRuntime`
 (`src/runtime/route.rs`), which borrows the hop runtimes of the generation that dials it. Each generation
 caches at most `MAX_ROUTE_RUNTIMES` (4096) of them and dials past that limit
 over an uncached one. The hop-by-hop rules above apply unchanged. Routes skip

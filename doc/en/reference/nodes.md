@@ -975,7 +975,10 @@ For an all-stream chain ending in Trojan, VMess UoT v2 or native VLESS, choose a
 | `SOCKS5 → Trojan → SS → SS2022` | SOCKS5 opens a TCP connection to Trojan. Trojan sends UDP to SS, which relays it to SS2022. |
 | All Shadowsocks | The entry sends UDP to the second hop. Each subsequent server forwards the datagram in turn. |
 
-- The hop sending UDP to the next Shadowsocks server can use Trojan, VMess UoT v2, native VLESS, Hysteria2, TUIC or Juicity. At the entry, you can also use SOCKS5, Shadowsocks, VLESS UoT v2 or single-session VLESS XUDP, including Vision.
+- A later hop can send UDP to a Shadowsocks server using Trojan, VMess UoT v2, native VLESS, Hysteria2, TUIC or Juicity. An entry can also use SOCKS5 or Shadowsocks. Trojan and VMess entries cannot use XHTTP.
+- A VLESS entry can use single-session XUDP, including XHTTP or Vision. Native UDP and UoT v2 at the entry exclude XHTTP, Vision and VLESS Encryption.
+- If the entry opens a stream to a later UDP sender without an intervening packet tunnel, a Vision entry requires a direct TCP path without XHTTP or VLESS Encryption.
+- If large QUIC datagrams are lost on a WAN path with uncertain PMTU, try setting `mtu=1252` explicitly on the QUIC hop to limit the advertised receive size.
 - The sending hop’s UDP policy must allow the next Shadowsocks server’s port. The preceding hop resolves the server name unless the address is pinned.
 - The complete datagram, including all headers and padding, must fit the sending hop’s payload limit.
 

@@ -1024,7 +1024,7 @@ UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備�
 群組的 [`exit`](../reference/groups.md#出口) 把選中的葉節點變成一條路由（`honk_config::route::Route`）。
 `group_graph::compose` 從葉節點本身或設定鏈的各跳開始，由內到外依序加入群組出口；只有相鄰且相同的跳點會合併。
 路由是選擇結果，不是設定中的節點，所以沒有 `NodeRuntime`。
-`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交給 `ChainHandler::dial_route_tcp`，`ProxyRegistry::dial_udp_route` 把 UDP 交給 `ChainHandler::dial_route_udp`，兩者都在 `RouteRuntime`（`src/runtime/route.rs`）上撥號，
+`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交給 `ChainHandler::dial_route_tcp`，`ProxyRegistry::prepare_udp_route` 把 UDP 交給 `ChainHandler::prepare_route_udp`，兩者都在 `RouteRuntime`（`src/runtime/route.rs`）上撥號，
 `RouteRuntime` 借用發起撥號的 generation 中各跳的 runtime。每個 generation 最多快取 `MAX_ROUTE_RUNTIMES`（4096）個，超出後用不快取的 runtime 撥號。
 上述逐跳規則同樣適用。路由不存入連線池，也不觸發補充。
 

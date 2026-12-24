@@ -961,7 +961,10 @@ honk 按常规方式解析入口服务器。流式后续跳的服务器域名交
 | `SOCKS5 → Trojan → SS → SS2022` | SOCKS5 建立到 Trojan 的 TCP 连接。Trojan 向 SS 发送 UDP，SS 再转发给 SS2022。 |
 | 全部节点均为 Shadowsocks | 入口向第二跳发送 UDP，后续节点依次转发。 |
 
-- 向 Shadowsocks 服务器发送 UDP 时，可选用 Trojan、VMess UoT v2、原生 VLESS、Hysteria2、TUIC 或 Juicity。由入口发送时，还可选用 SOCKS5、Shadowsocks、VLESS UoT v2 或单会话 VLESS XUDP（含 Vision）。
+- 后续节点可通过 Trojan、VMess UoT v2、原生 VLESS、Hysteria2、TUIC 或 Juicity 向 Shadowsocks 服务器发送 UDP。入口还可使用 SOCKS5 或 Shadowsocks。Trojan 和 VMess 入口不支持 XHTTP。
+- VLESS 入口可使用单会话 XUDP（包括 XHTTP 或 Vision）。入口使用原生 UDP 或 UoT v2 时，不支持 XHTTP、Vision 和 VLESS Encryption。
+- 若入口通过流连接到后续 UDP 发送节点，且中间不经过数据报隧道，Vision 入口必须使用直连 TCP，不能启用 XHTTP 或 VLESS Encryption。
+- 若广域网路径的 PMTU 不确定且较大的 QUIC 数据报丢失，可尝试在 QUIC 节点上显式设置 `mtu=1252`，限制通告的接收上限。
 - 发送节点的 UDP 策略需允许访问下一台 Shadowsocks 服务器的端口。服务器域名由前一跳解析，已固定 IP 时使用该地址。
 - 数据报加上各层头部和填充后的总长度应在发送节点的载荷上限内。
 
