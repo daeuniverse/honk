@@ -180,10 +180,24 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 .put(
                     |State(state): App, Extension(id): Id, request: Request| async move {
                         let source_id = path_id(request.uri().path()).to_owned();
-                        respond(config::replace(&state, source_id, request, &id).await, id)
+                        respond(
+                            config::replace(&state, source_id, None, request, &id).await,
+                            id,
+                        )
                     },
                 ),
                 &["GET", "PUT"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/config/sources/{source_id}/sections/{section}",
+            resource(
+                put(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(config::replace_section(&state, request, &id).await, id)
+                    },
+                ),
+                &["PUT"],
             ),
         )
         .route(

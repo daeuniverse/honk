@@ -80,6 +80,7 @@ Over the HTTP listener, source administration needs a captured `.dae` startup. W
 | GET | `/api/v1/config`, `/api/v1/config/sources/{source_id}` | Authenticated accepted source metadata and content, with listener-secret values masked. |
 | POST | `/api/v1/config/validate` | Offline `syntax` or `full` candidate validation, without writing or activation. |
 | PUT | `/api/v1/config/sources/{source_id}` | Authorized whole-source replacement with RFC 9110 `If-Match`, then a real reload operation. |
+| PUT | `/api/v1/x-honk/config/sources/{source_id}/sections/{section}` | Replace only the `routing` or `dns` section of a source with RFC 9110 `If-Match`, then a real reload operation. |
 | POST | `/api/v1/config/sources` | Create one new `.dae` file that an include pattern loads, then a real reload operation. |
 | POST | `/api/v1/operations/reload` | Queue a reload from disk; accepts an empty body or JSON `{}`. |
 | POST | `/api/v1/operations/suspend`, `/api/v1/operations/resume` | Registered but unavailable; return `404 capability_not_supported`. |
@@ -276,7 +277,7 @@ An admitted token-mode discovery response, with `links` shortened:
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` also contains `config`, `config_validate`, `runtime_outbounds`, `traffic_history`, `memory_history`, `logs`, `providers`, `rules`, `geodata`, `auth_setup` and `auth_logout`. `links.x-honk` contains `config_export`, `config_import`, `config_revisions`, `config_revision`, `node_share_link`, `node_link_preview`, `provider_edit`, `runtime_usage`, `runtime_mode`, `dns_stats`, `dns_upstreams`, `exit_ip`. The `auth_*` links are null in token mode.
+`links` also contains `config`, `config_validate`, `runtime_outbounds`, `traffic_history`, `memory_history`, `logs`, `providers`, `rules`, `geodata`, `auth_setup` and `auth_logout`. `links.x-honk` contains `config_export`, `config_import`, `config_revisions`, `config_revision`, `config_section_edit`, `node_share_link`, `node_link_preview`, `provider_edit`, `runtime_usage`, `runtime_mode`, `dns_stats`, `dns_upstreams`, `exit_ip`. The `auth_*` links are null in token mode.
 
 `GET /version` returns:
 
@@ -443,7 +444,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `253c0830afb080be8d0c39841149a4ce6dad5904ec5361b7c7b9bf010d0f35d7`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -711,7 +712,9 @@ Configuration reads return the accepted content. Admitted anonymous loopback req
 
 Parser spans identify the secret values and preserve nonsecret text and line structure. A source that declares or contains a listener secret cannot be replaced as a whole, and its hash covers the original bytes. A whole-source write whose content contains a masked value, in raw or JSON-escaped spelling, returns `403 permission_denied`.
 
-Block edits work in such a source, because honk reads the original bytes and rewrites only the parts the edit concerns: creating, editing, renaming or deleting a group, creating or deleting a node, and creating, editing or deleting a provider. A group rename also rewrites the references to the group. Before writing, honk refuses an edit that changes a listener-secret declaration or listener setting, adds an occurrence of a masked value to an edited source, or finds another secret-declaring source changed. The `writable` and `read_only_reason` fields describe whole-source writes only.
+Block edits work in such a source, because honk reads the original bytes and rewrites only the parts the edit concerns: creating, editing, renaming or deleting a group, creating or deleting a node, creating, editing or deleting a provider, and replacing one section. A group rename also rewrites the references to the group. Before writing, honk refuses an edit that changes a listener-secret declaration or listener setting, adds an occurrence of a masked value to an edited source, or finds another secret-declaring source changed. The `writable` and `read_only_reason` fields describe whole-source writes only.
+
+`PUT /api/v1/x-honk/config/sources/{source_id}/sections/{section}` replaces only the `routing` or `dns` section. Any other section name returns 404. The body is `{"content":"routing { ... }"}` and holds that one complete section. Only whitespace may surround it, otherwise the request returns `422 unsupported_value`. honk appends the section when the source has none, and returns `409 state_conflict` when the source declares it more than once. If the stored section contains a masked value, the request returns 403 with reason `listener_secret_in_content`. `If-Match`, `Idempotency-Key`, size limits and the operation response follow the source PUT. `resources.config.x-honk.section_edit` lists the editable sections and is present only when the configuration is editable.
 
 A value shorter than eight bytes is neither masked nor refused. It can be written into an ordinary source and is read back unmasked. The required `secrets_redacted` boolean reports whether honk withheld listener-secret values. Masked content is never an editable round-trip payload.
 
@@ -935,6 +938,7 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 | `config_import` | `available, replace_required` |
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
+| `config_section_edit` | `available` |
 | `node_share_link` | `available` |
 | `node_link_preview` | `available`, `max_bytes`, `max_lines` |
 | `dns_upstreams` | `available` |

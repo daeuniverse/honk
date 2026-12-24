@@ -131,9 +131,34 @@ pub(in crate::native_api) async fn source(
     Ok(response)
 }
 
+/// `PUT /x-honk/config/sources/{source_id}/sections/{section}`.
+pub(in crate::native_api) async fn replace_section(
+    state: &NativeState,
+    request: Request,
+    id: &RequestId,
+) -> Result<Response, ApiError> {
+    let path = request.uri().path().to_owned();
+    let mut segments = path.rsplit('/');
+    let name = segments.next().expect("matched section path");
+    let source_id = segments.nth(1).expect("matched section path").to_owned();
+    let section = EDITABLE_SECTIONS
+        .into_iter()
+        .find(|section| *section == name)
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::ResourceNotFound,
+                "Configuration section is not editable",
+                id,
+            )
+        })?;
+    replace(state, source_id, Some(section), request, id).await
+}
+
 pub(in crate::native_api) async fn replace(
     state: &NativeState,
     source_id: String,
+    section: Option<&'static str>,
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
@@ -156,6 +181,7 @@ pub(in crate::native_api) async fn replace(
     admit(state, "PUT", &path, key.as_deref(), &bytes, |reservation| {
         Work::Replace {
             source_id,
+            section,
             content: replacement.content,
             if_match: expected,
             reservation,
