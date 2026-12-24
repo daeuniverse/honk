@@ -15,7 +15,8 @@ section: net
 priority: optional
 changelog: ./changelog.yml
 homepage: https://github.com/daeuniverse/honk
-license: GPL-3.0-only
+# honk, and the doona web UI that the full builds embed.
+license: GPL-3.0-only AND AGPL-3.0-only
 scripts:
   postinstall: ./package-after-install.sh
   preremove: ./package-before-remove.sh
@@ -33,7 +34,7 @@ overrides:
   rpm:
     conflicts: [honk]
     replaces: [honk]
-# build-packages.sh appends each embedded doona edition's notices as further entries.
+# build-packages.sh appends each embedded doona edition's license and notices as further entries.
 contents:
   - src: ./honk-core
     dst: /usr/bin/honk-core

@@ -32,6 +32,28 @@ mod dns_stats;
 #[path = "clash_api_test/score_verification.rs"]
 mod score_verification;
 
+/// Each control plane replaces the process-wide URL-test resolver with a weak
+/// reference to its own DNS service, so a test that needs a measurement to
+/// succeed cannot share its process with the others. Returns false in the child.
+fn run_in_own_process(name: &str) -> bool {
+    const ISOLATED: &str = "HONK_CLASH_DELAY_ISOLATED";
+    if std::env::var(ISOLATED).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(ISOLATED, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 fn make_node(name: &str) -> Node {
     let mut node = Node {
         name: name.into(),
@@ -1652,6 +1674,9 @@ async fn delay_owner_errors_distinguish_saturation_stop_and_failure() {
 
 #[tokio::test]
 async fn test_score_group_delay_returns_current_winner_latency() {
+    if run_in_own_process("test_score_group_delay_returns_current_winner_latency") {
+        return;
+    }
     use honk_outbound::group::{ScoreOutcome, ScoreSelectionContext, SelectionNetwork};
 
     let direct = Config::builtin_direct_node();
@@ -1706,6 +1731,9 @@ async fn test_score_group_delay_returns_current_winner_latency() {
 
 #[tokio::test]
 async fn test_group_delay_returns_member_results_for_zashboard_core_mode() {
+    if run_in_own_process("test_group_delay_returns_member_results_for_zashboard_core_mode") {
+        return;
+    }
     let direct = Config::builtin_direct_node();
     let group = Group {
         name: "proxy".into(),
@@ -2597,6 +2625,9 @@ async fn stats_exposes_udp_metrics() {
 
 #[tokio::test]
 async fn group_delay_uses_the_manual_width_clamped_by_generation_budget() {
+    if run_in_own_process("group_delay_uses_the_manual_width_clamped_by_generation_budget") {
+        return;
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for (limit, width) in [(64, 32), (3, 3)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

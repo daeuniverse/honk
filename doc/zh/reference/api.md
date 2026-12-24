@@ -1485,11 +1485,11 @@ geodata owner 存在时，`GET /geodata` 还会报告下面这些字段：
 
 未设置该变量时，`just lint` 与 `just test-ci` 自动执行脚本。
 
-完整发布产物包含内嵌 UI，精简的 `-clash-api` 和 `-native-api` 产物不包含。二进制里内嵌两个版本各自的声明；每个完整发布压缩包也会在 `doona/` 和 `doona-lite/` 目录里附带这些文件。lite 版使用系统字体。
+完整发布产物包含内嵌 UI，精简的 `-clash-api` 和 `-native-api` 产物不包含。二进制里内嵌两个版本各自的许可证（AGPL-3.0-only）和声明；每个完整发布压缩包也会在 `doona/` 和 `doona-lite/` 目录里附带这些文件。lite 版使用系统字体。
 
-两个版本共用的 GPL-3.0-only 源码，是 doona 标签 [`v0.1.0-rc.10`](https://github.com/Zakkaus/doona/tree/v0.1.0-rc.10)。发布流程会把 `doona-source-0.1.0-rc.10.tar.gz` 附加到正式标签发布和滚动 Debug 发布上。这个包由 `ci/fetch-doona.sh --source` 生成：先确认标签仍指向固定的提交，再执行 `git archive --format=tar --prefix=doona/ v0.1.0-rc.10 | gzip -n`，用 GNU gzip。
+两个版本共用的 AGPL-3.0-only 源码，是 doona 标签 [`v0.1.0-rc.10`](https://github.com/Zakkaus/doona/tree/v0.1.0-rc.10)。发布流程会把 `doona-source-0.1.0-rc.10.tar.gz` 附加到正式标签发布和滚动 Debug 发布上。这个包由 `ci/fetch-doona.sh --source` 生成：先确认标签仍指向固定的提交，再执行 `git archive --format=tar --prefix=doona/ v0.1.0-rc.10 | gzip -n`，用 GNU gzip。
 
-再分发 `native-ui` 二进制时，要保留声明，并按 GPL-3.0 第 6 条允许的方式提供对应的源码。
+再分发 `native-ui` 二进制时，要保留声明，并按 AGPL-3.0 第 6 条允许的方式提供对应的源码。
 
 复现时，把源码包解压到独立目录，用符合 `^22.13.0 || ^24.0.0 || >=26.0.0` 的 Node 和 `pnpm@11.15.1`。在解压后的源码目录里依次执行：
 
