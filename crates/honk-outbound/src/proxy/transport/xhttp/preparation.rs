@@ -241,31 +241,29 @@ impl XhttpPreparation {
         let mut states: Vec<_> = self.states.iter().map(|state| state.state.lock()).collect();
         let mut reservations = Vec::new();
         let mut reused_upload = None;
-        let mut failed_carrier = None;
         for state in &mut states {
             anyhow::ensure!(state.phase.is_open()?, "XHTTP already committed");
             reservations.extend(state.sessions.drain(..).map(|(_, slot)| slot));
-            let upload = state.upload.as_ref();
-            for (session, usage) in &state.shared {
-                let selected = upload.is_some_and(|s| Arc::ptr_eq(s, session));
+            let upload = state.upload.take();
+            state.shared.retain(|(session, usage)| {
+                let selected = upload.as_ref().is_some_and(|s| Arc::ptr_eq(s, session));
                 if selected {
                     reused_upload = Some(session.peer);
                 }
-                if session.is_failed_terminal() && (selected || Arc::strong_count(usage) > 1) {
-                    failed_carrier.get_or_insert_with(|| session.stopped());
-                }
-            }
+                selected || Arc::strong_count(usage) > 1
+            });
         }
-        // A failing POST latches its error before releasing its last permit.
-        // Check the flow after both shared and private uses, before either peer publishes.
+        // A failed POST latches its error before releasing its last permit.
+        // Read it after freezing both shared and private uses, before checking liveness.
+        let mut required = states.iter().flat_map(|state| &state.shared);
         DetachedSessionReservation::commit_all(reservations, || {
             let failure = self.flow.as_deref().and_then(Flow::error);
-            failure.or(failed_carrier)
+            failure
+                .or_else(|| required.find_map(|(s, _)| s.is_failed_terminal().then(|| s.stopped())))
         })?;
         for (mut state, peer) in states.into_iter().zip(&self.states) {
             state.phase = PhaseState::Committed;
             state.shared.clear();
-            state.upload = None;
             peer.changed.notify_waiters();
         }
         drop(lifecycle);

@@ -211,22 +211,24 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
         for (group, pool) in groups().zip(&pools) {
             let mut active = pool.active_slots();
             for r in group {
-                staged.push(Some(r.stage(pool, &mut active)?));
+                staged.push((Some(r.stage(pool, &mut active)?), false));
             }
         }
-        // Drain can close a member. Recheck the entire batch with rollback armed.
-        let mut failed = None;
-        for (r, member) in reservations.iter().zip(&mut staged) {
-            if let Some(session) = member.take_if(|s| s.is_closed())
-                && r.required(&session)
-            {
-                failed.get_or_insert_with(|| session.stopped());
-            }
+        // Draining can close a carrier. Freeze every exemption before checking liveness:
+        // a later permit release must not excuse a death on an earlier carrier.
+        for (r, (member, required)) in reservations.iter().zip(&mut staged) {
+            *required = member.as_deref().is_some_and(|s| r.required(s));
         }
-        if let Some(error) = candidate_error().or(failed) {
+        if let Some(error) = candidate_error() {
             return Err(error.into());
         }
-        let mut staged = staged.into_iter();
+        for (member, required) in &mut staged {
+            let closed = member.take_if(|s| s.is_closed());
+            if let (true, Some(session)) = (*required, closed) {
+                return Err(session.stopped().into());
+            }
+        }
+        let mut staged = staged.into_iter().map(|(member, _)| member);
         for (group, pool) in groups().zip(&mut pools) {
             pool.sessions.retain(|s| !s.is_closed());
             for r in group {
