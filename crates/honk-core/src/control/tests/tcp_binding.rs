@@ -1,5 +1,5 @@
-//! Real SYN/accepted-FD proof. Packet replay only releases a captured SYNACK or replays a
-//! captured SYN; every SYN and the final ACK traverse the production TC and sock_ops hook.
+//! Real SYN/accepted-FD proof. Replay gates handshake and close packets.
+//! The client kernel generates the ACKs that traverse production TC.
 
 use super::support::TestRetirement;
 use super::support::netns::{
@@ -189,6 +189,11 @@ kernel_case!(
     netns_tcp_live_pin_survives_redirect_age,
     ["v4", "v6"],
     lifetime::idle
+);
+kernel_case!(
+    netns_tcp_final_ack_after_retirement,
+    ["v4", "v6"],
+    lifetime::final_ack
 );
 kernel_case!(
     netns_tcp_client_half_close_survives_closing_age,
