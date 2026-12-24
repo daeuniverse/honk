@@ -95,25 +95,6 @@ struct JuicityClient {
     password: String,
 }
 
-#[async_trait]
-impl crate::runtime::QuicRuntimeClient for JuicityClient {
-    fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
-    async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
-        self.quic.enable_metrics(quality).await;
-    }
-
-    async fn force_close(&self) {
-        self.quic.force_close().await;
-    }
-
-    async fn release_warm(&self) {
-        self.quic.release_cached().await;
-    }
-}
-
 impl JuicityClient {
     async fn connection(
         &self,
@@ -154,7 +135,7 @@ impl JuicityHandler {
     async fn build_client(
         &self,
         node: &Node,
-        slot: Option<&crate::runtime::QuicRuntime>,
+        slot: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> anyhow::Result<Arc<JuicityClient>> {
         let juicity = node.juicity().unwrap();
         let uuid_str = juicity
@@ -208,15 +189,6 @@ impl JuicityHandler {
             publish_request_sent();
         }
         Ok((send, recv))
-    }
-    async fn client_for_runtime(
-        &self,
-        runtime: &crate::runtime::NodeRuntime,
-    ) -> anyhow::Result<Arc<JuicityClient>> {
-        let slot = runtime.quic()?;
-        runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
-            .await
     }
 
     async fn dial_via_client(
@@ -320,45 +292,7 @@ impl WarmableOutbound for JuicityHandler {
     }
 }
 
-#[async_trait]
-impl TcpOutbound for JuicityHandler {
-    async fn dial(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.build_client(node, None).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.client_for_runtime(&runtime).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_with_tcp(
-        &self,
-        _node: &Node,
-        _target: SocketAddr,
-        _target_domain: Option<&str>,
-        _tcp: tokio::net::TcpStream,
-        _connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        anyhow::bail!("Juicity runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
-
-super::packet::quic_udp_outbound!(pub JuicityHandler, JuicityUdpTransport);
+super::packet::quic_udp_outbound!(pub JuicityHandler, JuicityUdpTransport, JuicityClient, "Juicity");
 
 #[async_trait]
 impl ProbeableOutbound for JuicityHandler {
@@ -407,6 +341,10 @@ impl std::fmt::Debug for JuicityUdpTransport {
 }
 
 impl PacketTransport for JuicityUdpTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
         Some(self)
     }
@@ -461,10 +399,6 @@ impl MultiTargetTransport for JuicityUdpTransport {
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some(self.state._conn.remote_address())
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
     }
 }
 

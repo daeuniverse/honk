@@ -26,6 +26,8 @@
 //! <https://shadowsocks.org/doc/sip022.html>
 
 mod aead2022;
+mod chain;
+pub(super) use chain::SsExit;
 mod datagram;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod gro;
@@ -503,24 +505,14 @@ impl PacketOutbound for ShadowsocksHandler {
 impl ProbeableOutbound for ShadowsocksHandler {}
 
 impl ShadowsocksHandler {
-    async fn udp_transport(
+    pub(super) async fn udp_transport(
         node: &Node,
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<SsUdpTransport> {
-        let config = node.shadowsocks().unwrap();
-        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
-        let password = config.password.as_deref().unwrap_or("");
         let socks = addr::encode_address(target, target_domain)?;
-
-        let crypto = if is_2022_method(method) {
-            SsUdpCrypto::V2022(Box::new(Ss2022UdpSession::new(Ss2022Method::new(
-                method, password,
-            )?)?))
-        } else {
-            SsUdpCrypto::Legacy(LegacyUdpCrypto::new(method, password)?)
-        };
+        let crypto = SsUdpCrypto::new(node)?;
 
         // Resolve the server address up front: the session socket is
         // connected, which also pins the reply peer.
@@ -599,7 +591,7 @@ impl ShadowsocksHandler {
 /// salts, SS2022 session id, packet counter and server replay windows) is
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
-struct SsUdpTransport {
+pub(super) struct SsUdpTransport {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -663,17 +655,42 @@ fn encode_socks_addr(
     Ok(len)
 }
 
-impl SsUdpTransport {
-    fn decoder(
-        &self,
-    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
-        let mut batch = match &self.crypto {
+impl SsUdpCrypto {
+    fn new(node: &Node) -> anyhow::Result<Self> {
+        let config = node.shadowsocks().unwrap();
+        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
+        let password = config.password.as_deref().unwrap_or("");
+
+        Ok(if is_2022_method(method) {
+            SsUdpCrypto::V2022(Box::new(Ss2022UdpSession::new(Ss2022Method::new(
+                method, password,
+            )?)?))
+        } else {
+            SsUdpCrypto::Legacy(LegacyUdpCrypto::new(method, password)?)
+        })
+    }
+
+    fn overhead(&self) -> usize {
+        let header = match self {
+            Self::Legacy(c) => c.master_key.len(),
+            Self::V2022(s) => s.header_len(),
+        };
+        header + aead2022::TAG_LEN
+    }
+
+    fn decoder<'a>(
+        &'a self,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        ports: &'a addr::ReplyPorts,
+    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + 'a {
+        let mut batch = match self {
             SsUdpCrypto::V2022(session) => Some(session.rx_batch()),
             SsUdpCrypto::Legacy(_) => None,
         };
         move |wire| {
             let n = wire.len();
-            let result = match (&self.crypto, &mut batch) {
+            let result = match (self, &mut batch) {
                 (_, Some(open)) => open(wire),
                 (SsUdpCrypto::Legacy(c), None) => c.open(wire),
                 _ => unreachable!(),
@@ -691,14 +708,25 @@ impl SsUdpTransport {
                     SocketAddr::new(v6.ip().to_canonical(), v6.port())
                 }
                 addr::WireAddr::Ip(peer) => peer,
-                addr::WireAddr::Domain(name, port) => self
-                    .reply_ports
-                    .bind(self.target_domain.as_deref())
-                    .peer(self.target, name, port)?,
+                addr::WireAddr::Domain(name, port) => {
+                    ports.bind(domain).peer(target, name, port)?
+                }
             };
             let end = n - aead2022::TAG_LEN;
             Some((end - datagram.payload.len()..end, peer))
         }
+    }
+}
+
+impl SsUdpTransport {
+    fn decoder(
+        &self,
+    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
+        self.crypto.decoder(
+            self.target,
+            self.target_domain.as_deref(),
+            &self.reply_ports,
+        )
     }
 }
 
@@ -707,11 +735,7 @@ impl PacketTransport for SsUdpTransport {
         Some(self)
     }
     fn max_payload_size(&self) -> u16 {
-        let header = match &self.crypto {
-            SsUdpCrypto::Legacy(c) => c.master_key.len(),
-            SsUdpCrypto::V2022(s) => s.header_len(),
-        };
-        65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
+        65_507usize.saturating_sub(self.crypto.overhead() + self.socks.len()) as u16
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -72,6 +72,21 @@ impl VlessRuntime {
         }
     }
 
+    pub(super) fn private(&self) -> anyhow::Result<Self> {
+        Ok(Self {
+            h2: self.h2.as_ref().map(|p| p.private()).transpose()?,
+            shared_cool: self.shared_cool.as_ref().map(|p| p.private()).transpose()?,
+            separate_cool: self
+                .separate_cool
+                .as_ref()
+                .map(|p| p.private())
+                .transpose()?,
+            tcp_warm: self.tcp_warm,
+            udp_warm: self.udp_warm,
+            source_key: OnceLock::new(),
+        })
+    }
+
     pub(crate) fn h2_pool(&self) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
         self.h2
             .as_ref()

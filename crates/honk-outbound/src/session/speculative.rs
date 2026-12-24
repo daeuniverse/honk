@@ -38,50 +38,45 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             tokio::pin!(capacity_changed);
             capacity_changed.as_mut().enable();
             enum Step<S: ManagedSession + 'static> {
-                Closed,
                 Shared(Arc<S>, SessionPermit<S>),
                 Wait(tokio::sync::watch::Receiver<DialSignal>),
-                Backoff(Duration),
                 Capacity,
                 Detached(u64),
             }
-            let step = {
-                let mut pool = self.pool.lock();
-                if self.state() != PoolState::Running {
-                    Step::Closed
-                } else {
-                    pool.sessions.retain(|session| !session.is_closed());
-                    if let Some((session, permit)) = pool.sessions.iter().find_map(|session| {
-                        if session.state() != SessionState::Active {
-                            return None;
-                        }
-                        let session = Arc::clone(session);
-                        self.try_reserve(&session).map(|permit| (session, permit))
-                    }) {
-                        Step::Shared(session, permit)
-                    } else if let Some((_, done)) = &pool.dial_done {
-                        // A normal offer already owns capacity for this dial;
-                        // wait rather than oversubscribe the hard cap.
-                        Step::Wait(done.subscribe())
-                    } else if let Some(wait) = pool
-                        .next_dial_at
-                        .and_then(|at| at.checked_duration_since(Instant::now()))
-                        .filter(|wait| *wait > Duration::ZERO)
+            let step = self.admit(|pool, parent_full| {
+                for session in &pool.sessions {
+                    if session.state() == SessionState::Active
+                        && let Some(permit) = self.try_reserve(session)
                     {
-                        Step::Backoff(wait)
-                    } else if Self::occupied_slots(&pool) >= self.config.max_sessions {
-                        Step::Capacity
-                    } else {
-                        let slot_id = pool.next_provisional_id;
-                        pool.next_provisional_id += 1;
-                        pool.provisional.insert(slot_id, None);
-                        Step::Detached(slot_id)
+                        return Ok(Step::Shared(session.clone(), permit));
                     }
                 }
-            };
+                let step = if let Some((_, done)) = &pool.dial_done {
+                    // A normal offer already owns capacity for this dial;
+                    // wait rather than oversubscribe the hard cap.
+                    Step::Wait(done.subscribe())
+                } else if let Some(wait) = pool
+                    .next_dial_at
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                    .filter(|wait| *wait > Duration::ZERO)
+                {
+                    // Like offer(), fail fast instead of parking during backoff.
+                    return Err(anyhow!("session dial backing off ({wait:?} remaining)"));
+                } else if parent_full {
+                    return Err(crate::proxy::PacketRejection::Capacity.into());
+                } else if pool.reserved_slots() >= self.config.max_sessions {
+                    Step::Capacity
+                } else {
+                    pool.initial_reservation = false;
+                    let slot_id = pool.next_provisional_id;
+                    pool.next_provisional_id += 1;
+                    pool.provisional.insert(slot_id, None);
+                    Step::Detached(slot_id)
+                };
+                Ok(step)
+            })?;
 
             match step {
-                Step::Closed => return Err(Self::pool_closed_err()),
                 Step::Shared(session, permit) => {
                     if let Some(observer) = crate::runtime::flow_observation::current() {
                         observer.attached(None);
@@ -93,6 +88,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         pool: Arc::clone(self),
                         slot_id,
                         active: true,
+                        superseded: false,
                     }));
                 }
                 Step::Capacity => {
@@ -101,37 +97,29 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         _ = shutdown_rx.changed() => return Err(Self::pool_closed_err()),
                     }
                 }
-                Step::Backoff(wait) => {
-                    // Same fast-fail contract as offer(): speculative callers
-                    // are exploratory by definition and must not park.
-                    return Err(anyhow!("session dial backing off ({wait:?} remaining)"));
-                }
-                Step::Wait(mut rx) => {
-                    let signal = tokio::select! {
-                        result = rx.wait_for(|signal| !matches!(signal, DialSignal::Pending)) => {
-                            match result {
-                                Ok(signal) => signal.clone(),
-                                // A cancelled/panicked normal dial released its
-                                // guard; re-check and reserve our own slot.
-                                Err(_) => DialSignal::Done,
-                            }
-                        }
-                        _ = shutdown_rx.changed() => return Err(Self::pool_closed_err()),
-                    };
-                    match signal {
-                        DialSignal::Closed => return Err(Self::pool_closed_err()),
-                        DialSignal::Failed(error) => {
-                            return Err(anyhow::Error::new(error).context("session dial failed"));
-                        }
-                        DialSignal::Pending | DialSignal::Done => {}
+                Step::Wait(rx) => match DialSignal::wait(rx, &mut shutdown_rx).await {
+                    DialSignal::Closed => return Err(Self::pool_closed_err()),
+                    DialSignal::Failed(error) => {
+                        return Err(anyhow::Error::new(error).context("session dial failed"));
                     }
-                }
+                    DialSignal::Pending | DialSignal::Done => {}
+                },
             }
         }
     }
 }
 
 impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
+    pub(crate) fn set_superseded(&mut self, superseded: bool) {
+        self.superseded = superseded;
+    }
+
+    // Replaced lanes and extra POSTs can finish before commit. A shared GET
+    // or an outstanding response still needs the carrier.
+    pub(crate) fn required(&self, session: &S) -> bool {
+        !self.superseded || session.active_streams() != 0
+    }
+
     /// Wait until the captured pool generation begins retirement or shutdown.
     /// Callers race this against their detached physical dial so generation
     /// retirement cancels work that the pool deliberately does not own.
@@ -146,147 +134,38 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
     /// Attach a completed detached session and reserve its first pool-owned stream
     /// permit. Retirement, shutdown, and cancellation close it until commit.
     pub fn attach(&mut self, session: &Arc<S>) -> anyhow::Result<SessionPermit<S>> {
-        let attached = {
-            let mut pool = self.pool.pool.lock();
-            if !self.active || self.pool.state() != PoolState::Running {
-                false
-            } else {
-                pool.provisional.get_mut(&self.slot_id).is_some_and(|slot| {
-                    if slot.is_some() {
-                        false
-                    } else {
-                        session.bind_capacity_notify(Arc::clone(&self.pool.capacity_notify));
-                        *slot = Some(Arc::clone(session));
-                        true
-                    }
-                })
-            }
-        };
-        if attached {
-            self.pool.try_reserve(session).ok_or_else(|| {
-                anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
-                    .context("detached session has no stream capacity")
-            })
-        } else {
-            session.close();
-            Err(SessionPool::<S>::pool_closed_err())
-        }
-    }
-
-    /// Promote the attached session exactly once into the captured pool. A
-    /// terminal pool removes the slot and closes the session instead of
-    /// allowing a stale generation to repopulate it.
-    pub fn commit(mut self) -> anyhow::Result<Arc<S>> {
-        let outcome = {
-            let mut pool = self.pool.pool.lock();
-            let session = pool.provisional.remove(&self.slot_id).flatten();
-            if self.pool.state() == PoolState::Running {
-                if let Some(session) = session {
-                    pool.sessions.retain(|existing| !existing.is_closed());
-                    let committed = Arc::clone(&session);
-                    let mut active = pool
-                        .sessions
-                        .iter()
-                        .filter(|s| s.state() == SessionState::Active)
-                        .count();
-                    active += usize::from(pool.dial_done.is_some());
-                    self.publish(&mut pool, session, &mut active);
-                    Ok(committed)
-                } else {
-                    Err(None)
-                }
-            } else {
-                Err(session)
-            }
-        };
-        self.active = false;
-        self.pool.capacity_notify.notify_waiters();
-        if outcome.is_ok() {
-            self.pool.work_notify.notify_one();
-        }
-        match outcome {
-            Ok(session) => Ok(session),
-            Err(session) => {
-                if let Some(session) = session {
-                    session.close();
-                }
-                Err(SessionPool::<S>::pool_closed_err())
-            }
-        }
-    }
-
-    /// Publish one winner's physical sessions, which may span pools, while holding
-    /// every owning pool lock. Every reservation is validated before any session
-    /// becomes reusable.
-    pub(crate) fn commit_all(mut reservations: Vec<Self>) -> anyhow::Result<()> {
-        let mut owners: Vec<Arc<SessionPool<S>>> = Vec::new();
-        for reservation in &reservations {
-            if !owners
-                .iter()
-                .any(|owner| Arc::ptr_eq(owner, &reservation.pool))
-            {
-                owners.push(Arc::clone(&reservation.pool));
-            }
-        }
-        // A fixed lock order keeps concurrent multi-pool commits deadlock-free.
-        owners.sort_by_key(|owner| Arc::as_ptr(owner) as usize);
-        let owner_of = |reservation: &Self| {
-            owners
-                .iter()
-                .position(|owner| Arc::ptr_eq(owner, &reservation.pool))
-                .expect("reservation owner")
-        };
         {
-            let mut pools: Vec<_> = owners.iter().map(|owner| owner.pool.lock()).collect();
-            if owners
-                .iter()
-                .any(|owner| owner.state() != PoolState::Running)
+            let mut pool = self.pool.pool.lock();
+            if self.active
+                && self.pool.state() == PoolState::Running
+                && let Some(slot @ None) = pool.provisional.get_mut(&self.slot_id)
             {
+                session.bind_capacity_notify(self.pool.capacity_notify.clone());
+                *slot = Some(session.clone());
+            } else {
+                drop(pool);
+                session.close();
                 return Err(SessionPool::<S>::pool_closed_err());
             }
-            // Validate the entire winner before exposing any member to other flows.
-            for reservation in &reservations {
-                let session = pools[owner_of(reservation)]
-                    .provisional
-                    .get(&reservation.slot_id)
-                    .and_then(Option::as_ref);
-                match session.map(|session| session.state()) {
-                    Some(SessionState::Active) if reservation.active => {}
-                    Some(SessionState::Draining) if reservation.active => {}
-                    _ => return Err(SessionPool::<S>::pool_closed_err()),
-                }
-            }
-            let mut active: Vec<usize> = pools
-                .iter_mut()
-                .map(|pool| {
-                    pool.sessions.retain(|session| !session.is_closed());
-                    pool.sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count()
-                        + usize::from(pool.dial_done.is_some())
-                })
-                .collect();
-            for reservation in &mut reservations {
-                let index = owner_of(reservation);
-                let session = pools[index]
-                    .provisional
-                    .remove(&reservation.slot_id)
-                    .flatten()
-                    .expect("validated detached session");
-                reservation.publish(&mut pools[index], session, &mut active[index]);
-                reservation.active = false;
-            }
         }
-        for owner in &owners {
-            owner.capacity_notify.notify_waiters();
-            owner.work_notify.notify_one();
-        }
-        Ok(())
+        self.pool
+            .try_reserve(session)
+            .ok_or_else(|| match session.state() {
+                SessionState::Active => anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
+                    .context("detached session has no stream capacity"),
+                _ => session.stopped().into(),
+            })
     }
 
-    fn publish(&self, pool: &mut KeyPool<S>, session: Arc<S>, active: &mut usize) {
-        // Normal offers may fill the pool while these already-admitted streams are private.
+    /// Stage against the reusable cap without releasing the rollback slot.
+    fn stage(&self, pool: &KeyPool<S>, active: &mut usize) -> anyhow::Result<Arc<S>> {
+        let session = pool
+            .provisional
+            .get(&self.slot_id)
+            .and_then(Option::as_ref)
+            .filter(|_| self.active && self.pool.state() == PoolState::Running)
+            .ok_or_else(SessionPool::<S>::pool_closed_err)?;
+        // Normal offers can fill the pool while these sessions are private.
         if session.state() == SessionState::Active {
             if *active >= self.pool.config.max_sessions {
                 session.begin_drain();
@@ -294,7 +173,79 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
                 *active += 1;
             }
         }
-        pool.sessions.push(session);
+        Ok(session.clone())
+    }
+
+    pub fn commit(mut self) -> anyhow::Result<Arc<S>> {
+        let mut pool = self.pool.pool.lock();
+        let session = self.stage(&pool, &mut pool.active_slots())?;
+        if session.is_closed() {
+            return Err(session.stopped().into());
+        }
+        pool.provisional.remove(&self.slot_id);
+        self.active = false;
+        pool.sessions.retain(|s| !s.is_closed());
+        pool.sessions.push(session.clone());
+        drop(pool);
+        self.pool.capacity_notify.notify_waiters();
+        self.pool.work_notify.notify_one();
+        Ok(session)
+    }
+
+    /// Lock peers in address order, never a mix of parents and children.
+    /// Check the candidate under those locks, before disarming any rollback slot.
+    pub(crate) fn commit_all(
+        mut reservations: Vec<Self>,
+        candidate_error: impl FnOnce() -> Option<std::io::Error>,
+    ) -> anyhow::Result<()> {
+        reservations.sort_by_key(|r| Arc::as_ptr(&r.pool));
+        anyhow::ensure!(
+            reservations.iter().all(|r| r.pool.parent.is_some())
+                || reservations.iter().all(|r| r.pool.parent.is_none()),
+            "mixed private and shared session publication"
+        );
+        let groups = || reservations.chunk_by(|a, b| Arc::ptr_eq(&a.pool, &b.pool));
+        let owners: Vec<_> = groups().map(|group| group[0].pool.clone()).collect();
+        let mut pools: Vec<_> = owners.iter().map(|owner| owner.pool.lock()).collect();
+        let mut staged = Vec::with_capacity(reservations.len());
+        for (group, pool) in groups().zip(&pools) {
+            let mut active = pool.active_slots();
+            for r in group {
+                staged.push((Some(r.stage(pool, &mut active)?), false));
+            }
+        }
+        // Draining can close a carrier. Freeze every exemption before checking liveness:
+        // a later permit release must not excuse a death on an earlier carrier.
+        for (r, (member, required)) in reservations.iter().zip(&mut staged) {
+            *required = member.as_deref().is_some_and(|s| r.required(s));
+        }
+        if let Some(error) = candidate_error() {
+            return Err(error.into());
+        }
+        for (member, required) in &mut staged {
+            let closed = member.take_if(|s| s.is_closed());
+            if let (true, Some(session)) = (*required, closed) {
+                return Err(session.stopped().into());
+            }
+        }
+        let mut staged = staged.into_iter().map(|(member, _)| member);
+        for (group, pool) in groups().zip(&mut pools) {
+            pool.sessions.retain(|s| !s.is_closed());
+            for r in group {
+                pool.provisional.remove(&r.slot_id);
+            }
+            pool.sessions
+                .extend(staged.by_ref().take(group.len()).flatten());
+        }
+        for r in &mut reservations {
+            r.active = false;
+        }
+        drop(pools);
+        for owner in owners {
+            owner.capacity_notify.notify_waiters();
+            owner.work_notify.notify_one();
+        }
+        Ok(())
     }
 }
 

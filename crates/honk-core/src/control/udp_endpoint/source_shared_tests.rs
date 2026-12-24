@@ -110,6 +110,10 @@ impl Drop for MemoryTransport {
 }
 
 impl PacketTransport for MemoryTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.torn.load(Ordering::SeqCst)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         "127.0.0.1:1".parse().unwrap()
     }
@@ -202,9 +206,6 @@ impl MultiTargetTransport for MemoryTransport {
 
     fn budget_exhausted(&self) -> bool {
         self.spent.load(Ordering::Acquire)
-    }
-    fn frame_stream_torn(&self) -> bool {
-        self.torn.load(Ordering::SeqCst)
     }
 }
 

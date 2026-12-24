@@ -275,7 +275,7 @@ fn check_sans(cases: &[(&str, &str, bool)]) {
                     &quiche::ConnectionId::from_ref(b"client01"),
                     CLIENT,
                     SERVER,
-                    chrome.then_some(1200),
+                    chrome.then_some(super::super::config::PacketMtu::symmetric(1200)),
                 )
                 .unwrap();
             let mut pipe = Pipe::with_client(conn, &mut peer);

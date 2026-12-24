@@ -160,7 +160,7 @@ impl RouteRuntime {
 
     /// Intrinsic UDP capability of the entire captured hop sequence.
     pub fn udp_capable(&self) -> bool {
-        crate::descriptor::tunneled_hops_carry_udp(self.hops(), |hop| Some(hop.node.as_ref()))
+        crate::descriptor::udp_carrier_index(self.hops(), |hop| Some(hop.node.as_ref())).is_some()
     }
 
     /// The hop runtimes, entry first.

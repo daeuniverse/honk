@@ -357,17 +357,20 @@ async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
     let (carrier, mut peer) = tokio::io::duplex(26);
     let handler = crate::proxy::RegisteredProtocol::VLess(Arc::new(VLessHandler::new()));
     let transport = handler
-        .dial_chain_packet(
+        .prepare_chain_packet(
             runtime,
-            Box::new(carrier),
-            target,
-            None,
+            Some(Box::new(carrier)),
+            (target, None),
             crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
             UdpExit {
                 index: 1,
                 tls_handoff: false,
             },
+            false,
         )
+        .await
+        .unwrap()
+        .commit()
         .await
         .unwrap();
     let current = AtomicBool::new(true);
@@ -417,10 +420,18 @@ async fn connected_checked_send_cancels_before_first_byte_and_keeps_writer() {
         crate::proxy::io_packet_rejection(&error),
         Some(crate::proxy::PacketRejection::Cancelled),
     );
+    let admitted = AtomicBool::new(false);
     transport
-        .send_packet_checked(b"next", &|| true)
+        .start_send(crate::proxy::PacketSend {
+            destination: None,
+            data: b"next",
+            confirmed: true,
+            admitted: Some(&admitted),
+            current: Some(&|| true),
+        })
         .await
         .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
     let mut frame = [0; 6];
     wire.read_exact(&mut frame).await.unwrap();
     assert_eq!(&frame, b"\0\x04next");
@@ -529,4 +540,38 @@ async fn connected_transport_reports_its_native_datagram_limit() {
     let carrier =
         VlessConnectedTransport::new(Box::new(stream), "127.0.0.1:443".parse().unwrap(), None);
     assert_eq!(carrier.max_payload_size(), 8190);
+}
+
+#[tokio::test]
+async fn chained_ss_udp_retires_a_torn_native_frame() {
+    use crate::runtime::OutboundRuntimeRegistry;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let front = Node::from_share_link(
+        "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443?security=none&udp=1#entry",
+    )
+    .unwrap();
+    let exit = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
+    let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+    let id = via.id;
+    let generation = OutboundRuntimeRegistry::build(&[via, front, exit]).unwrap();
+    let runtime = generation.get(&id).unwrap();
+    let target = "192.0.2.7:53".parse().unwrap();
+    let codec = crate::proxy::shadowsocks::SsExit::new(runtime.chain_hops(), target, None).unwrap();
+    let (client, _peer) = tokio::io::duplex(1);
+    let carrier = VlessConnectedTransport::new(Box::new(client), codec.server().0, Some(false));
+    let io = codec.attach(Arc::new(carrier), 0, false);
+    let admitted = AtomicBool::new(false);
+    {
+        let mut send =
+            std::pin::pin!(io.send_to_checked(target, None, b"query", Some(&admitted), &|| true));
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+    }
+    assert!(admitted.load(Ordering::Acquire));
+    assert!(io.frame_stream_torn());
+    assert!(!io.send_usable().await);
+    let err = io
+        .send_to_checked(target, None, b"retry", None, &|| true)
+        .await
+        .unwrap_err();
+    assert!(io.is_interruption(&err));
 }

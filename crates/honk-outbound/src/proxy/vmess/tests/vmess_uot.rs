@@ -31,6 +31,18 @@ async fn read_upload(wire: &mut TcpStream) -> Vec<u8> {
     header
 }
 
+async fn discard<T: ?Sized>(listener: &TcpListener, loser: crate::proxy::PreparedUdpTransport<T>) {
+    let (mut idle, _) = listener.accept().await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(idle.read_u8().now_or_never().is_none());
+    drop(loser);
+    assert_eq!(
+        idle.read(&mut [0]).await.unwrap(),
+        0,
+        "uncommitted VMess header"
+    );
+}
+
 #[tokio::test]
 async fn checked_route_and_shared_exit_preserve_wire_and_hop() {
     for shared in [false, true] {
@@ -46,6 +58,37 @@ async fn checked_route_and_shared_exit_preserve_wire_and_hop() {
             let id = via.id;
             let generation = Arc::new(OutboundRuntimeRegistry::build(&[front, via, exit]).unwrap());
             let registry = ProxyRegistry::default_resolver().unwrap();
+            let source = async || {
+                let context = SharedSourceContext {
+                    domain_id: 1,
+                    client: target(),
+                    reply_destination: None,
+                    packet_source: None,
+                };
+                let r = generation.get(&id).unwrap();
+                registry
+                    .prepare_shared_source(r, target(), None, LIMIT, false, context)
+                    .await
+                    .unwrap()
+            };
+            if shared {
+                discard(&listener, source().await).await;
+            } else {
+                for speculative in [false, true] {
+                    let loser = registry
+                        .prepare_udp_route(
+                            generation.clone(),
+                            &route,
+                            target(),
+                            None,
+                            LIMIT,
+                            speculative,
+                        )
+                        .await
+                        .unwrap();
+                    discard(&listener, loser).await;
+                }
+            }
             let peer = async {
                 let (mut wire, _) = listener.accept().await.unwrap();
                 let header = read_upload(&mut wire).await;
@@ -56,18 +99,7 @@ async fn checked_route_and_shared_exit_preserve_wire_and_hop() {
             };
             let client = async {
                 let t: Arc<dyn PacketTransport> = if shared {
-                    let context = SharedSourceContext {
-                        domain_id: 1,
-                        client: target(),
-                        reply_destination: None,
-                        packet_source: None,
-                    };
-                    let r = generation.get(&id).unwrap();
-                    let p = registry
-                        .prepare_shared_source(r, target(), None, LIMIT, false, context)
-                        .await
-                        .unwrap();
-                    p.commit().await.unwrap()
+                    source().await.commit().await.unwrap()
                 } else {
                     registry
                         .dial_udp_route(generation.clone(), &route, target(), None, LIMIT)

@@ -233,91 +233,87 @@ mod tests {
         ))
         .unwrap();
         let target: SocketAddr = "198.51.100.9:443".parse().unwrap();
-        let transport = ProxyRegistry::default_resolver()
-            .unwrap()
-            .dial_udp_transport(&node, target, None, Duration::from_secs(2))
+        let exit =
+            Node::from_share_link("ss://YWVzLTEyOC1nY206dGVzdA@192.0.2.3:8888#exit").unwrap();
+        let via = Node::chain_from_nodes("via", &[&node, &exit]).unwrap();
+        let registry = ProxyRegistry::default_resolver().unwrap();
+        let timeout = Duration::from_secs(2);
+        let direct = registry
+            .dial_udp_transport(&node, target, None, timeout)
             .await
             .unwrap();
-        let root = MemoryBudget::new(24 << 20);
-        let cap = MemoryBudget::new(root.limit() / 4);
-        let mut slots = ReceiveSlots::new();
-        let t0 = tokio::time::Instant::now();
-        // Bare mode requires BARE_GROW_STREAK=2 consecutive backlogged full reads before growing 1 -> 4.
-        assert_eq!(
-            slots.grow(
-                Some(&*transport),
-                1,
-                || true,
-                Some(&root),
-                Some(&cap),
-                true,
-                Some(t0)
-            ),
-            1
-        );
-        assert_eq!(cap.used(), 0);
-        assert_eq!(
-            slots.grow(
-                Some(&*transport),
-                1,
-                || true,
-                Some(&root),
-                Some(&cap),
-                true,
-                Some(t0)
-            ),
-            4
-        );
-        let grown = cap.used();
-        assert!(
-            grown >= 3 * budget::SLOT_BYTES,
-            "grown tier-0 must charge >= 192 KiB: {grown}"
-        );
-        // Bare mode must NOT grow past 4 slots even under continuous backlog.
-        let width = slots.buffers().len();
-        assert_eq!(
-            slots.grow(
-                Some(&*transport),
-                width,
-                || true,
-                Some(&root),
-                Some(&cap),
-                true,
-                Some(t0)
-            ),
-            4
-        );
-        assert_eq!(cap.used(), grown);
-        // Advance 11s (>= BARE_SHRINK_IDLE 10s), receive a non-full trickle read -> shrinks and
-        // drops BOTH ReceiveSlots.grants AND gro::Queue.credits (0 B retained!).
-        tokio::time::advance(Duration::from_secs(11)).await;
-        let t1 = tokio::time::Instant::now();
-        assert_eq!(slots.poll_shrink(Some(&*transport), 1, || false, t1), 1);
-        assert_eq!(
-            cap.used(),
-            0,
-            "SsUdpTransport GRO must release Arc<BufferCharge> on poll_shrink (leaked {} B)",
-            cap.used()
-        );
-        assert_eq!(root.used(), 0);
-        // Deliver 1 reply AFTER poll_shrink on the shrunk 1-slot receiver and verify budget
-        // stays at 0 B while GRO delivers the packet cleanly without retaining slab memory.
-        transport.send_packet(b"post-shrink").await.unwrap();
-        let mut wire = [0u8; 256];
-        let (wire_len, client_peer) = remote.recv_from(&mut wire).await.unwrap();
-        remote
-            .send_to(&wire[..wire_len], client_peer)
+        let id = via.id;
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&[node, exit, via]).unwrap());
+        let chain = registry
+            .dial_udp_transport_runtime(generation, id, target, None, timeout)
             .await
             .unwrap();
-        assert_eq!(transport.recv_packets(slots.buffers()).await.unwrap(), 1);
-        assert_eq!(
-            slots.buffers()[0].take_packet().unwrap(),
-            Some((&b"post-shrink"[..], target))
-        );
-        assert_eq!(slots.funded_slots(), 1);
-        assert_eq!(cap.used(), 0);
-        assert_eq!(root.used(), 0);
-        drop((slots, transport, remote));
+        for transport in [direct, chain] {
+            let root = MemoryBudget::new(24 << 20);
+            let cap = MemoryBudget::new(root.limit() / 4);
+            let mut slots = ReceiveSlots::new();
+            let t0 = tokio::time::Instant::now();
+            // Two full reads unlock the bare tier; sustained pressure cannot grow it further.
+            let mut grow = |width| {
+                slots.grow(
+                    Some(&*transport),
+                    width,
+                    || true,
+                    Some(&root),
+                    Some(&cap),
+                    true,
+                    Some(t0),
+                )
+            };
+            assert_eq!(grow(1), 1);
+            assert_eq!(cap.used(), 0);
+            assert_eq!(grow(1), 4);
+            let grown = cap.used();
+            assert!(grown >= 3 * budget::SLOT_BYTES, "tier-0 charge: {grown}");
+            let width = slots.buffers().len();
+            assert_eq!(
+                slots.grow(
+                    Some(&*transport),
+                    width,
+                    || true,
+                    Some(&root),
+                    Some(&cap),
+                    true,
+                    Some(t0)
+                ),
+                4
+            );
+            assert_eq!(cap.used(), grown);
+            // Advance 11s (>= BARE_SHRINK_IDLE 10s), receive a non-full trickle read -> shrinks and
+            // drops BOTH ReceiveSlots.grants AND gro::Queue.credits (0 B retained!).
+            tokio::time::advance(Duration::from_secs(11)).await;
+            let t1 = tokio::time::Instant::now();
+            assert_eq!(slots.poll_shrink(Some(&*transport), 1, || false, t1), 1);
+            assert_eq!(
+                cap.used(),
+                0,
+                "SsUdpTransport GRO must release Arc<BufferCharge> on poll_shrink (leaked {} B)",
+                cap.used()
+            );
+            assert_eq!(root.used(), 0);
+            // Deliver 1 reply AFTER poll_shrink on the shrunk 1-slot receiver and verify budget
+            // stays at 0 B while GRO delivers the packet cleanly without retaining slab memory.
+            transport.send_packet(b"post-shrink").await.unwrap();
+            let mut wire = [0u8; 256];
+            let (wire_len, client_peer) = remote.recv_from(&mut wire).await.unwrap();
+            remote
+                .send_to(&wire[..wire_len], client_peer)
+                .await
+                .unwrap();
+            assert_eq!(transport.recv_packets(slots.buffers()).await.unwrap(), 1);
+            assert_eq!(
+                slots.buffers()[0].take_packet().unwrap(),
+                Some((&b"post-shrink"[..], target))
+            );
+            assert_eq!(slots.funded_slots(), 1);
+            assert_eq!(cap.used(), 0);
+            assert_eq!(root.used(), 0);
+        }
     }
 
     async fn turn(

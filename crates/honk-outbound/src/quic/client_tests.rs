@@ -366,7 +366,7 @@ async fn adaptive_profile_updates_live_connection_windows() {
     .unwrap();
     let slot = crate::runtime::QuicRuntime::new(false, Default::default());
     let profiles = slot.flow_control_profiles();
-    let client = QuicClient::for_runtime("127.0.0.1", addr.port(), config, Some(&slot));
+    let client = QuicClient::for_runtime("127.0.0.1", addr.port(), config, Some((&slot, false)));
     drop(slot);
     let (conn, state) = client
         .connection_with(Duration::from_secs(1), |_| async {

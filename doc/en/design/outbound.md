@@ -175,7 +175,7 @@ is not interchangeable with missing UDP support.
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
 | `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
-| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through a Trojan, VMess UoT v2, native VLESS or QUIC exit; a configured Trojan or VMess UoT v2 exit also supports shared sources |
+| `chain` | Each hop after the entry uses the preceding hop’s stream or datagrams. See [Proxy chains](#proxy-chains) | UDP exits include Shadowsocks, Trojan, VMess UoT v2, native VLESS and QUIC. Configured chains can share a source association with a Shadowsocks, Trojan or VMess UoT v2 exit. |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -1285,13 +1285,19 @@ admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
 
+A UDP chain of two to four hops can end in one or more Shadowsocks servers. `descriptor::udp_carrier_index` identifies the hop that sends UDP to the first of these servers. In an all-Shadowsocks chain, the entry sends UDP to the second hop. The sending hop checks the next server’s port against its UDP policy.
+
+honk seals the datagram from the exit back toward the sending hop. The innermost layer names the application destination. Each outer layer names the next server, so the preceding hop can resolve an unpinned name. The sending hop’s payload limit includes all headers and padding.
+
+honk opens replies from the outermost layer inward. At each layer it checks the server port, verifies the address for numeric or pinned servers and authenticates the payload. The innermost layer supplies the reply source. Configured chains with a Shadowsocks exit can share a UDP association across destinations for the same client source.
+
 For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply
 validation. Eligible tunneled VLESS uses native framing even with `auto`.
 
 `descriptor::carries_udp(UdpPath)` checks `Own(node)` for a node or one-hop
 collapse and `Tunneled { exit }` for terminal framing in a multi-hop path.
-On a stream-only UDP path, even the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
+For chains that use streams throughout and end in Trojan, VMess UoT v2 or native VLESS, the entry also needs to support dialing over an existing stream. honk checks that each hop provides the transport the next hop needs and that the required handlers are available.
 Configured chains with Trojan or eligible VMess UoT v2 exits expose the `tunneled_shared` slot. Their installed
 source association owns one receiver and its original path admission, while
 endpoint views settle per-flow Score. Multi-hop group routes and tunneled VLESS
@@ -1311,8 +1317,8 @@ A group [`exit`](../reference/groups.md#exit) turns a selected leaf into a route
 selection path, innermost first. Only adjacent equal hops collapse. A route is a
 selection result, not a configured node, so it has no `NodeRuntime`.
 `ProxyRegistry::dial_ref` sends `DialRef::Route` to
-`ChainHandler::dial_route_tcp`, and `ProxyRegistry::dial_udp_route` sends UDP to
-`ChainHandler::dial_route_udp`, both over a `RouteRuntime`
+`ChainHandler::dial_route_tcp`, and `ProxyRegistry::prepare_udp_route` sends UDP to
+`ChainHandler::prepare_route_udp`, both over a `RouteRuntime`
 (`src/runtime/route.rs`), which borrows the hop runtimes of the generation that dials it. Each generation
 caches at most `MAX_ROUTE_RUNTIMES` (4096) of them and dials past that limit
 over an uncached one. The hop-by-hop rules above apply unchanged. Routes skip

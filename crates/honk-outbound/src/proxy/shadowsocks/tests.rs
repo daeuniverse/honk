@@ -1,8 +1,12 @@
+mod chain;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) mod native;
 pub(super) mod peer;
 
 use super::*;
+use crate::test_support::chain_relay::{
+    LEGACY_METHODS, LegacyPeer, PASSWORD, legacy_node, wire_addr, wire_domain,
+};
 use crate::test_support::{
     TCP_TARGET, TCP_TARGET_HEADER, assert_legacy_bulk_echo, mock_legacy_tcp_server,
 };
@@ -524,99 +528,7 @@ async fn test_dial_udp_transport_legacy_end_to_end() {
     assert_eq!(&buf[..n], &[b'A'; 1200]);
 }
 
-/// Independent legacy-AEAD wire peer for the shared-association tests:
-/// `salt | AEAD(HKDF-SHA1(key, salt, "ss-subkey"))(addr | payload)` with a
-/// zero nonce, framed without the production UDP codec.
-struct LegacyPeer {
-    method: &'static str,
-    key: Vec<u8>,
-}
-
-impl LegacyPeer {
-    fn new(method: &'static str, password: &str) -> Self {
-        use md5::{Digest, Md5};
-        let key_len = if method == "aes-128-gcm" { 16 } else { 32 };
-        let (mut key, mut prev) = (Vec::new(), Vec::new());
-        while key.len() < key_len {
-            prev.extend_from_slice(password.as_bytes());
-            prev = Md5::digest(&prev).to_vec();
-            key.extend_from_slice(&prev);
-        }
-        key.truncate(key_len);
-        Self { method, key }
-    }
-
-    fn salt_len(&self) -> usize {
-        self.key.len()
-    }
-
-    fn cipher(&self, salt: &[u8]) -> AeadCipher {
-        let mut subkey = vec![0u8; self.key.len()];
-        Hkdf::<Sha1>::new(Some(salt), &self.key)
-            .expand(b"ss-subkey", &mut subkey)
-            .unwrap();
-        AeadCipher::new(self.method, &subkey).unwrap()
-    }
-
-    fn seal(&self, plain: &[u8]) -> Vec<u8> {
-        let mut salt = vec![0u8; self.salt_len()];
-        rand::rng().fill_bytes(&mut salt);
-        let mut packet = salt.clone();
-        packet.extend_from_slice(&self.cipher(&salt).seal(&[0u8; 12], plain).unwrap());
-        packet
-    }
-
-    fn open(&self, packet: &[u8]) -> Vec<u8> {
-        let (salt, sealed) = packet.split_at(self.salt_len());
-        self.cipher(salt).open(&[0u8; 12], sealed).unwrap()
-    }
-}
-
-/// SOCKS5 address bytes for a socket address, written by hand.
-fn wire_addr(peer: SocketAddr) -> Vec<u8> {
-    let mut out = Vec::new();
-    match peer {
-        SocketAddr::V4(v4) => {
-            out.push(1);
-            out.extend_from_slice(&v4.ip().octets());
-        }
-        SocketAddr::V6(v6) => {
-            out.push(4);
-            out.extend_from_slice(&v6.ip().octets());
-        }
-    }
-    out.extend_from_slice(&peer.port().to_be_bytes());
-    out
-}
-
-fn wire_domain(domain: &str, port: u16) -> Vec<u8> {
-    let mut out = vec![3, domain.len() as u8];
-    out.extend_from_slice(domain.as_bytes());
-    out.extend_from_slice(&port.to_be_bytes());
-    out
-}
-
-const LEGACY_METHODS: [&str; 3] = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"];
-const PASSWORD: &str = "shared-source-password";
 const STEP: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn legacy_node(server: SocketAddr, method: &str) -> Node {
-    let mut node = Node {
-        name: "test-ss-shared".into(),
-        address: server.ip().to_string(),
-        port: server.port(),
-        outbound: honk_config::node::OutboundConfig::Shadowsocks(
-            honk_config::node::ShadowsocksConfig {
-                encryption: Some(method.into()),
-                password: Some(PASSWORD.into()),
-                ..Default::default()
-            },
-        ),
-        ..Default::default()
-    };
-    node.id = node.derive_id();
-    node
-}
 
 struct Shared {
     server: tokio::net::UdpSocket,

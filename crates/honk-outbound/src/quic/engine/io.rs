@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use socket2::SockAddr;
 use tokio::io::{Interest, unix::AsyncFd};
 
+use super::config::{DEFAULT_RECV_UDP_PAYLOAD_SIZE, DEFAULT_SEND_UDP_PAYLOAD_SIZE, PacketMtu};
 use super::{core::QuicConnCore, driver::Shared, tx::TxBatch};
 use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
@@ -546,16 +547,24 @@ impl DriverIo {
         self
     }
 
-    pub(super) fn packet_mtu(&self, budget: u16) -> Option<u16> {
+    pub(super) fn packet_mtu(&self, budget: Option<u16>) -> Option<PacketMtu> {
         let Carrier::Packet(io) = &self.carrier else {
             return None;
         };
-        Some(
-            budget
-                .min(io.transport.max_payload_size())
-                .min(65_527)
-                .saturating_sub(self.filter.as_ref().map_or(0, |f| f.lock().overhead())),
-        )
+        let cap = io
+            .transport
+            .max_payload_size()
+            .min(DEFAULT_RECV_UDP_PAYLOAD_SIZE);
+        let overhead = self.filter.as_ref().map_or(0, |f| f.lock().overhead());
+        let limit = |default| budget.unwrap_or(default).min(cap).saturating_sub(overhead);
+        let send = limit(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
+        // A routed peer can send a 1280-byte handshake before learning our transport parameters.
+        let recv = if io.outer_hop.is_some() {
+            limit(DEFAULT_RECV_UDP_PAYLOAD_SIZE)
+        } else {
+            send
+        };
+        Some(PacketMtu { send, recv })
     }
 
     pub(super) fn supports_gso(&self) -> bool {

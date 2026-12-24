@@ -55,6 +55,7 @@ struct ReservedTestSession {
     stream_permits: Arc<tokio::sync::Semaphore>,
     capacity: usize,
     // Release after taking a stale capacity snapshot, before the caller can park.
+    before_count: Mutex<Option<Arc<std::sync::Barrier>>>,
     release_on_check: Mutex<Option<SessionPermit<Self>>>,
     // Occupy the last slot after offer's snapshot but before its reservation.
     compete_on_reserve: AtomicBool,
@@ -67,6 +68,7 @@ impl ReservedTestSession {
             draining: AtomicBool::new(false),
             stream_permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
             capacity,
+            before_count: Mutex::default(),
             release_on_check: Mutex::new(None),
             compete_on_reserve: AtomicBool::new(false),
         })
@@ -75,6 +77,10 @@ impl ReservedTestSession {
 
 impl ManagedSession for ReservedTestSession {
     fn active_streams(&self) -> usize {
+        if let Some(gate) = self.before_count.lock().take() {
+            gate.wait();
+            gate.wait();
+        }
         let active = self.capacity - self.stream_permits.available_permits();
         drop(self.release_on_check.lock().take());
         active
@@ -116,4 +122,22 @@ impl ManagedSession for ReservedTestSession {
         }
         Some(SessionPermit::new(Arc::clone(self), permit))
     }
+}
+
+use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
+
+fn capture() -> (FlowObserver, Arc<Mutex<Vec<FlowEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&events);
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 7,
+            attempt_id: Some(uuid::Uuid::new_v4()),
+            lookup_id: None,
+            dns_purpose: "proxy_server",
+        },
+        Arc::new(move |_, event| output.lock().push(event)),
+    );
+    (observer, events)
 }

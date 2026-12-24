@@ -465,7 +465,7 @@ async fn speculative_quic_publish_keeps_a_concurrent_incumbent() {
     let detached = Arc::new(FakeQuicClient::default());
     let detached_weak = Arc::downgrade(&detached);
 
-    runtime.publish_client(detached).await.unwrap();
+    runtime.publish_client(detached, |_| {}).await.unwrap();
 
     assert!(detached_weak.upgrade().is_none());
     let selected: Arc<FakeQuicClient> = runtime
@@ -484,7 +484,7 @@ async fn cancelled_quic_publish_before_slot_lock_changes_nothing() {
     let detached_weak = Arc::downgrade(&detached);
     let publish = tokio::spawn({
         let runtime = Arc::clone(&runtime);
-        async move { runtime.publish_client(detached).await }
+        async move { runtime.publish_client(detached, |_| {}).await }
     });
     tokio::task::yield_now().await;
 

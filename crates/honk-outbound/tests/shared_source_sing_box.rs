@@ -1,7 +1,6 @@
 //! Shared-source UDP against REAL sing-box inbounds (Shadowsocks legacy and
 //! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX, VMess UoT v2, and
-//! Trojan and VMess through a
-//! chain fronted by the SOCKS5 inbound), through the public
+//! chains with SOCKS5, SS and VLESS Vision entries), through the public
 //! `ProxyRegistry::prepare_shared_source` entry. Needs only `sing-box` (`HONK_SING_BOX_BIN`
 //! or PATH); every listener and peer is loopback.
 //!
@@ -117,6 +116,7 @@ fn protos(cert: &str, key: &str) -> Vec<Proto> {
     let mut out = Vec::new();
 
     for (name, method, password) in [
+        ("ss-aes-256-gcm", "aes-256-gcm", "interop-second"),
         ("ss-aes-128-gcm", "aes-128-gcm", "interop-password"),
         (
             "ss2022-blake3-aes-128-gcm",
@@ -197,6 +197,22 @@ fn protos(cert: &str, key: &str) -> Vec<Proto> {
     {
         use honk_config::node::{VlessMultiplex, VlessUdpEncoding};
         let port = free_port();
+        let mut vision = Node::from_share_link(&format!(
+            "vless://{UUID}@127.0.0.1:{port}?security=tls&flow=xtls-rprx-vision&udp=1#vision"
+        ))
+        .unwrap();
+        vision.vless_mut().unwrap().tls = tls_options();
+        vision.id = vision.derive_id();
+        out.push(Proto {
+            name: "vision",
+            inbound: listen(
+                "vless",
+                port,
+                &format!(r#""users": [{{ "uuid": "{UUID}", "flow": "xtls-rprx-vision" }}], {tls}"#),
+            ),
+            node: vision,
+        });
+        let port = free_port();
         out.push(Proto {
             name: "vmess-uot-v2",
             inbound: listen(
@@ -215,6 +231,12 @@ fn protos(cert: &str, key: &str) -> Vec<Proto> {
             ),
         });
         for (name, encoding, multiplex, mux) in [
+            (
+                "vless-native",
+                VlessUdpEncoding::Native,
+                VlessMultiplex::Off,
+                false,
+            ),
             (
                 "vless-uot-v2",
                 VlessUdpEncoding::UotV2,
@@ -510,6 +532,7 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
 
     let mut cases: Vec<(&str, Vec<Node>)> = protos
         .iter()
+        .filter(|proto| !matches!(proto.name, "vision" | "vless-native"))
         .map(|proto| (proto.name, vec![proto.node.clone()]))
         .collect();
     let hop = |name: &str| {
@@ -520,14 +543,106 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
             .node
             .clone()
     };
-    let (front, exit) = (hop("socks5"), hop("trojan"));
-    let via = Node::chain_from_nodes("via", &[&front, &exit]).expect("bind UDP chain");
-    cases.push(("trojan via socks5 chain", vec![via, front, exit]));
+    let ss = "ss-aes-128-gcm";
+    let ss2022 = "ss2022-blake3-aes-128-gcm";
+    for (name, names) in [
+        ("trojan via socks5 chain", &["socks5", "trojan"][..]),
+        #[cfg(feature = "rprx")]
+        ("vmess-uot-v2 via socks5 chain", &["socks5", "vmess-uot-v2"]),
+        ("SS via SOCKS5", &["socks5", ss]),
+        ("SS2022 via SS", &[ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("SS2022 via Vision", &["vision", ss2022]),
+        (
+            "SOCKS5 / Trojan / SS2022",
+            &["socks5", "trojan", ss2022][..],
+        ),
+        (
+            "SOCKS5 / Trojan / SS / SS2022",
+            &["socks5", "trojan", ss, ss2022],
+        ),
+        (
+            "SS / SOCKS5 / Trojan / SS2022",
+            &[ss, "socks5", "trojan", ss2022],
+        ),
+        (
+            "SOCKS5 / SS / SS / SS2022",
+            &["socks5", ss, "ss-aes-256-gcm", ss2022],
+        ),
+        ("Trojan / SS / SS2022", &["trojan", ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("VLESS native / SS / SS2022", &["vless-native", ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("VLESS UoT / SS / SS2022", &["vless-uot-v2", ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("SS / VLESS native / SS2022", &[ss, "vless-native", ss2022]),
+        #[cfg(feature = "rprx")]
+        ("SS / VMess / SS2022", &[ss, "vmess-uot-v2", ss2022]),
+        ("SOCKS5 / SS / SS2022", &["socks5", ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("Vision / SS / SS2022", &["vision", ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        (
+            "Vision / Trojan / SS / SS2022",
+            &["vision", "trojan", ss, ss2022],
+        ),
+    ] {
+        let mut nodes: Vec<_> = names.iter().map(|name| hop(name)).collect();
+        let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>()).unwrap();
+        nodes.insert(0, via);
+        cases.push((name, nodes));
+    }
     #[cfg(feature = "rprx")]
     {
-        let (front, exit) = (hop("socks5"), hop("vmess-uot-v2"));
-        let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
-        cases.push(("vmess-uot-v2 via socks5 chain", vec![via, front, exit]));
+        use honk_config::group::Group;
+        use honk_outbound::alive::{IpVersion, ProbeDomain};
+        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+        let nodes = [hop("vision"), hop("trojan"), hop(ss), hop(ss2022)];
+        let groups = [
+            Group {
+                name: "first".into(),
+                nodes: vec![nodes[0].id],
+                exit: Some(nodes[1].name.clone()),
+                ..Default::default()
+            },
+            Group {
+                name: "second".into(),
+                groups: vec!["first".into()],
+                exit: Some(nodes[2].name.clone()),
+                ..Default::default()
+            },
+            Group {
+                name: "route".into(),
+                groups: vec!["second".into()],
+                exit: Some(nodes[3].name.clone()),
+                ..Default::default()
+            },
+        ];
+        let manager = GroupManager::new(&groups, &nodes);
+        let ctx = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Udp,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+        );
+        let plan = manager.selection_plan_for_target("route", &ctx);
+        let route = plan.entries[0].route.as_deref().unwrap();
+        assert_eq!(route.hops(), nodes.each_ref().map(|node| node.id));
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let packet = ProxyRegistry::default_resolver()
+            .unwrap()
+            .dial_udp_route(generation.clone(), route, a, None, SETUP_TIMEOUT)
+            .await
+            .unwrap();
+        let data = b"group exit";
+        packet.send_packet_checked(data, &|| true).await.unwrap();
+        let mut buf = [0; 128];
+        let (len, from) = tokio::time::timeout(REPLY_TIMEOUT, packet.recv_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&buf[..len], from), (&data[..], a));
+        drop(packet);
+        generation.shutdown().await;
     }
 
     let mut matrix = Vec::new();

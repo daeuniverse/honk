@@ -1,34 +1,54 @@
 use std::{sync::Arc, time::Duration};
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use tokio::{net::TcpStream, sync::Notify};
 
 use super::runtime::{Peer, Phase};
-use super::{MAX_CARRIERS, XhttpRuntime, XhttpSession};
+use super::session::RequestOwner;
+use super::stream::Flow;
+use super::upload::UploadLane;
+use super::{XhttpRuntime, XhttpSession};
 use crate::runtime::NodeRuntime;
 use crate::runtime::flow_observation::{self, FlowObserver};
 use crate::session::{
-    DetachedSessionReservation, ManagedSession, SessionPermit, SessionState, SpeculativeCheckout,
+    DetachedSessionReservation, ManagedSession, SessionState, SpeculativeCheckout,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PhaseState {
+    #[default]
     Open,
     Committed,
     Cancelled,
 }
 
 impl PhaseState {
-    fn ensure_open(self) -> anyhow::Result<()> {
+    fn is_open(self) -> anyhow::Result<bool> {
         anyhow::ensure!(self != Self::Cancelled, "XHTTP preparation cancelled");
-        Ok(())
+        Ok(self == Self::Open)
     }
 }
 
+#[derive(Default)]
 struct State {
     phase: PhaseState,
+    download_bound: bool,
     sessions: Vec<(Arc<XhttpSession>, DetachedSessionReservation<XhttpSession>)>,
+    // Only this candidate's requests and lanes clone these usage tokens.
+    shared: Vec<(Arc<XhttpSession>, Arc<()>)>,
+    upload: Option<Arc<XhttpSession>>,
+}
+
+impl State {
+    fn select(&mut self, carrier: &Arc<XhttpSession>) {
+        let old = self.upload.replace(carrier.clone());
+        for (session, slot) in &mut self.sessions {
+            let selected = Arc::ptr_eq(session, carrier);
+            if selected || old.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+                slot.set_superseded(!selected);
+            }
+        }
+    }
 }
 
 /// One candidate's unpublished physical sessions for one peer. Shared sessions remain pool-owned.
@@ -44,15 +64,16 @@ impl PreparationState {
         Arc::new(Self {
             transport,
             peer,
-            state: Mutex::new(State {
-                phase: PhaseState::Open,
-                sessions: Vec::new(),
-            }),
+            state: Mutex::default(),
             changed: Notify::new(),
         })
     }
 
-    async fn cancelled(&self) {
+    pub(super) fn bind_download(&self) {
+        self.state.lock().download_bound = true;
+    }
+
+    pub(super) async fn cancellation_error(&self) -> anyhow::Error {
         loop {
             let changed = self.changed.notified();
             let lifecycle_changed = self.transport.lifecycle_changed.notified();
@@ -66,15 +87,11 @@ impl PreparationState {
                     || (lifecycle.is_retired() && state.phase != PhaseState::Committed)
                     || lifecycle.phase == Phase::ShuttingDown
                 {
-                    return;
+                    break;
                 }
             }
             tokio::select! { _ = changed => {}, _ = lifecycle_changed => {} }
         }
-    }
-
-    async fn cancellation_error(&self) -> anyhow::Error {
-        self.cancelled().await;
         anyhow::anyhow!("XHTTP preparation cancelled")
     }
 
@@ -83,98 +100,119 @@ impl PreparationState {
         runtime: &Arc<NodeRuntime>,
         tcp: Arc<Mutex<Option<TcpStream>>>,
         timeout: Duration,
-    ) -> anyhow::Result<(Arc<XhttpSession>, SessionPermit<XhttpSession>)> {
-        loop {
+    ) -> anyhow::Result<(Arc<XhttpSession>, RequestOwner)> {
+        // Keep a joined dial receiver across private capacity rechecks.
+        let checkout = async {
+            tokio::select! {
+                biased;
+                error = self.cancellation_error() => Err(error),
+                result = flow_observation::without(self.peer.pool.checkout_speculative()) => result,
+            }
+        };
+        tokio::pin!(checkout);
+        let mut joined = false;
+        let checkout = loop {
             let changed = self.changed.notified();
-            tokio::pin!(changed);
+            let capacity = self.peer.pool.capacity_changed();
+            tokio::pin!(changed, capacity);
             changed.as_mut().enable();
-            let (committed, sessions, closed) = {
+            capacity.as_mut().enable();
+            let mut available = None;
+            let mut watch_private = false;
+            let phase = {
                 let lifecycle = self.transport.lifecycle.lock();
                 let mut state = self.state.lock();
-                state.phase.ensure_open()?;
-                let committed = state.phase == PhaseState::Committed;
-                if !committed {
+                if state.phase.is_open()? {
                     anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
-                }
-                let closed: Vec<_> = state
-                    .sessions
-                    .extract_if(.., |(session, _)| session.state() == SessionState::Closed)
-                    .collect();
-                let sessions: [Option<Arc<XhttpSession>>; MAX_CARRIERS] =
-                    std::array::from_fn(|index| {
-                        state
-                            .sessions
-                            .get(index)
-                            .map(|(session, _)| session.clone())
+                    // Once a GET is bound, a subsequent POST must not hide its death.
+                    let bound = state.download_bound;
+                    state.sessions.retain(|(session, slot)| {
+                        !session.is_closed() || (bound && slot.required(session))
                     });
-                (committed, sessions, closed)
+                    // Draining predecessors can outlive a lane; check the whole set.
+                    for (session, _) in &state.sessions {
+                        if let Some(permit) = self.peer.pool.try_reserve(session) {
+                            let request = (session.clone(), RequestOwner::Pool { _permit: permit });
+                            if !joined {
+                                return Ok(request);
+                            }
+                            available = Some(request);
+                            break;
+                        }
+                        watch_private |= session.state() == SessionState::Active;
+                    }
+                }
+                state.phase
             };
-            drop(closed);
-            if committed {
+            if phase == PhaseState::Committed {
                 return self.peer.reserve(runtime, tcp, timeout).await;
             }
-            // Poll all private capacity notifications before checking their reservations.
-            // These sessions remain invisible to shared pool checkout until winner commit.
-            let mut wakeups: FuturesUnordered<_> = sessions
-                .iter()
-                .flatten()
-                .map(|session| session.progress.changed.notified())
-                .collect();
-            if !wakeups.is_empty() && futures_util::poll!(wakeups.next()).is_ready() {
-                continue;
+            tokio::select! {
+                biased;
+                result = &mut checkout => break result?,
+                Some(request) = std::future::ready(available) => return Ok(request),
+                _ = &mut changed => {},
+                _ = &mut capacity, if watch_private => {},
             }
-            for session in sessions.iter().flatten() {
-                if session.state() == SessionState::Active
-                    && let Some(permit) = self.peer.pool.try_reserve(session)
-                {
-                    return Ok((session.clone(), permit));
-                }
+            joined = true;
+            // A joined dial may have finished between the select's two polls.
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut checkout) {
+                break result?;
             }
-            let checkout = tokio::select! {
-                result = flow_observation::without(self.peer.pool.checkout_speculative()) => result?,
-                error = self.cancellation_error() => return Err(error),
-                _ = &mut changed => continue,
-                _ = wakeups.next(), if !wakeups.is_empty() => continue,
-            };
-            match checkout {
-                SpeculativeCheckout::Shared { session, permit } => {
-                    self.state.lock().phase.ensure_open()?;
-                    return Ok((session, permit));
-                }
-                SpeculativeCheckout::Detached(mut reservation) => {
-                    let session = tokio::select! {
-                        result = XhttpRuntime::dial(runtime.clone(), self.peer.node.clone(), tcp.clone(), timeout) => result?,
-                        _ = reservation.cancelled() => anyhow::bail!("XHTTP pool retired during preparation"),
-                        error = self.cancellation_error() => return Err(error),
-                    };
-                    let permit = reservation.attach(&session)?;
-                    let lifecycle = self.transport.lifecycle.lock();
-                    let mut state = self.state.lock();
-                    state.phase.ensure_open()?;
-                    if state.phase == PhaseState::Committed {
-                        DetachedSessionReservation::commit_all(vec![reservation])?;
-                    } else {
-                        anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
-                        state.sessions.push((session.clone(), reservation));
+        };
+        let (session, permit, private) = match checkout {
+            SpeculativeCheckout::Shared { session, permit } => (session, permit, None),
+            SpeculativeCheckout::Detached(mut reservation) => {
+                let session = tokio::select! {
+                    biased;
+                    error = self.cancellation_error() => return Err(error),
+                    _ = reservation.cancelled() => anyhow::bail!("XHTTP pool retired during preparation"),
+                    result = XhttpRuntime::dial(runtime.clone(), self.peer.node.clone(), tcp, timeout) => result?,
+                };
+                let permit = reservation.attach(&session)?;
+                (session, permit, Some(reservation))
+            }
+        };
+        let lifecycle = self.transport.lifecycle.lock();
+        let mut state = self.state.lock();
+        if state.phase.is_open()? {
+            anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
+            if let Some(mut slot) = private {
+                // After GET, new carriers are transient unless selected for upload.
+                slot.set_superseded(state.download_bound);
+                state.sessions.push((session.clone(), slot));
+                self.changed.notify_waiters();
+            } else {
+                let usage = match state.shared.iter().find(|(s, _)| Arc::ptr_eq(s, &session)) {
+                    Some((_, token)) => token.clone(),
+                    None => {
+                        let token = Arc::new(());
+                        state.shared.push((session.clone(), token.clone()));
+                        token
                     }
-                    self.changed.notify_waiters();
-                    return Ok((session, permit));
-                }
+                };
+                let owner = RequestOwner::Shared {
+                    _permit: permit,
+                    _usage: usage,
+                };
+                return Ok((session, owner));
             }
+        } else if let Some(slot) = private {
+            slot.commit()?;
         }
+        Ok((session, RequestOwner::Pool { _permit: permit }))
     }
 
-    fn cancel(&self) {
-        let sessions = {
-            let mut state = self.state.lock();
-            if state.phase != PhaseState::Open {
-                return;
-            }
-            state.phase = PhaseState::Cancelled;
-            std::mem::take(&mut state.sessions)
-        };
-        self.changed.notify_waiters();
-        drop(sessions);
+    pub(super) fn select_upload(&self, carrier: &Arc<XhttpSession>) {
+        self.state.lock().select(carrier);
+    }
+
+    pub(super) fn replace_lane(&self, lane: &mut Arc<UploadLane>, next: Arc<UploadLane>) {
+        let mut state = self.state.lock();
+        if state.phase == PhaseState::Open {
+            state.select(&next.session);
+        }
+        *lane = next;
     }
 }
 
@@ -182,7 +220,8 @@ impl PreparationState {
 pub(crate) struct XhttpPreparation {
     transport: Arc<XhttpRuntime>,
     states: Vec<Arc<PreparationState>>,
-    reused_upload: Option<(FlowObserver, Option<std::net::SocketAddr>)>,
+    observer: Option<FlowObserver>,
+    pub(super) flow: Option<Arc<Flow>>,
 }
 
 impl XhttpPreparation {
@@ -191,51 +230,44 @@ impl XhttpPreparation {
         Self {
             transport,
             states,
-            reused_upload: None,
+            observer: flow_observation::current(),
+            flow: None,
         }
     }
-    pub(super) fn select_upload(
-        &mut self,
-        preparation: &PreparationState,
-        carrier: &Arc<XhttpSession>,
-    ) {
-        if let Some(observer) = flow_observation::current()
-            && !preparation
-                .state
-                .lock()
-                .sessions
-                .iter()
-                .any(|(private, _)| Arc::ptr_eq(private, carrier))
-        {
-            self.reused_upload = Some((observer, carrier.peer));
-        }
-    }
-
     pub(crate) fn commit(mut self) -> anyhow::Result<()> {
         // The lifecycle lock fences publication against retirement and shutdown.
         let lifecycle = self.transport.lifecycle.lock();
         anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
         let mut states: Vec<_> = self.states.iter().map(|state| state.state.lock()).collect();
-        for state in &states {
-            state.phase.ensure_open()?;
-        }
-        // One validation covers every peer: a dead carrier on either side publishes neither.
-        DetachedSessionReservation::commit_all(
-            states
-                .iter_mut()
-                .flat_map(|state| std::mem::take(&mut state.sessions))
-                .map(|(_, reservation)| reservation)
-                .collect(),
-        )?;
+        let mut reservations = Vec::new();
+        let mut reused_upload = None;
         for state in &mut states {
-            state.phase = PhaseState::Committed;
+            anyhow::ensure!(state.phase.is_open()?, "XHTTP already committed");
+            reservations.extend(state.sessions.drain(..).map(|(_, slot)| slot));
+            let upload = state.upload.take();
+            state.shared.retain(|(session, usage)| {
+                let selected = upload.as_ref().is_some_and(|s| Arc::ptr_eq(s, session));
+                if selected {
+                    reused_upload = Some(session.peer);
+                }
+                selected || Arc::strong_count(usage) > 1
+            });
         }
-        drop(states);
-        for state in &self.states {
-            state.changed.notify_waiters();
+        // A failed POST latches its error before releasing its last permit.
+        // Read it after freezing both shared and private uses, before checking liveness.
+        let mut required = states.iter().flat_map(|state| &state.shared);
+        DetachedSessionReservation::commit_all(reservations, || {
+            let failure = self.flow.as_deref().and_then(Flow::error);
+            failure
+                .or_else(|| required.find_map(|(s, _)| s.is_failed_terminal().then(|| s.stopped())))
+        })?;
+        for (mut state, peer) in states.into_iter().zip(&self.states) {
+            state.phase = PhaseState::Committed;
+            state.shared.clear();
+            peer.changed.notify_waiters();
         }
         drop(lifecycle);
-        if let Some((observer, peer)) = self.reused_upload.take() {
+        if let Some((observer, peer)) = self.observer.take().zip(reused_upload) {
             observer.attached(peer);
         }
         Ok(())
@@ -244,8 +276,15 @@ impl XhttpPreparation {
 
 impl Drop for XhttpPreparation {
     fn drop(&mut self) {
-        for state in &self.states {
-            state.cancel();
+        for peer in &self.states {
+            let mut state = peer.state.lock();
+            if state.phase == PhaseState::Open {
+                let pending = std::mem::take(&mut *state);
+                state.phase = PhaseState::Cancelled;
+                drop(state);
+                peer.changed.notify_waiters();
+                drop(pending);
+            }
         }
     }
 }

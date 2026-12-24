@@ -336,6 +336,14 @@ impl AnyTlsPool {
         }
     }
 
+    pub(crate) fn private(&self) -> anyhow::Result<Self> {
+        Ok(Self {
+            sessions: self.sessions.private()?,
+            padding: Arc::default(),
+            inbound_payload_budget: self.inbound_payload_budget.clone(),
+        })
+    }
+
     fn padding_state(&self) -> Arc<PaddingState> {
         Arc::clone(&self.padding)
     }

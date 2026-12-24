@@ -325,7 +325,9 @@ pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
     config: Arc<QuicClientConfig>,
-    prefix: Option<Arc<crate::proxy::PacketPrefix>>,
+    // Detachment belongs to the client, never to the cached route prefix:
+    // a cold dial must also isolate QUIC hops nested under its packet carrier.
+    prefix: Option<(Arc<crate::proxy::PacketPrefix>, AtomicBool)>,
     udp_filter_factory: Option<Arc<dyn Fn() -> Box<dyn UdpFilter> + Send + Sync>>,
     flow_control_profiles: Arc<AdaptiveFlowProfiles>,
     // A cold dial remains single-flight while the embedder calls outside the state lock.

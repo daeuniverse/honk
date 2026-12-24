@@ -1,10 +1,9 @@
 use super::preparation::PreparationState;
 use super::request::{RequestTemplate, ResolvedMode, sample};
-use super::session::connect;
+use super::session::{RequestOwner, connect};
 use super::stream::{Flow, FlowPermit, FlushBarriers, XhttpStream};
 use super::upload::{
-    RequestContext, Upload, UploadLane, UploadRequest, carrier_closed, packet_upload,
-    streaming_upload,
+    RequestContext, Upload, UploadLane, UploadRequest, packet_upload, streaming_upload,
 };
 use super::{MAX_CARRIERS, MAX_REQUESTS, STREAM_WRITE, XhttpPreparation, XhttpSession};
 use crate::proxy::{
@@ -12,7 +11,7 @@ use crate::proxy::{
     transport::{MaybeTls, maybe_tls_wrap_concrete},
 };
 use crate::runtime::NodeRuntime;
-use crate::session::{OpenError, SessionPermit, SessionPool, SessionPoolConfig};
+use crate::session::{ManagedSession, OpenError, SessionPool, SessionPoolConfig};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use honk_config::node::Node;
@@ -78,7 +77,7 @@ impl Peer {
         runtime: &Arc<NodeRuntime>,
         tcp: Arc<Mutex<Option<TcpStream>>>,
         timeout: Duration,
-    ) -> anyhow::Result<(Arc<XhttpSession>, SessionPermit<XhttpSession>)> {
+    ) -> anyhow::Result<(Arc<XhttpSession>, RequestOwner)> {
         let runtime = runtime.clone();
         let node = self.node.clone();
         let admission = self
@@ -88,7 +87,12 @@ impl Peer {
         admission
             .scope(self.pool.open_with(
                 move || XhttpRuntime::dial(runtime, node, tcp, timeout),
-                |session, permit| std::future::ready(Ok::<_, OpenError>((session, permit))),
+                |session, permit| {
+                    std::future::ready(Ok::<_, OpenError>((
+                        session,
+                        RequestOwner::Pool { _permit: permit },
+                    )))
+                },
             ))
             .await
     }
@@ -101,6 +105,7 @@ pub(crate) struct XhttpRuntime {
     download: Option<Peer>,
     // Leave room for uploads: GET-only packet flows cannot consume every request slot.
     flows: Arc<Semaphore>,
+    flow_owner: Option<Arc<Self>>,
     admission: tokio::sync::Mutex<()>,
     pub(super) lifecycle: Mutex<Lifecycle>,
     pub(super) lifecycle_changed: Notify,
@@ -122,10 +127,35 @@ impl XhttpRuntime {
     }
 
     pub(super) fn with_download(node: &Node, download: Option<Node>) -> Arc<Self> {
+        Self::with_peers(Peer::new(node.clone()), download.map(Peer::new), None)
+    }
+
+    pub(crate) fn private(self: &Arc<Self>) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
+        let lease = |p: &Peer| -> anyhow::Result<Peer> {
+            Ok(Peer {
+                pool: p.pool.private()?,
+                ..p.clone()
+            })
+        };
+        let upload = lease(&self.upload)?;
+        let download = self.download.as_ref().map(lease).transpose()?;
+        Ok(Self::with_peers(upload, download, Some(self.clone())))
+    }
+
+    fn with_peers(
+        upload: Peer,
+        download: Option<Peer>,
+        flow_owner: Option<Arc<Self>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            upload: Peer::new(node.clone()),
-            download: download.map(Peer::new),
-            flows: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            upload,
+            download,
+            flows: flow_owner.as_ref().map_or_else(
+                || Arc::new(Semaphore::new(MAX_REQUESTS)),
+                |owner| owner.flows.clone(),
+            ),
+            flow_owner,
             admission: tokio::sync::Mutex::new(()),
             lifecycle: Mutex::new(Lifecycle {
                 phase: Phase::Running,
@@ -303,13 +333,14 @@ impl XhttpRuntime {
             .scope_tasks(
                 async {
                     tokio::select! {
-                        result = self.open_inner(runtime, tcp, timeout, state, download, &mut preparation) => result,
+                        result = self.open_inner(runtime, tcp, timeout, state, download) => result,
                         _ = self.retired() => anyhow::bail!("XHTTP runtime retired"),
                     }
                 }
                 .boxed(),
             )
             .await?;
+        preparation.flow = Some(stream.flow.clone());
         Ok((stream, preparation))
     }
 
@@ -320,8 +351,7 @@ impl XhttpRuntime {
         timeout: Duration,
         preparation: Arc<PreparationState>,
         download_preparation: Option<Arc<PreparationState>>,
-        publication: &mut XhttpPreparation,
-    ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
+    ) -> anyhow::Result<Box<XhttpStream>> {
         // GET plus its reserved upload lane are one logical admission unit.
         let admission_guard = self.admission.lock().await;
         anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
@@ -332,7 +362,7 @@ impl XhttpRuntime {
             .map_err(|_| anyhow::Error::new(crate::proxy::PacketRejection::Capacity))?;
         let flow_permit = FlowPermit {
             permit: Some(flow_permit),
-            transport: self.clone(),
+            transport: self.flow_owner.as_ref().unwrap_or(self).clone(),
         };
         let template = self.upload.template()?;
         let session = match template.mode {
@@ -359,34 +389,28 @@ impl XhttpRuntime {
             timeout,
             preparation: get_preparation,
         };
+        let streaming_post = async || {
+            context
+                .request_with_retry(template.request(&session, None, true, None)?, false, None)
+                .await
+        };
         let (download, upload) = match template.mode {
-            ResolvedMode::StreamOne => {
-                let request = context
-                    .request_with_retry(template.request(&session, None, true, None)?, false, None)
-                    .await?;
-                Upload::stream_one(request)
-            }
-            ResolvedMode::StreamUp => {
+            ResolvedMode::StreamOne => Upload::stream_one(streaming_post().await?),
+            ResolvedMode::StreamUp | ResolvedMode::PacketUp => {
                 let download = get_context
                     .request_with_retry(get.request(&session, None, false, None)?, true, None)
                     .await?;
                 let download = Upload::download(download);
-                let upload = context
-                    .request_with_retry(template.request(&session, None, true, None)?, false, None)
-                    .await?;
-                (
-                    download,
-                    Upload::Streaming(UploadRequest::from_request(upload)),
-                )
-            }
-            ResolvedMode::PacketUp => {
-                let download = get_context
-                    .request_with_retry(get.request(&session, None, false, None)?, true, None)
-                    .await?;
-                let download = Upload::download(download);
-                // Reserve alongside GET so one-request peers cannot strand the upload.
-                let (session, permit) = preparation.reserve(runtime, tcp.clone(), timeout).await?;
-                (download, Upload::Packet(UploadLane::new(session, permit)))
+                preparation.bind_download();
+                let upload = if template.mode == ResolvedMode::PacketUp {
+                    // Reserve alongside GET so one-request peers cannot strand the upload.
+                    let (session, permit) =
+                        preparation.reserve(runtime, tcp.clone(), timeout).await?;
+                    Upload::Packet(UploadLane::new(session, permit))
+                } else {
+                    Upload::Streaming(UploadRequest::from_request(streaming_post().await?))
+                };
+                (download, upload)
             }
         };
         anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
@@ -394,7 +418,7 @@ impl XhttpRuntime {
             Upload::Streaming(request) => &request.session,
             Upload::Packet(lane) => &lane.session,
         };
-        publication.select_upload(&preparation, carrier);
+        preparation.select_upload(carrier);
         drop(admission_guard);
         let limit = match template.mode {
             ResolvedMode::PacketUp => sample(template.post_bytes) as usize,
@@ -428,7 +452,9 @@ impl XhttpRuntime {
             };
             let result = tokio::select! {
                 result = upload => result,
-                error = carrier_closed(download_session) => Err(error),
+                // Clean GOAWAY preserves buffered GET EOF and other upload carriers.
+                // Explicit shutdown still publishes Closed and wakes this observer.
+                _ = download_session.wait_until(XhttpSession::is_failed_terminal) => Err(download_session.stopped()),
             };
             if let Err(error) = result {
                 driver_flow.fail(error);

@@ -130,6 +130,17 @@ impl XhttpSession {
         self.state() == SessionState::Active
             && self.reservation_fits(self.peer_limit.load(Ordering::Acquire))
     }
+    pub(super) async fn wait_until(&self, ready: impl Fn(&Self) -> bool) {
+        loop {
+            let changed = self.progress.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if ready(self) {
+                return;
+            }
+            changed.await;
+        }
+    }
     pub(super) fn wake(&self) {
         self.progress.changed.notify_waiters();
         if let Some(notify) = self.capacity_notify.get() {
@@ -149,12 +160,6 @@ impl XhttpSession {
         } else {
             io::Error::new(kind, error)
         }
-    }
-    pub(super) fn stopped(&self) -> io::Error {
-        self.failure.get().map_or_else(
-            || io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP carrier closed"),
-            |error| io::Error::new(io::ErrorKind::ConnectionReset, error.clone()),
-        )
     }
     pub(super) async fn request(
         self: Arc<Self>,
@@ -197,6 +202,12 @@ impl XhttpSession {
     }
 }
 impl ManagedSession for XhttpSession {
+    fn stopped(&self) -> io::Error {
+        self.failure.get().map_or_else(
+            || io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP carrier closed"),
+            |error| io::Error::new(io::ErrorKind::ConnectionReset, error.clone()),
+        )
+    }
     fn active_streams(&self) -> usize {
         MAX_REQUESTS - self.capacity.available_permits()
     }
@@ -353,6 +364,10 @@ pub(super) async fn connect(
 pub(super) enum RequestOwner {
     Pool {
         _permit: SessionPermit<XhttpSession>,
+    },
+    Shared {
+        _permit: SessionPermit<XhttpSession>,
+        _usage: Arc<()>,
     },
     Lane {
         _lane: Arc<UploadLane>,
