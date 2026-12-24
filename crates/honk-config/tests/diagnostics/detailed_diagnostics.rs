@@ -129,6 +129,33 @@ fn parser_errors_name_the_entry_being_read() {
     }
 }
 
+#[test]
+fn datapath_errors_say_what_is_wrong() {
+    for (input, expected) in [
+        (
+            "datapath {\n PRIVATE {\n }\n}\n",
+            "datapath: expected tc, xdp or tun block",
+        ),
+        (
+            "datapath {\n tun {\n  PRIVATE: 1\n }\n}\n",
+            "datapath: unknown tun setting",
+        ),
+        (
+            "datapath {\n tun {\n  name: honk0\n  address4: PRIVATE\n  table: 202\n  rule_priority: 10000\n  capture {\n   0.0.0.0/0\n  }\n }\n}\n",
+            "datapath.tun: address4 must be an IPv4 host address with /32",
+        ),
+        (
+            "datapath {\n xdp {\n  workers: 1\n }\n}\n",
+            "datapath.xdp: at least one interface is required",
+        ),
+    ] {
+        let error =
+            honk_config::parser::parse_dae_config_with_detailed_diagnostics(input, &mut Vec::new())
+                .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 fn assert_routing_parenthesis_diagnostic(
     diagnostic: &DetailedDiagnostic,
     input: &str,

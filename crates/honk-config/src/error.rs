@@ -8,6 +8,10 @@ pub enum ConfigError {
     #[error("Parse error: {0}")]
     Parse(String),
 
+    /// A setting and a fixed reason that carries no input, so diagnostics may show it.
+    #[error("Parse error: {0}: {1}")]
+    Setting(&'static str, &'static str),
+
     #[error("Include error: {0}")]
     Include(String),
 
@@ -40,7 +44,7 @@ impl ErrorCategory {
     pub fn of(error: &ConfigError) -> Self {
         match error {
             ConfigError::Io(error) => Self::Io(error.kind()),
-            ConfigError::Parse(_) => Self::Parse,
+            ConfigError::Parse(_) | ConfigError::Setting(..) => Self::Parse,
             ConfigError::Include(_) => Self::Include,
             ConfigError::Validation(_) => Self::Validation,
             ConfigError::Serialization(_) => Self::Serialization,
@@ -82,8 +86,12 @@ impl DetailedConfigError {
 
     /// Unknown legacy prose is deliberately withheld, including serde/IO sources.
     pub fn from_legacy(error: ConfigError, source: crate::diagnostic::SourceRef) -> Self {
-        use crate::diagnostic::SettingPath;
+        use crate::diagnostic::{SettingPath, SettingSegment};
         let category = ErrorCategory::of(&error);
+        if let ConfigError::Setting(path, message) = error {
+            let setting = SettingPath(path.split('.').map(SettingSegment::Field).collect());
+            return Self::new(category, "config-parse", source, setting, message);
+        }
         if matches!(&error, ConfigError::UnsupportedPolicy(message)
             if message == "group policy 'honk' was renamed to 'score'")
         {
