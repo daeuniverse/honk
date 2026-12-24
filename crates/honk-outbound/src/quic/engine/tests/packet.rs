@@ -151,6 +151,12 @@ async fn packet_mtu_respects_the_framing_limit() {
     assert_eq!(driver.packet_mtu(None), mtu(1252, 8190));
     assert_eq!(driver.packet_mtu(Some(9000)), mtu(8190, 8190));
     assert_eq!(driver.packet_mtu(Some(1252)), mtu(1252, 1252));
+    let filter = crate::proxy::hysteria2::Hysteria2Handler::salamander_filter();
+    let filtered = driver.with_filter(Some(filter));
+    assert_eq!(filtered.packet_mtu(None), mtu(1244, 8182));
+    assert_eq!(filtered.packet_mtu(Some(9000)), mtu(8182, 8182));
+    assert_eq!(filtered.packet_mtu(Some(1208)), mtu(1200, 1200));
+    assert_eq!(filtered.packet_mtu(Some(1207)), mtu(1199, 1199));
 }
 
 impl PacketTransport for Carrier {

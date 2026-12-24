@@ -328,6 +328,8 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
         Source,
         H2Mux,
         SsExit,
+        AuthoritativeSsExit,
+        RetiredSsExit,
     }
 
     let registry = ProxyRegistry::default_resolver().unwrap();
@@ -338,6 +340,8 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
         (Some(VlessUdpEncoding::Xudp), Path::Packet),
         (Some(VlessUdpEncoding::Xudp), Path::Source),
         (Some(VlessUdpEncoding::Xudp), Path::SsExit),
+        (Some(VlessUdpEncoding::Xudp), Path::AuthoritativeSsExit),
+        (Some(VlessUdpEncoding::Xudp), Path::RetiredSsExit),
         (Some(VlessUdpEncoding::Native), Path::H2Mux),
     ] {
         let h2_mux = matches!(path, Path::H2Mux);
@@ -358,7 +362,10 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
         entry.id = entry.derive_id();
         let entry_id = entry.id;
         let mut nodes = vec![entry];
-        let route = if matches!(path, Path::SsExit) {
+        let route = if matches!(
+            path,
+            Path::SsExit | Path::AuthoritativeSsExit | Path::RetiredSsExit
+        ) {
             let mut exit = node("exit", NodeProtocol::SS);
             let ss = exit.shadowsocks_mut().unwrap();
             ss.encryption = Some("2022-blake3-aes-128-gcm".into());
@@ -401,7 +408,7 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
                             target,
                             None,
                             Duration::from_secs(2),
-                            true,
+                            !matches!(path, Path::AuthoritativeSsExit),
                         )
                         .await
                 } else if protocol == NodeProtocol::Trojan {
@@ -448,7 +455,14 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
                 0,
                 "provisional physical sessions cannot be reused"
             );
-            if winner {
+            if winner && matches!(path, Path::RetiredSsExit) {
+                generation.retire_reusable_state().await;
+                let error = preparation.commit().await.unwrap_err();
+                let hop = crate::proxy::failed_hop(&error).unwrap();
+                assert_eq!((hop.hop, hop.node), (0, entry_id));
+                assert!(error.to_string().contains("retired"));
+                generation.shutdown().await;
+            } else if winner {
                 let transport = preparation.commit().await.unwrap();
                 assert_eq!(runtime.warm_counts().sessions, 1 + usize::from(h2_mux));
                 if route.is_some() {

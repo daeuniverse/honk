@@ -290,7 +290,7 @@ async fn run_endpoint_driver(
     alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
     stats: Arc<StatsManager>,
     outbound_name: String,
-    first: QueuedDatagram,
+    start: UdpDriverStart,
     first_ack: oneshot::Sender<io::Result<()>>,
 ) -> io::Result<()> {
     let outbound_tracker = stats.outbound_tracker(&outbound_name, crate::stats::OutboundKind::Node);
@@ -308,10 +308,7 @@ async fn run_endpoint_driver(
             outbound_tracker,
             health_family: honk_outbound::alive::IpVersion::V4,
         },
-        UdpDriverStart {
-            first,
-            followers: Vec::new(),
-        },
+        start,
         |result| drop(first_ack.send(result)),
     )
     .await
@@ -517,6 +514,24 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
             .await;
             Ok(slots.filled(result?))
         })
+    }
+}
+
+fn expected_retirement(
+    client: SocketAddr,
+    dst: SocketAddr,
+    generation: u64,
+    tracker: Option<u128>,
+) -> EndpointRemoval {
+    EndpointRemoval {
+        scope: ScopeId::HOST,
+        packet_lineage: None,
+        client,
+        dst,
+        owner: UdpFlowOwner::new(0, None).unwrap(),
+        generation,
+        conn_id: tracker.map(uuid::Uuid::from_u128),
+        reason: RemovalReason::RawDnsEndpointRetired,
     }
 }
 
@@ -954,20 +969,7 @@ fn commit_ready(
     node_id: uuid::Uuid,
 ) -> Arc<UdpEndpoint> {
     let stats = StatsManager::new();
-    let slow_permit = Arc::new(Semaphore::new(1))
-        .try_acquire_owned()
-        .expect("test slow permit");
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"test",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("expected a new initializer lease"),
-    };
+    let mut lease = reserve_lease(pool, &stats, ScopeId::HOST, client, dst, b"test");
     let endpoint = Arc::new(UdpEndpoint::new(proxy_socket, relay, node_id));
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     endpoint
@@ -1287,35 +1289,13 @@ fn udp_init_lease_old_generation_cannot_remove_replacement() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let first = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"old",
-        first_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("first reservation must initialize"),
-    };
+    let first = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"old");
     let key = first.key;
     let old_generation = first.generation();
     let old_token = first.decision_token();
     drop(first);
 
-    let replacement_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let replacement = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"replacement",
-        replacement_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("replacement reservation must initialize"),
-    };
+    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
     pool.retire_if_same(key, old_token, old_generation);
     assert_eq!(pool.len(), 1, "old cleanup must not remove replacement");
     drop(replacement);
@@ -1456,17 +1436,7 @@ fn udp_retiring_tombstone_requires_exact_ack_before_tuple_reuse() {
     ));
     assert!(!pool.contains(honk_datapath::ScopeId::HOST, client, dst, None));
 
-    let replacement = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"replacement",
-        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("acknowledged tombstone must allow replacement"),
-    };
+    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
     assert_ne!(replacement.generation(), generation);
     assert!(!pool.complete_removal(
         honk_datapath::ScopeId::HOST,
@@ -1959,18 +1929,7 @@ fn udp_fast_path_queue_has_exact_flow_bound_and_drops_newest() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        first_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("first reservation must initialize"),
-    };
+    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     for _ in 0..FLOW_QUEUE_CAPACITY - 1 {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         assert!(matches!(
@@ -2010,18 +1969,7 @@ fn udp_fast_path_queue_has_exact_global_payload_bound() {
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let payload = vec![0x42; GLOBAL_PAYLOAD_CAPACITY];
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        &payload,
-        first_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("global-capacity packet must reserve"),
-    };
+    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, &payload);
     let follower_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     assert!(matches!(
         pool.reserve_or_enqueue(
@@ -2044,18 +1992,7 @@ fn udp_fast_path_queue_closed_entry_retires_and_allows_recreation() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        first_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("closed queue fixture must initialize"),
-    };
+    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     drop(lease.take_queue_receiver().unwrap());
 
     // Initializing is a fast-path miss; closed-queue retirement happens on
@@ -2071,18 +2008,7 @@ fn udp_fast_path_queue_closed_entry_retires_and_allows_recreation() {
         .is_none(),
         "Initializing (even closed) is never a direct fast-path hit"
     );
-    let next_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let replacement = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"replacement",
-        next_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(next) => next,
-        _ => panic!("closed queue must allow recreation as Initializing"),
-    };
+    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
     // The closed Initializing generation was retired; only the replacement remains.
     // The old lease identity cannot retire the newer generation.
     drop(lease);
@@ -2157,18 +2083,14 @@ async fn udp_init_lease_registers_cancellation_before_publishing() {
     let reserving_pool = Arc::clone(&pool);
     let reserving_stats = Arc::clone(&stats);
     let reserver = std::thread::spawn(move || {
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let lease = match reserving_pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+        let lease = reserve_lease(
+            &reserving_pool,
+            &reserving_stats,
+            ScopeId::HOST,
             client,
             dst,
             b"first",
-            slow_permit,
-            &reserving_stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("publication fixture must reserve an initializer"),
-        };
+        );
         lease_tx.send(lease).unwrap();
     });
 
@@ -2211,18 +2133,7 @@ async fn udp_init_lease_reload_cancellation_drops_slot_before_returning() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        first_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("first reservation must initialize"),
-    };
+    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let mut cancellation = lease.cancellation();
     let cancelling_pool = Arc::clone(&pool);
     let cancelled =
@@ -2255,18 +2166,7 @@ async fn udp_init_lease_cancellation_before_commit_fences_ready_publication() {
     let stats = Arc::new(StatsManager::new());
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("fence fixture must reserve an initializer"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let mut cancellation = lease.cancellation();
     let cancelling_pool = Arc::clone(&pool);
     let cancelling =
@@ -2298,18 +2198,7 @@ async fn udp_init_lease_commit_before_cancellation_keeps_ready_endpoint() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("fence fixture must reserve an initializer"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let relay = make_addr("192.168.1.1", 1080);
     let endpoint = Arc::new(UdpEndpoint::new(
         Arc::new(ScriptedPacketTransport::new(relay, []))
@@ -2342,18 +2231,14 @@ async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
     let abort_pool = Arc::clone(&pool);
     let abort_stats = Arc::clone(&stats);
     let aborted = tokio::spawn(async move {
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let lease = match abort_pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+        let lease = reserve_lease(
+            &abort_pool,
+            &abort_stats,
+            ScopeId::HOST,
             client,
             dst,
             b"abort",
-            slow_permit,
-            &abort_stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("abort test must initialize"),
-        };
+        );
         let _lease = lease;
         reserved_tx.send(()).unwrap();
         std::future::pending::<()>().await;
@@ -2366,18 +2251,14 @@ async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
     let panic_pool = Arc::clone(&pool);
     let panic_stats = Arc::clone(&stats);
     let panicked = tokio::spawn(async move {
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let _lease = match panic_pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+        let _lease = reserve_lease(
+            &panic_pool,
+            &panic_stats,
+            ScopeId::HOST,
             client,
             dst,
             b"panic",
-            slow_permit,
-            &panic_stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("panic test must initialize"),
-        };
+        );
         panic!("intentional initializer panic");
     });
     assert!(panicked.await.unwrap_err().is_panic());
@@ -2410,18 +2291,7 @@ async fn udp_ready_endpoint_survives_ordinary_reload_cancellation() {
         [DriverSendAction::Ok, DriverSendAction::Ok],
         [DriverReceiveAction::Pending],
     ));
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("reload-ready fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let endpoint = Arc::new(UdpEndpoint::new(
         transport.clone() as Arc<dyn honk_outbound::proxy::PacketTransport>,
         relay,
@@ -2499,18 +2369,7 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
         ));
         let pool = Arc::new(UdpEndpointPool::new());
         let stats = Arc::new(StatsManager::new());
-        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            relay,
-            b"request",
-            permit,
-            &stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("local reply fixture must initialize"),
-        };
+        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, relay, b"request");
         let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
         let (first_ack, ack) = oneshot::channel();
         let result = tokio::time::timeout(
@@ -2624,18 +2483,7 @@ async fn udp_endpoint_reply_sources_follow_target_policy() {
             driver_test_endpoint(transport, source_a)
         };
         endpoint.record_pending_reply_peer(source_a);
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            source_a,
-            b"request",
-            slow_permit,
-            &stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("reply-source fixture must initialize"),
-        };
+        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, source_a, b"request");
         let queue_rx = lease.take_queue_receiver().unwrap();
         let reply_socket = Arc::new(
             pool.create_reply_socket(lease.scope(), source_a, None)
@@ -2752,18 +2600,7 @@ async fn start_ordinary_flow(
     );
     let endpoint = driver_test_endpoint(transport, primary);
     endpoint.record_pending_reply_peer(primary);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        primary,
-        b"request",
-        slow_permit,
-        stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("reply-source fixture must initialize"),
-    };
+    let mut lease = reserve_lease(pool, stats, ScopeId::HOST, client, primary, b"request");
     let queue_rx = lease.take_queue_receiver().unwrap();
     let reply_socket = Arc::new(
         pool.create_reply_socket(lease.scope(), primary, None)
@@ -2855,7 +2692,7 @@ async fn scripted_worker(
     followers: &[&[u8]],
     age: Duration,
 ) -> WorkerRun {
-    scripted_worker_with_size_policy(actions, followers, age, false).await
+    scripted_worker_with_size_policy(actions, followers, age, false, 0).await
 }
 
 async fn scripted_worker_with_size_policy(
@@ -2863,6 +2700,7 @@ async fn scripted_worker_with_size_policy(
     followers: &[&[u8]],
     age: Duration,
     packet_local_size: bool,
+    sniffed: usize,
 ) -> WorkerRun {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
@@ -2870,9 +2708,10 @@ async fn scripted_worker_with_size_policy(
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let relay = make_addr("192.168.1.1", 1080);
-    let (mut first, queue) =
+    let (mut first, mut queue) =
         reserve_driver_packets(&pool, &stats, client, dst, b"first", followers);
     first.age_for_test(age);
+    let followers = (0..sniffed).map(|_| queue.try_recv().unwrap()).collect();
     let transport = Arc::new(ScriptedPacketTransport {
         packet_local_size,
         ..ScriptedPacketTransport::new(relay, actions)
@@ -2888,7 +2727,7 @@ async fn scripted_worker_with_size_policy(
         alive.clone(),
         stats.clone(),
         "test-node".into(),
-        first,
+        UdpDriverStart { first, followers },
         tx,
     ));
     WorkerRun {
@@ -3031,18 +2870,21 @@ async fn udp_endpoint_worker_keeps_first_packet_rejection_health_neutral() {
 #[tokio::test]
 async fn udp_endpoint_worker_preserves_the_tail_after_packet_local_size_rejection() {
     use DriverSendAction::{Ok, Rejected};
-    let run = scripted_worker_with_size_policy(
-        [Ok, Rejected, Ok],
-        &[b"oversize", b"tail"],
-        Duration::ZERO,
-        true,
-    )
-    .await;
-    run.ack.await.unwrap().unwrap();
-    run.transport.wait_for_send_count(3).await;
-    assert_eq!(run.transport.sent_packets().last().unwrap(), b"tail");
-    assert_eq!(run.endpoint.upload.load(Ordering::Acquire), 5 + 4);
-    run.worker.abort();
+    for sniffed in 0..=2 {
+        let run = scripted_worker_with_size_policy(
+            [Ok, Rejected, Ok],
+            &[b"oversize", b"tail"],
+            Duration::ZERO,
+            true,
+            sniffed,
+        )
+        .await;
+        run.ack.await.unwrap().unwrap();
+        run.transport.wait_for_send_count(3).await;
+        assert_eq!(run.transport.sent_packets().last().unwrap(), b"tail");
+        assert_eq!(run.endpoint.upload.load(Ordering::Acquire), 5 + 4);
+        run.worker.abort();
+    }
 }
 
 #[tokio::test]
@@ -3099,7 +2941,10 @@ async fn udp_endpoint_worker_blocked_flow_does_not_block_another() {
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         Arc::clone(&stats),
         "test-node".to_owned(),
-        blocked_first,
+        UdpDriverStart {
+            first: blocked_first,
+            followers: vec![],
+        },
         blocked_ack_tx,
     ));
     blocked_transport.wait_for_send_count(1).await;
@@ -3117,7 +2962,10 @@ async fn udp_endpoint_worker_blocked_flow_does_not_block_another() {
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         stats,
         "test-node".to_owned(),
-        ready_first,
+        UdpDriverStart {
+            first: ready_first,
+            followers: vec![],
+        },
         ready_ack_tx,
     ));
 
@@ -3208,18 +3056,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     let relay = make_addr("192.168.1.1", 1080);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("idle fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let (release, source) = oneshot::channel();
     let (received, seen) = oneshot::channel();
     let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
@@ -3266,16 +3103,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         )
         .await
         .unwrap(),
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(1)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
+        Some(expected_retirement(client, dst, 1, Some(1)))
     );
     assert!(pool.is_empty());
     assert!(alive.store().has_probe_sample(
@@ -3311,18 +3139,7 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     let relay = make_addr("192.168.1.1", 1080);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("shutdown fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     lease.set_connection_guard(
         stats.track_connection("shutdown-node", crate::stats::OutboundKind::Node),
     );
@@ -3376,19 +3193,7 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
     ));
-    assert_eq!(
-        removal,
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(2)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
-    );
+    assert_eq!(removal, Some(expected_retirement(client, dst, 1, Some(2))));
     assert_eq!(removal_channel_closed, None);
     assert_eq!(
         pool.global_payload_bytes.available_permits(),
@@ -3424,18 +3229,7 @@ async fn udp_endpoint_pool_shutdown_aborts_stuck_initializer_task() {
     let dst = make_addr("1.1.1.1", 53);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"held",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("stuck initializer fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"held");
     lease.set_connection_guard(
         stats.track_connection("stuck-initializer", crate::stats::OutboundKind::Node),
     );
@@ -3462,19 +3256,7 @@ async fn udp_endpoint_pool_shutdown_aborts_stuck_initializer_task() {
     assert!(!pool.spawn_slow_path(async {}));
     assert!(pool.is_empty());
     assert_eq!(stats.snapshot()["stuck-initializer"].active_conns, 0);
-    assert_eq!(
-        removal,
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: None,
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
-    );
+    assert_eq!(removal, Some(expected_retirement(client, dst, 1, None)));
     assert_eq!(removal_channel_closed, None);
     assert_eq!(
         pool.global_payload_bytes.available_permits(),
@@ -3528,16 +3310,7 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
         driver.wait_first_ack().await.unwrap();
         assert_eq!(
             recv_and_ack(&pool, &mut removed_rx).await,
-            Some(EndpointRemoval {
-                scope: ScopeId::HOST,
-                packet_lineage: None,
-                client,
-                dst,
-                owner: UdpFlowOwner::new(0, None).unwrap(),
-                generation: 1,
-                conn_id: Some(uuid::Uuid::from_u128(3)),
-                reason: RemovalReason::RawDnsEndpointRetired,
-            })
+            Some(expected_retirement(client, dst, 1, Some(3)))
         );
         assert!(pool.is_empty());
         let sampled = alive.store().has_probe_sample(
@@ -3617,16 +3390,7 @@ async fn udp_endpoint_receive_failure_cancels_blocked_steady_send_and_releases_p
     receive_failure.notify_waiters();
     assert_eq!(
         recv_and_ack(&pool, &mut removed_rx).await,
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(4)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
+        Some(expected_retirement(client, dst, 1, Some(4)))
     );
     assert!(pool.is_empty());
     assert_eq!(
@@ -3728,18 +3492,7 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             ));
         }
 
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"first",
-            slow_permit,
-            &stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
-            _ => panic!("score retirement fixture must initialize"),
-        };
+        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
         if failure_at != "first" {
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             assert!(matches!(
@@ -3837,16 +3590,7 @@ async fn udp_endpoint_worker_failure_removes_tracker_once() {
         tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
             .await
             .unwrap(),
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(5)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
+        Some(expected_retirement(client, dst, 1, Some(5)))
     );
     tokio::task::yield_now().await;
     assert!(matches!(
@@ -3892,16 +3636,7 @@ async fn udp_endpoint_driver_panic_releases_all_resources_exactly_once() {
         tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
             .await
             .expect("panic cleanup must notify the removal sink"),
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(6)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
+        Some(expected_retirement(client, dst, 1, Some(6)))
     );
     assert!(pool.is_empty());
     assert_eq!(endpoint.ref_count(), 0, "endpoint.release must run once");
@@ -3955,16 +3690,7 @@ async fn udp_endpoint_driver_abort_releases_ready_mapping_and_allows_reuse() {
         tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
             .await
             .expect("aborted driver must notify the removal sink"),
-        Some(EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(7)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        })
+        Some(expected_retirement(client, dst, 1, Some(7)))
     );
     assert!(pool.is_empty());
     assert_eq!(endpoint.ref_count(), 0, "endpoint.release must run once");
@@ -4017,16 +3743,7 @@ async fn udp_endpoint_worker_old_generation_cannot_remove_replacement() {
     pool.remove(honk_datapath::ScopeId::HOST, client, dst);
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(8)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(client, dst, 1, Some(8))
     );
     let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
 
@@ -4053,18 +3770,7 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
     let dst = make_addr("8.8.8.8", 53);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("death-before-dial fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let generation = lease.generation();
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     // Simulate death winning immediately after bind, before dial await.
@@ -4076,16 +3782,7 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
     // No tracker was attached yet, so sink sees None conn_id.
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: None,
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(client, dst, 1, None)
     );
     assert!(pool.is_empty());
 
@@ -4104,18 +3801,7 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
     assert!(transport.sent_packets().is_empty());
 
     // A newer generation must not be deleted by the old lease Drop.
-    let replacement_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let replacement = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"next",
-        replacement_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("replacement must initialize"),
-    };
+    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"next");
     assert_ne!(replacement.generation(), generation);
     assert!(replacement.still_initializing());
     drop(replacement);
@@ -4129,34 +3815,14 @@ async fn udp_endpoint_node_death_during_dial_sends_nothing() {
     let dst = make_addr("8.8.8.8", 53);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("death-during-dial fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     // Death arrives while dial would be in flight.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(!lease.still_initializing());
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: None,
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(client, dst, 1, None)
     );
 
     let relay = make_addr("192.168.1.1", 1080);
@@ -4187,18 +3853,7 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
     let relay = make_addr("192.168.1.1", 1080);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("death-before-commit fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let endpoint = Arc::new(UdpEndpoint::new(
@@ -4227,16 +3882,7 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
     assert!(!lease.still_initializing());
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: None,
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(client, dst, 1, None)
     );
     assert!(pool.is_empty());
     assert!(
@@ -4264,18 +3910,7 @@ async fn udp_endpoint_node_death_before_driver_start_sends_nothing() {
     let relay = make_addr("192.168.1.1", 1080);
     let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
     pool.set_remove_sink(removed_tx);
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        slow_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("node-death fixture must initialize"),
-    };
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let proxy_socket: Arc<dyn honk_outbound::proxy::PacketTransport> = transport.clone();
     let endpoint = Arc::new(UdpEndpoint::new(proxy_socket, relay, DEAD_NODE_ID));
@@ -4300,16 +3935,7 @@ async fn udp_endpoint_node_death_before_driver_start_sends_nothing() {
     pool.remove_by_node(DEAD_NODE_ID);
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(9)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(client, dst, 1, Some(9))
     );
     assert!(pool.is_empty(), "acknowledged node death must remove Ready");
     let replacement_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
@@ -4370,18 +3996,14 @@ fn test_remove_by_node() {
         relay,
         OTHER_NODE_ID,
     );
-    let init_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let initializing = match pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
+    let initializing = reserve_lease(
+        &pool,
+        &stats,
+        ScopeId::HOST,
         make_addr("10.0.0.3", 12345),
         dst,
         b"init",
-        init_permit,
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
-        _ => panic!("unbound initializing fixture"),
-    };
+    );
     // Unbound Initializing must not be attributed to the dead node yet.
     assert_eq!(pool.len(), 3);
     pool.remove_by_node(DEAD_NODE_ID);
@@ -4436,16 +4058,7 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
     pool.remove_by_node(DEAD_NODE_ID);
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client: node_client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 1,
-            conn_id: Some(uuid::Uuid::from_u128(10)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(node_client, dst, 1, Some(10))
     );
 
     let janitor_client = make_addr("10.0.0.2", 12345);
@@ -4466,16 +4079,7 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
     assert_eq!(pool.janitor_cycle(), 1);
     assert_eq!(
         try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        EndpointRemoval {
-            scope: ScopeId::HOST,
-            packet_lineage: None,
-            client: janitor_client,
-            dst,
-            owner: UdpFlowOwner::new(0, None).unwrap(),
-            generation: 2,
-            conn_id: Some(uuid::Uuid::from_u128(11)),
-            reason: RemovalReason::RawDnsEndpointRetired,
-        }
+        expected_retirement(janitor_client, dst, 2, Some(11))
     );
     assert!(matches!(
         removed_rx.try_recv(),

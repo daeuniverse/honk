@@ -543,12 +543,16 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
             .node
             .clone()
     };
-    let (front, exit) = (hop("socks5"), hop("trojan"));
-    let via = Node::chain_from_nodes("via", &[&front, &exit]).expect("bind UDP chain");
-    cases.push(("trojan via socks5 chain", vec![via, front, exit]));
     let ss = "ss-aes-128-gcm";
     let ss2022 = "ss2022-blake3-aes-128-gcm";
     for (name, names) in [
+        ("trojan via socks5 chain", &["socks5", "trojan"][..]),
+        #[cfg(feature = "rprx")]
+        ("vmess-uot-v2 via socks5 chain", &["socks5", "vmess-uot-v2"]),
+        ("SS via SOCKS5", &["socks5", ss]),
+        ("SS2022 via SS", &[ss, ss2022]),
+        #[cfg(feature = "rprx")]
+        ("SS2022 via Vision", &["vision", ss2022]),
         (
             "SOCKS5 / Trojan / SS2022",
             &["socks5", "trojan", ss2022][..],
@@ -587,27 +591,6 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
         let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>()).unwrap();
         nodes.insert(0, via);
         cases.push((name, nodes));
-    }
-    #[cfg(feature = "rprx")]
-    {
-        let (front, exit) = (hop("socks5"), hop("vmess-uot-v2"));
-        let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
-        cases.push(("vmess-uot-v2 via socks5 chain", vec![via, front, exit]));
-    }
-
-    for (label, entry, exit) in [
-        ("SS via SOCKS5", "socks5", "ss-aes-128-gcm"),
-        (
-            "SS2022 via SS",
-            "ss-aes-128-gcm",
-            "ss2022-blake3-aes-128-gcm",
-        ),
-        #[cfg(feature = "rprx")]
-        ("SS2022 via Vision", "vision", "ss2022-blake3-aes-128-gcm"),
-    ] {
-        let (front, exit) = (hop(entry), hop(exit));
-        let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
-        cases.push((label, vec![via, front, exit]));
     }
     #[cfg(feature = "rprx")]
     {

@@ -14,6 +14,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod chain_failure;
 
+impl Hysteria2Handler {
+    pub(crate) fn salamander_filter() -> Box<dyn crate::quic::UdpFilter> {
+        Box::new(Hy2PacketFilter::new(
+            Some(TEST_PASSWORD.as_bytes().into()),
+            None,
+        ))
+    }
+}
+
 pub(super) const TEST_PASSWORD: &str = "hy2-test-password";
 
 pub(super) fn test_node(port: u16, password: &str) -> Node {

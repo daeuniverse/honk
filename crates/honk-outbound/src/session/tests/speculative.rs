@@ -1,4 +1,39 @@
 use super::*;
+
+async fn reserve_private<S: ManagedSession + 'static>(
+    pool: &Arc<SessionPool<S>>,
+) -> DetachedSessionReservation<S> {
+    let SpeculativeCheckout::Detached(slot) = pool.checkout_speculative().await.unwrap() else {
+        panic!("unpublished sessions must remain private");
+    };
+    slot
+}
+
+async fn detached_pair(
+    capacity: usize,
+    max_streams_per_session: usize,
+) -> (
+    Arc<SessionPool<ReservedTestSession>>,
+    Vec<DetachedSessionReservation<ReservedTestSession>>,
+    [Arc<ReservedTestSession>; 2],
+    Vec<SessionPermit<ReservedTestSession>>,
+) {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: 2,
+        max_streams_per_session,
+        ..Default::default()
+    }));
+    let sessions = std::array::from_fn(|_| ReservedTestSession::new(capacity));
+    let mut slots = Vec::new();
+    let mut permits = Vec::new();
+    for session in &sessions {
+        let mut slot = reserve_private(&pool).await;
+        permits.push(slot.attach(session).unwrap());
+        slots.push(slot);
+    }
+    (pool, slots, sessions, permits)
+}
+
 /// A Cold URLTest loser owns its physical dial. Aborting the caller must
 /// drop its detached reservation, releasing its provisional cap slot.
 #[tokio::test]
@@ -12,10 +47,7 @@ async fn speculative_checkout_cancellation_releases_blocked_dial_slot() {
         let pool = Arc::clone(&pool);
         let entered = Arc::clone(&entered);
         async move {
-            let _reservation = match pool.checkout_speculative().await.unwrap() {
-                SpeculativeCheckout::Detached(reservation) => reservation,
-                SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
-            };
+            let _reservation = reserve_private(&pool).await;
             entered.notify_one();
             futures_util::future::pending::<()>().await;
         }
@@ -34,10 +66,7 @@ async fn speculative_checkout_cancellation_releases_blocked_dial_slot() {
 #[tokio::test]
 async fn detached_checkout_shutdown_closes_attached_session_and_rejects_commit() {
     let pool = Arc::new(SessionPool::new(SessionPoolConfig::default()));
-    let mut reservation = match pool.checkout_speculative().await.unwrap() {
-        SpeculativeCheckout::Detached(reservation) => reservation,
-        SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
-    };
+    let mut reservation = reserve_private(&pool).await;
     let session = ReservedTestSession::new(1);
     let _permit = reservation.attach(&session).unwrap();
 
@@ -60,10 +89,7 @@ async fn detached_capacity_refusal_is_health_neutral_and_rolls_back() {
         max_sessions: 1,
         ..Default::default()
     }));
-    let SpeculativeCheckout::Detached(mut reservation) = pool.checkout_speculative().await.unwrap()
-    else {
-        panic!("empty pool must reserve a detached dial");
-    };
+    let mut reservation = reserve_private(&pool).await;
     let session = ReservedTestSession::new(1);
     let held = session.try_reserve().unwrap();
     let error = reservation.attach(&session).unwrap_err();
@@ -92,10 +118,7 @@ async fn provisional_slot_does_not_block_normal_offer() {
         max_sessions: 1,
         ..Default::default()
     }));
-    let _reservation = match pool.checkout_speculative().await.unwrap() {
-        SpeculativeCheckout::Detached(reservation) => reservation,
-        SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
-    };
+    let _reservation = reserve_private(&pool).await;
     // A held speculative reservation must not park the normal dial path:
     // parked offers have no timeout of their own, so a hung speculative
     // dial would otherwise kill real flows at their outer deadline.
@@ -109,10 +132,7 @@ async fn provisional_slot_does_not_block_normal_offer() {
 #[tokio::test]
 async fn detached_commit_inserts_once_into_the_captured_pool() {
     let pool = Arc::new(SessionPool::new(SessionPoolConfig::default()));
-    let mut reservation = match pool.checkout_speculative().await.unwrap() {
-        SpeculativeCheckout::Detached(reservation) => reservation,
-        SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
-    };
+    let mut reservation = reserve_private(&pool).await;
     let session = ReservedTestSession::new(2);
     let _permit = reservation.attach(&session).unwrap();
     let committed = reservation.commit().unwrap();
@@ -138,10 +158,7 @@ async fn detached_commit_preserves_inflight_normal_dial_slot() {
         max_sessions: 1,
         ..Default::default()
     }));
-    let SpeculativeCheckout::Detached(mut reservation) = pool.checkout_speculative().await.unwrap()
-    else {
-        panic!("empty pool must reserve a detached dial");
-    };
+    let mut reservation = reserve_private(&pool).await;
     let detached = ReservedTestSession::new(1);
     let detached_permit = reservation.attach(&detached).unwrap();
     let (started, entered) = tokio::sync::oneshot::channel();
@@ -225,10 +242,7 @@ async fn detached_commit_wakes_all_eligible_waiters_without_oversubscribing() {
         max_streams_per_session: 3,
         ..Default::default()
     }));
-    let SpeculativeCheckout::Detached(mut reservation) = pool.checkout_speculative().await.unwrap()
-    else {
-        panic!("empty pool must reserve a detached dial");
-    };
+    let mut reservation = reserve_private(&pool).await;
     let mut cancelled = Box::pin(pool.checkout_speculative());
     let mut first = std::pin::pin!(pool.checkout_speculative());
     let mut second = std::pin::pin!(pool.checkout_speculative());
@@ -277,10 +291,7 @@ async fn detached_first_permit_release_wakes_offer_and_speculative_waiters() {
         max_streams_per_session: 1,
         ..Default::default()
     }));
-    let SpeculativeCheckout::Detached(mut reservation) = pool.checkout_speculative().await.unwrap()
-    else {
-        panic!("empty pool must reserve a detached dial");
-    };
+    let mut reservation = reserve_private(&pool).await;
     let session = ReservedTestSession::new(1);
     let held = reservation.attach(&session).unwrap();
     reservation.commit().unwrap();
@@ -351,10 +362,7 @@ async fn normal_dial_publication_wakes_a_speculative_capacity_waiter() {
         max_sessions: 1,
         ..Default::default()
     }));
-    let SpeculativeCheckout::Detached(_reservation) = pool.checkout_speculative().await.unwrap()
-    else {
-        panic!("empty pool must reserve a detached dial");
-    };
+    let _reservation = reserve_private(&pool).await;
     let mut checkout = std::pin::pin!(pool.checkout_speculative());
     assert!(futures_util::poll!(checkout.as_mut()).is_pending());
 
@@ -374,24 +382,7 @@ async fn normal_dial_publication_wakes_a_speculative_capacity_waiter() {
 
 #[tokio::test]
 async fn detached_batch_commit_publishes_all_sessions_once() {
-    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
-        max_sessions: 2,
-        ..Default::default()
-    }));
-    let mut reservations = Vec::new();
-    let mut sessions = Vec::new();
-    let mut permits = Vec::new();
-    for _ in 0..2 {
-        let SpeculativeCheckout::Detached(mut reservation) =
-            pool.checkout_speculative().await.unwrap()
-        else {
-            panic!("unpublished sessions must remain private");
-        };
-        let session = ReservedTestSession::new(1);
-        permits.push(reservation.attach(&session).unwrap());
-        sessions.push(session);
-        reservations.push(reservation);
-    }
+    let (pool, reservations, sessions, permits) = detached_pair(1, 8).await;
     assert_eq!(pool.live_session_count(), 0);
     DetachedSessionReservation::commit_all(reservations, || None).unwrap();
     {
@@ -410,27 +401,8 @@ async fn detached_batch_commit_publishes_all_sessions_once() {
 
 #[tokio::test]
 async fn detached_batch_commit_publishes_draining_members_without_charging_capacity() {
-    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
-        max_sessions: 2,
-        ..Default::default()
-    }));
-    let mut reservations = Vec::new();
-    let mut sessions = Vec::new();
-    let mut permits = Vec::new();
-    for draining in [true, false] {
-        let SpeculativeCheckout::Detached(mut reservation) =
-            pool.checkout_speculative().await.unwrap()
-        else {
-            panic!("unpublished sessions must remain private");
-        };
-        let session = ReservedTestSession::new(2);
-        permits.push(reservation.attach(&session).unwrap());
-        if draining {
-            session.begin_drain();
-        }
-        sessions.push(session);
-        reservations.push(reservation);
-    }
+    let (pool, reservations, sessions, permits) = detached_pair(2, 8).await;
+    sessions[0].begin_drain();
     let incumbent = ReservedTestSession::new(1);
     let incumbent_permit = incumbent.try_reserve().unwrap();
     pool.insert(&incumbent);
@@ -455,24 +427,7 @@ async fn detached_batch_commit_publishes_draining_members_without_charging_capac
 #[tokio::test]
 async fn detached_batch_commit_rejects_terminal_or_invalid_member_without_partial_publication() {
     for shutdown in [false, true] {
-        let pool = Arc::new(SessionPool::new(SessionPoolConfig {
-            max_sessions: 2,
-            ..Default::default()
-        }));
-        let mut reservations = Vec::new();
-        let mut sessions = Vec::new();
-        let mut permits = Vec::new();
-        for _ in 0..2 {
-            let SpeculativeCheckout::Detached(mut reservation) =
-                pool.checkout_speculative().await.unwrap()
-            else {
-                panic!("unpublished sessions must remain private");
-            };
-            let session = ReservedTestSession::new(1);
-            permits.push(reservation.attach(&session).unwrap());
-            sessions.push(session);
-            reservations.push(reservation);
-        }
+        let (pool, reservations, sessions, permits) = detached_pair(1, 8).await;
         if shutdown {
             pool.shutdown();
         } else {
@@ -489,25 +444,7 @@ async fn detached_batch_commit_rejects_terminal_or_invalid_member_without_partia
 #[tokio::test]
 async fn detached_winners_at_capacity_publish_drain_only_without_disturbing_incumbents() {
     for batch in [false, true] {
-        let pool = Arc::new(SessionPool::new(SessionPoolConfig {
-            max_sessions: 2,
-            max_streams_per_session: 1,
-            ..Default::default()
-        }));
-        let mut reservations = Vec::new();
-        let mut winners = Vec::new();
-        let mut permits = Vec::new();
-        for _ in 0..2 {
-            let SpeculativeCheckout::Detached(mut reservation) =
-                pool.checkout_speculative().await.unwrap()
-            else {
-                panic!("unpublished sessions must remain private");
-            };
-            let winner = ReservedTestSession::new(1);
-            permits.push(reservation.attach(&winner).unwrap());
-            winners.push(winner);
-            reservations.push(reservation);
-        }
+        let (pool, reservations, winners, mut permits) = detached_pair(1, 1).await;
         let mut incumbents = Vec::new();
         for _ in 0..2 {
             let incumbent = pool
@@ -537,5 +474,71 @@ async fn detached_winners_at_capacity_publish_drain_only_without_disturbing_incu
         assert!(pool.pool.lock().provisional.is_empty());
         drop(permits);
         assert_eq!(pool.reap_unretained_idle(), 4);
+    }
+}
+
+#[tokio::test]
+async fn private_prefix_charges_parent_until_rollback() {
+    let parent = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: 1,
+        ..Default::default()
+    }));
+    let child = parent.private().unwrap();
+    assert!(parent.private().is_err());
+    let mut slot = reserve_private(&child).await;
+    let session = ReservedTestSession::new(1);
+    let _permit = slot.attach(&session).unwrap();
+    let err = child.checkout_speculative().await.unwrap_err();
+    assert_eq!(
+        crate::proxy::packet_rejection(&err),
+        Some(crate::proxy::PacketRejection::Capacity)
+    );
+    assert!(parent.private().is_err());
+    session.close();
+    let err = slot.commit().unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(child.pool.lock().sessions.is_empty());
+    assert!(parent.private().is_ok());
+}
+
+#[tokio::test]
+async fn extra_release_cannot_mask_an_earlier_required_failure() {
+    for fail_first in [true, false] {
+        let (pool, mut slots, [a, b], mut permits) = detached_pair(2, 2).await;
+        slots[1].set_superseded(true);
+        b.close();
+        let last_post = permits.pop().unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        *b.before_count.lock() = Some(gate.clone());
+        let (observer, events) = capture();
+        let error = Mutex::new(None);
+        // Stop immediately before B's occupancy sample. Delay A's stream error until after commit.
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.wait();
+                if fail_first {
+                    a.close();
+                }
+                drop(last_post);
+                gate.wait();
+            });
+            observer.sync_scope(|| {
+                DetachedSessionReservation::commit_all(slots, || error.lock().take())
+            })
+        });
+        assert_eq!(result.is_err(), fail_first);
+        assert!(pool.pool.lock().provisional.is_empty());
+        assert_eq!(pool.pool.lock().sessions.len(), usize::from(!fail_first));
+        let next = observer.scope(pool.checkout_speculative()).await.unwrap();
+        assert_eq!(
+            matches!(next, SpeculativeCheckout::Shared { .. }),
+            !fail_first
+        );
+        assert_eq!(events.lock().len(), usize::from(!fail_first));
+        a.close();
+        *error.lock() = Some(a.stopped());
     }
 }

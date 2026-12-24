@@ -481,7 +481,7 @@ async fn stream_capacity_race_is_a_health_neutral_refusal() {
         || async { unreachable!("the offered session has capacity") },
         |_session, _permit| async { Ok::<_, OpenError>(()) },
     );
-    let (observer, events) = observation::capture();
+    let (observer, events) = capture();
     let open = observer.scope(open);
     let error = open
         .await
@@ -544,23 +544,6 @@ async fn offer_registers_before_checking_capacity() {
 
 mod observation {
     use super::*;
-    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
-
-    pub(super) fn capture() -> (FlowObserver, Arc<Mutex<Vec<FlowEvent>>>) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let output = Arc::clone(&events);
-        let observer = FlowObserver::new(
-            FlowContext {
-                flow_id: uuid::Uuid::new_v4(),
-                generation: 7,
-                attempt_id: Some(uuid::Uuid::new_v4()),
-                lookup_id: None,
-                dns_purpose: "proxy_server",
-            },
-            Arc::new(move |_, event| output.lock().push(event)),
-        );
-        (observer, events)
-    }
 
     pub(super) fn outcomes(events: &[FlowEvent]) -> Vec<(&'static str, Option<&'static str>)> {
         events

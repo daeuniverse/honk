@@ -619,6 +619,48 @@ fn legacy_node(server: SocketAddr, method: &str) -> Node {
     node
 }
 
+impl ShadowsocksHandler {
+    pub(crate) async fn quic_relay(server: SocketAddr) -> Node {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut node = legacy_node(addr, LEGACY_METHODS[0]);
+        node.host = addr.ip().to_string();
+        node.address = addr.to_string();
+        node.id = node.derive_id();
+        tokio::spawn(async move {
+            // The loopback QUIC listener demultiplexes by source socket, not by CID.
+            let mut sources = std::collections::HashMap::new();
+            let socket = Arc::new(socket);
+            let peer = Arc::new(LegacyPeer::new(LEGACY_METHODS[0], PASSWORD));
+            let header = wire_addr(server);
+            let mut buf = vec![0; 65536];
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                let frame = peer.open(&buf[..n]);
+                if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(from) {
+                    let upstream =
+                        Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    upstream.connect(server).await.unwrap();
+                    slot.insert(upstream.clone());
+                    let (socket, peer, header) = (socket.clone(), peer.clone(), header.clone());
+                    tokio::spawn(async move {
+                        let mut data = vec![0; 65536];
+                        while let Ok(n) = upstream.recv(&mut data).await {
+                            let reply = peer.seal(&[&header[..], &data[..n]].concat());
+                            socket.send_to(&reply, from).await.unwrap();
+                        }
+                    });
+                }
+                sources[&from]
+                    .send(frame.strip_prefix(&header[..]).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+        node
+    }
+}
+
 struct Shared {
     server: tokio::net::UdpSocket,
     peer: LegacyPeer,

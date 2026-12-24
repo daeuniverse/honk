@@ -667,7 +667,7 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
     let server = tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let Ok(conn) = incoming.await else { continue };
-            accepted_tx.send(conn.stable_id()).unwrap();
+            accepted_tx.send(conn.clone()).unwrap();
             tokio::spawn(handle_connection(
                 conn,
                 TEST_PASSWORD,
@@ -682,91 +682,76 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
     front.name = "front".into();
     front.id = front.derive_id();
     let ss = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
-    let route = match compose(front.id, &[front.id], [ss.id]) {
-        Composed::Routed(route) => route,
-        other => panic!("expected an SS-exit route, got {other:?}"),
-    };
-    let generation =
-        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&[front, ss]).unwrap());
+    let relay = crate::proxy::shadowsocks::ShadowsocksHandler::quic_relay(address).await;
+    let mut trojan = Node::from_share_link("trojan://secret@127.0.0.1:4443#middle").unwrap();
+    trojan.tls_mut().unwrap().enabled = false;
+    trojan.id = trojan.derive_id();
     let registry = ProxyRegistry::default_resolver().unwrap();
     let target = "192.0.2.1:53".parse().unwrap();
     let timeout = Duration::from_secs(5);
-
-    let first = registry
-        .prepare_udp_route(
-            Arc::clone(&generation),
-            &route,
-            target,
-            None,
-            timeout,
-            false,
-        )
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
-    tokio::time::timeout(timeout, accepted_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let first_connection = first.quic_path().unwrap().1.stable_id();
-
-    let second = registry
-        .prepare_udp_route(
-            Arc::clone(&generation),
-            &route,
-            target,
-            None,
-            timeout,
-            false,
-        )
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
-    assert_eq!(second.quic_path().unwrap().1.stable_id(), first_connection);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
+    let mut accepted = async || {
+        tokio::time::timeout(timeout, accepted_rx.recv())
             .await
-            .is_err()
-    );
-
-    let cold = registry
-        .prepare_udp_route(Arc::clone(&generation), &route, target, None, timeout, true)
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
-    tokio::time::timeout(timeout, accepted_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(cold.quic_path().unwrap().1.stable_id(), first_connection);
-
-    let third = registry
-        .prepare_udp_route(
-            Arc::clone(&generation),
-            &route,
-            target,
-            None,
-            timeout,
-            false,
-        )
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
-    assert_eq!(third.quic_path().unwrap().1.stable_id(), first_connection);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
+            .unwrap()
+            .unwrap()
+    };
+    for nodes in [
+        vec![front.clone(), trojan, ss.clone()],
+        vec![relay, front.clone()],
+        vec![front, ss],
+    ] {
+        let id = nodes[0].id;
+        let Composed::Routed(route) = compose(id, &[id], nodes[1..].iter().map(|n| n.id)) else {
+            panic!("expected UDP route")
+        };
+        let generation = Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let prepare = async |cold| {
+            registry
+                .prepare_udp_route(generation.clone(), &route, target, None, timeout, cold)
+                .await
+                .unwrap()
+        };
+        let loser = prepare(true).await;
+        let conn = accepted().await;
+        let nested = nodes[1].hysteria2().is_some();
+        let runtime = if nested {
+            generation
+                .route_runtime(&route)
+                .unwrap()
+                .quic_hop(1, |_| unreachable!())
+                .unwrap()
+        } else {
+            generation.get(&id).unwrap()
+        };
+        assert_eq!(runtime.warm_counts().clients, Some(0));
+        drop(loser);
+        tokio::time::timeout(timeout, conn.closed())
             .await
-            .is_err()
-    );
-
-    generation.shutdown().await;
+            .expect("loser kept its QUIC connection");
+        assert_eq!(runtime.warm_counts().clients, Some(0));
+        if nodes.len() == 2 {
+            let first = prepare(nested).await.commit().await.unwrap();
+            let incumbent = accepted().await;
+            let connection = first.quic_path().unwrap().1.stable_id();
+            assert_eq!(runtime.warm_counts().clients, Some(1));
+            for cold in [false, true, false] {
+                let next = prepare(cold).await.commit().await.unwrap();
+                let next_id = next.quic_path().unwrap().1.stable_id();
+                if cold {
+                    assert_ne!(connection, next_id);
+                    accepted().await;
+                } else {
+                    assert_eq!(connection, next_id);
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), accepted())
+                            .await
+                            .is_err()
+                    );
+                }
+                assert!(incumbent.close_reason().is_none());
+            }
+        }
+        generation.shutdown().await;
+    }
     server.abort();
 }

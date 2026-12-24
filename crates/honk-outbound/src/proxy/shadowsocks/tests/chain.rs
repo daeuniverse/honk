@@ -3,10 +3,17 @@ use super::*;
 use crate::proxy::{PacketRejection, ProxyRegistry, SharedSourceContext, io_packet_rejection};
 use crate::runtime::OutboundRuntimeRegistry;
 
+async fn step<T>(op: impl std::future::Future<Output = io::Result<T>>) -> T {
+    tokio::time::timeout(STEP, op).await.unwrap().unwrap()
+}
+
 fn exit_node(host: &str, port: u16) -> Node {
-    let (method, key) = METHODS_2022[0];
+    server(host, port, METHODS_2022[0])
+}
+
+fn server(host: &str, port: u16, (method, key): (&str, &str)) -> Node {
     let mut node = legacy_node(([192, 0, 2, 1], port).into(), method);
-    node.name = "exit".into();
+    node.name = format!("{host}:{port}");
     node.host = host.into();
     node.address = format!("{host}:{port}");
     let honk_config::node::OutboundConfig::Shadowsocks(cfg) = &mut node.outbound else {
@@ -20,83 +27,158 @@ fn exit_node(host: &str, port: u16) -> Node {
 async fn entry() -> (tokio::net::UdpSocket, Node) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
-    let mut entry = legacy_node(addr, LEGACY_METHODS[0]);
-    entry.host = addr.ip().to_string();
-    entry.address = addr.to_string();
-    entry.id = entry.derive_id();
-    (socket, entry)
+    (
+        socket,
+        server("127.0.0.1", addr.port(), (LEGACY_METHODS[0], PASSWORD)),
+    )
+}
+
+fn configured(mut nodes: Vec<Node>) -> (Node, Arc<OutboundRuntimeRegistry>) {
+    let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>()).unwrap();
+    nodes.push(via.clone());
+    (
+        via,
+        Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn native_ss_refusal_is_attributed_to_the_next_hop() {
+    use crate::bootstrap::{
+        NodeHostLookup, NodeHostResolver, run_global_test_in_child, set_node_host_resolver,
+    };
+    use crate::proxy::{DialFailureScope, TargetFailure, dial_failure_scope, failed_hop};
+    if run_global_test_in_child(
+        "proxy::shadowsocks::tests::chain::native_ss_refusal_is_attributed_to_the_next_hop",
+    ) {
+        return;
+    }
+    struct Refuse;
+    impl NodeHostResolver for Refuse {
+        fn lookup(&self, _: &str) -> Option<NodeHostLookup> {
+            Some(Box::pin(async {
+                Err(io::Error::other(TargetFailure(anyhow::anyhow!("refused"))))
+            }))
+        }
+    }
+    let exit = exit_node("192.0.2.2", 9000);
+    let id = exit.id;
+    let (via, generation) = configured(vec![exit_node("ss.invalid", 8000), exit]);
+    set_node_host_resolver(Some(Arc::new(Refuse)));
+    let err = ProxyRegistry::default_resolver()
+        .unwrap()
+        .dial_udp_transport_speculative(
+            generation,
+            via.id,
+            "192.0.2.1:80".parse().unwrap(),
+            None,
+            STEP,
+        )
+        .await
+        .err()
+        .unwrap();
+    let hop = failed_hop(&err).unwrap();
+    assert_eq!((hop.hop, hop.node), (1, id));
+    assert_eq!(
+        dial_failure_scope(err.as_ref()),
+        DialFailureScope::Prefix(1)
+    );
 }
 
 #[tokio::test]
 async fn chained_ss_udp_leaves_the_exit_name_with_the_entry() {
-    let (socket, entry) = entry().await;
-    let exit = exit_node("ss.invalid", 8080);
-    let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
-    let generation = Arc::new(OutboundRuntimeRegistry::build(&[via.clone(), entry, exit]).unwrap());
-    let registry = ProxyRegistry::default_resolver().unwrap();
-    let target = "192.0.2.1:80".parse().unwrap();
-    let outer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
-    let inner = Peer2022::new(METHODS_2022[0].0);
-    let mut sessions = Vec::new();
-    let mut buf = vec![0; 65536];
-    for _ in 0..2 {
-        let prepared = registry
-            .dial_udp_transport_speculative(
-                generation.clone(),
-                via.id,
-                target,
-                Some("app.invalid"),
-                STEP,
-            )
-            .await
-            .unwrap();
-        let transport = prepared.commit().await.unwrap();
-        transport
-            .send_packet_checked(b"hello", &|| true)
-            .await
-            .unwrap();
-        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let raw = outer.open(&buf[..n]);
-        let packet = inner.open(
-            raw.strip_prefix(wire_domain("ss.invalid", 8080).as_slice())
-                .unwrap(),
-        );
-        assert_eq!(
-            packet.rest,
-            [wire_domain("app.invalid", 80).as_slice(), b"hello"].concat()
-        );
-        sessions.push(packet.session_id);
-        let response = inner.seal(
-            packet.session_id,
-            1,
-            0,
-            &wire_domain("APP.invalid", 80),
-            b"reply",
-        );
-        socket
-            .send_to(
-                &outer.seal(&[wire_addr("192.0.2.88:8080".parse().unwrap()), response].concat()),
-                client,
-            )
-            .await
-            .unwrap();
-        let mut slots = [crate::proxy::DatagramSlot::new(256)];
-        assert_eq!(
-            tokio::time::timeout(STEP, transport.recv_packets(&mut slots))
+    for middle in [false, true] {
+        let (socket, entry) = entry().await;
+        let exit = exit_node("ss.invalid", 8080);
+        let mut nodes = vec![entry];
+        if middle {
+            nodes.push(server(
+                "middle.invalid",
+                8081,
+                (LEGACY_METHODS[0], "middle"),
+            ));
+        }
+        nodes.push(exit);
+        let (via, generation) = configured(nodes);
+        let registry = ProxyRegistry::default_resolver().unwrap();
+        let target = "192.0.2.1:80".parse().unwrap();
+        let outer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+        let inner = Peer2022::new(METHODS_2022[0].0);
+        let mut sessions = Vec::new();
+        let mut buf = vec![0; 65536];
+        for _ in 0..2 {
+            let prepared = registry
+                .dial_udp_transport_speculative(
+                    generation.clone(),
+                    via.id,
+                    target,
+                    Some("app.invalid"),
+                    STEP,
+                )
                 .await
-                .unwrap()
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            slots[0].take_packet().unwrap(),
-            Some((&b"reply"[..], target))
-        );
+                .unwrap();
+            let transport = prepared.commit().await.unwrap();
+            transport
+                .send_packet_checked(b"hello", &|| true)
+                .await
+                .unwrap();
+            let (n, client) = step(socket.recv_from(&mut buf)).await;
+            let raw = outer.open(&buf[..n]);
+            let relay = LegacyPeer::new(LEGACY_METHODS[0], "middle");
+            let raw = if middle {
+                relay.open(
+                    raw.strip_prefix(&wire_domain("middle.invalid", 8081)[..])
+                        .unwrap(),
+                )
+            } else {
+                raw
+            };
+            let packet = inner.open(
+                raw.strip_prefix(wire_domain("ss.invalid", 8080).as_slice())
+                    .unwrap(),
+            );
+            assert_eq!(
+                packet.rest,
+                [wire_domain("app.invalid", 80).as_slice(), b"hello"].concat()
+            );
+            sessions.push(packet.session_id);
+            let response = inner.seal(
+                packet.session_id,
+                1,
+                0,
+                &wire_domain("APP.invalid", 80),
+                b"reply",
+            );
+            let reply = [wire_addr("192.0.2.88:8080".parse().unwrap()), response].concat();
+            if middle {
+                let sealed = relay.seal(&reply);
+                for (port, corrupt) in [(8082, false), (8081, true), (8081, false)] {
+                    let mut frame = sealed.clone();
+                    if corrupt {
+                        frame[0] ^= 1;
+                    }
+                    let address = wire_addr(([192, 0, 2, 89], port).into());
+                    let wire = outer.seal(&[address, frame].concat());
+                    socket.send_to(&wire, client).await.unwrap();
+                }
+            } else {
+                socket.send_to(&outer.seal(&reply), client).await.unwrap();
+            }
+            let mut slots = [crate::proxy::DatagramSlot::new(256)];
+            if middle {
+                for _ in 0..2 {
+                    assert_eq!(step(transport.recv_packets(&mut slots)).await, 1);
+                    assert!(slots[0].take_packet().unwrap().is_none());
+                }
+            }
+            assert_eq!(step(transport.recv_packets(&mut slots)).await, 1);
+            assert_eq!(
+                slots[0].take_packet().unwrap(),
+                Some((&b"reply"[..], target))
+            );
+        }
+        assert_ne!(sessions[0], sessions[1]);
     }
-    assert_ne!(sessions[0], sessions[1]);
 }
 
 #[tokio::test]
@@ -104,8 +186,7 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
     let (socket, entry) = entry().await;
     let relay: SocketAddr = "192.0.2.1:9000".parse().unwrap();
     let exit = exit_node("192.0.2.1", relay.port());
-    let via = Node::chain_from_nodes("via", &[&entry, &exit]).unwrap();
-    let generation = OutboundRuntimeRegistry::build(&[via.clone(), entry, exit]).unwrap();
+    let (via, generation) = configured(vec![entry, exit]);
     let runtime = generation.get(&via.id).unwrap();
     let registry = ProxyRegistry::default_resolver().unwrap();
     assert!(registry.has_shared_source_for(&runtime));
@@ -149,25 +230,27 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
     let inner = Peer2022::new(METHODS_2022[0].0);
     let mut buf = vec![0; 65536];
     let mut association = None;
-    for (id, target) in [(0, a), (1, b)] {
+    for (id, target) in [(0, a), (1, b), (2, "192.0.2.3:53".parse().unwrap())] {
+        let dns = target.port() == 53;
+        let payload = if dns { &b""[..] } else { b"payload" };
+        let response = if dns { &b""[..] } else { b"reply" };
         transport
-            .send_to_checked(target, None, b"payload", Some(&admitted), &|| true)
+            .send_to_checked(target, None, payload, Some(&admitted), &|| true)
             .await
             .unwrap();
         assert!(admitted.swap(false, Ordering::AcqRel));
-        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, client) = step(socket.recv_from(&mut buf)).await;
         let raw = outer.open(&buf[..n]);
         let packet = inner.open(raw.strip_prefix(wire_addr(relay).as_slice()).unwrap());
+        assert_eq!(packet.packet_id, id);
+        assert_eq!(packet.padding > 0, dns);
         assert_eq!(
             packet.rest,
-            [wire_addr(target).as_slice(), b"payload"].concat()
+            [wire_addr(target).as_slice(), payload].concat()
         );
         let pair = (client, packet.session_id);
         assert_eq!(*association.get_or_insert(pair), pair);
-        let reply = inner.seal(packet.session_id, 42, id, &wire_addr(target), b"reply");
+        let reply = inner.seal(packet.session_id, 42, id, &wire_addr(target), response);
         let wrong: SocketAddr = "192.0.2.9:9000".parse().unwrap();
         let spoof = inner.seal(packet.session_id, 42, id, &wire_addr(target), b"wrong peer");
         for (source, frame) in [
@@ -184,12 +267,9 @@ async fn chained_ss_udp_authenticates_replies_and_keeps_one_source() {
                 .await
                 .unwrap();
         }
-        let (n, from) = tokio::time::timeout(STEP, transport.recv_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, from) = step(transport.recv_packet(&mut buf)).await;
         assert_eq!(from, target);
-        assert_eq!(&buf[..n], b"reply");
+        assert_eq!(&buf[..n], response);
         socket
             .send_to(
                 &outer.seal(&[wire_addr(relay).as_slice(), &reply].concat()),
@@ -311,18 +391,15 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
     let (socket, entry) = entry().await;
     let peers: [SocketAddr; 3] =
         ["192.0.2.1:8081", "192.0.2.2:8082", "192.0.2.3:8083"].map(|s| s.parse().unwrap());
-    let mut nodes = vec![entry];
-    for addr in peers {
-        let mut node = legacy_node(addr, LEGACY_METHODS[0]);
-        node.name = addr.to_string();
-        node.host = addr.ip().to_string();
-        node.address = addr.to_string();
-        node.id = node.derive_id();
-        nodes.push(node);
-    }
-    let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>()).unwrap();
-    nodes.push(via.clone());
-    let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+    let (via, generation) = configured(vec![
+        entry,
+        exit_node("192.0.2.1", 8081),
+        server("192.0.2.2", 8082, METHODS_2022[1]),
+        server("192.0.2.3", 8083, (LEGACY_METHODS[0], "tail")),
+    ]);
+    let front = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+    let tail = LegacyPeer::new(LEGACY_METHODS[0], "tail");
+    let [first, second] = [0, 1].map(|i| Peer2022::new(METHODS_2022[i].0));
     let registry = ProxyRegistry::default_resolver().unwrap();
     assert!(generation.udp_capable(&via));
     assert!(registry.has_shared_source_for(&generation.get(&via.id).unwrap()));
@@ -334,48 +411,275 @@ async fn chained_ss_udp_checks_each_relay_before_delivering_the_inner_reply() {
     let io = prepared.commit().await.unwrap();
     let transport = io.multi_target().unwrap();
     let overhead = 16 + 16 + 7;
-    assert_eq!(transport.max_payload_size() as usize, 65507 - 4 * overhead);
+    assert_eq!(
+        transport.max_payload_size() as usize,
+        65507 - 2 * overhead - first.client_overhead() - second.client_overhead()
+    );
     let oversized = vec![0; transport.max_payload_size() as usize + 1];
     let err = transport.send_packet(&oversized).await.unwrap_err();
     assert_eq!(
         io_packet_rejection(&err),
         Some(PacketRejection::InvalidSize)
     );
-    let peer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
     let mut buf = vec![0; 65536];
-    for dest in [target, "[2001:db8::8]:123".parse().unwrap()] {
+    let strip = |body: &[u8], addr| body.strip_prefix(&wire_addr(addr)[..]).unwrap().to_vec();
+    for (id, dest) in [(0, target), (1, "[2001:db8::8]:123".parse().unwrap())] {
         transport
             .send_to_checked(dest, None, b"request", None, &|| true)
             .await
             .unwrap();
-        let (n, client) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
-            .await
+        let (n, client) = step(socket.recv_from(&mut buf)).await;
+        let a = first.open(&strip(&front.open(&buf[..n]), peers[0]));
+        let b = second.open(&strip(&a.rest, peers[1]));
+        assert_eq!((a.packet_id, b.packet_id), (id, id));
+        assert_eq!(
+            strip(&tail.open(&strip(&b.rest, peers[2])), dest),
+            b"request"
+        );
+        let seal = |peer: &LegacyPeer, addr, body: &[u8]| {
+            peer.seal(&[wire_addr(addr).as_slice(), body].concat())
+        };
+        let send = async |addr, body: Vec<u8>| {
+            socket
+                .send_to(&seal(&front, addr, &body), client)
+                .await
+                .unwrap();
+        };
+        let seq = id * 16;
+        let wrong = seal(&tail, dest, b"wrong");
+        for i in 0..3 {
+            let mut sources = peers;
+            sources[i].set_port(9999);
+            let inner = second.seal(
+                b.session_id,
+                42,
+                seq + i as u64,
+                &wire_addr(sources[2]),
+                &wrong,
+            );
+            send(
+                sources[0],
+                first.seal(
+                    a.session_id,
+                    43,
+                    seq + i as u64,
+                    &wire_addr(sources[1]),
+                    &inner,
+                ),
+            )
+            .await;
+        }
+        let wrap =
+            |n, body: &[u8]| first.seal(a.session_id, 43, seq + n, &wire_addr(peers[1]), body);
+        let inner = second.seal(b.session_id, 42, seq + 3, &wire_addr(peers[2]), &wrong);
+        for (n, mut frame) in [
+            inner.clone(),
+            inner.clone(),
+            wrap(3, &inner),
+            wrap(4, &inner),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if n % 2 == 0 {
+                frame[0] ^= 1;
+            } else {
+                frame.truncate(10);
+            }
+            send(
+                peers[0],
+                if n < 2 {
+                    wrap(5 + n as u64, &frame)
+                } else {
+                    frame
+                },
+            )
+            .await;
+        }
+        let last = seal(&tail, dest, b"reply");
+        let valid = second.seal(b.session_id, 42, seq + 7, &wire_addr(peers[2]), &last);
+        let reply = wrap(7, &valid);
+        send(peers[0], reply.clone()).await;
+        let (n, from) = step(transport.recv_packet(&mut buf)).await;
+        assert_eq!((from, &buf[..n]), (dest, b"reply".as_slice()));
+        // A new outer frame cannot make a spent inner packet fresh again.
+        send(peers[0], reply).await;
+        send(peers[0], wrap(8, &valid)).await;
+        let mut batch = [crate::proxy::DatagramSlot::new(512)];
+        for _ in 0..2 {
+            assert_eq!(step(transport.recv_packets(&mut batch)).await, 1);
+            assert!(batch[0].take_packet().unwrap().is_none());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BatchCarrier {
+    addr: SocketAddr,
+    budget: std::sync::atomic::AtomicU16,
+    sent: std::sync::Mutex<Vec<u8>>,
+}
+
+impl BatchCarrier {
+    fn new(addr: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            addr,
+            budget: 1500.into(),
+            sent: Default::default(),
+        })
+    }
+}
+
+impl PacketTransport for BatchCarrier {
+    fn relay_addr(&self) -> SocketAddr {
+        self.addr
+    }
+    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
+        Some(self)
+    }
+    fn frame_stream_torn(&self) -> bool {
+        true
+    }
+    fn size_rejection_is_packet_local(&self) -> bool {
+        true
+    }
+    fn max_payload_size(&self) -> u16 {
+        self.budget.load(Ordering::Relaxed)
+    }
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        self.sent.lock().unwrap().extend_from_slice(send.data);
+        SendUdpFuture::stateful(std::future::ready(Ok(())))
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn receive_batch_width(&self, funded: usize, _: &Arc<honk_io::udp::BufferCharge>) -> usize {
+        funded / 2
+    }
+    fn release_receive_batch(&self) -> bool {
+        false
+    }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let PacketSlots::Batch(batch) = slots else {
+                panic!("carrier read scalarized")
+            };
+            assert_eq!(batch.len(), 4);
+            Ok((4, None))
+        })
+    }
+}
+
+impl MultiTargetTransport for BatchCarrier {
+    fn enable_dialed_domain_reply_ports(&self) {}
+    fn carrier_addr(&self) -> Option<SocketAddr> {
+        Some(self.addr)
+    }
+}
+
+#[tokio::test]
+async fn chained_batch_preserves_valid_slots_and_forwards_carrier_state() {
+    let relay: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+    let target = "192.0.2.2:80".parse().unwrap();
+    let mut exit = legacy_node(relay, LEGACY_METHODS[0]);
+    exit.host = relay.ip().to_string();
+    let hops = [exit_node("192.0.2.3", 8000), exit]
+        .map(|node| crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap());
+    let owner = crate::proxy::packet_transport_with_owner(BatchCarrier::new(relay), ());
+    assert!(owner.frame_stream_torn() && owner.size_rejection_is_packet_local());
+    assert_eq!(
+        owner.multi_target().unwrap().reuse_attachment(),
+        Some(Some(relay))
+    );
+    let peer = LegacyPeer::new(LEGACY_METHODS[0], PASSWORD);
+    for native in [false, true] {
+        let io = SsExit::new(&hops, target, None)
             .unwrap()
-            .unwrap();
-        let mut body = buf[..n].to_vec();
-        for addr in peers.into_iter().chain([dest]) {
-            body = peer
-                .open(&body)
-                .strip_prefix(wire_addr(addr).as_slice())
+            .attach(owner.clone(), 1, native);
+        assert_eq!(io.reuse_attachment(), Some(None));
+        assert!(!io.release_receive_batch());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let credit = Arc::new((
+                honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
+                None,
+            ));
+            assert_eq!(io.receive_batch_width(8, &credit), 4);
+        }
+        let mut batch = [0u8, 1, 2, 3].map(|i| {
+            let mut slot = crate::proxy::DatagramSlot::new(256);
+            let mut frame = peer.seal(&[wire_addr(target), vec![i]].concat());
+            if i == 2 {
+                frame[0] ^= 1;
+            }
+            let range = 7..7 + frame.len();
+            slot.wire[range.clone()].copy_from_slice(&frame);
+            let mut source = relay;
+            if i == 1 {
+                source.set_port(9001);
+            }
+            slot.packet = Ok(Some((range, source)));
+            slot
+        });
+        assert_eq!(step(io.recv_packets(&mut batch)).await, 4);
+        for (i, slot) in batch.iter_mut().enumerate() {
+            let byte = [i as u8];
+            assert_eq!(
+                slot.take_packet().unwrap(),
+                matches!(i, 0 | 3).then_some((&byte[..], target))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dns_padding_rejection_spends_no_inner_packet_id() {
+    use crate::runtime::NodeRuntime;
+    let relay: SocketAddr = "192.0.2.2:53".parse().unwrap();
+    let target: SocketAddr = "192.0.2.3:80".parse().unwrap();
+    let front = exit_node("127.0.0.1", 8000);
+    let inner = Peer2022::new(METHODS_2022[0].0);
+    for native in [true, false] {
+        let mut hops = vec![NodeRuntime::try_ephemeral(&front).unwrap()];
+        if !native {
+            hops.push(NodeRuntime::try_ephemeral(&exit_node("192.0.2.1", 8080)).unwrap());
+        }
+        hops.push(NodeRuntime::try_ephemeral(&exit_node("192.0.2.2", 53)).unwrap());
+        let mut exit = SsExit::new(&hops, target, None).unwrap();
+        if native {
+            exit.entry = Some(Arc::new(
+                ShadowsocksHandler::udp_transport(&front, relay, None, STEP)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let carrier = BatchCarrier::new(relay);
+        let transport = exit.attach(carrier.clone(), 0, native);
+        // The fixed headers fit exactly; even the smallest DNS padding cannot.
+        let overhead = inner.client_overhead() * (hops.len() - 1);
+        carrier
+            .budget
+            .store((overhead + 1) as u16, Ordering::Relaxed);
+        assert_eq!(transport.max_payload_size(), 1);
+        let err = transport.send_packet(b"x").await.unwrap_err();
+        assert_eq!(
+            io_packet_rejection(&err),
+            Some(PacketRejection::InvalidSize)
+        );
+        assert!(carrier.sent.lock().unwrap().is_empty());
+        carrier.budget.store(1500, Ordering::Relaxed);
+        transport.send_packet(b"y").await.unwrap();
+        let mut wire = carrier.sent.lock().unwrap().clone();
+        if !native {
+            let middle = inner.open(&wire);
+            assert!(middle.padding > 0);
+            assert_eq!(middle.packet_id, 0);
+            wire = middle
+                .rest
+                .strip_prefix(&wire_addr(relay)[..])
                 .unwrap()
                 .to_vec();
         }
-        assert_eq!(body, b"request");
-        for bad in [Some(0), Some(1), Some(2), None] {
-            let data = if bad.is_some() { b"wrong" } else { b"reply" };
-            let mut reply = peer.seal(&[wire_addr(dest).as_slice(), data].concat());
-            for (index, mut addr) in peers.into_iter().enumerate().rev() {
-                if bad == Some(index) {
-                    addr.set_port(9999);
-                }
-                reply = peer.seal(&[wire_addr(addr), reply].concat());
-            }
-            socket.send_to(&reply, client).await.unwrap();
-        }
-        let (n, from) = tokio::time::timeout(STEP, transport.recv_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!((from, &buf[..n]), (dest, b"reply".as_slice()));
+        let packet = inner.open(&wire);
+        assert_eq!(packet.packet_id, 0);
+        assert_eq!(packet.rest, [wire_addr(target).as_slice(), b"y"].concat());
     }
 }

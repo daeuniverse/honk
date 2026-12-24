@@ -46,6 +46,19 @@ async fn checked_route_and_shared_exit_preserve_wire_and_hop() {
             let id = via.id;
             let generation = Arc::new(OutboundRuntimeRegistry::build(&[front, via, exit]).unwrap());
             let registry = ProxyRegistry::default_resolver().unwrap();
+            let loser = registry
+                .prepare_udp_route(generation.clone(), &route, target(), None, LIMIT, shared)
+                .await
+                .unwrap();
+            let (mut idle, _) = listener.accept().await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(idle.read_u8().now_or_never().is_none());
+            drop(loser);
+            assert_eq!(
+                idle.read(&mut [0]).await.unwrap(),
+                0,
+                "uncommitted VMess header"
+            );
             let peer = async {
                 let (mut wire, _) = listener.accept().await.unwrap();
                 let header = read_upload(&mut wire).await;
