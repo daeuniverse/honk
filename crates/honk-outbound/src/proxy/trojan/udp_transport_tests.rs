@@ -1,68 +1,10 @@
 use super::*;
 use crate::proxy::DatagramSlot;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::test_support::chain_relay::{frame, read_udp_frame, wire_addr, wire_domain};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Independent peer-side codec: addresses are spelled out byte by byte so
-/// the production encoder and decoder are not what verifies each other.
-fn wire_addr(peer: SocketAddr) -> Vec<u8> {
-    let mut out = Vec::new();
-    match peer {
-        SocketAddr::V4(v4) => {
-            out.push(0x01);
-            out.extend_from_slice(&v4.ip().octets());
-        }
-        SocketAddr::V6(v6) => {
-            out.push(0x04);
-            out.extend_from_slice(&v6.ip().octets());
-        }
-    }
-    out.extend_from_slice(&peer.port().to_be_bytes());
-    out
-}
-
-fn wire_domain(domain: &str, port: u16) -> Vec<u8> {
-    let mut out = vec![0x03, domain.len() as u8];
-    out.extend_from_slice(domain.as_bytes());
-    out.extend_from_slice(&port.to_be_bytes());
-    out
-}
-
-fn frame(address: Vec<u8>, payload: &[u8]) -> Vec<u8> {
-    let mut out = address;
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(payload);
-    out
-}
-
-/// Read one frame as the server would: SOCKS5 address, length, CRLF, payload.
 async fn read_frame<R: AsyncReadExt + Unpin>(server: &mut R) -> (SocketAddr, Vec<u8>) {
-    let mut atyp = [0u8; 1];
-    server.read_exact(&mut atyp).await.unwrap();
-    let peer = match atyp[0] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            server.read_exact(&mut ip).await.unwrap();
-            let mut port = [0u8; 2];
-            server.read_exact(&mut port).await.unwrap();
-            SocketAddr::new(Ipv4Addr::from(ip).into(), u16::from_be_bytes(port))
-        }
-        0x04 => {
-            let mut ip = [0u8; 16];
-            server.read_exact(&mut ip).await.unwrap();
-            let mut port = [0u8; 2];
-            server.read_exact(&mut port).await.unwrap();
-            SocketAddr::new(Ipv6Addr::from(ip).into(), u16::from_be_bytes(port))
-        }
-        other => panic!("unexpected ATYP {other:#x}"),
-    };
-    let mut head = [0u8; 4];
-    server.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head[2..], b"\r\n");
-    let mut payload = vec![0u8; u16::from_be_bytes([head[0], head[1]]) as usize];
-    server.read_exact(&mut payload).await.unwrap();
-    (peer, payload)
+    read_udp_frame(server).await.unwrap()
 }
 
 fn transport_over<S: AsyncReadWrite + 'static>(
@@ -78,33 +20,6 @@ fn transport_over<S: AsyncReadWrite + 'static>(
         None,
         Some(false),
     )
-}
-
-impl TrojanHandler {
-    pub(crate) async fn relay_udp(mut stream: tokio::io::DuplexStream, server: SocketAddr) {
-        let mut header = [0; 56 + 2 + 1 + 7 + 2];
-        stream.read_exact(&mut header).await.unwrap();
-        assert_eq!(header[58], CMD_UDP);
-        assert_eq!(&header[59..66], wire_addr(server));
-        let io = transport_over(stream, server, None);
-        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        udp.connect(server).await.unwrap();
-        let mut up = vec![0; 65536];
-        let mut down = vec![0; 65536];
-        tokio::select! {
-            _ = async {
-                while let Ok((n, addr)) = io.recv_packet(&mut up).await {
-                    assert_eq!(addr, server);
-                    udp.send(&up[..n]).await.unwrap();
-                }
-            } => {}
-            _ = async {
-                while let Ok(n) = udp.recv(&mut down).await {
-                    if io.send_packet(&down[..n]).await.is_err() { break; }
-                }
-            } => {}
-        }
-    }
 }
 
 #[tokio::test]

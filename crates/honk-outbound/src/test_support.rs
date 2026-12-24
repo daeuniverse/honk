@@ -2,6 +2,7 @@
 //! helpers stay with that suite.
 
 pub(crate) mod chain_quic;
+pub(crate) mod chain_relay;
 pub(crate) mod stream_frame;
 
 use crate::proxy::shadowsocks::{

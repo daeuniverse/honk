@@ -14,15 +14,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod chain_failure;
 
-impl Hysteria2Handler {
-    pub(crate) fn salamander_filter() -> Box<dyn crate::quic::UdpFilter> {
-        Box::new(Hy2PacketFilter::new(
-            Some(TEST_PASSWORD.as_bytes().into()),
-            None,
-        ))
-    }
-}
-
 pub(super) const TEST_PASSWORD: &str = "hy2-test-password";
 
 pub(super) fn test_node(port: u16, password: &str) -> Node {
@@ -599,6 +590,7 @@ fn salamander_filter_reuses_wire_and_validates_source_before_open() {
             obfs.then(|| Arc::from(&b"test"[..])),
             Some((vec![8443], Duration::from_secs(60))),
         );
+        assert_eq!(filter.overhead(), if obfs { 8 } else { 0 });
         for data in [&[0x5a; 1280][..], b"next", b""] {
             let to = filter.encode(peer, data, &mut wire).unwrap();
             assert_eq!(to.port(), 8443);

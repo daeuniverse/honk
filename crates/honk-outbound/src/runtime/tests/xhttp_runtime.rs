@@ -4,19 +4,9 @@ use crate::proxy::{
     transport::{self, TransportPreparation},
 };
 use crate::proxy::{WarmRequirement, trojan::TrojanHandler};
-use std::net::SocketAddr;
+use crate::test_support::chain_relay::{Service, h2_peer, xhttp_node};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::Semaphore;
-
-fn xhttp_node(protocol: NodeProtocol) -> Node {
-    let mut node = node("xhttp", protocol);
-    let transport = node.transport_mut().unwrap();
-    transport.transport = "xhttp".into();
-    transport.xhttp = Some(Default::default());
-    node.tls_mut().unwrap().alpn = vec!["h2".into()];
-    node.id = node.derive_id();
-    node
-}
 
 #[tokio::test]
 async fn xhttp_ownership_survives_reload_but_dns_and_ephemeral_are_independent() {
@@ -27,7 +17,7 @@ async fn xhttp_ownership_survives_reload_but_dns_and_ephemeral_are_independent()
         #[cfg(feature = "rprx")]
         NodeProtocol::VLess,
     ] {
-        let node = xhttp_node(protocol);
+        let node = xhttp_node(node("xhttp", protocol), None);
         let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
         let runtime = first.get(&node.id).unwrap();
         let xhttp = runtime.xhttp.as_ref().unwrap();
@@ -122,7 +112,7 @@ async fn open(
 #[tokio::test]
 async fn xhttp_physical_warm_retention_maintenance_and_shutdown() {
     let (address, peer, mut handshakes, _) = h2_peer(Service::WarmOnly).await;
-    let mut node = xhttp_node(NodeProtocol::VLess);
+    let mut node = xhttp_node(node("xhttp", NodeProtocol::VLess), None);
     node.host = address.ip().to_string();
     node.port = address.port();
     node.address = address.to_string();
@@ -169,36 +159,6 @@ async fn xhttp_physical_warm_retention_maintenance_and_shutdown() {
     abort_peer(peer).await;
 }
 
-#[derive(Clone, Copy)]
-enum Service {
-    #[cfg(feature = "rprx")]
-    WarmOnly,
-    Hold,
-    #[cfg(feature = "rprx")]
-    VlessMux,
-    Trojan(SocketAddr),
-}
-
-impl Service {
-    #[cfg(feature = "rprx")]
-    fn preparation(h2_mux: bool) -> Self {
-        if h2_mux { Self::VlessMux } else { Self::Hold }
-    }
-}
-
-impl TrojanHandler {
-    pub(crate) async fn xhttp_relay(
-        server: SocketAddr,
-    ) -> (
-        Node,
-        tokio::task::JoinHandle<()>,
-        tokio::sync::mpsc::Receiver<()>,
-    ) {
-        let (address, task, _, closed) = h2_peer(Service::Trojan(server)).await;
-        (xhttp_node_at(NodeProtocol::Trojan, address), task, closed)
-    }
-}
-
 async fn event(rx: &mut tokio::sync::mpsc::Receiver<()>) {
     tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
@@ -218,63 +178,11 @@ async fn abort_peer(peer: tokio::task::JoinHandle<()>) {
     assert!(peer.await.unwrap_err().is_cancelled());
 }
 
-async fn h2_peer(
-    service: Service,
-) -> (
-    std::net::SocketAddr,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::Receiver<()>,
-    tokio::sync::mpsc::Receiver<()>,
-) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (opened, open_events) = tokio::sync::mpsc::channel(8);
-    let (closed, close_events) = tokio::sync::mpsc::channel(8);
-    let task = tokio::spawn(async move {
-        let mut children = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let (tcp, _) = accepted.unwrap();
-                    let opened = opened.clone();
-                    let closed = closed.clone();
-                    children.spawn(async move {
-                        if let Ok(mut connection) = h2::server::handshake(tcp).await {
-                            let _ = opened.send(()).await;
-                            let mut responses = Vec::new();
-                            let mut requests = Vec::new();
-                            let mut streams = tokio::task::JoinSet::new();
-                            while let Some(Ok((request, mut response))) = connection.accept().await {
-                                #[cfg(feature = "rprx")]
-                                assert!(!matches!(service, Service::WarmOnly), "physical XHTTP warming must not send a logical request");
-                                let body = request.into_body();
-                                if let Ok(stream) = response.send_response(http::Response::new(()), false) {
-                                    if matches!(service, Service::Hold) {
-                                        requests.push(body);
-                                        responses.push(stream);
-                                    } else {
-                                        streams.spawn(serve_stream(body, stream, service));
-                                    }
-                                }
-                            }
-                        }
-                        let _ = closed.send(()).await;
-                    });
-                }
-                finished = children.join_next(), if !children.is_empty() => {
-                    finished.unwrap().unwrap();
-                }
-            }
-        }
-    });
-    (address, task, open_events, close_events)
-}
-
 #[cfg(feature = "rprx")]
 #[tokio::test]
 async fn xhttp_session_warming_establishes_the_selected_vless_mux_pool() {
     for h2_mux in [false, true] {
-        let (address, peer, mut opened, mut closed) = h2_peer(Service::preparation(h2_mux)).await;
+        let (address, peer, mut opened, mut closed) = h2_peer(preparation_service(h2_mux)).await;
         let mut node = xhttp_node_at(NodeProtocol::VLess, address);
         if h2_mux {
             node.vless_mut().unwrap().multiplex =
@@ -309,70 +217,48 @@ async fn xhttp_session_warming_establishes_the_selected_vless_mux_pool() {
     }
 }
 
-async fn serve_stream(
-    mut recv: h2::RecvStream,
-    mut send: h2::SendStream<bytes::Bytes>,
-    service: Service,
-) {
+#[cfg(feature = "rprx")]
+fn preparation_service(h2_mux: bool) -> Service {
+    if h2_mux {
+        Service::Stream(Arc::new(|io| Box::pin(serve_mux(io))))
+    } else {
+        Service::Hold
+    }
+}
+
+#[cfg(feature = "rprx")]
+async fn serve_mux(mut mux: tokio::io::DuplexStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut mux, bridge) = tokio::io::duplex(32768);
-    let (mut read, mut write) = tokio::io::split(bridge);
-    tokio::select! {
-        _ = async {
-            while let Some(Ok(data)) = recv.data().await {
-                let length = data.len();
-                if write.write_all(&data).await.is_err() { break; }
-                if recv.flow_control().release_capacity(length).is_err() { break; }
-            }
-        } => {}
-        _ = async {
-            let mut data = [0; 4096];
-            while let Ok(length) = read.read(&mut data).await {
-                if length == 0 || send.send_data(bytes::Bytes::copy_from_slice(&data[..length]), false).is_err() {
-                    break;
-                }
-            }
-        } => {}
-        _ = async {
-            if let Service::Trojan(server) = service {
-                return TrojanHandler::relay_udp(mux, server).await;
-            }
-            let mut head = [0; 23];
-            mux.read_exact(&mut head).await.unwrap();
-            assert_eq!(head[18], 1);
-            assert_eq!(&head[19..21], &444u16.to_be_bytes());
-            assert_eq!(head[21], 2);
-            let mut domain = vec![0; head[22] as usize];
-            mux.read_exact(&mut domain).await.unwrap();
-            assert_eq!(domain, b"sp.mux.sing-box.arpa");
-            mux.write_all(&[0, 0]).await.unwrap();
-            let mut preface = [0; 2];
-            mux.read_exact(&mut preface).await.unwrap();
-            assert_eq!(preface, [0, 2]);
-            let mut connection = h2::server::handshake(mux).await.unwrap();
-            let mut requests = Vec::new();
-            let mut responses = Vec::new();
-            while let Some(Ok((request, mut response))) = connection.accept().await {
-                assert_eq!(request.method(), http::Method::CONNECT);
-                requests.push(request.into_body());
-                let mut stream = response.send_response(http::Response::new(()), false).unwrap();
-                stream.send_data(bytes::Bytes::from_static(b"\0"), false).unwrap();
-                responses.push(stream);
-            }
-        } => {}
+    let mut head = [0; 23];
+    mux.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[18], 1);
+    assert_eq!(&head[19..21], &444u16.to_be_bytes());
+    assert_eq!(head[21], 2);
+    let mut domain = vec![0; head[22] as usize];
+    mux.read_exact(&mut domain).await.unwrap();
+    assert_eq!(domain, b"sp.mux.sing-box.arpa");
+    mux.write_all(&[0, 0]).await.unwrap();
+    let mut preface = [0; 2];
+    mux.read_exact(&mut preface).await.unwrap();
+    assert_eq!(preface, [0, 2]);
+    let mut connection = h2::server::handshake(mux).await.unwrap();
+    let mut requests = Vec::new();
+    let mut responses = Vec::new();
+    while let Some(Ok((request, mut response))) = connection.accept().await {
+        assert_eq!(request.method(), http::Method::CONNECT);
+        requests.push(request.into_body());
+        let mut stream = response
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        stream
+            .send_data(bytes::Bytes::from_static(b"\0"), false)
+            .unwrap();
+        responses.push(stream);
     }
 }
 
 fn xhttp_node_at(protocol: NodeProtocol, address: std::net::SocketAddr) -> Node {
-    let mut node = xhttp_node(protocol);
-    node.host = address.ip().to_string();
-    node.port = address.port();
-    node.address = address.to_string();
-    node.tls_mut().unwrap().enabled = false;
-    node.transport_mut().unwrap().xhttp.as_mut().unwrap().mode =
-        honk_config::node::XhttpMode::StreamOne;
-    node.id = node.derive_id();
-    node
+    xhttp_node(node("xhttp", protocol), Some(address))
 }
 
 async fn speculative_udp(
@@ -422,7 +308,7 @@ async fn speculative_udp_publishes_only_winner_and_loser_closes_physical_carrier
         (Some(VlessUdpEncoding::Native), Path::H2Mux),
     ] {
         let h2_mux = matches!(path, Path::H2Mux);
-        let (address, peer, mut opened, mut closed) = h2_peer(Service::preparation(h2_mux)).await;
+        let (address, peer, mut opened, mut closed) = h2_peer(preparation_service(h2_mux)).await;
         let protocol = if encoding.is_some() {
             NodeProtocol::VLess
         } else {

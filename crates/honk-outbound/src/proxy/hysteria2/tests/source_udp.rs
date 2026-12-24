@@ -618,6 +618,7 @@ async fn chained_ss_udp_reuses_the_committed_quic_entry() {
 #[tokio::test]
 async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidates() {
     use crate::proxy::ProxyRegistry;
+    use crate::test_support::chain_relay;
     use honk_config::group_graph::{Composed, compose};
     use honk_config::node::Node;
     use tokio::sync::mpsc;
@@ -642,8 +643,8 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
     front.name = "front".into();
     front.id = front.derive_id();
     let ss = Node::from_share_link("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#exit").unwrap();
-    let relay = crate::proxy::shadowsocks::ShadowsocksHandler::quic_relay(address).await;
-    let (xhttp, peer, mut closed) = crate::proxy::trojan::TrojanHandler::xhttp_relay(address).await;
+    let relay = chain_relay::quic_relay(address).await;
+    let (xhttp, peer, mut closed) = chain_relay::xhttp_relay(address).await;
     let mut trojan = Node::from_share_link("trojan://secret@127.0.0.1:4443#middle").unwrap();
     trojan.tls_mut().unwrap().enabled = false;
     trojan.id = trojan.derive_id();
