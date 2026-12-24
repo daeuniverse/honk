@@ -5,8 +5,8 @@ Source: https://github.com/daeuniverse/honk
 Files: *
 Copyright: 2026 glassyiris <honk@catmint.cc> and honk contributors
 License: GPL-3.0-only
- The embedded doona web UI is also GPL-3.0-only; the notices of the
- third-party files it bundles are in /usr/share/doc/honk-core/doona and
+ The embedded doona web UI is AGPL-3.0-only; its license and the notices of
+ the third-party files it bundles are in /usr/share/doc/honk-core/doona and
  /usr/share/doc/honk-core/doona-lite.
  .
  On Debian systems, the full text of the GNU General Public License

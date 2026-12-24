@@ -11,7 +11,7 @@ for path in "$dist"/*.tar.gz; do
   file=${path##*/}
   case $file in
     honk-core-*) ;;
-    doona-source-*) others+=("| \`$file\` | Corresponding source of both embedded doona UI editions (GPL-3.0 section 6) |"); continue ;;
+    doona-source-*) others+=("| \`$file\` | Corresponding source of both embedded doona UI editions (AGPL-3.0 section 6) |"); continue ;;
     *) printf '::error::Unknown release archive: %s\n' "$file" >&2; exit 1 ;;
   esac
 

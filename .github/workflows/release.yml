@@ -253,18 +253,14 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/honk-core" "dist/$name/"
           cp LICENSE README.md "dist/$name/"
-          # Both editions keep their own notices. Their GPL-3.0-only license must
-          # match the top-level LICENSE; lean variants embed neither edition.
+          # Both editions keep their own license (AGPL-3.0-only) and notices; lean
+          # variants embed neither edition.
           if [[ "${{ matrix.variant }}" == full ]]; then
             for edition in doona doona-lite; do
               ui_dir="$HONK_DOONA_DIR"
               [[ "$edition" != doona-lite ]] || ui_dir="${HONK_DOONA_DIR%/}-lite"
-              if ! cmp -s LICENSE "$ui_dir/LICENSE"; then
-                echo "::error::$edition's LICENSE differs from honk's; ship it under $edition/ again"
-                exit 1
-              fi
               mkdir "dist/$name/$edition"
-              cp -r "$ui_dir"/{LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "dist/$name/$edition/"
+              cp -r "$ui_dir"/{LICENSE,LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "dist/$name/$edition/"
             done
           fi
           tar -czf "$name.tar.gz" -C dist "$name"
@@ -319,7 +315,7 @@ jobs:
             bash release-source/.github/ci/check-release-artifacts.sh "$GITHUB_REF_NAME"
           fi
 
-      # GPL-3.0 section 6: both embedded editions share this corresponding source.
+      # AGPL-3.0 section 6: both embedded editions share this corresponding source.
       - name: Add doona corresponding source
         run: bash release-source/ci/fetch-doona.sh --source dist
 
