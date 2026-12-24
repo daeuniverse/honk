@@ -283,8 +283,7 @@ pub(crate) fn udp_carrier_index<'hops, 'node, T>(
     let entry = nodes.next()??;
     let mut prior = entry;
     let mut packet_chain = false;
-    let mut carrier = 0;
-    let mut usable = false;
+    let (mut carrier, mut carrier_node, mut ss_port) = (0, entry, None);
     for (i, node) in nodes.enumerate() {
         let node = node?;
         if !node.accepts_chain_from(prior, i == 0) {
@@ -292,33 +291,30 @@ pub(crate) fn udp_carrier_index<'hops, 'node, T>(
         }
         packet_chain |= node.datagram_ingress();
         if node.protocol() == NodeProtocol::SS {
-            if i == 0 {
-                usable = ss_udp_entry(entry, node.port);
-            } else {
-                usable &= udp_target_allowed(prior, node.port);
-            }
+            ss_port.get_or_insert(node.port);
         } else {
-            // A stream hop only needs TCP when a later hop frames UDP.
-            carrier = i + 1;
-            usable = carries_udp(UdpPath::Tunneled { exit: node });
+            (carrier, carrier_node, ss_port) = (i + 1, node, None);
         }
         prior = node;
     }
-    if prior.protocol() != NodeProtocol::SS {
-        usable &= packet_chain || entry.supports_tunneled_dial();
-    } else if carrier > 0 && !packet_chain {
-        // QUIC stream prefixes dial detached during selection. Other entries must
-        // be able to open a stream without publishing a multiplexed session.
-        usable &= entry.supports_tunneled_dial()
-            || entry.datagram_ingress()
-            || entry.vless().is_some_and(|v| {
-                v.is_vision()
-                    && !entry.is_xhttp()
-                    && !v.is_encrypted()
-                    && v.tcp_path() == VlessTcpPath::Direct
-            });
+    if carrier == 0 {
+        return ss_udp_entry(entry, ss_port?).then_some(0);
     }
-    usable.then_some(carrier)
+    // For an SS suffix, QUIC dials detached and direct Vision needs no pooled session.
+    let can_dial = packet_chain
+        || entry.supports_tunneled_dial()
+        || ss_port.is_some()
+            && (entry.datagram_ingress()
+                || entry.vless().is_some_and(|v| {
+                    v.is_vision()
+                        && !entry.is_xhttp()
+                        && !v.is_encrypted()
+                        && v.tcp_path() == VlessTcpPath::Direct
+                }));
+    (can_dial
+        && carries_udp(UdpPath::Tunneled { exit: carrier_node })
+        && ss_port.is_none_or(|port| udp_target_allowed(carrier_node, port)))
+    .then_some(carrier)
 }
 
 /// The physical carrier must honor checked first sends to the first SS server.
