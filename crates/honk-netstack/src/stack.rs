@@ -31,6 +31,9 @@ pub use rx::ReceiveOptions;
 pub(crate) use rx::SourceReport;
 pub use transmit_iov::IovTransmit;
 
+/// Most memory an [`Mode::Endpoint`] stack withholds from per-flow floors so windows can grow.
+const ENDPOINT_SHARED: usize = 32 << 20;
+
 /// Sender-side TCP congestion control, for both active and passive opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CongestionControl {
@@ -422,9 +425,15 @@ impl Stack {
             68
         });
         let floor = ring::floor(cfg.chunk());
+        // Funding a floor for every flow a small limit could hold leaves no window room to grow.
+        let shared = if transparent {
+            0
+        } else {
+            (cfg.memory_limit / 2).min(ENDPOINT_SHARED)
+        };
         let floor_cap = cfg
             .max_flows
-            .min((cfg.memory_limit / floor).min(u32::MAX as usize) as u32);
+            .min(((cfg.memory_limit - shared) / floor).min(u32::MAX as usize) as u32);
         let reserved = floor_cap as usize * floor;
         let pool = Pool::with_limits(cfg.memory_limit.saturating_sub(reserved), cfg.memory_limit)
             .with_chunk(cfg.chunk())
@@ -903,6 +912,41 @@ mod tests {
             std::mem::size_of::<Tcb>() <= 1016,
             "idle state excludes rings' separately allocated storage ({} bytes)",
             std::mem::size_of::<Tcb>()
+        );
+    }
+
+    #[test]
+    fn endpoint_floors_leave_window_room_under_a_small_limit() {
+        const MIB: usize = 1 << 20;
+        let stack = |limit: usize, mode: Mode| {
+            let mut cfg = Config::new([3; 32]);
+            cfg.local_v4 = Some(Ipv4Addr::new(192, 0, 2, 1));
+            cfg.memory_limit = limit;
+            cfg.mode = mode;
+            Stack::new(cfg, Instant::now())
+        };
+        let shared = |stack: &Stack| stack.pool.shared_free() * stack.pool.chunk();
+        for mib in [8, 16, 64] {
+            let stack = stack(mib * MIB, Mode::Endpoint);
+            assert!(shared(&stack) >= mib * MIB / 2, "{mib} MiB");
+            assert!(stack.floor_cap > 0);
+        }
+        let large = stack(256 * MIB, Mode::Endpoint);
+        assert_eq!(large.floor_cap, 4096);
+        let floors = 4096 * large.pool.floor();
+        assert_eq!(
+            large.pool.shared_free(),
+            (256 * MIB - floors) / large.pool.chunk()
+        );
+        let transparent = stack(
+            8 * MIB,
+            Mode::Transparent {
+                exclude: Default::default(),
+            },
+        );
+        assert_eq!(
+            transparent.floor_cap as usize,
+            8 * MIB / transparent.pool.floor()
         );
     }
 

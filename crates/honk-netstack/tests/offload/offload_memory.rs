@@ -116,10 +116,10 @@ fn admission_stops_exactly_at_the_funded_floors() {
         assert!(st.memory_committed <= limit);
         assert!(st.memory_committed >= flows.len() * floor);
     }
-    // Endpoint mode: the same arithmetic with 16 KiB chunks, as before.
+    // Endpoint mode: 16 KiB chunks, and half of a small limit stays out of the floors.
     let mut cfg = Config::new([5; 32]);
     cfg.local_v4 = Some("10.0.0.2".parse().unwrap());
-    cfg.memory_limit = 7 * f16 + 100;
+    cfg.memory_limit = 14 * f16 + 100;
     let mut s = Stack::new(cfg, Instant::now());
     let mut n = 0;
     while s

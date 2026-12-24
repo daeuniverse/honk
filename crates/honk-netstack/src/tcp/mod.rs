@@ -385,9 +385,14 @@ impl Tcb {
             return;
         }
         let candidate = self.rx.limit_right(pool, want);
+        self.commit_window(pool, candidate);
+    }
+
+    /// Another stack on the shared budget can take the room `candidate` was sized for.
+    fn commit_window(&mut self, pool: &mut Pool, candidate: u32) {
         if seq::gt(candidate, self.committed_right) && self.rx.grow(pool, candidate) {
             self.committed_right = candidate;
-        } else if pool.index_budget().is_some() {
+        } else {
             // Optional growth cannot take away the already funded progress floor.
             let floor = self
                 .rx
@@ -945,6 +950,26 @@ mod tests {
         t.peer_fin_seen = true;
         t.rcv_nxt = 2;
         assert_eq!(t.read(&mut pool, &mut [], now), Ok(0));
+    }
+
+    #[test]
+    fn refused_window_growth_still_advertises_the_funded_floor() {
+        let now = Instant::now();
+        let tuple = FourTuple {
+            local: "192.0.2.1:40000".parse().unwrap(),
+            remote: "198.51.100.1:443".parse().unwrap(),
+        };
+        let mut t = Tcb::new(tuple, &Config::new([1; 32]), now, now, 100, 200);
+        let budget = crate::MemoryBudget::new(ring::floor(CHUNK) + 3 * CHUNK);
+        let mut pool = Pool::new(3).with_budget(Some(budget.clone()));
+        assert!(pool.admit_floor());
+        let candidate = t.rx.limit_right(&pool, u32::from(u16::MAX));
+        assert_eq!(candidate, u32::from(u16::MAX));
+        // Another tunnel takes the shared room after the window was sized.
+        let _other = budget.reserve(3 * CHUNK).unwrap();
+        t.commit_window(&mut pool, candidate);
+        assert_eq!(usize::from(t.wire_window(true)), CHUNK);
+        assert_eq!(t.rx.charged(), 0, "the floor needs no shared chunk");
     }
 
     #[test]
