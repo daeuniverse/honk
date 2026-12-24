@@ -960,7 +960,7 @@ honk 依一般方式解析入口伺服器。串流後續跳點的伺服器網域
 | `SOCKS5 → Trojan → SS → SS2022` | SOCKS5 建立到 Trojan 的 TCP 連線。Trojan 向 SS 傳送 UDP，SS 再轉送給 SS2022。 |
 | 所有節點皆為 Shadowsocks | 入口向第二跳傳送 UDP，後續節點依序轉送。 |
 
-- 後續節點可透過 Trojan、VMess UoT v2、原生 VLESS、Hysteria2、TUIC 或 Juicity 向 Shadowsocks 伺服器傳送 UDP。入口還可使用 SOCKS5 或 Shadowsocks。Trojan 和 VMess 入口不支援 XHTTP。
+- 後續節點可透過 Trojan、VMess UoT v2、原生 VLESS、Hysteria2、TUIC 或 Juicity 向 Shadowsocks 伺服器傳送 UDP。入口還可使用 SOCKS5 或 Shadowsocks。Trojan 或 VMess 入口直接向下一台 Shadowsocks 伺服器傳送 UDP 時，不支援 XHTTP。
 - VLESS 入口可使用單一工作階段的 XUDP（包括 XHTTP 或 Vision）。入口使用原生 UDP 或 UoT v2 時，不支援 XHTTP、Vision 和 VLESS Encryption。
 - 若入口透過串流連線至後續 UDP 傳送節點，且中間不經過資料包隧道，Vision 入口必須使用直連 TCP，不能啟用 XHTTP 或 VLESS Encryption。
 - 若廣域網路徑的 PMTU 不確定且較大的 QUIC 資料包遺失，可嘗試在 QUIC 節點上明確設定 `mtu=1252`，限制通告的接收上限。
