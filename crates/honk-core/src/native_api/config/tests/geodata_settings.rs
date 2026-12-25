@@ -308,7 +308,7 @@ async fn url_patches_are_accepted_while_the_configuration_names_urls() {
     assert_eq!(geodata["checksum"], "sha256sum");
     assert_eq!(
         geodata["lifecycle"],
-        json!({"file_values": "start", "overrides_persist": true})
+        json!({"file_values": "activation", "overrides_persist": true})
     );
     assert!(
         capabilities["resources"]["runtime_settings"]["fields"]

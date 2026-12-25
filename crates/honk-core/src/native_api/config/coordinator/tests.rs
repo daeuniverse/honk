@@ -127,6 +127,11 @@ fn candidate_secret_refusals_precede_listener_settings_changes() {
             false,
             "listener_settings_changed",
         ),
+        (
+            "assets { geodata { route: direct } }\nexperimental { native_api { record_logs: false } }\n",
+            false,
+            "listener_settings_changed",
+        ),
     ] {
         let content = format!("{}{extra}", update.sources[0].content);
         let mut overlay = HashMap::from([(entry.clone(), Arc::<str>::from(content.as_str()))]);

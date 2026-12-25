@@ -429,7 +429,11 @@ impl CandidateCheck {
             None
         };
         let refusal = refusal.or_else(|| {
-            (validated.config.experimental.native_api != active.experimental.native_api
+            (!validated
+                .config
+                .experimental
+                .native_api
+                .same_startup_settings(&active.experimental.native_api)
                 || validated.config.experimental.clash_api.secret
                     != active.experimental.clash_api.secret
                 || ((include_creation || matches!(self.store, SourceStore::Db(_)))

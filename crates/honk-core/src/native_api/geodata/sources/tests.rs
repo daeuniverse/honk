@@ -668,6 +668,70 @@ fn the_file_seeds_the_download_route_at_startup_over_a_patch() {
 }
 
 #[test]
+fn reloads_and_a_patch_during_a_blocked_write_all_reach_the_state_db() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let directory = tempfile::tempdir().unwrap();
+    let state = db(directory.path());
+    let sources = Arc::new(open(Arc::clone(&state), &detour("proxy")).unwrap());
+    let blocked = state.strict();
+    let patching = Arc::clone(&sources);
+    let patching = std::thread::spawn(move || {
+        patching.apply(patch(
+            json!({"geoip": {"urls": ["https://patch.example/geoip.dat"]}}),
+        ))
+    });
+    while sources.writer.try_lock().is_some() {
+        std::thread::yield_now();
+    }
+    // The patch reads `stored` right after it takes `writer`.
+    std::thread::sleep(Duration::from_millis(50));
+    sources.reload(&detour("direct"));
+    assert_eq!(sources.effective().download, Route::Direct);
+    sources.reload(&detour(""));
+    sources.reload(&settings("https://file.example/geosite.dat"));
+    drop(blocked);
+    patching.join().unwrap().unwrap();
+    let expected = Stored {
+        urls: [
+            Some(StoredUrls {
+                urls: vec!["https://file.example/geosite.dat".into()],
+                from_config: true,
+            }),
+            Some(StoredUrls {
+                urls: vec!["https://patch.example/geoip.dat".into()],
+                from_config: false,
+            }),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(*sources.stored.lock(), expected);
+    let stored = || {
+        let record: String = state
+            .strict()
+            .query_row("SELECT record FROM geodata_settings", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str::<Stored>(&record).unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while stored() != expected {
+        assert!(std::time::Instant::now() < deadline, "not stored");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Only the value that changed in the file replaces a patched one.
+    let patched = ["https://patch.example/geosite.dat".to_owned()];
+    sources
+        .apply(patch(json!({"geosite": {"urls": patched}})))
+        .unwrap();
+    sources.reload(&NativeApiConfig {
+        geodata_download_detour: "direct".into(),
+        ..settings("https://file.example/geosite.dat")
+    });
+    assert_eq!(sources.effective().download, Route::Direct);
+    assert_eq!(sources.effective().urls[0], patched);
+}
+
+#[test]
 fn download_patches_name_a_group_only_for_the_group_route() {
     for value in [
         json!({"download": {"route": "group"}}),

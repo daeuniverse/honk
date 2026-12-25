@@ -226,7 +226,9 @@ impl NativeState {
         }
         let geodata = match state_db.clone() {
             Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
-                Ok(sources) => Some(Arc::new(sources)),
+                Ok(sources) => Some(Arc::clone(
+                    observation.geodata.get_or_init(|| Arc::new(sources)),
+                )),
                 Err(error @ geodata::SourcesError::ScheduleUnavailable) => return Err(error.into()),
                 Err(geodata::SourcesError::Storage(error)) => {
                     tracing::warn!(

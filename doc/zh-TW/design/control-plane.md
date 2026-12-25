@@ -356,12 +356,12 @@ Selector 和 UDP warm 的所有權仍繫結 generation，見[預熱所有權](./
 | 行程狀態 | `global.log_level`、`global.log_file`（解析後的目標）、`global.data_dir`、`global.store_subscribe`、`global.syslog_addr`、`global.syslog_dns_enabled`、`global.syslog_cee_enabled`、`global.syslog_hostname`、`global.syslog_app_name` |
 | DNS listener | `dns.bind` endpoint 或 transport 的語義變更，或有效的 `dns.cache.size` |
 | Clash API | `experimental.clash_api.external_controller`、`external_ui`、`secret`、`default_mode`；生效的 `assets.ui.url` 和 `assets.ui.route` |
-| 原生 API | 任意 `experimental.native_api` 變更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route`；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
+| 原生 API | 除 geodata 下載 URL 和出口外的任意 `experimental.native_api` 變更；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
 | 持久化 | `experimental.cache_file.enabled`、`store_dns` |
 | NFQUEUE | `global.nfqueue_enable`，已記錄資料路徑 admission 前啟動降級時除外（[例外說明](../reference/global.md)） |
 | 健康檢查與 TLS | `global.check_interval`、生效的第一個 `global.tcp_check_url`、啟用 HTTP 檢查時的 `global.tcp_check_http_method`、選中的 `global.udp_check_dns` 目標，或原生 TLS/uTLS 模式切換（參見[健康檢查 reload 語義](../reference/global.md#reload-健康檢查與-tls-模式)） |
 
-UI 和 geodata 的生效設定裡，包含從 `assets.route` 繼承來的值。如果這個預設出口的變更影響到啟動階段持有的任一下載出口，就需要重啟。`assets.subscription` 的預設值和訂閱條目設定交給訂閱協調處理。
+UI 和 geodata 的生效設定裡，包含從 `assets.route` 繼承來的值。如果這個預設出口的變更影響到啟動階段持有的 UI 下載出口，就需要重啟。geodata URL 或出口的變更在 reload 時生效：發布時先更新記憶體中的 geodata 設定，再由阻塞任務寫入狀態資料庫。`assets.subscription` 的預設值和訂閱條目設定交給訂閱協調處理。
 
 TUN startup、SIGHUP 和 native offline/save 共用 runtime-policy validator。`same_device_setup` 比較 backend、整個規範 `TunConfig`（含 `host_facts` 和 `queues`）以及 XDP 的有效 setup；有效變化需重啟。省略與顯式 false 等價，MTU 省略與 1500 也等價。策略更新保留 FD 與 scope；拒絕候選保留活動 generation。`dns.bind` 語義變化仍需重啟。
 
