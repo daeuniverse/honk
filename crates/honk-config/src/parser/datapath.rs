@@ -8,8 +8,8 @@ use crate::datapath::{
 use crate::diagnostic::{SettingPath, Severity};
 use crate::error::{DetailedConfigError, ErrorCategory};
 
-fn invalid(message: &str) -> ParseFailure {
-    crate::ConfigError::Parse(format!("datapath: {message}")).into()
+fn invalid(message: &'static str) -> ParseFailure {
+    crate::ConfigError::Setting("datapath", message).into()
 }
 
 fn invalid_dns_projection(text: read::Text<'_, '_>, message: &'static str) -> ParseFailure {
