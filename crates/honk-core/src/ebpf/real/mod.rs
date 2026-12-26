@@ -23,24 +23,26 @@ use super::{
     UdpDecisionTransition, probe::BatchCapability, validate_udp_decision_transition,
 };
 
-/// Parse the running kernel version from /proc/version.
-/// Returns `(major, minor, patch)` on success; `patch` defaults to 0
-/// if the version string only carries two components.
+/// Parse a Linux release string (such as `7.4`, `7.4-rc1`, `6.12.5-arch1`) into
+/// `(major, minor, patch)`, defaulting an omitted patch component to `0`.
+fn parse_kernel_release(release: &str) -> Option<(u32, u32, u32)> {
+    let prefix = release
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = prefix.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(patch) => patch.parse::<u32>().ok()?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
 fn kernel_version() -> Option<(u32, u32, u32)> {
     let version = std::fs::read_to_string("/proc/version").ok()?;
-    let ver_str = version.split_whitespace().nth(2)?;
-    let parts: Vec<&str> = ver_str.split('.').collect();
-    if parts.len() >= 2 {
-        let major = parts[0].parse::<u32>().ok()?;
-        let minor = parts[1].parse::<u32>().ok()?;
-        let patch = parts
-            .get(2)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        Some((major, minor, patch))
-    } else {
-        None
-    }
+    let release = version.split_whitespace().nth(2)?;
+    parse_kernel_release(release)
 }
 
 /// Real eBPF backend backed by Aya and kernel BPF maps.
