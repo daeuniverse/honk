@@ -435,6 +435,150 @@ impl BarePump {
     }
 }
 
+fn rx_pair() -> (AsyncFd<OwnedFd>, UnixStream) {
+    let (fd, peer) = pair();
+    let reader = UnixStream::from(fd);
+    reader.set_nonblocking(true).unwrap();
+    let io = crate::control::direct_io::epoll::register_readable(reader.into()).unwrap();
+    (io, peer)
+}
+
+fn rx_batch(
+    io: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    active: bool,
+    mut read: impl FnMut(RawFd, &mut [u8]) -> io::Result<usize>,
+) -> (bool, usize) {
+    let packet = datagram(false, b"rx");
+    let mut delivered = 0;
+    let (more, any) = ReceiveBuffer::new(1501, false)
+        .read_batch::<false, _, _>(
+            io,
+            cx,
+            pump_now::<false>(),
+            active,
+            || true,
+            |fd, buf| read(fd, buf).map(|n| Some((n, ()))),
+            |(), bytes, _| {
+                assert_eq!(bytes, packet);
+                delivered += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(any, delivered != 0);
+    (more, delivered)
+}
+
+#[tokio::test]
+async fn active_rx_reads_before_tokio_observes_the_packet() {
+    let (io, mut peer) = rx_pair();
+    let mut cx = Context::from_waker(Waker::noop());
+    peer.write_all(&datagram(false, b"rx")).unwrap();
+    assert!(io.poll_read_ready(&mut cx).is_pending());
+    assert_eq!(
+        rx_batch(&io, &mut cx, false, |_, _| unreachable!()),
+        (false, 0)
+    );
+    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 1));
+}
+
+#[tokio::test]
+async fn active_rx_retries_the_blocked_read_before_clearing_a_stale_edge() {
+    let (io, mut peer) = rx_pair();
+    peer.write_all(b"old").unwrap();
+    io.readable().await.unwrap().retain_ready();
+    assert_eq!(read_packet(io.as_raw_fd(), &mut [0; 3]).unwrap(), 3);
+    let (flag, waker) = deadline_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut first = true;
+    let result = rx_batch(&io, &mut cx, true, |fd, buf| {
+        let result = read_packet(fd, buf);
+        if first {
+            assert_eq!(
+                result.as_ref().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            peer.write_all(&datagram(false, b"rx"))?;
+            first = false;
+        }
+        result
+    });
+    assert_eq!(result, (false, 1));
+    assert!(futures::FutureExt::now_or_never(io.readable()).is_none());
+    peer.write_all(&datagram(false, b"rx")).unwrap();
+    io.readable().await.unwrap().retain_ready();
+    assert!(flag.0.load(Ordering::Acquire));
+    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_rx_defers_a_stale_guard_at_the_batch_limit() {
+    let (io, mut peer) = rx_pair();
+    for _ in 1..BATCH {
+        peer.write_all(&datagram(false, b"rx")).unwrap();
+    }
+    io.readable().await.unwrap().retain_ready();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (true, BATCH - 1));
+    assert!(io.poll_read_ready(&mut cx).is_ready());
+    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 0));
+    assert!(io.poll_read_ready(&mut cx).is_pending());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn active_pump_wakes_on_one_tun_record_or_one_direct_reply() {
+    fn park(pump: &mut TunPump<false>, cx: &mut Context<'_>) {
+        let mut timer = std::pin::pin!(None);
+        for _ in 0..BATCH {
+            match pump.poll_turn(cx, timer.as_mut()) {
+                Poll::Ready(result) => result.unwrap(),
+                Poll::Pending => return,
+            }
+        }
+        panic!("idle pump did not park");
+    }
+
+    let mut fixture = BarePump::start().await;
+    let pump = &mut fixture.pump;
+    assert!(!pump.active_rx);
+    pump.active_rx = true;
+    pump.drivers[0].enable_tun_direct_active_poll();
+    let (flow, _) = crate::control::netstack::tests::handshake(
+        &fixture.scope,
+        pump_now::<false>(),
+        "192.0.2.1:41000".parse().unwrap(),
+        90,
+    );
+    let (mut observer, mut upstream, socket) = flow.connect_tun_peer(&fixture.budget);
+    for direct in [false, true] {
+        let (flag, waker) = deadline_waker();
+        park(pump, &mut Context::from_waker(&waker));
+        assert!(!flag.0.load(Ordering::Acquire));
+        if direct {
+            upstream.write_all(b"x").unwrap();
+            crate::control::direct_io::tcp::tests::wait_for_fd(socket, libc::POLLIN);
+        } else {
+            fixture.peer.write_all(b"malformed").unwrap();
+        }
+        // No timer survives park(), and no owner poll runs until the wake.
+        for _ in 0..BATCH {
+            tokio::task::yield_now().await;
+            if flag.0.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        assert!(flag.0.load(Ordering::Acquire), "lost wake: direct={direct}");
+    }
+    assert_eq!(pump.rx.malformed, 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    park(pump, &mut cx);
+    assert!(matches!(observer.poll_update(&mut cx), Poll::Ready((s, None)) if s.download == 1));
+    drop((flow, observer, upstream));
+    fixture.finish().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn bare_tun_ready_io_yields_to_concurrent_timer() {

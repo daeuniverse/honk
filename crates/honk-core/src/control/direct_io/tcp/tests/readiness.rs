@@ -704,14 +704,167 @@ async fn short_reads_rearm_for_arrivals_before_and_after_the_outer_poll() {
     }
 }
 
+struct Edge(tokio::sync::Notify);
+impl Wake for Edge {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+async fn wake_from_sleep(reactor: &mut DirectReactor, trigger: impl FnOnce()) {
+    let edge = Arc::new(Edge(tokio::sync::Notify::new()));
+    let waker = Waker::from(edge.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+    trigger();
+    wait_readable(reactor).await;
+    assert!(
+        futures::FutureExt::now_or_never(edge.0.notified()).is_some(),
+        "late edge did not wake owner"
+    );
+}
+
+#[test]
+fn active_inner_poll_is_opt_in_and_never_drives_a_shared_epoll() {
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    assert!(!reactor.active_inner_poll());
+    reactor.enable_active_inner_poll();
+    assert!(reactor.active_inner_poll());
+    let (_epoll, shared) = shared_epoll(&budget);
+    reactor.bind_worker_epoll(shared, 0).unwrap();
+    reactor.enable_active_inner_poll();
+    assert!(!reactor.active_inner_poll());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+}
+
+#[tokio::test]
+async fn active_inner_poll_recovers_short_reads_and_rearms_after_a_stale_edge() {
+    let (_, _, mut stack, id, now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    let mut cx = Context::from_waker(Waker::noop());
+    reactor.ensure_notification().unwrap();
+    let (attach, _observer, mut peer, counts) = attach(&budget);
+    peer.set_nodelay(true).unwrap();
+    attach_flow(&mut reactor, id, attach, now);
+    reactor.service(&mut stack, now).unwrap();
+    peer.write_all(b"a").unwrap();
+    wait_for_fd(reactor.epoll.as_raw_fd(), libc::POLLIN);
+    let outer = owned_notification(&reactor);
+    assert!(outer.poll_read_ready(&mut cx).is_pending());
+    assert!(!reactor.service(&mut stack, now).unwrap());
+    reactor.enable_active_inner_poll();
+    assert!(reactor.service(&mut stack, now).unwrap());
+    assert_eq!(counts.download.load(Ordering::Relaxed), 1);
+    assert!(!reactor.slots[0].epoll_et);
+
+    peer.write_all(b"b").unwrap();
+    wait_readable(&reactor).await;
+    reactor.service(&mut stack, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), 2);
+    let outer = owned_notification(&reactor);
+    assert!(outer.poll_read_ready(&mut cx).is_ready());
+    wake_from_sleep(&mut reactor, || peer.write_all(b"c").unwrap()).await;
+    assert!(reactor.arm_for_sleep(&mut cx).unwrap());
+    reactor.service(&mut stack, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), 3);
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+}
+
+#[tokio::test]
+async fn active_inner_poll_resumes_a_blocked_upload_on_one_writable_edge() {
+    let (mut client, client_id, mut server, id, mut now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(1, &budget);
+    reactor.enable_active_inner_poll();
+    let (attach, _observer, mut peer, counts) = constrained_socket(&budget);
+    let handle = attach_flow(&mut reactor, id, attach, now);
+    assert_eq!(client.tcp_write(client_id, &[0x5a; 64 << 10]), Ok(64 << 10));
+    drive_until_write_wait(
+        &mut reactor,
+        &mut client,
+        &mut server,
+        handle,
+        &mut now,
+        |_, _| panic!("early finish"),
+    );
+    assert!(reactor.slots[0].epoll_et && reactor.slots[0].epoll_out_armed);
+    let sent = counts.upload.load(Ordering::Relaxed);
+    assert!(sent > 0 && sent < 64 << 10);
+    wake_from_sleep(&mut reactor, || {
+        peer.read_exact(&mut vec![0; sent as usize]).unwrap()
+    })
+    .await;
+    reactor.service(&mut server, now).unwrap();
+    assert!(counts.upload.load(Ordering::Relaxed) > sent);
+}
+
+#[tokio::test]
+async fn active_inner_poll_drains_overflow_and_ignores_retired_tokens() {
+    let (mut client, _, mut stack, id, mut now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = new_reactor(BATCH + 1, &budget);
+    reactor.enable_active_inner_poll();
+    reactor.ensure_notification().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut peers = Vec::new();
+    for _ in 0..=BATCH {
+        now += Duration::from_millis(1);
+        connect(&mut client);
+        transfer(&mut client, &mut stack, now);
+        let flow = stack.poll_accept().unwrap().id;
+        stack.tcp_accept(flow, AcceptOpts::default()).unwrap();
+        transfer(&mut stack, &mut client, now);
+        transfer(&mut client, &mut stack, now);
+        let (attach, _, peer, counters) = attach(&budget);
+        let socket = attachment_fd(&attach);
+        let handle = attach_flow(&mut reactor, flow, attach, now);
+        peers.push((handle, peer, socket, counters));
+    }
+    for _ in 0..2 {
+        reactor.service(&mut stack, now).unwrap();
+    }
+    assert!(!reactor.has_pending_work());
+    for (_, peer, socket, _) in &mut peers {
+        peer.write_all(b"x").unwrap();
+        wait_for_fd(*socket, libc::POLLIN);
+    }
+    assert!(reactor.arm_for_sleep(&mut cx).unwrap());
+    assert!(owned_kernel_ready(&reactor));
+    for _ in 0..2 {
+        reactor.service(&mut stack, now).unwrap();
+    }
+    assert!(
+        peers
+            .iter()
+            .all(|(_, _, _, c)| c.download.load(Ordering::Relaxed) == 1)
+    );
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+    let old = peers[0].0;
+    let token = reactor
+        .epoll
+        .token(reactor.slots[old.index].watch_generation, old.index);
+    reactor.abort(old);
+    reactor.socket_ready(token, libc::EPOLLIN as u32);
+    assert!(!reactor.has_pending_work());
+    let (attach, _, mut peer, counts) = attach(&budget);
+    assert_eq!(attach_flow(&mut reactor, id, attach, now).index, old.index);
+    reactor.service(&mut stack, now).unwrap();
+    reactor.socket_ready(token, libc::EPOLLIN as u32);
+    assert!(!reactor.has_pending_work());
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+    peer.write_all(b"y").unwrap();
+    wait_for_fd(reactor.epoll.as_raw_fd(), libc::POLLIN);
+    assert!(reactor.arm_for_sleep(&mut cx).unwrap());
+    reactor.service(&mut stack, now).unwrap();
+    assert_eq!(counts.download.load(Ordering::Relaxed), 1);
+    assert!(!reactor.arm_for_sleep(&mut cx).unwrap());
+}
+
 #[tokio::test]
 async fn download_credit_rearms_after_eagain_without_an_empty_turn() {
-    struct Edge(tokio::sync::Notify);
-    impl Wake for Edge {
-        fn wake(self: Arc<Self>) {
-            self.0.notify_one();
-        }
-    }
     for stale in [true, false] {
         let (mut client, _, mut server, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);

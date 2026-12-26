@@ -648,6 +648,7 @@ async fn run_owned(
             endpoints,
             admission,
             rx: ReceiveBuffer::new(RX_BYTES, uso),
+            active_rx: false,
             first_group: 0,
             pressure_retry: None,
             _memory: memory,
@@ -670,9 +671,11 @@ async fn run_owned(
             driver.prepare_tun_output()?;
         }
         if !tun.host_facts {
+            runtime.pump.active_rx = true;
             runtime.pump.direct_fence =
                 PacketDriver::prepare_tun_direct(&mut runtime.pump.drivers, &budget)?;
             if let Some(driver) = runtime.pump.drivers.first_mut() {
+                driver.enable_tun_direct_active_poll();
                 poll_fn(|cx| Poll::Ready(driver.register_tun_direct(cx))).await?;
             }
         }

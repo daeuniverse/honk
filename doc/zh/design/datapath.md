@@ -110,7 +110,9 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
 | 其他错误 | 致命 owner I/O failure，不回退后端或由其他 executor 重放；模糊提交结果保持模糊。 |
 
-仅 EAGAIN 才清 readiness。空闲前注册 readable，仅 blocked pending 注册 writable，
+单队列普通 TUN（`host_facts: false`）在活跃轮次直接非阻塞读取 TUN 并轮询 Direct I/O 的内层 epoll。
+仅在 `EAGAIN` 时清除陈旧的 TUN 就绪状态；休眠前先清除外层边沿，再排空内层 epoll，未取到事件时重新注册外层 waker。
+空闲前注册 readable，仅 blocked pending 注册 writable，
 并注册 topology/driver/close/supervisor waker 与最早真实 driver deadline，再重查。
 无 flow/deadline/pending 时没有周期数据面 timer；TUN 没有 XSK CQ/FILL 后备轮询。
 任何 scope/config/Router/projection 锁均不跨 await。

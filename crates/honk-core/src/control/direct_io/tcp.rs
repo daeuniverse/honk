@@ -107,6 +107,7 @@ enum ReactorEpoll {
         epoll: Arc<BudgetedEpollFd>,
         notification: Option<AsyncFd<OwnedFd>>,
         kernel_ready: bool,
+        active_inner_poll: bool,
     },
     Shared {
         epoll: Arc<BudgetedEpollFd>,
@@ -227,6 +228,7 @@ impl DirectReactor {
                 epoll: Arc::new(BudgetedEpollFd::new(epoll, epoll_credit)),
                 notification: None,
                 kernel_ready: false,
+                active_inner_poll: false,
             },
             udp: None,
             udp_counts: None,
@@ -467,25 +469,72 @@ impl DirectReactor {
         Ok(self.has_pending_work())
     }
 
-    // Only Pending guarantees a registered waiter for this task.
-    pub(crate) fn arm_notification(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
-        let waiters = self.epoll_waiters();
-        let ReactorEpoll::Owned {
+    pub(in crate::control) fn enable_active_inner_poll(&mut self) {
+        if let ReactorEpoll::Owned {
+            active_inner_poll, ..
+        } = &mut self.epoll
+        {
+            *active_inner_poll = true;
+        }
+    }
+
+    pub(in crate::control) fn active_inner_poll(&self) -> bool {
+        matches!(
+            self.epoll,
+            ReactorEpoll::Owned {
+                active_inner_poll: true,
+                ..
+            }
+        )
+    }
+
+    fn ensure_notification(&mut self) -> io::Result<()> {
+        if let ReactorEpoll::Owned {
             epoll,
             notification,
+            ..
+        } = &mut self.epoll
+            && notification.is_none()
+        {
+            *notification = Some(super::epoll::register_readable(epoll.notification_fd()?)?);
+        }
+        Ok(())
+    }
+
+    pub(in crate::control) fn arm_for_sleep(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        if !self.active_inner_poll() || self.epoll_waiters() == 0 {
+            return Ok(false);
+        }
+        // Active turns may have consumed the last edge's data. Clear it before
+        // draining so a later edge survives the empty drain and final poll.
+        self.ensure_notification()?;
+        if let ReactorEpoll::Owned {
+            notification: Some(fd),
+            ..
+        } = &self.epoll
+            && let Poll::Ready(guard) = fd.poll_read_ready(cx)
+        {
+            guard?.clear_ready();
+        }
+        Ok(self.collect_events()? != 0 || self.poll_ready(cx)?)
+    }
+
+    // Only Pending guarantees a registered waiter for this task.
+    pub(crate) fn arm_notification(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        self.ensure_notification()?;
+        let waiters = self.epoll_waiters();
+        let ReactorEpoll::Owned {
+            notification: Some(notification),
             kernel_ready,
             ..
         } = &mut self.epoll
         else {
             return Ok(false);
         };
-        if notification.is_none() {
-            *notification = Some(super::epoll::register_readable(epoll.notification_fd()?)?);
-        }
         if waiters == 0 || *kernel_ready {
             return Ok(false);
         }
-        let Poll::Ready(guard) = notification.as_ref().unwrap().poll_read_ready(cx) else {
+        let Poll::Ready(guard) = notification.poll_read_ready(cx) else {
             return Ok(true);
         };
         // After clearing the edge the owner owes a bounded drain.
@@ -540,12 +589,13 @@ impl DirectReactor {
         let ReactorEpoll::Owned {
             epoll,
             kernel_ready,
+            active_inner_poll,
             ..
         } = &mut self.epoll
         else {
             return Ok(0);
         };
-        if !*kernel_ready {
+        if !*kernel_ready && !*active_inner_poll {
             return Ok(0);
         }
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
