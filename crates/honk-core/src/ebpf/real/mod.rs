@@ -8,7 +8,7 @@ use aya::maps::{
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use honk_ebpf_common::*;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -60,11 +60,9 @@ pub struct RealEbpfBackend {
     /// plus the loaded TC program FDs. Created and replaced only through
     /// `bindings::apply`; dropped by `detach_hooks`.
     bindings: bindings::InterfaceBindings,
-    /// cgroup sock_create identity-capture link, held for the backend lifetime.
-    /// Dropping the link detaches the program in the kernel.
-    cgroup_sock_links: Vec<aya::programs::cgroup_sock::CgroupSockLink>,
-    /// cgroup connect4/6 + sendmsg4/6 links; same lifetime rule as above.
-    cgroup_sock_addr_links: Vec<aya::programs::cgroup_sock_addr::CgroupSockAddrLink>,
+    /// FD-owned cgroup identity-capture links (sock_create, connect4/6, sendmsg4/6),
+    /// held for the backend lifetime. Dropping each FD detaches the link in the kernel.
+    cgroup_links: Vec<OwnedFd>,
     pname_mode: PnameCaptureMode,
     dae0_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
     dae0peer_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
@@ -80,7 +78,7 @@ pub struct RealEbpfBackend {
     retirement_failed: bool,
     #[cfg(test)]
     retirement_faults: retirement::RetirementFaults,
-    tcp_proof_link: Option<aya::programs::sock_ops::SockOpsLink>,
+    tcp_proof_link: Option<OwnedFd>,
     /// Runtime probe for `BPF_MAP_LOOKUP_BATCH` (janitor map scans).
     cap_lookup_batch: BatchCapability,
     cap_flow_lookup_batch: BatchCapability,
@@ -662,7 +660,7 @@ impl PolicyBackend for RealEbpfBackend {
     /// Without the cgroup hooks `pname()` never matches and `!pname()`
     /// always does; without argv capture they see the thread name.
     fn pname_support(&self) -> super::PnameSupport {
-        if self.cgroup_sock_links.is_empty() {
+        if self.cgroup_links.is_empty() {
             super::PnameSupport::Unavailable
         } else if self.pname_mode == PnameCaptureMode::Comm {
             super::PnameSupport::ThreadName
@@ -1016,8 +1014,7 @@ impl EbpfBackend for RealEbpfBackend {
         info!("Detaching BPF hooks (interface bindings, cgroup, dae0, sk_lookup)");
         self.bindings.release();
         self.tcp_proof_link = None;
-        self.cgroup_sock_links.clear();
-        self.cgroup_sock_addr_links.clear();
+        self.cgroup_links.clear();
         self.dae0_ingress_link = None;
         self.dae0peer_ingress_link = None;
         self.sk_lookup_link = None;

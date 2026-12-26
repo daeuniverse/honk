@@ -1,5 +1,8 @@
 use super::*;
-use crate::ebpf::common::{btf, syscall::map_raw_fd};
+use crate::ebpf::common::{
+    btf,
+    syscall::{attach_cgroup_link, map_raw_fd},
+};
 use anyhow::Context as _;
 
 struct StartupPins<'a> {
@@ -212,29 +215,29 @@ impl RealEbpfBackend {
         }
         // Required socket-lifetime identity capture. Keep every link owned by
         // the backend; missing support or a partial attachment is fatal.
-        let mut cgroup_sock_links = Vec::new();
-        let mut cgroup_sock_addr_links = Vec::new();
+        let mut cgroup_links = Vec::with_capacity(5);
         let cgroup_path = detect_cgroup_path()
             .map_err(|error| anyhow::anyhow!("required socket identity capture: {error}"))?;
         let cgroup_file = std::fs::File::open(&cgroup_path)
             .map_err(|e| anyhow::anyhow!("open cgroup {}: {}", cgroup_path, e))?;
-        let (create_name, cg_addr_names) = match pname_mode {
+        use aya_obj::generated::bpf_attach_type::*;
+        let (create_name, cg_addr_hooks) = match pname_mode {
             PnameCaptureMode::Argv0 => (
                 "tproxy_wan_cg_sock_create",
                 [
-                    "tproxy_wan_cg_connect4",
-                    "tproxy_wan_cg_connect6",
-                    "tproxy_wan_cg_sendmsg4",
-                    "tproxy_wan_cg_sendmsg6",
+                    ("tproxy_wan_cg_connect4", BPF_CGROUP_INET4_CONNECT),
+                    ("tproxy_wan_cg_connect6", BPF_CGROUP_INET6_CONNECT),
+                    ("tproxy_wan_cg_sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+                    ("tproxy_wan_cg_sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
                 ],
             ),
             PnameCaptureMode::Comm => (
                 "tproxy_wan_cg_sock_create_comm",
                 [
-                    "tproxy_wan_cg_connect4_comm",
-                    "tproxy_wan_cg_connect6_comm",
-                    "tproxy_wan_cg_sendmsg4_comm",
-                    "tproxy_wan_cg_sendmsg6_comm",
+                    ("tproxy_wan_cg_connect4_comm", BPF_CGROUP_INET4_CONNECT),
+                    ("tproxy_wan_cg_connect6_comm", BPF_CGROUP_INET6_CONNECT),
+                    ("tproxy_wan_cg_sendmsg4_comm", BPF_CGROUP_UDP4_SENDMSG),
+                    ("tproxy_wan_cg_sendmsg6_comm", BPF_CGROUP_UDP6_SENDMSG),
                 ],
             ),
         };
@@ -247,13 +250,20 @@ impl RealEbpfBackend {
         p.load().map_err(|error| {
             anyhow::anyhow!("required socket identity program {create_name} load: {error}")
         })?;
-        let link_id = p
-            .attach(&cgroup_file, aya::programs::CgroupAttachMode::Single)
+        let prog_fd = p.fd().map_err(|error| {
+            anyhow::anyhow!("required socket identity program {create_name} fd: {error}")
+        })?;
+        cgroup_links.push(
+            attach_cgroup_link(
+                prog_fd.as_fd(),
+                cgroup_file.as_fd(),
+                BPF_CGROUP_INET_SOCK_CREATE,
+            )
             .map_err(|error| {
                 anyhow::anyhow!("required socket identity program {create_name} attach: {error}")
-            })?;
-        cgroup_sock_links.push(p.take_link(link_id)?);
-        for name in &cg_addr_names {
+            })?,
+        );
+        for (name, attach_type) in cg_addr_hooks {
             let p: &mut aya::programs::CgroupSockAddr = bpf
                 .program_mut(name)
                 .and_then(|p| p.try_into().ok())
@@ -263,12 +273,16 @@ impl RealEbpfBackend {
             p.load().map_err(|error| {
                 anyhow::anyhow!("required socket identity program {name} load: {error}")
             })?;
-            let link_id = p
-                .attach(&cgroup_file, aya::programs::CgroupAttachMode::Single)
-                .map_err(|error| {
-                    anyhow::anyhow!("required socket identity program {name} attach: {error}")
-                })?;
-            cgroup_sock_addr_links.push(p.take_link(link_id)?);
+            let prog_fd = p.fd().map_err(|error| {
+                anyhow::anyhow!("required socket identity program {name} fd: {error}")
+            })?;
+            cgroup_links.push(
+                attach_cgroup_link(prog_fd.as_fd(), cgroup_file.as_fd(), attach_type).map_err(
+                    |error| {
+                        anyhow::anyhow!("required socket identity program {name} attach: {error}")
+                    },
+                )?,
+            );
         }
         let tcp_proof_link = tcp_binding::attach(&mut bpf, &cgroup_file)?;
         info!("Attached 6 required cgroup programs to {}", cgroup_path);
@@ -356,8 +370,7 @@ impl RealEbpfBackend {
             pin_root: pin_root.to_path_buf(),
             pinned_maps: std::mem::take(&mut pinned_maps.names),
             bindings,
-            cgroup_sock_links,
-            cgroup_sock_addr_links,
+            cgroup_links,
             pname_mode,
             dae0_ingress_link: None,
             dae0peer_ingress_link: None,

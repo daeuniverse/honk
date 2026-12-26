@@ -1,13 +1,10 @@
 //! Accepted-child ownership proof attachment and FD storage access.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use aya::{
-    Ebpf,
-    maps::SkStorage,
-    programs::{CgroupAttachMode, SockOps, sock_ops::SockOpsLink},
-};
+use aya::{Ebpf, maps::SkStorage, programs::SockOps};
+use aya_obj::generated::bpf_attach_type::BPF_CGROUP_SOCK_OPS;
 use honk_ebpf_common::redirect_need::TcpSocketBinding;
 
 /// An exact native lifetime pin; clones only the backend's shared map handle.
@@ -70,20 +67,27 @@ pub(super) fn take_live_pins(bpf: &mut Ebpf) -> Result<std::sync::Arc<aya::maps:
     }
 }
 
-/// Attach the child-proof program to the root cgroup. aya links are `BPF_LINK_CREATE`
-/// (always multi-attach): they coexist with each other, and only a legacy flags=0 program
-/// already at the cgroup refuses the link.
-pub(super) fn attach(bpf: &mut Ebpf, cgroup: &std::fs::File) -> Result<SockOpsLink> {
+/// Attach the child-proof program to the root cgroup with FD-owned
+/// `BPF_LINK_CREATE` (always multi-attach): links coexist with each other, and
+/// only a legacy flags=0 program already at the cgroup refuses the link.
+pub(super) fn attach(bpf: &mut Ebpf, cgroup: &std::fs::File) -> Result<OwnedFd> {
     let program: &mut SockOps = bpf
         .program_mut("honk_tcp_passive")
         .ok_or_else(|| anyhow!("required TCP child proof program missing"))?
         .try_into()?;
     program.load().context("loading required TCP child proof")?;
-    let link = program.attach(cgroup, CgroupAttachMode::Single).context(
+    let prog_fd = program
+        .fd()
+        .context("reading required TCP child proof fd")?;
+    crate::ebpf::common::syscall::attach_cgroup_link(
+        prog_fd.as_fd(),
+        cgroup.as_fd(),
+        BPF_CGROUP_SOCK_OPS,
+    )
+    .context(
         "attaching required TCP child proof: the root cgroup sock_ops slot may be held by \
              a legacy (flags=0) program",
-    )?;
-    Ok(program.take_link(link)?)
+    )
 }
 
 pub(super) fn lookup(

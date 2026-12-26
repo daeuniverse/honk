@@ -7,7 +7,7 @@ use anyhow::{Context as _, ensure};
 use aya::{
     Ebpf, EbpfLoader,
     maps::{Map, MapData, SkStorage},
-    programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr, links::FdLink},
+    programs::{CgroupSock, CgroupSockAddr},
 };
 use aya_obj::generated::{
     BPF_F_NO_PREALLOC, BPF_F_QUERY_EFFECTIVE,
@@ -47,7 +47,7 @@ const HOOKS: [(&str, aya_obj::generated::bpf_attach_type); 5] = [
 
 /// The links drop before the map descriptors, which drop before their charge.
 pub(super) struct HostIdentity {
-    _links: Vec<FdLink>,
+    _links: Vec<OwnedFd>,
     identity: MapData,
     decision: MapData,
     pid: Option<u32>,
@@ -295,13 +295,6 @@ fn specialize(bytes: &mut [u8], offsets: Option<(i32, i32)>) -> anyhow::Result<(
 }
 
 fn cgroup_root() -> anyhow::Result<File> {
-    // Aya chooses legacy PROG_ATTACH below 5.7 or if the version lookup fails.
-    // Only the FD-owned branch is valid for this capture owner.
-    use aya::util::KernelVersion;
-    ensure!(
-        KernelVersion::current().is_ok_and(|v| v >= KernelVersion::new(5, 7, 0)),
-        "cgroup FD links unavailable"
-    );
     let mut mountinfo = BufReader::new(File::open("/proc/thread-self/mountinfo")?);
     let mut line = String::new();
     // Mount options can make a procfs line larger than PATH_MAX. Reject an
@@ -644,7 +637,7 @@ fn visit_hierarchy(
     Ok(())
 }
 
-fn attach(object: &mut Ebpf, cgroup: &File) -> anyhow::Result<(Vec<FdLink>, u32, usize)> {
+fn attach(object: &mut Ebpf, cgroup: &File) -> anyhow::Result<(Vec<OwnedFd>, u32, usize)> {
     let mut links = Vec::with_capacity(HOOKS.len());
     let mut program_bytes = 0usize;
     for (name, kind) in HOOKS {
@@ -653,23 +646,25 @@ fn attach(object: &mut Ebpf, cgroup: &File) -> anyhow::Result<(Vec<FdLink>, u32,
         let program = object
             .program_mut(name)
             .with_context(|| format!("missing Host hook {name}"))?;
-        // Linux 6.12 cgroup_bpf_link_attach requires link_create.flags == 0
-        // and internally attaches with ALLOW_MULTI. Aya Single supplies zero.
-        let (link, info): (FdLink, _) = if kind == BPF_CGROUP_INET_SOCK_CREATE {
+        // Linux cgroup_bpf_link_attach requires link_create.flags == 0 and
+        // internally attaches with ALLOW_MULTI.
+        let (link, info) = if kind == BPF_CGROUP_INET_SOCK_CREATE {
             let program: &mut CgroupSock = program.try_into()?;
             program.load()?;
-            let id = program.attach(cgroup, CgroupAttachMode::Single)?;
-            (program.take_link(id)?.try_into()?, program.info()?)
+            let link = syscall::attach_cgroup_link(program.fd()?.as_fd(), cgroup.as_fd(), kind)?;
+            (link, program.info()?)
         } else {
             let program: &mut CgroupSockAddr = program.try_into()?;
             program.load()?;
-            let id = program.attach(cgroup, CgroupAttachMode::Single)?;
-            (program.take_link(id)?.try_into()?, program.info()?)
+            let link = syscall::attach_cgroup_link(program.fd()?.as_fd(), cgroup.as_fd(), kind)?;
+            (link, program.info()?)
         };
+        let link_info = syscall::raw_link_info(link.as_raw_fd())?;
         let mut after_ids = [0; LOCAL_PROGRAM_LIMIT];
         let after = attached(cgroup, kind as u32, &mut after_ids)?;
         ensure!(
-            link.info()?.program_id() == info.id()
+            link_info.type_ == BPF_LINK_TYPE_CGROUP as u32
+                && link_info.prog_id == info.id()
                 && after.contains(&info.id())
                 && before.iter().all(|id| after.contains(id)),
             "Host cgroup hook {name} coexistence readback"
