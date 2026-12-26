@@ -8,7 +8,7 @@ use aya::maps::{
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use honk_ebpf_common::*;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -23,24 +23,26 @@ use super::{
     UdpDecisionTransition, probe::BatchCapability, validate_udp_decision_transition,
 };
 
-/// Parse the running kernel version from /proc/version.
-/// Returns `(major, minor, patch)` on success; `patch` defaults to 0
-/// if the version string only carries two components.
+/// Parse a Linux release string (such as `7.4`, `7.4-rc1`, `6.12.5-arch1`) into
+/// `(major, minor, patch)`, defaulting an omitted patch component to `0`.
+fn parse_kernel_release(release: &str) -> Option<(u32, u32, u32)> {
+    let prefix = release
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = prefix.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(patch) => patch.parse::<u32>().ok()?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
 fn kernel_version() -> Option<(u32, u32, u32)> {
     let version = std::fs::read_to_string("/proc/version").ok()?;
-    let ver_str = version.split_whitespace().nth(2)?;
-    let parts: Vec<&str> = ver_str.split('.').collect();
-    if parts.len() >= 2 {
-        let major = parts[0].parse::<u32>().ok()?;
-        let minor = parts[1].parse::<u32>().ok()?;
-        let patch = parts
-            .get(2)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        Some((major, minor, patch))
-    } else {
-        None
-    }
+    let release = version.split_whitespace().nth(2)?;
+    parse_kernel_release(release)
 }
 
 /// Real eBPF backend backed by Aya and kernel BPF maps.
@@ -60,11 +62,9 @@ pub struct RealEbpfBackend {
     /// plus the loaded TC program FDs. Created and replaced only through
     /// `bindings::apply`; dropped by `detach_hooks`.
     bindings: bindings::InterfaceBindings,
-    /// cgroup sock_create identity-capture link, held for the backend lifetime.
-    /// Dropping the link detaches the program in the kernel.
-    cgroup_sock_links: Vec<aya::programs::cgroup_sock::CgroupSockLink>,
-    /// cgroup connect4/6 + sendmsg4/6 links; same lifetime rule as above.
-    cgroup_sock_addr_links: Vec<aya::programs::cgroup_sock_addr::CgroupSockAddrLink>,
+    /// FD-owned cgroup identity-capture links (sock_create, connect4/6, sendmsg4/6),
+    /// held for the backend lifetime. Dropping each FD detaches the link in the kernel.
+    cgroup_links: Vec<OwnedFd>,
     pname_mode: PnameCaptureMode,
     dae0_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
     dae0peer_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
@@ -80,7 +80,7 @@ pub struct RealEbpfBackend {
     retirement_failed: bool,
     #[cfg(test)]
     retirement_faults: retirement::RetirementFaults,
-    tcp_proof_link: Option<aya::programs::sock_ops::SockOpsLink>,
+    tcp_proof_link: Option<OwnedFd>,
     /// Runtime probe for `BPF_MAP_LOOKUP_BATCH` (janitor map scans).
     cap_lookup_batch: BatchCapability,
     cap_flow_lookup_batch: BatchCapability,
@@ -662,7 +662,7 @@ impl PolicyBackend for RealEbpfBackend {
     /// Without the cgroup hooks `pname()` never matches and `!pname()`
     /// always does; without argv capture they see the thread name.
     fn pname_support(&self) -> super::PnameSupport {
-        if self.cgroup_sock_links.is_empty() {
+        if self.cgroup_links.is_empty() {
             super::PnameSupport::Unavailable
         } else if self.pname_mode == PnameCaptureMode::Comm {
             super::PnameSupport::ThreadName
@@ -1016,8 +1016,7 @@ impl EbpfBackend for RealEbpfBackend {
         info!("Detaching BPF hooks (interface bindings, cgroup, dae0, sk_lookup)");
         self.bindings.release();
         self.tcp_proof_link = None;
-        self.cgroup_sock_links.clear();
-        self.cgroup_sock_addr_links.clear();
+        self.cgroup_links.clear();
         self.dae0_ingress_link = None;
         self.dae0peer_ingress_link = None;
         self.sk_lookup_link = None;

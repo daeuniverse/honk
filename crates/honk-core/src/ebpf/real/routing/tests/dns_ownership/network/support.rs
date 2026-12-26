@@ -156,7 +156,6 @@ impl NetworkFixture {
         load_classifier(&mut backend, "lan_ingress_l2");
         load_classifier(&mut backend, "dae0peer_ingress");
         load_classifier(&mut backend, "dae0_ingress");
-        aya::programs::tc::qdisc_add_clsact(c"hrlan0").unwrap();
         let program: &mut SchedClassifier = backend
             .bpf_mut()
             .unwrap()
@@ -164,8 +163,15 @@ impl NetworkFixture {
             .unwrap()
             .try_into()
             .unwrap();
-        program.attach(c"hrlan0", TcAttachType::Ingress).unwrap();
-        aya::programs::tc::qdisc_add_clsact(c"hrdae0").unwrap();
+        program
+            .attach(
+                c"hrlan0",
+                TcAttach::Tcx {
+                    attach_type: TcAttachType::Ingress,
+                    order: LinkOrder::default(),
+                },
+            )
+            .unwrap();
         let program: &mut SchedClassifier = backend
             .bpf_mut()
             .unwrap()
@@ -173,9 +179,16 @@ impl NetworkFixture {
             .unwrap()
             .try_into()
             .unwrap();
-        program.attach(c"hrdae0", TcAttachType::Ingress).unwrap();
+        program
+            .attach(
+                c"hrdae0",
+                TcAttach::Tcx {
+                    attach_type: TcAttachType::Ingress,
+                    order: LinkOrder::default(),
+                },
+            )
+            .unwrap();
         in_netns(&daens_ns, || {
-            aya::programs::tc::qdisc_add_clsact(c"hrpeer0").unwrap();
             let program: &mut SchedClassifier = backend
                 .bpf_mut()
                 .unwrap()
@@ -183,7 +196,15 @@ impl NetworkFixture {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            program.attach(c"hrpeer0", TcAttachType::Ingress).unwrap();
+            program
+                .attach(
+                    c"hrpeer0",
+                    TcAttach::Tcx {
+                        attach_type: TcAttachType::Ingress,
+                        order: LinkOrder::default(),
+                    },
+                )
+                .unwrap();
             let lookup: &mut aya::programs::SkLookup = backend
                 .bpf_mut()
                 .unwrap()
@@ -237,7 +258,6 @@ impl NetworkFixture {
         let device = tun(name, flags, link_type);
         load_classifier(&mut self.backend, "lan_ingress_l3");
         let cname = std::ffi::CString::new(name).unwrap();
-        aya::programs::tc::qdisc_add_clsact(&cname).unwrap();
         let program: &mut SchedClassifier = self
             .backend
             .bpf_mut()
@@ -246,7 +266,15 @@ impl NetworkFixture {
             .unwrap()
             .try_into()
             .unwrap();
-        program.attach(&cname, TcAttachType::Ingress).unwrap();
+        program
+            .attach(
+                &cname,
+                TcAttach::Tcx {
+                    attach_type: TcAttachType::Ingress,
+                    order: LinkOrder::default(),
+                },
+            )
+            .unwrap();
         device
     }
 
