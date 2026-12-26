@@ -405,7 +405,13 @@ impl RealEbpfBackend {
         let name = std::ffi::CString::new(iface)
             .map_err(|e| anyhow::anyhow!("interface name '{}': {}", iface, e))?;
         let id = p
-            .attach(name.as_c_str(), dir)
+            .attach(
+                name.as_c_str(),
+                aya::programs::tc::TcAttach::Tcx {
+                    attach_type: dir,
+                    order: aya::programs::LinkOrder::default(),
+                },
+            )
             .map_err(|e| anyhow::anyhow!("attach '{}': {} (raw={:?})", prog, e, e))?;
         debug!(
             "attached '{}' to {} ({:?}) link_id={:?}",
