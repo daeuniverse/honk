@@ -696,7 +696,7 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | `configuration_unavailable` | 配置协调器未运行 |
 | `listener_secret_source` | 该源声明了原生或 Clash listener secret，写入后会声明，或条目编辑会改变其声明 |
 | `listener_secret_in_content` | 该源或写入内容含有 listener secret 值，或条目编辑提交、移动、复制、测试或增加了一处该值；数据库模式下也包括源路径含有该值 |
-| `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api`、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
+| `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api`（geodata 下载 URL 和出口除外）、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次写入，或上次 reload 后的磁盘编辑，改变了声明 listener secret 的源；reload honk 后重试 |
 | `import_entry_changed` | `-c` 入口不是数据库当前修订的入口 |
 | `unsafe_path` | 存储拒绝目标路径 |
@@ -857,7 +857,7 @@ admission 的结果是 `{operation_id,kind,status,href}`。轮询 `href` 返回�
 以及解析时间戳，再严格比较配置值。节点派生身份、endpoint、组定义和订阅抓取设置仍
 然必须一致。
 
-监听密钥与修订分开保存，经认证的 HTTP 归档导出可恢复密钥。写入不能改 listener secret、`native_api` 设置或 `global.data_dir`，否则返回 403。写入后源里会含有已保存的凭据值时，也会被拒绝。
+监听密钥与修订分开保存，经认证的 HTTP 归档导出可恢复密钥。写入不能改 listener secret、`native_api` 设置（geodata 下载 URL 和出口除外）或 `global.data_dir`，否则返回 403。写入后源里会含有已保存的凭据值时，也会被拒绝。
 
 普通源读取和 CLI 的 `--without-secrets` 导出都会遮蔽这两个已保存的值。数据库模式下源省略 `absolute_path` 字段，源路径只是标签，不对应任何文件。`If-Match` 比较的是数据库里保存的源字节。
 
@@ -890,7 +890,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 已放行的发现响应在 `links.x-honk` 列出这些链接。以下路径均相对于 `/api/v1/x-honk`。
 
 - `GET /config/export?kind=portable`（默认）内联合并已接受的源，移除监听密钥声明并遮蔽受保护的副本。省略密钥声明时，文件以 `# listener secrets omitted` 开头。`kind=archive` 在文件模式保留源声明，在 DB 模式恢复生效的已存监听密钥。归档含生效或曾被覆盖的监听密钥时，需要有效的 Bearer 凭据或密码会话，匿名 loopback 返回 `403 permission_denied`。两种格式均返回 `text/plain; charset=utf-8`、按实际响应字节计算的强 ETag 和 `Cache-Control: no-store`。`Content-Disposition` 附件名在 DB 修订已记录时是 `honk-r<n>.dae`，其他情况是 `honk.dae`。
-- `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、`native_api` 设置和 `data_dir` 不变，否则返回 403。
+- `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、`native_api` 设置（geodata 下载 URL 和出口除外）和 `data_dir` 不变，否则返回 403。
 - `GET /config/revisions` 用于数据库模式，返回 `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，从新到旧排列，不含正文。`active` 和各行来自同一个数据库快照。`parent` 是上一个生效修订，`restored_from` 是恢复时选中的历史修订。清理时先预扣 `active`，再在每档 `max_revisions` 与 16 MiB 存储 JSON 预算内优先保留已命名修订，最后保留未命名修订。各自的目标被清理后，相应字段变为 `null`；旧记录与普通写入没有恢复来源。
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
 - `POST /config/revisions/{n}/activate` 仅在数据库模式且可写时可用。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。在嵌入式 recovery 中，激活只会把 `head` 指向修订 `n`，不会记录新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
@@ -1217,7 +1217,7 @@ reload 被拒绝时保留旧的表达式。历史流保留各自 generation 捕�
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
-| `geodata` | 见 [Geodata 来源与自动更新](#geodata-来源与自动更新) | 单独存储，不因激活重置 |
+| `geodata` | 见 [Geodata 来源与自动更新](#geodata-来源与自动更新) | 单独存储，激活时只替换配置文件里改动过的 URL 和出口 |
 | `subscriptions.auto_update` | 布尔值 | `true`；保存在状态数据库中，不因重启或激活重置 |
 
 未知字段、null、空对象和越界值都算结构或边界错误，返回 `400 invalid_request`。`geodata: null` 是例外，它表示清除已存储的 geodata 设置。匿名请求包含 `geodata` 或 `subscriptions` 时，在解析这些设置之前返回 `403 permission_denied`。以下字段在未声明支持时返回 `422 unsupported_value`，包括配置禁止了对应记录器时的 `log.*`、`dns_log.*`、`flows.*`，或没有状态数据库和 geodata owner 时的 `geodata`。
@@ -1327,7 +1327,7 @@ HTTPS 会验证证书。直连请求只用配置里那个数字地址的 `global
 
 ### Geodata 来源与自动更新
 
-有状态数据库、且 geodata owner 已初始化时，`resources.geodata.configurable_sources` 为 true，`runtime_settings.fields` 里会列出 `geodata`。capability 还会报告 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}` 和 `lifecycle: {file_values: start, overrides_persist: true}`。cron 计划下，`interval_hours` 读出来就是这个默认值。`lifecycle` 说明配置文件的值只在启动时读取，而 API 覆盖在重启后仍然保留。不管有没有状态数据库，`checksum` 都是 `sha256sum`。启用原生 API 时，honk 总会尝试打开 `<data_dir>/state/honk.db`。
+有状态数据库、且 geodata owner 已初始化时，`resources.geodata.configurable_sources` 为 true，`runtime_settings.fields` 里会列出 `geodata`。capability 还会报告 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}` 和 `lifecycle: {file_values: activation, overrides_persist: true}`。cron 计划下，`interval_hours` 读出来就是这个默认值。`lifecycle` 说明配置文件的值何时生效：启动时全部读取，之后的激活只读取改动过的 URL 和出口。API 覆盖在重启后仍然保留。不管有没有状态数据库，`checksum` 都是 `sha256sum`。启用原生 API 时，honk 总会尝试打开 `<data_dir>/state/honk.db`。
 
 数据库模式、启用了 `password_auth`、数据库里是外来的 application ID 或更新的 schema、或者数据库被另一个 honk 实例占用时，打开失败会中止启动。其他打开失败时，honk 可能以无持久化的模式继续运行。打开成功时，设置会存在其中一张严格表 `geodata_settings` 里，重启和激活之后都保留。
 
@@ -1335,9 +1335,9 @@ HTTPS 会验证证书。直连请求只用配置里那个数字地址的 `global
 
 这种情况下，`GET /runtime/settings` 里会含 `geodata`：`source`、`geosite.urls`、`geoip.urls`、`auto_update`（`enabled`、`interval_hours`、`cron`）、`download`（`route`、`group_id`）和 `verify_checksum`。只有已存储的设置生效。启动时，honk 会把 `assets.geodata` 里设置的下载 URL、出口、`auto_update`、`cron` 或 `checksum` 写进已存储的设置，覆盖通过 API 改过的值。
 
-如果配置文件没有给某个资产设置 URL，那之前由配置文件写入的列表会被删掉，改用内置 URL；通过 API 改过的列表则保留。更新计划和 `verify_checksum` 同理：配置文件不再设置时，之前由配置文件写入的值会被删掉，恢复默认值；API 改过的值保留。配置文件里的下载 URL、出口、更新计划和校验开关，都由启动阶段持有。
+如果配置文件没有给某个资产设置 URL，那之前由配置文件写入的列表会被删掉，改用内置 URL；通过 API 改过的列表则保留。更新计划和 `verify_checksum` 同理：配置文件不再设置时，之前由配置文件写入的值会被删掉，恢复默认值；API 改过的值保留。
 
-reload 如果改变这些生效值，会因为需要重启而被拒绝；所以其他激活不会动已存储的设置，通过 API 改过的 URL 会保留到下次启动。
+reload 对每个下载 URL 和出口也按这个规则处理，但只处理配置文件里生效值有变化的那几项。其他激活不会动已存储的设置，所以通过 API 改过的值会保留到配置文件修改该项或下次启动为止。更新计划和校验开关由启动阶段持有，reload 如果改变它们，会因为需要重启而被拒绝。
 
 | `source` | 含义 |
 | --- | --- |
@@ -1357,7 +1357,7 @@ reload 如果改变这些生效值，会因为需要重启而被拒绝；所以�
 
 之后 honk 会改试下一个 URL，不会退回直连。启动后不久，如果路由或规则选中的组还没有可达节点，更新也按连接错误处理。经节点下载时，域名由节点出口解析。
 
-启动时，`assets.geodata.route` 优先于 `assets.route`，生效的出口会写进已存储的设置，覆盖 API 改过的值。配置文件没有设置出口时，保留通过 API 改过的出口；否则遵循路由规则，并删掉之前由配置文件写入的出口。
+启动时，以及 reload 改变了生效的出口时，`assets.geodata.route` 优先于 `assets.route`，生效的出口会写进已存储的设置，覆盖 API 改过的值。配置文件没有设置出口时，保留通过 API 改过的出口；否则遵循路由规则，并删掉之前由配置文件写入的出口。
 
 出口不影响 `source`。见 [Assets 参考](./assets.md)。
 
@@ -1379,7 +1379,7 @@ cron 语法和日历解析不依赖时区。geodata owner 启动和 PATCH 还会
 
 ID 不对应当前任何组时返回 `409 state_conflict`。已存储的组被后续激活删掉后，`group_id` 读出来是 null，下载以 `group_unavailable` 失败，直到改动路由为止。`verify_checksum` 单独存储，`assets.geodata.checksum` 在启动时写进它。
 
-`"geodata": null` 删除已存储的设置。配置文件里的值会在下次启动时重新写入。顶层 `source` 不受影响。
+`"geodata": null` 删除已存储的设置。配置文件里的值会在下次启动时重新写入；reload 只写入配置文件里改动过的 URL 或出口。顶层 `source` 不受影响。
 
 `geodata` 和其他字段在同一个请求里一起校验，任何一部分校验失败，全部都不改。匿名
 loopback 主体不能修改 `geodata`，会收到 `403 permission_denied`。所有已放行的调

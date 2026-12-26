@@ -23,6 +23,8 @@ pub(crate) struct NativeObservation {
     pub(crate) settings: super::settings::Settings,
     pub(crate) providers: super::providers::ProviderApi,
     pub(crate) degradations: Arc<crate::degradations::Degradations>,
+    /// Set once the state db's geodata sources are open.
+    pub(crate) geodata: std::sync::OnceLock<Arc<super::geodata::Sources>>,
 }
 
 impl NativeObservation {
@@ -144,6 +146,7 @@ impl NativeObservation {
             settings: super::settings::Settings::new(config),
             providers: super::providers::ProviderApi::new(),
             degradations,
+            geodata: Default::default(),
         };
         owner.settings.activate(&owner, config);
         owner
@@ -162,6 +165,9 @@ impl Owner for NativeObservation {
     fn activate(&self, config: &Config) {
         self.settings.activate(self, config);
         self.configuration.warn_secret_collisions();
+        if let Some(geodata) = self.geodata.get() {
+            geodata.reload(&config.experimental.native_api);
+        }
     }
 
     fn pause_probes(&self) -> BoxFuture<'_, anyhow::Result<()>> {
