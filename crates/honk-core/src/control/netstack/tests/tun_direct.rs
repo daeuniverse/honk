@@ -279,14 +279,108 @@ async fn optional_second_queue_budget_refusal_refunds_the_first() {
     assert_eq!(budget.used(), 0);
 }
 
+struct Edge(tokio::sync::Notify);
+impl Wake for Edge {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+struct Reply(TcpStream);
+impl Wake for Reply {
+    fn wake(self: Arc<Self>) {
+        (&self.0).write_all(b"y").unwrap();
+    }
+}
+
+impl FlowIo {
+    pub(crate) fn connect_tun_peer(
+        &self,
+        budget: &Arc<MemoryBudget>,
+    ) -> (DirectObserver, TcpStream, std::os::fd::RawFd) {
+        let (attach, observer, peer, _) = connected(budget);
+        let socket = crate::control::direct_io::tcp::tests::attachment_fd(&attach);
+        peer.set_nodelay(true).unwrap();
+        self.submit_tun_direct(attach);
+        (observer, peer, socket)
+    }
+}
+
 #[tokio::test]
-async fn tun_direct_first_service_consumes_each_notified_tcp_edge() {
-    struct Edge(tokio::sync::Notify);
-    impl Wake for Edge {
-        fn wake(self: Arc<Self>) {
-            self.0.notify_one();
+async fn active_tun_direct_defers_published_replies_until_sleep_arm() {
+    use crate::control::direct_io::tcp::tests::wait_for_fd;
+    use nix::sys::socket::{MsgFlags, send};
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let client = "192.0.2.1:40012".parse().unwrap();
+    let (flow, ack) = handshake(&scope, now, client, 90);
+    let mut driver = owner.hand_off();
+    let _fence = prepare_direct(&mut driver, &budget);
+    driver.enable_tun_direct_active_poll();
+    driver.register_tun_direct(&mut context()).unwrap();
+    let (mut observer, mut peer, socket) = flow.connect_tun_peer(&budget);
+    let progress = observer.copy_progress();
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    assert!(observer.poll_update(&mut context()).is_ready());
+    // Force the first upload to arm EPOLLOUT before the peer opens its window.
+    let mut queued = 0;
+    loop {
+        match send(socket, &[0; 64 << 10], MsgFlags::MSG_DONTWAIT) {
+            Ok(n) => queued += n,
+            Err(nix::errno::Errno::EAGAIN) => break,
+            Err(e) => panic!("preloading socket: {e}"),
         }
     }
+    assert_eq!(
+        scope.receive(&segment(client, 91, ack, tcp::ACK, b"q"), now),
+        Rx::Consumed
+    );
+    assert!(driver.service_tun_direct(&mut context(), now).unwrap());
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    assert_eq!(progress.upload.load(Ordering::Relaxed), 0);
+    peer.read_exact(&mut vec![0; queued]).unwrap();
+    wait_for_fd(socket, libc::POLLOUT);
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"q");
+    assert!(observer.poll_update(&mut context()).is_ready());
+    let reply = Waker::from(Arc::new(Reply(peer.try_clone().unwrap())));
+    assert!(
+        observer
+            .poll_update(&mut Context::from_waker(&reply))
+            .is_pending()
+    );
+
+    // No Tokio turn between the first reply and the progress callback's reply.
+    peer.write_all(b"x").unwrap();
+    wait_for_fd(socket, libc::POLLIN);
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    assert_eq!(progress.download.load(Ordering::Relaxed), 1);
+    wait_for_fd(socket, libc::POLLIN);
+    assert!(driver.arm_tun_direct_sleep(&mut context()).unwrap());
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    assert_eq!(progress.download.load(Ordering::Relaxed), 2);
+
+    let edge = Arc::new(Edge(Notify::new()));
+    let waker = Waker::from(edge.clone());
+    assert!(
+        !driver
+            .arm_tun_direct_sleep(&mut Context::from_waker(&waker))
+            .unwrap()
+    );
+    peer.write_all(b"z").unwrap();
+    edge.0.notified().await;
+    assert!(!driver.service_tun_direct(&mut context(), now).unwrap());
+    assert_eq!(progress.download.load(Ordering::Relaxed), 3);
+    scope.shutdown(true);
+    driver.close_tun_direct();
+    drop((driver, observer, flow));
+    owner.run().await;
+}
+
+#[tokio::test]
+async fn tun_direct_first_service_consumes_each_notified_tcp_edge() {
     let now = Instant::now();
     let (scope, owner, budget) = runtime(now);
     let (flow, _) = handshake(&scope, now, "192.0.2.1:40011".parse().unwrap(), 90);
@@ -298,12 +392,6 @@ async fn tun_direct_first_service_consumes_each_notified_tcp_edge() {
     let edge = Arc::new(Edge(tokio::sync::Notify::new()));
     let waker = Waker::from(edge.clone());
     let mut cx = Context::from_waker(&waker);
-    struct Reply(TcpStream);
-    impl Wake for Reply {
-        fn wake(self: Arc<Self>) {
-            (&self.0).write_all(b"y").unwrap();
-        }
-    }
     peer.set_nodelay(true).unwrap();
     while driver.service_tun_direct(&mut cx, now).unwrap() {}
     assert!(observer.poll_update(&mut cx).is_ready());

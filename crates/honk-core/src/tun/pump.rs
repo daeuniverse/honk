@@ -89,19 +89,28 @@ impl ReceiveBuffer {
             exact_record(record).then_some((record, RxMeta::VERIFY))
         })
     }
+    #[expect(clippy::too_many_arguments)]
     fn read_batch<const VNET: bool, T: AsRawFd, M>(
         &mut self,
         io: &AsyncFd<T>,
         cx: &mut Context<'_>,
         started: Instant,
+        active_rx: bool,
         open: impl Fn() -> bool,
         mut read: impl FnMut(RawFd, &mut [u8]) -> io::Result<Option<(usize, M)>>,
         mut deliver: impl FnMut(M, &[u8], RxMeta) -> anyhow::Result<()>,
     ) -> anyhow::Result<(bool, bool)> {
-        let mut ready = match io.poll_read_ready(cx) {
-            Poll::Ready(result) => result.context(PumpError::Read)?,
-            Poll::Pending => return Ok((false, false)),
+        let mut poll_ready = || match io.poll_read_ready(cx) {
+            Poll::Ready(result) => result.map(Some).context(PumpError::Read),
+            Poll::Pending => Ok(None),
         };
+        let mut ready = None;
+        if !active_rx {
+            ready = poll_ready()?;
+            if ready.is_none() {
+                return Ok((false, false));
+            }
+        }
         let mut service_at = started;
         let mut bytes = 0;
         for attempt in 0..BATCH {
@@ -118,20 +127,29 @@ impl ReceiveBuffer {
             ) {
                 return Ok((true, bytes > 0));
             }
-            let (len, meta) =
-                match ready.try_io(|inner| read(inner.get_ref().as_raw_fd(), &mut self.bytes)) {
-                    Ok(Ok(Some(record))) => record,
-                    Ok(Ok(None)) => continue,
-                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(error)) => return Err(error).context(PumpError::Read),
-                    Err(_) => {
-                        return match io.poll_read_ready(cx) {
-                            Poll::Ready(Ok(_)) => Ok((true, bytes > 0)),
-                            Poll::Ready(Err(e)) => Err(e).context(PumpError::Read),
-                            Poll::Pending => Ok((false, bytes > 0)),
-                        };
+            let mut read_one = || read(io.as_raw_fd(), &mut self.bytes);
+            let result = match &mut ready {
+                Some(guard) => match guard.try_io(|_| read_one()) {
+                    Ok(result) => result,
+                    Err(_) => return Ok((poll_ready()?.is_some(), bytes > 0)),
+                },
+                None => read_one(),
+            };
+            let (len, meta) = match result {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // The edge may be newer than the failed read. Only a guarded
+                    // retry may clear it, and that retry costs a batch slot.
+                    ready = poll_ready()?;
+                    if ready.is_none() {
+                        return Ok((false, bytes > 0));
                     }
-                };
+                    continue;
+                }
+                Err(error) => return Err(error).context(PumpError::Read),
+            };
             bytes += len;
             match self.decode::<VNET>(len)? {
                 Some((packet, rx)) => deliver(meta, packet, rx)?,
@@ -155,6 +173,7 @@ pub struct TunPump<
     pub(super) admission: Arc<AtomicBool>,
     pub(super) plain_scope: ScopeId,
     pub(super) rx: ReceiveBuffer,
+    pub(super) active_rx: bool,
     pub(super) first_group: usize,
     pub(super) pressure_retry: Option<Instant>,
     pub(super) _memory: MemoryReservation,
@@ -190,19 +209,25 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             }
             let io = self.io.as_ref().expect("live TUN FD");
             let open = || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing();
-            let (read_more, read_any) =
-                self.rx
-                    .read_batch::<VNET, _, _>(io, cx, now, open, read, |tag, packet, rx| {
-                        admit(
-                            &self.endpoints,
-                            &self.admission,
-                            self.plain_scope,
-                            tag,
-                            packet,
-                            rx,
-                            now,
-                        )
-                    })?;
+            let (read_more, read_any) = self.rx.read_batch::<VNET, _, _>(
+                io,
+                cx,
+                now,
+                self.active_rx,
+                open,
+                read,
+                |tag, packet, rx| {
+                    admit(
+                        &self.endpoints,
+                        &self.admission,
+                        self.plain_scope,
+                        tag,
+                        packet,
+                        rx,
+                        now,
+                    )
+                },
+            )?;
             if read_any {
                 latest = pump_now::<VNET>().max(latest);
             }
@@ -235,14 +260,20 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
         })();
         let serviced =
             finish_turn_drivers(drivers, cx, latest, result, self.pressure_retry.is_some())?;
+        // The last turn may have returned the driver, leaving no timer or waker
+        // for the bare owner to learn that its endpoint has closed.
+        let mut resume = serviced || external_ready || (!VNET && self.endpoints.is_closing());
+        if !resume && active {
+            for driver in drivers.iter_mut() {
+                resume |= driver.arm_tun_direct_sleep(cx)?;
+            }
+        }
         let deadline = drivers
             .iter()
             .filter_map(PacketDriver::deadline)
             .chain(self.pressure_retry)
             .min();
-        // The last turn may have returned the driver, leaving no timer or waker
-        // for the bare owner to learn that its endpoint has closed.
-        if serviced || external_ready || (!VNET && self.endpoints.is_closing()) {
+        if resume {
             if self.pressure_retry.is_some() {
                 let _ = poll_deadline(timer, deadline, latest, cx);
             }
@@ -334,6 +365,7 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
             admission,
             plain_scope: scope,
             rx: ReceiveBuffer::new(size, false),
+            active_rx: false,
             first_group: 0,
             pressure_retry: None,
             _memory: memory,

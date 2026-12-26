@@ -140,7 +140,9 @@ In multi-queue mode each worker services its own driver within bounded turns.
 | Zero or short write | Fatal packet-boundary violation; never write a suffix or replay the whole packet. Preserve the reported partial outcome and dispose local ownership explicitly. |
 | Other error | Fatal owner I/O failure; no backend fallback or replay through another executor. An ambiguous submission stays ambiguous. |
 
-Readiness is cleared only after EAGAIN. Idle waits register readable, writable
+With one queue and `host_facts: false`, active turns read TUN nonblocking and poll the inner Direct I/O epoll directly.
+The owner clears stale TUN readiness only on `EAGAIN`; before sleeping it clears the outer edge, drains the inner epoll and rearms the outer waker if the drain was empty.
+Idle waits register readable, writable
 only for blocked pending output, topology/driver/close/supervisor wakers and the
 earliest real driver deadline, then recheck. No flow/deadline/pending work means
 no periodic dataplane timer; TUN has no XSK CQ/FILL fallback. No scope/config/Router

@@ -184,6 +184,19 @@ impl PacketDriver {
             .close();
     }
 
+    pub(crate) fn enable_tun_direct_active_poll(&mut self) {
+        if let Some(reactor) = &mut self.tun_pump {
+            reactor.enable_active_inner_poll();
+        }
+    }
+
+    pub(crate) fn arm_tun_direct_sleep(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        match &mut self.tun_pump {
+            Some(reactor) => reactor.arm_for_sleep(cx),
+            None => Ok(false),
+        }
+    }
+
     pub(crate) fn register_tun_direct(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if let Some(r) = &mut self.tun_pump {
             r.poll_ready(cx)?;
@@ -219,7 +232,8 @@ impl PacketDriver {
         let Some(reactor) = &mut self.tun_pump else {
             return Ok(false);
         };
-        let armed = reactor.arm_notification(cx)?;
+        let active_poll = reactor.active_inner_poll();
+        let armed = !active_poll && reactor.arm_notification(cx)?;
         let shared = &self.scope.0;
         for _ in 0..BATCH {
             // Producers set the hint under the scope lock before notifying. Only
@@ -339,6 +353,11 @@ impl PacketDriver {
             return Ok(false);
         }
         let udp = reactor.service_udp(cx, now);
+        if active_poll {
+            return Ok(udp
+                || reactor.has_pending_work()
+                || reactor.deadline().is_some_and(|at| at <= now));
+        }
         Ok(udp || reactor.poll_remaining(cx, now, armed, published)?)
     }
 }
