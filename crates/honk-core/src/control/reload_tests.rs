@@ -1925,6 +1925,44 @@ async fn native_generation_is_reloading_until_the_activation_returns() {
     assert!(native.activated_at(generation).is_some());
 }
 
+#[tokio::test]
+async fn native_reload_rejects_old_probe_tickets_and_resumes_health_capture() {
+    use honk_outbound::alive::{GroupProbeContext, HealthMeasurement, HealthObservation};
+
+    let mut cp = test_cp().await;
+    let _native = crate::observe::test_support::attach(&mut cp).await;
+    let alive = Arc::clone(&cp.alive_set);
+    alive.enable_health_history();
+    let node = honk_config::config::DIRECT_NODE_ID;
+    let context = GroupProbeContext {
+        group_id: uuid::Uuid::from_u128(1),
+        member_id: node,
+    };
+    let sample = HealthObservation::probe(
+        ProbeDomain::Tcp,
+        HealthMeasurement::HttpHeaders,
+        IpVersion::V4,
+        Some(Duration::from_millis(1)),
+        std::time::SystemTime::UNIX_EPOCH,
+    );
+    let old = alive.probe_ticket(node);
+    assert!(alive.complete_probe(&old, Some(context), sample));
+
+    assert!(
+        cp.apply_runtime_config(
+            changed_routing_config(),
+            Default::default(),
+            &DrainTracker::new()
+        )
+        .await
+        .accepted()
+    );
+    assert!(alive.group_health_observations(context.group_id).is_empty());
+    assert!(!alive.complete_probe(&old, Some(context), sample));
+    let current = alive.probe_ticket(node);
+    assert!(alive.complete_probe(&current, Some(context), sample));
+}
+
 fn score_reload_context() -> honk_outbound::group::ScoreSelectionContext {
     honk_outbound::group::ScoreSelectionContext {
         network: honk_outbound::group::SelectionNetwork::Tcp,

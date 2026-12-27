@@ -1031,6 +1031,10 @@ impl<'a> Fenced<'a> {
         let policy = Some(p.runtime.resources().pipeline.policy);
         let publication = provider.prepare_publication(p.runtime);
         next.runtime_registry.activate_background_dial_admission();
+        // Installing the new check targets resumes capture, so invalidate first.
+        if plane.native.is_some() {
+            plane.alive_set.invalidate_group_health_observations();
+        }
         let (wake, index) = install_health(&p.reused);
         p.current.runtime_registry.mark_moved_out(p.reused);
 
@@ -1078,7 +1082,6 @@ impl<'a> Fenced<'a> {
         }
         plane.publish_reload_sources(p.sources, p.replaces_sources, generation);
         if let Some(native) = &plane.native {
-            plane.alive_set.invalidate_group_health_observations();
             if p.replaces_sources
                 && let Some(owner) = &plane.native_owner
             {
