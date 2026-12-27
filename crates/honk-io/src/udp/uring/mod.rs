@@ -103,12 +103,7 @@ pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
 }
 
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
-    pub fn new(
-        reserve: impl Fn(usize) -> Option<BufferCharge>,
-        slots: usize,
-        buffers: usize,
-        capacity: usize,
-    ) -> io::Result<Self> {
+    fn validate_params(slots: usize, buffers: usize, capacity: usize) -> io::Result<()> {
         if !(1..=256).contains(&slots)
             || !buffers.is_power_of_two()
             || buffers > 256
@@ -116,6 +111,10 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Ok(())
+    }
+
+    fn state_bytes(slots: usize) -> io::Result<usize> {
         let slot_bytes = size_of::<P>()
             .checked_mul(MAX_SEND)
             .and_then(|n| {
@@ -124,15 +123,38 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
                 )
             })
             .ok_or(io::ErrorKind::OutOfMemory)?;
-        let bytes = slots
+        slots
             .checked_mul(slot_bytes)
             .and_then(|n| n.checked_add(size_of::<State<S, P>>() + 2 * size_of::<libc::msghdr>()))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    fn sq_entries(slots: usize, buffers: usize) -> u32 {
+        (4 * slots + buffers + 4).next_power_of_two() as u32
+    }
+
+    /// Peak initial budget bytes required to construct this ring without side effects.
+    pub fn required_bytes(slots: usize, buffers: usize, capacity: usize) -> io::Result<usize> {
+        Self::validate_params(slots, buffers, capacity)?;
+        let state = Self::state_bytes(slots)?;
+        let kernel = Kernel::upper_bytes(Self::sq_entries(slots, buffers));
+        let pool = Pool::required_bytes(buffers, capacity);
+        state
+            .checked_add(kernel)
+            .and_then(|n| n.checked_add(pool))
+            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    pub fn new(
+        reserve: impl Fn(usize) -> Option<BufferCharge>,
+        slots: usize,
+        buffers: usize,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        Self::validate_params(slots, buffers, capacity)?;
+        let bytes = Self::state_bytes(slots)?;
         let credit = reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
-        let k = Kernel::new(
-            (4 * slots + buffers + 4).next_power_of_two() as u32,
-            &reserve,
-        )?;
+        let k = Kernel::new(Self::sq_entries(slots, buffers), &reserve)?;
         let templates = Box::new([buffers::template(false), buffers::template(true)]);
         let starved = Vec::with_capacity(slots);
         let slots = (0..slots)

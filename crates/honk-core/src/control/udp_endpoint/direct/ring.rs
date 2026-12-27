@@ -39,47 +39,14 @@ fn owner_bytes(slots: usize, buffers: usize) -> usize {
         + buffers * size_of::<Buffer>()
 }
 
-// Ask honk-io for its private State/SendMsg and kernel mapping charges. Deny
-// the mapping reservation: no io_uring_setup, TLS issuer or slab allocation.
-fn ring_charges(slots: usize, buffers: usize) -> (usize, usize) {
-    use std::cell::Cell;
-    let state = Cell::new(0);
-    let mappings = Cell::new(0);
-    let _ = UdpRing::<Arc<Socket>, QueuedDatagram>::new(
-        |bytes| {
-            if state.get() == 0 {
-                state.set(bytes);
-                Some((MemoryBudget::new(bytes).reserve(bytes)?, None))
-            } else {
-                mappings.set(bytes);
-                None
-            }
-        },
-        slots,
-        buffers,
-        budget::RECEIVE_BYTES,
-    );
-    (state.get(), mappings.get())
-}
-
 pub(super) fn ring_bytes(slots: usize, buffers: usize) -> usize {
-    let (state, kernel) = ring_charges(slots, buffers);
-    // A minimal SQ probes five OS pages. Up to 64 provided-buffer descriptors
-    // fit in one additional page.
-    let page = ring_charges(1, MIN_SLABS).1 / 5;
-    // buffers::Pool: recvmsg_out, name, full control, payload and cell handle.
-    let slab = 16
-        + size_of::<libc::sockaddr_storage>()
-        + 128
-        + budget::RECEIVE_BYTES
-        + size_of::<Option<Buffer>>();
     owner_bytes(slots, buffers)
-        + state
-        + kernel
-        + page
-        + buffers * slab
-        + size_of::<BufferCharge>()
-        + 2 * size_of::<usize>()
+        + UdpRing::<Arc<Socket>, QueuedDatagram>::required_bytes(
+            slots,
+            buffers,
+            budget::RECEIVE_BYTES,
+        )
+        .expect("validated TUN Direct UDP ring sizing")
 }
 
 impl Owner {

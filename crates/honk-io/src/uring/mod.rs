@@ -106,10 +106,14 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
-    pub fn new(n: u32, reserve: impl Fn(usize) -> Option<BufferCharge>) -> io::Result<Self> {
+    pub(crate) fn upper_bytes(n: u32) -> usize {
         let nbytes = n as usize;
-        let entries = page(nbytes * 64);
-        let upper = entries + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1);
+        page(nbytes * 64) + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1)
+    }
+
+    pub fn new(n: u32, reserve: impl Fn(usize) -> Option<BufferCharge>) -> io::Result<Self> {
+        let entries = page(n as usize * 64);
+        let upper = Self::upper_bytes(n);
         let mut credit = reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
         let mut p = r::io_uring_params::default();
         // External epoll needs normal task work to publish completions and wake the ring FD.

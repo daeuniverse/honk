@@ -100,6 +100,58 @@ fn unfunded_ring_does_not_consume_any_credit() {
 }
 
 #[test]
+fn required_bytes_matches_initial_reservations_and_rejects_invalid_params() {
+    for (slots, buffers, capacity) in [
+        (0, 8, 2048),
+        (257, 8, 2048),
+        (4, 0, 2048),
+        (4, 3, 2048),
+        (4, 512, 2048),
+        (4, 8, 0),
+        (4, 8, 65537),
+    ] {
+        assert_eq!(
+            Ring::required_bytes(slots, buffers, capacity)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for (slots, buffers, capacity) in [(1, 8, 2048), (16, 16, 4096), (64, 64, 2048)] {
+        let expected = Ring::required_bytes(slots, buffers, capacity).unwrap();
+        let budget = MemoryBudget::new(expected);
+        let reserved = std::cell::RefCell::new(Vec::new());
+        match Ring::new(
+            |bytes| {
+                reserved.borrow_mut().push(bytes);
+                budget.reserve(bytes).map(|r| (r, None))
+            },
+            slots,
+            buffers,
+            capacity,
+        ) {
+            Ok(ring) => {
+                let calls = reserved.into_inner();
+                assert_eq!(calls.len(), 3);
+                assert_eq!(calls.iter().sum::<usize>(), expected);
+                drop(ring);
+            }
+            Err(e) if support::host_unavailable(&e) => {
+                eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
+                let calls = reserved.into_inner();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls.iter().sum::<usize>() + Pool::required_bytes(buffers, capacity),
+                    expected
+                );
+            }
+            Err(e) => panic!("unexpected ring setup failure: {e}"),
+        }
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
 fn two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload() {
     let b = MemoryBudget::new(4 << 20);
     let Some(mut r) = open(&b, 2, 8) else { return };
