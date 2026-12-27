@@ -414,11 +414,18 @@ pub(super) fn flow_limits(bytes: usize, realms: usize) -> (usize, usize) {
     (slots, waiters)
 }
 
+// Linux /dev/net/tun has a 500-slot FIFO (TUN_READQ_SIZE) per queue. At 16 KiB
+// per aggregate, 6 MiB leaves 116 slots for tails and small packets. Each queue
+// has its own Stack, including single-queue HostFacts and multi-queue TUN.
+#[cfg(packet_datapath)]
+pub(super) const TUN_GRO_FLIGHT_CAP: usize = 384 * (16 << 10);
+
 // Bound a single TUN flow by both the shared capture allowance and its
 // worker partition. Keep four full duplex flows below half a worker even
 // when all four hash to the same queue. These are ceilings, not grants.
 #[cfg(packet_datapath)]
 fn size_tun_tcp(cfg: &mut Config, capture: usize) {
+    cfg.tcp_gro_flight_cap = Some(TUN_GRO_FLIGHT_CAP);
     // Allow the two-chunk floor, descriptor slots and an initial 64 KiB
     // receive window per slot, with some shared room left over.
     if capture >= CAPTURE_MEMORY && cfg.max_flows as usize <= cfg.memory_limit / (96 << 10) {
@@ -579,6 +586,7 @@ fn tun_tcp_ceilings_follow_capture_and_worker_budget() {
             };
             cfg.memory_limit = capture / 2 / queues;
             size_tun_tcp(&mut cfg, capture);
+            assert_eq!(cfg.tcp_gro_flight_cap, Some(6 << 20));
             let (rx, tx) = (cfg.tcp_rcv_buf_max, cfg.tcp_snd_buf_max);
             assert_eq!(
                 (rx, tx),
@@ -623,4 +631,96 @@ fn tun_chunk_promotion_preserves_shard_admission() {
             assert_eq!(budget.used(), 0);
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn gro_window(scope: &PacketScope, readers: u16) -> u32 {
+    use super::tests::segment_with_options;
+    use honk_netstack::wire::{self, tcp};
+    use honk_netstack::{Csum, GsoKind, GsoRx};
+    use std::time::Duration;
+
+    let mut inner = scope.0.protocol().unwrap();
+    let stack = inner.stack.as_mut().unwrap();
+    stack.set_accepting(true);
+    let mut now = Instant::now();
+    let meta = RxMeta {
+        csum: Csum::Valid,
+        gso: Some(GsoRx {
+            kind: GsoKind::Tcp,
+            size: 1460,
+        }),
+    };
+    let pull = |stack: &mut Stack, at| {
+        let mut buf = [0; 1500];
+        let n = stack.poll_transmit(at, &mut buf).unwrap();
+        let ip = wire::parse_ip(&buf[..n]).unwrap();
+        tcp::parse(&buf[ip.payload]).unwrap().0
+    };
+    let data = vec![0; 60 << 10];
+    let mut window = 0;
+    for i in 0..readers {
+        let client = SocketAddr::from(([192, 0, 2, 1], 40000 + i));
+        let opts = tcp::Options {
+            wscale: Some(7),
+            ..Default::default()
+        };
+        let syn = segment_with_options(client, 0, 0, tcp::SYN, &[], opts);
+        let (rx, _) = stack.receive_reported(
+            &syn,
+            ReceiveOptions::new(now, RxMeta::VERIFY).with_realm(now, &mut |_| true),
+            |_, _| true,
+        );
+        assert_eq!(rx, Rx::Consumed);
+        let id = stack.poll_accept().unwrap().id;
+        stack.tcp_accept(id, AcceptOpts::default()).unwrap();
+        let synack = pull(stack, now);
+        let ack = synack.seq.wrapping_add(1);
+        let mut seq = 1;
+        // Keep earlier readers active, then read over 4 MiB on the last one
+        // before advancing past the initial receive RTT to trigger autotuning.
+        let last_turn = if i + 1 == readers { 72 } else { 0 };
+        for turn in 0..=last_turn {
+            if turn == 72 {
+                now += Duration::from_millis(110);
+            }
+            let packet =
+                segment_with_options(client, seq, ack, tcp::ACK, &data, Default::default());
+            stack.receive_reported(&packet, ReceiveOptions::new(now, meta), |_, _| true);
+            stack.tcp_consume_rx(id, data.len()).unwrap();
+            seq += data.len() as u32;
+            let reply = pull(stack, now);
+            assert_eq!(reply.ack, seq);
+            window = u32::from(reply.window) << synack.options.wscale.unwrap();
+        }
+    }
+    window
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tun_queues_limit_gro_window_growth() {
+    let budget = MemoryBudget::new(1 << 30);
+    for queues in [1, 2] {
+        let (realm, _owners) =
+            capture_tun_realm(1500, queues, TxCaps::ALL, CongestionControl::Cubic, &budget)
+                .unwrap();
+        for scope in realm.owners() {
+            assert_eq!(gro_window(scope, 1), 6 << 20, "{queues} TUN queues");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn only_private_tun_shares_gro_credit_on_xdp() {
+    let budget = MemoryBudget::new(3 << 30);
+    let cfg = auxiliary::config(1500, CongestionControl::Cubic, &budget).unwrap();
+    assert_eq!(cfg.tcp_gro_flight_cap, Some(6 << 20));
+    // The private pool cannot fund a full 6 MiB after floors. Two active
+    // readers make the 3 MiB fair share observable below the memory limit.
+    let (scope, _owner) = auxiliary_scope(1500, CongestionControl::Cubic, &budget).unwrap();
+    assert_eq!(gro_window(&scope, 2), 3 << 20, "private TUN share");
+    let (realm, _owners) = capture_realm(1500, 1, 16, 1, 1, &budget).unwrap();
+    assert_eq!(gro_window(&realm.owners()[0], 1), 8 << 20, "physical XDP");
 }

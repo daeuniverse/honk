@@ -166,6 +166,7 @@ impl TcpPayload {
 }
 
 pub struct Pool {
+    pub(crate) gro: super::GroWindows,
     chunk: usize,
     free: Vec<Chunk>,
     cache_limit: usize,
@@ -193,6 +194,7 @@ impl Pool {
 
     pub fn with_limits(shared_limit_bytes: usize, total_limit: usize) -> Pool {
         Pool {
+            gro: super::GroWindows::default(),
             chunk: CHUNK,
             free: Vec::new(),
             cache_limit: FREE_CACHE,

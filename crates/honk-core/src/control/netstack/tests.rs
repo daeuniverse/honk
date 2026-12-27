@@ -194,7 +194,7 @@ fn segment(client: SocketAddr, seq: u32, ack: u32, flags: u8, payload: &[u8]) ->
     segment_with_options(client, seq, ack, flags, payload, tcp::Options::default())
 }
 
-fn segment_with_options(
+pub(super) fn segment_with_options(
     client: SocketAddr,
     seq: u32,
     ack: u32,

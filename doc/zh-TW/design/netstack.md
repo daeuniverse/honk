@@ -92,6 +92,14 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。執行範圍仍決定佇列與緩衝區歸屬，獨立或透明 DNS 都使用控制面共用的路由事實。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。
 
+**接收視窗自動調校（DRS）。** 每經過一個量測到的接收 RTT，每條 TCP 連線就依 `2 × 應用程式讀取的位元組數 + 16 × MSS` 更新目標視窗。目標只增不減，上限為 `tcp_rcv_buf_max`。堆疊先從記憶體池預留空間，再通告較大的視窗。
+
+**共用 GRO 接收額度。** `Config::tcp_gro_flight_cap` 預設為 `None`，不登記連線，也不設共用上限。只要記憶體池允許，單一連線的視窗就能擴充到 `tcp_rcv_buf_max`（預設 8 MiB）。設為 `Some(bytes)` 後，透明模式的 TCP 連線只有在依序接收的有效資料跨越多個 [GSO 區段](../../en/design/netstack.md#segmentation-offload)時才會參與分配。每次讀取後，堆疊先扣除其他活躍連線已承諾的空間，再取剩餘額度與平均分配額度中的較小值來限制視窗成長。即使設為 `Some(0)`，也會保留 1 個接收區塊、DRS 目標及已通告的視窗右界。
+
+**Linux TUN。** 對於啟用分段卸載的 TUN，`honk-core` 為每個佇列設定 6 MiB 的額度，包括 XDP Host 與輔助 L3 介面的私有 TUN。此時即使只有一條 GRO 連線，視窗也只能擴充到 6 MiB。以每個彙整封包 16 KiB 計算，500 個欄位中用掉 384 個，剩下 116 個供尾端封包與小封包使用。實體 XDP、裸 TUN 與 WireGuard 維持 `None`。
+
+堆疊只計入目前與前一個 200 ms 時段。連線加入後，即使只從一般封包讀取少量資料，也會延續分配資格。依序收到對端 FIN 或進入 `Closed` 時立即歸還額度，不必等到送出 RST。關閉後讀完緩衝區的資料不會重新擴充視窗。Endpoint 連線不參與分配。`tests/offload/offload_memory.rs` [驗證](../../en/design/netstack.md#validation)有無共用上限、封包長度突變、單一區段、一般封包讀取與連線重設時的額度。
+
 傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 CUBIC（RFC 9438 + HyStart++），可選用 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN）。`Cc::Bbr(Box<Bbr>)` 僅在啟用 BBR 時為每條 TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），維持預設 CUBIC 的 `Tcb` 大小與閒置 RSS 零回退。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
 
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。
