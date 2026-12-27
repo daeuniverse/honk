@@ -457,7 +457,8 @@ jobs:
       # Named first so a PR shows rule-matching failures on their own; the
       # root-gated kernel half runs in the ebpf lane from the same tables.
       - name: Routing rule-matching goldens
-        run: cargo nextest run -p honk-core --features native-ui,dns-syslog --lib --profile ci --no-tests=fail -E 'test(/^routing::golden::/)'
+        # Same packages and features as the workspace run; otherwise Cargo builds honk-core again.
+        run: cargo nextest run --workspace --features honk-core/native-ui,honk-core/dns-syslog --profile ci --no-tests=fail -E 'package(honk-core) & kind(lib) & test(/^routing::golden::/)'
       - name: Configured TCP and UDP chain interoperability (pinned loopback peers)
         run: |
           set -euo pipefail
@@ -469,17 +470,6 @@ jobs:
             ci/run-exact-ignored-tests.sh --test chain_interop \
               official_peers_carry_configured_tcp_chains sing_box_udp_chains_follow_every_hop
       - run: cargo nextest run --workspace --features honk-core/native-ui,honk-core/dns-syslog --profile ci
-      - name: Test DNS syslog feature boundaries independently
-        run: |
-          set -euo pipefail
-          for test_name in audit_feature_tests::disabled_feature_uses_zero_sized_inert_hooks audit_feature_tests::enabling_without_feature_is_rejected_before_sender_start; do
-            test "$(cargo test -p honk-core --no-default-features --lib "$test_name" -- --exact --list --format terse)" = "$test_name: test"
-          done
-          cargo test -p honk-core --no-default-features --lib audit_feature_tests::
-          for test_name in audit::tests::fixed_json_frames_preserve_events_with_and_without_cee control::dns_control::tests::udp::transparent_udp_completion_is_exported_to_dns_syslog; do
-            test "$(cargo test -p honk-core --no-default-features --features dns-syslog --lib "$test_name" -- --exact --list --format terse)" = "$test_name: test"
-          done
-          cargo test -p honk-core --no-default-features --features dns-syslog --lib -- audit:: syslog
       - name: Upload workspace JUnit
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -586,6 +576,42 @@ jobs:
           path: target/ci-report/test.json
           retention-days: 30
           if-no-files-found: error
+
+  syslog:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code == 'true' || needs.changes.outputs.full == 'true') }}
+    name: DNS syslog feature boundaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read Rust toolchain
+        id: toolchain
+        run: echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.stable }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Install boring-sys build deps (cmake + libclang for bindgen)
+        run: |
+          set -euo pipefail
+          sudo grep -lE 'dl\.google\.com|packages\.microsoft\.com' /etc/apt/sources.list.d/* | xargs -r sudo rm -f || true
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
+      - name: Test DNS syslog feature boundaries independently
+        run: |
+          set -euo pipefail
+          for test_name in audit_feature_tests::disabled_feature_uses_zero_sized_inert_hooks audit_feature_tests::enabling_without_feature_is_rejected_before_sender_start; do
+            test "$(cargo test -p honk-core --no-default-features --lib "$test_name" -- --exact --list --format terse)" = "$test_name: test"
+          done
+          cargo test -p honk-core --no-default-features --lib audit_feature_tests::
+          for test_name in audit::tests::fixed_json_frames_preserve_events_with_and_without_cee control::dns_control::tests::udp::transparent_udp_completion_is_exported_to_dns_syslog; do
+            test "$(cargo test -p honk-core --no-default-features --features dns-syslog --lib "$test_name" -- --exact --list --format terse)" = "$test_name: test"
+          done
+          cargo test -p honk-core --no-default-features --features dns-syslog --lib -- audit:: syslog
 
   smoke:
     name: DNS smoke (release honk-core)
@@ -1634,6 +1660,7 @@ jobs:
       - docs
       - lint
       - test
+      - syslog
       - smoke
       - ebpf-build
       - ebpf
