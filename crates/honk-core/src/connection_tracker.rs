@@ -58,7 +58,7 @@ impl CloseSignal {
         })
     }
 
-    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[cfg(packet_datapath)]
     pub(crate) fn is_closing(&self) -> bool {
         *self.0.borrow() != ClosePhase::Active
     }

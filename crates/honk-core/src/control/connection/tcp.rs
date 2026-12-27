@@ -1295,6 +1295,7 @@ impl ControlPlaneHandle {
                     ) {
                         Ok(worker::ReactorHandoff::HandedOff(flow, observer, credit)) => {
                             let job = worker::WorkerDirect {
+                                stock_direct: handoff_direct,
                                 runtime_generation: Arc::clone(&runtime_generation),
                                 refill: proxy_relay_node
                                     .filter(|_| replenishes_pool(&outbound_name, &target))

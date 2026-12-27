@@ -174,6 +174,7 @@ fn reserve_job<F: Future<Output = ()>>(
 }
 
 pub(super) struct WorkerDirect {
+    pub(super) stock_direct: bool,
     pub(super) runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
 
@@ -194,16 +195,14 @@ pub(super) struct WorkerDirect {
 }
 
 impl WorkerDirect {
-    async fn finish(self, _admission: Admission, _credit: MemoryReservation) {
+    async fn finish(self, mut admission: Admission, _credit: MemoryReservation) {
         let mut retirement = self
             .flow
             .packet_stream()
             .expect("packet direct flow")
             .retirement();
-        if let Err(panic) = std::panic::AssertUnwindSafe(self.complete(&retirement))
-            .catch_unwind()
-            .await
-        {
+        let complete = self.complete(&retirement, || admission.release_descriptor());
+        if let Err(panic) = std::panic::AssertUnwindSafe(complete).catch_unwind().await {
             retirement.abort();
             let _ = retirement.wait().await;
             std::panic::resume_unwind(panic);
@@ -211,13 +210,14 @@ impl WorkerDirect {
         retirement.transfer();
     }
 
-    async fn complete(mut self, retirement: &FlowRetirement) {
+    async fn complete(mut self, retirement: &FlowRetirement, release_descriptor: impl FnOnce()) {
         let local = self.flow.local().expect("worker packet flow").clone();
         let close = self.close.take();
         let policy = self.flow.policy_stop();
         let mut cancelled = std::pin::pin!(wait_for_worker_close(close.as_ref(), policy.as_ref()));
         let mut closing = false;
         let mut observed = DirectSnapshot::default();
+        let mut tun_eof = false;
         let completion = loop {
             let (update, outcome) = tokio::select! {
                 biased;
@@ -231,6 +231,10 @@ impl WorkerDirect {
             self.observe(&observed, &update);
             observed = update;
             match outcome {
+                Some(DirectOutcome::TunEof(stats)) => {
+                    tun_eof = true;
+                    break RelayCompletion::Relayed(Ok(stats));
+                }
                 Some(DirectOutcome::Finished(result)) => break RelayCompletion::Relayed(result),
                 Some(DirectOutcome::Cancelled) => break RelayCompletion::Closed,
                 Some(DirectOutcome::Fallback(socket)) if !update.attached => {
@@ -312,6 +316,16 @@ impl WorkerDirect {
             } else {
                 outcome
             });
+        }
+        // Close may have been claimed after select polled it Pending. This final
+        // read decides whether the claim preceded the early permit return.
+        if tun_eof
+            && self.stock_direct
+            && relay_succeeded
+            && !self.runtime_generation.is_shutdown()
+            && !close.as_deref().is_some_and(CloseSignal::is_closing)
+        {
+            release_descriptor();
         }
         let retire = self.flow.retire(
             RetireAck::default(),
@@ -461,6 +475,7 @@ mod tests {
     fn direct_job(flow: FlowIo, observer: DirectObserver) -> WorkerDirect {
         let endpoints = (flow.peer_addr(), flow.local_addr());
         WorkerDirect {
+            stock_direct: true,
             runtime_generation: Arc::new(
                 honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
             ),
@@ -506,6 +521,139 @@ mod tests {
                 .expect("score feedback")),
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tracker_claim_between_close_poll_and_tun_eof_keeps_permit() {
+        use crate::control::direct_io::tcp::tests::{
+            attach_with_live_observation, attachment_fd, wait_for_fd,
+        };
+        use crate::control::netstack::{PacketDriver, capture_tun_realm};
+        use honk_netstack::{CongestionControl, RxMeta, Stack, TxCaps};
+        use parking_lot::Mutex;
+        use std::task::Wake;
+
+        // poll_update replaces the reader waker after select polled close Pending,
+        // but before it polls the terminal receiver. Run the last owner turn there.
+        struct LastFin {
+            close: Arc<CloseSignal>,
+            driver: Arc<Mutex<PacketDriver>>,
+            packet: Vec<u8>,
+        }
+        impl Wake for LastFin {
+            fn wake(self: Arc<Self>) {
+                panic!("expected reader replacement, not a progress wake");
+            }
+        }
+        impl Drop for LastFin {
+            fn drop(&mut self) {
+                let mut driver = self.driver.lock();
+                assert!(driver.attached_flow().is_some());
+                assert!(self.close.claim());
+                let now = Instant::now();
+                driver
+                    .receive_tun_local(&self.packet, RxMeta::VERIFY, now, now)
+                    .unwrap();
+                driver
+                    .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), now)
+                    .unwrap();
+                assert!(driver.attached_flow().is_none());
+            }
+        }
+
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, mut owners) =
+            capture_tun_realm(1500, 1, TxCaps::NONE, CongestionControl::Cubic, &budget).unwrap();
+        let owner = owners.pop().unwrap();
+        let mut driver = owner.hand_off();
+        drop(driver.make_local_tun(1).unwrap());
+        let poll = honk_io::epoll::Poller::new(&budget, 1).unwrap();
+        driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
+        let scope = driver.owner_scope().clone();
+        scope.open_admission_if(|| true).unwrap();
+        let mut config = honk_netstack::Config::new([61; 32]);
+        config.local_v4 = Some([192, 0, 2, 1].into());
+        let now = Instant::now();
+        let mut client = Stack::new(config, now);
+        let id = client
+            .tcp_connect(now, "203.0.113.9:443".parse().unwrap())
+            .unwrap();
+        let mut packet = [0; 128];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut send = |client: &mut Stack, driver: &mut PacketDriver| {
+            let n = client.poll_transmit(now, &mut packet).unwrap();
+            driver
+                .receive_tun_local(&packet[..n], RxMeta::VERIFY, now, now)
+                .unwrap();
+        };
+        send(&mut client, &mut driver);
+        let (_, flow) = driver.poll_accept_local().unwrap().unwrap();
+        driver.service(&mut cx, now);
+        let syn_ack = driver.take_output(&mut cx).unwrap();
+        client.receive(now, syn_ack.packet());
+        syn_ack.release();
+        send(&mut client, &mut driver);
+        driver.service(&mut cx, now);
+        let (attach, observer, peer, _) = attach_with_live_observation(&budget, true);
+        let fd = attachment_fd(&attach);
+        flow.local().unwrap().submit_direct(attach).unwrap();
+        driver.poll_worker(&poll, &mut cx, now);
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_for_fd(fd, libc::POLLIN);
+        driver.poll_worker(&poll, &mut cx, now);
+        let held = driver.take_output(&mut cx).unwrap();
+        client.receive(now, held.packet());
+        assert_eq!(client.tcp_read(id, &mut [0]), Ok(0));
+        client.tcp_shutdown(id).unwrap();
+        let n = client.poll_transmit(now, &mut packet).unwrap();
+        let driver = Arc::new(Mutex::new(driver));
+        let close = CloseSignal::new();
+        observer.register_reader(&Waker::from(Arc::new(LastFin {
+            close: close.clone(),
+            driver: driver.clone(),
+            packet: packet[..n].to_vec(),
+        })));
+        let credit = reserve_job(&flow, WorkerDirect::finish).unwrap();
+        let mut job = direct_job(flow, observer);
+        job.close = Some(close.clone());
+        job.flow
+            .hold_packet_completion(
+                &mut Some(CloseCompletion(close.clone())),
+                &mut None,
+                None,
+                None,
+            )
+            .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let plane = crate::control::tests::support::control_plane(Default::default());
+        let admission = Admission::new(permits.clone().try_acquire_owned().unwrap(), &plane);
+        let counts = || {
+            (
+                permits.available_permits(),
+                plane.stats.tcp_snapshot().active_flows,
+            )
+        };
+        let mut completion = std::pin::pin!(job.finish(admission, credit));
+        assert!(completion.as_mut().poll(&mut cx).is_pending());
+        assert!(close.cancelled().now_or_never().is_some());
+        assert_eq!(counts(), (0, 1), "tracker claimed before the terminal");
+        assert!(close.completed().now_or_never().is_none());
+        let mut driver = Arc::try_unwrap(driver).ok().unwrap().into_inner();
+        let expired = Instant::now() + Duration::from_secs(65);
+        driver.service(&mut cx, expired);
+        while let Some(out) = driver.take_output(&mut cx) {
+            out.release();
+        }
+        held.release();
+        scope.shutdown(true);
+        driver.service_closing(&mut cx, expired);
+        assert!(owner.reclaim().await);
+        owner.run().await;
+        completion.await;
+        assert_eq!(counts(), (1, 0));
+        drop((driver, scope, realm, poll));
+        assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]
@@ -597,7 +745,9 @@ mod tests {
                 .unwrap();
             let retirement = job.flow.packet_stream().unwrap().retirement();
             {
-                let mut completion = std::pin::pin!(job.complete(&retirement));
+                let mut completion = std::pin::pin!(
+                    job.complete(&retirement, || panic!("fallback released a descriptor"))
+                );
                 let mut replied = false;
                 // Run the owner separately: the last accepted reply and close must
                 // both be ready before the next poll of the fallback copy.

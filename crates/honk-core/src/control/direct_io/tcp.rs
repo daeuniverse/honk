@@ -128,11 +128,11 @@ impl DirectStep {
     }
 }
 
-pub(crate) struct Completion(observation::Progress, anyhow::Result<RelayStats>);
+pub(crate) struct Completion(observation::Progress, DirectOutcome);
 
 impl Completion {
     pub(crate) fn publish(self) {
-        self.0.finish(DirectOutcome::Finished(self.1));
+        self.0.finish(self.1);
     }
 }
 
@@ -153,6 +153,7 @@ pub(crate) struct DirectReactor {
     ready: VecDeque<usize>,
     first: [Option<usize>; 2],
     last: [Option<usize>; 2],
+    pub(in crate::control) standalone_tun: bool,
     closed: bool,
     _credit: MemoryReservation,
     watch_credit: Option<MemoryReservation>,
@@ -186,6 +187,7 @@ impl DirectReactor {
             ready: VecDeque::with_capacity(max_slots),
             first: [None; 2],
             last: [None; 2],
+            standalone_tun: false,
             closed: false,
             _credit: credit,
             watch_credit: Some(watch_credit),
@@ -468,8 +470,15 @@ impl DirectReactor {
     }
 
     fn finish(&mut self, index: usize, result: anyhow::Result<RelayStats>) -> DirectStep {
+        // Half-close expiry can also return Ok, but only a pump with both EOFs is done.
+        let tun_eof =
+            self.standalone_tun && self.slots[index].pump.as_ref().is_some_and(Pump::done);
+        let outcome = match result {
+            Ok(stats) if tun_eof => DirectOutcome::TunEof(stats),
+            other => DirectOutcome::Finished(other),
+        };
         let (id, progress) = self.detach(index);
-        DirectStep::Finished(id, Completion(progress, result))
+        DirectStep::Finished(id, Completion(progress, outcome))
     }
 
     pub(crate) fn abort(&mut self, handle: DirectHandle) {

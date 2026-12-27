@@ -439,6 +439,8 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
             f.until(|f| !f.wire.attached(s.source, f.destination))
                 .await?;
             let held = f.wire.held.as_ref().unwrap().flow_id().unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(f.handle.stats.tcp_snapshot().active_flows, 1);
             assert!(f.wire.driver.has_binding(held));
             #[cfg(feature = "embedded")]
             let indexed = path != Path::Bare;

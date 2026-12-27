@@ -378,7 +378,7 @@ struct EndpointRuntime {
     scope_tasks: TaskRegistry,
     tcp_tasks: TaskRegistry,
     #[cfg(packet_datapath)]
-    // Each queued or active completion holds its funded TCP admission.
+    // Each job retains its future and bookkeeping charge even after returning a TCP permit.
     direct_completions: mpsc::UnboundedSender<DirectCompletion>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
 }

@@ -129,21 +129,32 @@ pub(crate) use reload::{LogFiles, StartupDowngrades};
 pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
 use sockets::*;
 
-type TcpLifetime = (ConnectionGuard, crate::stats::TcpFlowGuard);
+struct TcpLifetime {
+    _drain: ConnectionGuard,
+    active: Option<crate::stats::TcpFlowGuard>,
+}
 
 pub(in crate::control) struct TcpAdmissionGuard {
-    _slot: tokio::sync::OwnedSemaphorePermit,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
     lifetime: Option<TcpLifetime>,
 }
 
 impl TcpAdmissionGuard {
     fn new(slot: tokio::sync::OwnedSemaphorePermit, plane: &ControlPlane) -> Self {
         Self {
-            _slot: slot,
-            lifetime: Some((
-                ConnectionGuard::new(Arc::clone(&plane.drain_tracker)),
-                plane.stats.track_tcp_flow(),
-            )),
+            _slot: Some(slot),
+            lifetime: Some(TcpLifetime {
+                _drain: ConnectionGuard::new(Arc::clone(&plane.drain_tracker)),
+                active: Some(plane.stats.track_tcp_flow()),
+            }),
+        }
+    }
+
+    #[cfg(packet_datapath)]
+    fn release_descriptor(&mut self) {
+        if let Some(lifetime) = &mut self.lifetime {
+            lifetime.active.take();
+            self._slot.take();
         }
     }
 }

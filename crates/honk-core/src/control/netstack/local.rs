@@ -848,7 +848,9 @@ impl PacketDriver {
     #[cfg(target_os = "linux")]
     pub(crate) fn make_local_tun(&mut self, total_pools: usize) -> io::Result<MemoryReservation> {
         self.make_local_with(LocalOwnerProfile::standalone_tun(self, total_pools))?;
-        let stack = self.local.as_ref().unwrap().inner.stack.as_ref().unwrap();
+        let owner = self.local.as_mut().unwrap();
+        owner.direct.standalone_tun = true;
+        let stack = owner.inner.stack.as_ref().unwrap();
         let floor = self.scope.0.device.configured_slots * stack.passive_floor_bytes();
         self.scope.0.budget.reserve(floor).ok_or_else(capacity)
     }
