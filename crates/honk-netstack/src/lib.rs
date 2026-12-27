@@ -6,8 +6,8 @@
 //! stack-owned rings, so a driver may recycle any buffer as soon as a call returns.
 //!
 //! TCP supports active open (including simultaneous open), SACK/DSACK, timestamps,
-//! scaled/autotuned receive windows, CUBIC with HyStart++ and PRR (default) or opt-in
-//! BBRv3 (see [`Config::congestion_control`]), RACK-TLP loss detection,
+//! scaled/autotuned receive windows, BBRv3 (default, see [`Config::congestion_control`])
+//! or opt-in CUBIC with HyStart++ and PRR, RACK-TLP loss detection,
 //! spurious-loss undo (DSACK, Eifel, F-RTO), pacing, delayed ACKs, RTO and zero-window
 //! probes. In [`Mode::Endpoint`] (the default) there is no listen API, IP reassembly or ICMP
 //! emission; ECN and urgent data are never supported. See "Transparent termination" below.
@@ -129,10 +129,16 @@
 //! packet that carries offload metadata as [`DropReason::Unsupported`]. The IP header, ICMP and
 //! datagrams reassembled from fragments are always verified, and a `Partial` that does not
 //! point at the L4 checksum field is [`DropReason::Malformed`]. A TCP super-packet
-//! ([`GsoRx`]) is ingested as one contiguous segment; `ceil(len / size)` counts only the
-//! full frames of the delayed-ACK cadence (two or more are acknowledged at once, with one ACK),
-//! while dupACK, SACK, RACK, PAWS and timestamps see it as the single segment it is. A UDP
-//! super-packet is [`Rx::TransparentSplit`]: chunks of `size` bytes are the datagrams.
+//! ([`GsoRx`]) enters as one contiguous segment. The ACK cadence counts the represented
+//! frames, including a short last frame, without replaying the header. A UDP super-packet is
+//! [`Rx::TransparentSplit`]: chunks of `size` bytes are the datagrams.
+//!
+//! [`Config::tcp_gro_flight_cap`] optionally limits window growth across transparent TCP
+//! readers on one [`Stack`]. With `None` (default), flows use only their own buffer limits
+//! and the memory pool. With `Some(bytes)`, accepted in-order data spanning multiple GSO
+//! segments enrolls the flow. Reads renew its share for the current and next 200 ms intervals,
+//! even on scalar traffic. Peer FIN or closure releases it. The one-chunk floor and previously
+//! advertised right edge survive even a zero limit.
 //!
 //! [`Stack::poll_transmit_with`] and [`TxCaps`] let a TCP flow emit one TSO packet of up to 64
 //! KiB: one header, MSS-sized segments, the checksum field holding the pseudo-header sum

@@ -339,12 +339,16 @@ impl Stack {
                 t.half_open = false;
                 left_half_open = Some(t.tuple.remote.ip());
             }
-            if !t.app_open {
-                if t.state == TcpState::Closed && !t.rst_pending {
-                    remove = true;
-                } else if t.state == TcpState::TimeWait && t.available() == 0 && t.ack_due == 0 {
-                    compact = Some(TimeWait::from_tcb(t, now, id.generation));
-                }
+            if t.state == TcpState::Closed {
+                // Buffered reads and pending resets can outlive receive credit.
+                t.leave_gro(&mut self.pool);
+                remove = !t.app_open && !t.rst_pending;
+            } else if !t.app_open
+                && t.state == TcpState::TimeWait
+                && t.available() == 0
+                && t.ack_due == 0
+            {
+                compact = Some(TimeWait::from_tcb(t, now, id.generation));
             }
             if !remove && compact.is_none() {
                 if t.write_blocked

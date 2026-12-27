@@ -85,7 +85,7 @@ impl Default for WireGuardConfig {
                 "::/0".parse().expect("constant IPv6 network"),
             ],
             network: None,
-            tcp_congestion_control: TcpCongestionControl::Cubic,
+            tcp_congestion_control: TcpCongestionControl::default(),
         }
     }
 }

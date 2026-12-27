@@ -139,6 +139,7 @@ pub(super) fn config(
 ) -> io::Result<Config> {
     let mut cfg = Config::new(rand::random());
     cfg.congestion_control = cc;
+    cfg.tcp_gro_flight_cap = Some(realm::TUN_GRO_FLIGHT_CAP);
     cfg.mtu = u16::try_from(mtu)
         .ok()
         .filter(|&mtu| mtu >= 1280)

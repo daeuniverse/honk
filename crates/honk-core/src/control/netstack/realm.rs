@@ -422,11 +422,18 @@ pub(super) fn flow_limits(bytes: usize, realms: usize) -> (usize, usize) {
     (slots, waiters)
 }
 
+// Linux /dev/net/tun has a 500-slot FIFO (TUN_READQ_SIZE) per queue. At 16 KiB
+// per aggregate, 6 MiB leaves 116 slots for tails and small packets. Each queue
+// has its own Stack, including single-queue HostFacts and multi-queue TUN.
+#[cfg(packet_datapath)]
+pub(super) const TUN_GRO_FLIGHT_CAP: usize = 384 * (16 << 10);
+
 // Bound a single TUN flow by both the shared capture allowance and its
 // worker partition. Keep four full duplex flows below half a worker even
 // when all four hash to the same queue. These are ceilings, not grants.
 #[cfg(packet_datapath)]
 fn size_tun_tcp(cfg: &mut Config, capture: usize) {
+    cfg.tcp_gro_flight_cap = Some(TUN_GRO_FLIGHT_CAP);
     // Allow the two-chunk floor, descriptor slots and an initial 64 KiB
     // receive window per slot, with some shared room left over.
     if capture >= CAPTURE_MEMORY && cfg.max_flows as usize <= cfg.memory_limit / (96 << 10) {
@@ -587,6 +594,7 @@ fn tun_tcp_ceilings_follow_capture_and_worker_budget() {
             };
             cfg.memory_limit = capture / 2 / queues;
             size_tun_tcp(&mut cfg, capture);
+            assert_eq!(cfg.tcp_gro_flight_cap, Some(6 << 20));
             let (rx, tx) = (cfg.tcp_rcv_buf_max, cfg.tcp_snd_buf_max);
             assert_eq!(
                 (rx, tx),
@@ -631,6 +639,71 @@ fn tun_chunk_promotion_preserves_shard_admission() {
             assert_eq!(budget.used(), 0);
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tun_and_xdp_gro_window_caps() {
+    use super::tests::{decode_packet, segment_with_options as seg};
+    use honk_netstack::{Csum, GsoKind, GsoRx, wire::tcp};
+    const GSO: RxMeta = RxMeta {
+        csum: Csum::Valid,
+        gso: Some(GsoRx {
+            kind: GsoKind::Tcp,
+            size: 1460,
+        }),
+    };
+    let gro_win = |scope: &PacketScope, readers: u16| {
+        let mut inner = scope.0.protocol().unwrap();
+        let st = inner.stack.as_mut().unwrap();
+        st.set_accepting(true);
+        let (mut now, data, mut win, mut buf) = (Instant::now(), vec![0; 60 << 10], 0, [0; 1500]);
+        for i in 0..readers {
+            let c = SocketAddr::from(([192, 0, 2, 1], 40000 + i));
+            let opt = tcp::Options {
+                wscale: Some(7),
+                ..Default::default()
+            };
+            let mut ok = |_| true;
+            let ro = ReceiveOptions::new(now, RxMeta::VERIFY).with_realm(now, &mut ok);
+            let syn = seg(c, 0, 0, tcp::SYN, &[], opt);
+            assert_eq!(st.receive_reported(&syn, ro, |_, _| true).0, Rx::Consumed);
+            let id = st.poll_accept().unwrap().id;
+            st.tcp_accept(id, AcceptOpts::default()).unwrap();
+            let n = st.poll_transmit(now, &mut buf).unwrap();
+            let sa = decode_packet(&buf[..n]).0;
+            let (ack, mut seq) = (sa.seq.wrapping_add(1), 1);
+            for turn in 0..=if i + 1 == readers { 72 } else { 0 } {
+                if turn == 72 {
+                    now += std::time::Duration::from_millis(110);
+                }
+                let p = seg(c, seq, ack, tcp::ACK, &data, Default::default());
+                st.receive_reported(&p, ReceiveOptions::new(now, GSO), |_, _| true);
+                st.tcp_consume_rx(id, data.len()).unwrap();
+                seq += data.len() as u32;
+                let n = st.poll_transmit(now, &mut buf).unwrap();
+                let r = decode_packet(&buf[..n]).0;
+                assert_eq!(r.ack, seq);
+                win = u32::from(r.window) << sa.options.wscale.unwrap();
+            }
+        }
+        win
+    };
+    let (b, cc) = (MemoryBudget::new(3 << 30), CongestionControl::Cubic);
+    for q in [1, 2] {
+        let (r, _o) = capture_tun_realm(1500, q, TxCaps::ALL, cc, &b).unwrap();
+        assert!(r.owners().iter().all(|s| gro_win(s, 1) == 6 << 20));
+    }
+    assert_eq!(
+        auxiliary::config(1500, cc, &b).unwrap().tcp_gro_flight_cap,
+        Some(6 << 20)
+    );
+    let (aux, _ao) = auxiliary_scope(1500, cc, &b).unwrap();
+    let (xdp, _xo) = capture_realm(1500, 1, 16, 1, 1, &b).unwrap();
+    assert_eq!(
+        (gro_win(&aux, 2), gro_win(&xdp.owners()[0], 1)),
+        (3 << 20, 8 << 20)
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]

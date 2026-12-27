@@ -133,7 +133,7 @@ fn admission_stops_exactly_at_the_funded_floors() {
 }
 
 /// A flow whose handshake is complete.
-fn established(s: &mut Stack, c: SocketAddr, isn: u32, now: Instant) -> (FlowId, u32, u32) {
+fn established(s: &mut Stack, c: SocketAddr, isn: u32, now: Instant) -> (FlowId, u32, u32, u8) {
     let syn = build(c, addr(DST), isn, 0, SYN, opts_syn(1460), &[]);
     s.receive(now, &syn);
     let info = s.poll_accept().unwrap();
@@ -152,7 +152,7 @@ fn established(s: &mut Stack, c: SocketAddr, isn: u32, now: Instant) -> (FlowId,
     let ack = build(c, addr(DST), isn + 1, snd, ACK, o, &[]);
     assert_eq!(s.receive(now + ms(1), &ack), Rx::Consumed);
     assert_eq!(s.tcp_state(info.id), Some(TcpState::Established));
-    (info.id, snd, tsval)
+    (info.id, snd, tsval, synack.h.options.wscale.unwrap())
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn idle_flows_hold_no_chunks() {
         let mut s = Stack::new(with_chunk(chunk, 256 << 20), Instant::now());
         let now = Instant::now();
         for i in 0..50 {
-            let (id, snd, echo) = established(&mut s, client_n(i), 1000, now);
+            let (id, snd, echo, _) = established(&mut s, client_n(i), 1000, now);
             let options = honk_netstack::wire::tcp::Options {
                 timestamps: Some((5002, echo)),
                 ..Default::default()
@@ -196,7 +196,7 @@ fn the_floor_alone_keeps_both_directions_moving() {
     let mut s = Stack::new(with_chunk(None, 3 * f), Instant::now());
     let mut now = Instant::now();
     let c = client_n(0);
-    let (id, mut snd, tsval) = established(&mut s, c, 1000, now);
+    let (id, mut snd, tsval, _) = established(&mut s, c, 1000, now);
     let st = s.tcp_stats(id).unwrap();
     assert_eq!(st.receive_committed, 4096, "one chunk, no shared memory");
     assert!(st.receive_window <= 4096);
@@ -308,4 +308,273 @@ fn a_shared_pool_is_split_without_starving_any_floor() {
         limit,
         "everything is committed, nothing over"
     );
+}
+
+mod gro {
+    use super::*;
+    use honk_netstack::wire::tcp::{FIN, Options, RST};
+    use honk_netstack::{Csum, GsoKind, GsoRx, ReceiveOptions, ReceiveOutcome, RxMeta};
+    use std::{collections::VecDeque, time::Duration};
+
+    const MAX: u32 = 3 << 20;
+    const CHUNK: u32 = 16 << 10;
+    const FULL: u32 = 60 << 10;
+    const START: u32 = u32::MAX - 300_000;
+    const GSO: GsoRx = GsoRx {
+        kind: GsoKind::Tcp,
+        size: 1448,
+    };
+
+    struct Peer {
+        id: FlowId,
+        src: SocketAddr,
+        ack: u32,
+        echo: u32,
+        shift: u8,
+        rx: u32,
+        right: u32,
+        high: u32,
+    }
+
+    struct Rig {
+        s: Stack,
+        p: Vec<Peer>,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new(cap: Option<usize>, max: u32, n: usize, acc: bool) -> Self {
+            let (now, mut cfg) = (Instant::now(), transparent());
+            (cfg.mtu, cfg.tcp_chunk) = (1500, Some(CHUNK as usize));
+            (cfg.tcp_rcv_buf_max, cfg.tcp_gro_flight_cap) = (max as usize, cap);
+            let mut s = if acc {
+                cfg.shared_budget = Some(honk_netstack::MemoryBudget::new(64 << 20));
+                Stack::new_accounted(cfg, now, 1).unwrap()
+            } else {
+                Stack::new(cfg, now)
+            };
+            let p = (0..n)
+                .map(|i| {
+                    let src = client_n(i);
+                    let (id, ack, echo, shift) = established(&mut s, src, START - 1, now);
+                    Peer {
+                        id,
+                        src,
+                        ack,
+                        echo,
+                        shift,
+                        rx: 0,
+                        right: 65535,
+                        high: 65535,
+                    }
+                })
+                .collect();
+            Self {
+                s,
+                p,
+                now: now + ms(1),
+            }
+        }
+
+        fn check(&self) {
+            #[cfg(feature = "fuzz-checks")]
+            self.s.check();
+        }
+
+        fn w(&self, i: usize) -> u32 {
+            self.p[i].right - self.p[i].rx
+        }
+
+        fn pkt(&self, i: usize, flags: u8, data: &[u8]) -> Vec<u8> {
+            let p = &self.p[i];
+            let o = Options {
+                timestamps: (flags != RST).then_some((5002, p.echo)),
+                ..Default::default()
+            };
+            let seq = START.wrapping_add(p.rx);
+            build(p.src, addr(DST), seq, p.ack, flags, o, data)
+        }
+
+        fn recv(&mut self, i: usize, n: u32, gso: bool, read: bool) {
+            assert!(self.p[i].rx + n <= self.p[i].right);
+            let m = RxMeta {
+                csum: Csum::Valid,
+                gso: gso.then_some(GSO),
+            };
+            let pkt = self.pkt(i, ACK, &vec![9; n as usize]);
+            let ro = ReceiveOptions::new(self.now, m);
+            let (_, r) = self.s.receive_reported(&pkt, ro, |_, _| true);
+            assert_eq!(r.outcome, ReceiveOutcome::TcpAccepted(self.p[i].id));
+            self.p[i].rx += n;
+            self.check();
+            let (id, len) = (self.p[i].id, n as usize);
+            if read && self.p[i].src.port().is_multiple_of(2) {
+                self.s.tcp_consume_rx(id, len).unwrap();
+            } else if read {
+                assert_eq!(self.s.tcp_read(id, &mut vec![0; len]), Ok(len));
+            }
+        }
+
+        fn acks(&mut self) {
+            for (_, p) in drain(&mut self.s, self.now, TCP_TSO) {
+                let f = self.p.iter_mut().find(|f| f.src == p.dst).unwrap();
+                let st = self.s.tcp_stats(f.id).unwrap();
+                let (w, hi) = (u32::from(p.h.window) << f.shift, f.rx + st.receive_window);
+                assert_eq!(p.h.ack, START.wrapping_add(f.rx));
+                assert!(st.receive_window as usize <= st.receive_committed && hi >= f.high);
+                assert!(w <= st.receive_window && st.receive_window - w < 1 << f.shift);
+                (f.high, f.right) = (hi, f.rx + w);
+            }
+            self.check();
+        }
+
+        fn step(&mut self, i: usize, n: u32) -> u32 {
+            self.recv(i, n, n > 1448, true);
+            self.acks();
+            self.w(i)
+        }
+
+        fn grow(&mut self, active: std::ops::Range<usize>, turns: usize) {
+            for _ in 0..turns {
+                self.now += Duration::from_micros(64);
+                for i in active.clone() {
+                    let n = FULL.min(self.w(i));
+                    self.recv(i, n, n > 1448, true);
+                }
+                self.acks();
+            }
+        }
+    }
+
+    #[test]
+    fn fifo_cap_and_fairness_hold_across_full_and_mixed_aggregates() {
+        let p8: &[(u32, u32)] = &[(FULL, FULL), (8192, FULL), (18000, 39000), (FULL, FULL)];
+        for &(count, phases) in &[(16, &[(FULL, FULL)][..]), (8, p8)] {
+            let mut r = Rig::new(Some(6 << 20), MAX, count, false);
+            let (mut sent, mut fifo) = (vec![0u32; count], VecDeque::new());
+            for &(even, odd) in phases {
+                let (mut peak, mut start) = (0, Vec::new());
+                for turn in 0..224 {
+                    r.now += Duration::from_micros(300);
+                    for (i, p) in r.p.iter().enumerate() {
+                        let sz = if i % 2 == 0 { even } else { odd };
+                        while sent[i] + sz <= p.right {
+                            sent[i] += sz;
+                            fifo.push_back((i, sz));
+                        }
+                    }
+                    peak = peak.max(fifo.len());
+                    assert!(peak < 500 && !fifo.is_empty(), "peak={peak} turn={turn}");
+                    let (mut k, mut bytes) = (0, 0);
+                    while k < 32
+                        && bytes < 1 << 20
+                        && let Some((i, n)) = fifo.pop_front()
+                    {
+                        r.recv(i, n, n > 1448, true);
+                        (k, bytes) = (k + 1, bytes + n);
+                    }
+                    r.acks();
+                    if turn == 63 {
+                        start = r.p.iter().map(|p| p.rx).collect();
+                    }
+                }
+                let (mut sum, mut sq) = (0u128, 0u128);
+                for (p, n) in r.p.iter().zip(start) {
+                    let d = u128::from(p.rx - n);
+                    (sum, sq) = (sum + d, sq + d * d);
+                }
+                assert!(sum > 0 && 50 * sum * sum >= 49 * count as u128 * sq);
+            }
+        }
+    }
+
+    #[test]
+    fn optional_cap_shares_floor_renewal_and_fin_idle_release() {
+        let caps = [
+            (None, 8 << 20),
+            (Some(6 << 20), 6 << 20),
+            (Some(0), CHUNK),
+            (Some((u32::MAX as usize).saturating_add(1)), 8 << 20),
+        ];
+        for acc in [false, true] {
+            for (cap, exp) in caps {
+                let mut r = Rig::new(cap, 8 << 20, 1, acc);
+                for _ in 0..72 {
+                    r.step(0, FULL.min(r.w(0)));
+                }
+                r.now += ms(110);
+                assert_eq!(r.step(0, FULL.min(r.w(0))), exp, "cap={cap:?} acc={acc}");
+            }
+        }
+        let mut r = Rig::new(Some(6 << 20), MAX, 5, false);
+        r.grow(0..2, 120);
+        assert_eq!((r.w(0), r.w(1)), (MAX, MAX));
+        r.recv(4, 1448, false, true);
+        r.recv(3, 1448, true, true);
+        r.acks();
+        assert_eq!((r.w(4), r.w(3)), (65535 & !63, 65535 & !63));
+        r.recv(2, FULL, true, true);
+        assert_eq!((r.step(3, FULL), r.w(2)), (CHUNK, CHUNK));
+        let old = r.p[0].high;
+        r.step(0, FULL - 1);
+        assert_eq!((r.p[0].high, r.p[0].right), (old, old - 1));
+        r.now += ms(900);
+        r.grow(2..3, 140);
+        assert_eq!((r.step(0, FULL), r.w(2)), (MAX, MAX));
+        r.s.receive(r.now, &r.pkt(0, ACK | FIN, &[]));
+        assert_eq!(r.s.tcp_state(r.p[0].id), Some(TcpState::CloseWait));
+        drain(&mut r.s, r.now, TCP_TSO);
+        assert_eq!(r.step(1, FULL), MAX);
+        let aborted = r.p[2].id;
+        r.s.tcp_abort(aborted);
+        assert!(r.s.tcp_retained(aborted));
+        r.check();
+        r.recv(3, CHUNK, true, true);
+        assert!(r.s.tcp_stats(r.p[3].id).unwrap().receive_committed > CHUNK as usize);
+        let tx = drain(&mut r.s, r.now, TCP_TSO);
+        assert!(
+            tx.iter()
+                .any(|(_, p)| p.dst == r.p[2].src && p.h.flags & RST != 0)
+        );
+        assert!(!r.s.tcp_retained(aborted));
+        r.check();
+        let mut r = Rig::new(Some(6 << 20), MAX, 3, false);
+        r.recv(1, FULL, true, true);
+        r.step(2, FULL);
+        r.grow(0..1, 120);
+        assert_eq!(r.w(0), 2 << 20);
+        for _ in 0..3 {
+            r.now += ms(200);
+            r.recv(1, 1448, false, true);
+            r.recv(2, 1448, false, true);
+            assert_eq!(r.step(0, FULL), 2 << 20);
+        }
+    }
+
+    #[test]
+    fn closed_rst_releases_credit_without_regrowing_window() {
+        for (cap, init) in [(Some(6 << 20), MAX), (None, 65535)] {
+            let mut r = Rig::new(cap, MAX, if cap.is_some() { 3 } else { 1 }, false);
+            if cap.is_some() {
+                r.grow(0..2, 120);
+            }
+            let id = r.p[0].id;
+            r.recv(0, FULL, true, false);
+            assert_eq!(r.s.receive(r.now, &r.pkt(0, RST, &[])), Rx::Consumed);
+            assert_eq!(r.s.tcp_state(id), Some(TcpState::Closed));
+            r.check();
+            if cap.is_some() {
+                assert!(r.step(2, FULL) > CHUNK);
+            }
+            r.s.take_tx_wakeup();
+            let mut buf = vec![0; FULL as usize];
+            assert_eq!(r.s.tcp_read(id, &mut buf), Ok(FULL as usize));
+            assert!(buf.iter().all(|&b| b == 9));
+            assert_eq!(r.s.tcp_read(id, &mut buf), Err(StreamError::Reset));
+            let rem = (init - FULL).next_multiple_of(CHUNK) as usize;
+            assert_eq!(r.s.tcp_stats(id).unwrap().receive_committed, rem);
+            assert!(!r.s.take_tx_wakeup());
+            r.check();
+        }
+    }
 }

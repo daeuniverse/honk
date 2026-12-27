@@ -129,15 +129,15 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
     use honk_config::datapath::TcpCongestionControl;
 
     let fixture = Fixture::new().await;
-    let bbr_node = fixture.variant(|config| {
-        config.tcp_congestion_control = TcpCongestionControl::Bbr;
+    let cubic_node = fixture.variant(|config| {
+        config.tcp_congestion_control = TcpCongestionControl::Cubic;
     });
-    assert_eq!(fixture.node.derive_id(), bbr_node.derive_id());
-    assert_eq!(fixture.node.id, bbr_node.id);
+    assert_eq!(fixture.node.derive_id(), cubic_node.derive_id());
+    assert_eq!(fixture.node.id, cubic_node.id);
 
-    let cubic_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
-    let bbr_cfg = TunnelConfig::from_node(&bbr_node).unwrap();
-    assert_ne!(cubic_cfg, bbr_cfg);
+    let bbr_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    let cubic_cfg = TunnelConfig::from_node(&cubic_node).unwrap();
+    assert_ne!(bbr_cfg, cubic_cfg);
 
     let old = generation(&fixture.node);
     let mut first = dial(&old, &fixture.node, ECHO).await.unwrap();
@@ -150,13 +150,13 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
         .cached()
         .unwrap();
 
-    let new = successor(&old, &bbr_node);
-    let mut fresh = dial(&new, &bbr_node, ECHO).await.unwrap();
+    let new = successor(&old, &cubic_node);
+    let mut fresh = dial(&new, &cubic_node, ECHO).await.unwrap();
     echo_roundtrip(&mut fresh, b"after-cc-change").await;
     assert!(old_tunnel.is_dead());
 
     let new_tunnel = new
-        .get(&bbr_node.id)
+        .get(&cubic_node.id)
         .unwrap()
         .wireguard()
         .unwrap()
@@ -165,7 +165,7 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
     assert!(!old_tunnel.same(&new_tunnel));
     assert_eq!(
         new_tunnel.0.cfg.wg.tcp_congestion_control,
-        TcpCongestionControl::Bbr
+        TcpCongestionControl::Cubic
     );
 
     let error = tokio::time::timeout(TIMEOUT, first.stream.read(&mut [0; 8]))

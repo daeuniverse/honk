@@ -27,8 +27,8 @@ pub enum PollMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TcpCongestionControl {
-    #[default]
     Cubic,
+    #[default]
     Bbr,
 }
 
@@ -41,7 +41,7 @@ impl TcpCongestionControl {
     }
 
     pub(crate) fn is_default(&self) -> bool {
-        matches!(self, Self::Cubic)
+        matches!(self, Self::Bbr)
     }
 
     pub fn parse_str(value: &str) -> Option<Self> {

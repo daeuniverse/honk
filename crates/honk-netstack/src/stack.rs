@@ -34,9 +34,9 @@ pub use transmit_iov::IovTransmit;
 /// Sender-side TCP congestion control, for both active and passive opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CongestionControl {
-    #[default]
     Cubic,
     /// BBRv3 (draft-ietf-ccwg-bbr-07). Adds one fixed-size allocation per TCP flow.
+    #[default]
     Bbr,
 }
 
@@ -50,6 +50,10 @@ pub struct Config {
     pub memory_limit: usize,
     pub max_flows: u32,
     pub tcp_rcv_buf_max: usize,
+    /// Transparent TCP: bytes shared by active GRO readers on this stack, clamped to
+    /// `u32::MAX`. `None` (default) disables sharing. Even `Some(0)` preserves each
+    /// flow's one-chunk floor and previously advertised window.
+    pub tcp_gro_flight_cap: Option<usize>,
     pub tcp_snd_buf_max: usize,
     /// Whom the stack answers for; the default, [`Mode::Endpoint`], answers for `local_v4`/`local_v6`.
     pub mode: Mode,
@@ -77,7 +81,7 @@ pub struct Config {
 impl Config {
     pub fn new(secret: [u8; 32]) -> Config {
         Config {
-            congestion_control: CongestionControl::Cubic,
+            congestion_control: CongestionControl::default(),
             mtu: 1420,
             local_v4: None,
             local_v6: None,
@@ -85,6 +89,7 @@ impl Config {
             memory_limit: 256 * 1024 * 1024,
             max_flows: 4096,
             tcp_rcv_buf_max: 8 * 1024 * 1024,
+            tcp_gro_flight_cap: None,
             tcp_snd_buf_max: 6 * 1024 * 1024,
             shared_budget: None,
             icmp_limits: IcmpLimits::default(),
@@ -96,6 +101,24 @@ impl Config {
             half_open_per_source: 128,
         }
     }
+
+    fn gro_cap(&self) -> Option<u32> {
+        self.tcp_gro_flight_cap
+            .filter(|_| matches!(self.mode, Mode::Transparent { .. }))
+            .map(|bytes| bytes.min(u32::MAX as usize) as u32)
+    }
+
+    fn pool(&self, floor_cap: u32, now: Instant) -> Pool {
+        let floors = floor_cap as usize * ring::floor(self.chunk());
+        let mut pool =
+            Pool::with_limits(self.memory_limit.saturating_sub(floors), self.memory_limit)
+                .with_chunk(self.chunk())
+                .with_cache(matches!(self.mode, Mode::Transparent { .. }), now)
+                .with_budget(self.shared_budget.clone());
+        pool.gro.cap = self.gro_cap();
+        pool
+    }
+
     /// The effective chunk size.
     pub fn chunk(&self) -> usize {
         ring::clamp_chunk(self.tcp_chunk.unwrap_or(match self.mode {
@@ -425,11 +448,7 @@ impl Stack {
         let floor_cap = cfg
             .max_flows
             .min((cfg.memory_limit / floor).min(u32::MAX as usize) as u32);
-        let reserved = floor_cap as usize * floor;
-        let pool = Pool::with_limits(cfg.memory_limit.saturating_sub(reserved), cfg.memory_limit)
-            .with_chunk(cfg.chunk())
-            .with_cache(transparent, now)
-            .with_budget(cfg.shared_budget.clone());
+        let pool = cfg.pool(floor_cap, now);
         let ports = Ports::new(&cfg.secret);
         Stack {
             udp_tx: crate::udp_t::UdpTx::new(&cfg.secret, cfg.shared_budget.clone()),
@@ -533,12 +552,7 @@ impl Stack {
         });
         stack.table = Table::bounded(max_slots);
         stack.floor_cap = stack.floor_cap.min(max_slots as u32);
-        let floors = stack.floor_cap as usize * ring::floor(stack.cfg.chunk());
-        stack.pool = Pool::with_limits(stack.cfg.memory_limit - floors, stack.cfg.memory_limit)
-            .with_chunk(stack.cfg.chunk())
-            .with_cache(matches!(stack.cfg.mode, Mode::Transparent { .. }), now)
-            .with_budget(stack.cfg.shared_budget.clone())
-            .with_index_accounting();
+        stack.pool = stack.cfg.pool(stack.floor_cap, now).with_index_accounting();
         stack.overhead = Some(overhead);
         Ok(stack)
     }
@@ -722,7 +736,7 @@ impl Stack {
     /// Cross-checks every incrementally maintained structure against a recount; the fuzz targets
     /// run it after each operation.
     #[cfg(feature = "fuzz-checks")]
-    pub(crate) fn check(&self) {
+    pub fn check(&self) {
         self.table.check();
         self.pool.check_held(self.table.tcp_active as usize);
         let (mut half_open, mut by_source) = (0u32, HashMap::<IpAddr, u32>::new());
@@ -738,10 +752,11 @@ impl Stack {
         assert_eq!(by_source, self.half_open_by_source);
         assert!(self.half_open <= self.cfg.half_open_max);
         let wake = self.poll_timeout();
+        let mut gro = self.pool.gro.recount(self.cfg.gro_cap());
         for slot in &self.table.slots {
             let deadline = match &slot.flow {
                 Some(Flow::Tcp(t)) => {
-                    t.check_invariants();
+                    t.check_invariants(&mut gro);
                     t.next_deadline()
                 }
                 Some(Flow::TimeWait(t)) => Some(t.expiry),
@@ -758,6 +773,7 @@ impl Stack {
                 );
             }
         }
+        assert_eq!(self.pool.gro, gro);
         self.timers.check_dirty(&self.table);
         let bound = 3 * self.table.slots.len().max(16);
         for queue in [
@@ -877,6 +893,22 @@ mod tests {
     mod fragments;
     mod retention;
     mod writers;
+
+    #[test]
+    fn gro_cap_and_unfunded_floor_pool_limits() {
+        let mut cfg = Config::new([0; 32]);
+        assert_eq!(cfg.gro_cap(), None);
+        cfg.tcp_gro_flight_cap = Some((u32::MAX as usize).saturating_add(1));
+        assert_eq!(cfg.gro_cap(), None);
+        cfg.mode = Mode::Transparent {
+            exclude: Default::default(),
+        };
+        assert_eq!(cfg.gro_cap(), Some(u32::MAX));
+        cfg.tcp_gro_flight_cap = None;
+        assert_eq!(cfg.gro_cap(), None);
+        cfg.memory_limit = ring::floor(cfg.chunk()) - 1;
+        assert_eq!(cfg.pool(1, Instant::now()).shared_free(), 0);
+    }
 
     #[test]
     fn abandoned_opens_do_not_accumulate_stale_ready_nodes() {

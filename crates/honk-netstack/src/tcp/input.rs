@@ -220,7 +220,7 @@ impl Tcb {
     }
 
     pub fn init_window(&mut self, pool: &mut Pool) {
-        self.grow_window(pool);
+        self.grow_window(pool, self.rcv_target);
     }
 
     fn syn_sent_input(
@@ -605,9 +605,8 @@ impl Tcb {
         dsack
     }
 
-    /// `gso` is the segment size of a received super-packet (`0`: an ordinary segment). The data
-    /// is ingested as one contiguous segment either way; the size only tells the delayed-ACK
-    /// cadence how many full frames it stands for.
+    /// Treat data as one contiguous segment. The accepted run length and `gso` size
+    /// determine both ACK cadence and admission to shared receive credit.
     fn receive_data(
         &mut self,
         now: Instant,
@@ -662,12 +661,14 @@ impl Tcb {
                 self.ready |= Ready::READABLE;
                 // Variable SACK option bytes must not stretch ACKs for full frames.
                 let options = crate::wire::tcp::header_len(&h.options, false) - 20;
-                // A super-packet stands for `frames` full frames of `gso` bytes (the kernel's
-                // `tcp_measure_rcv_mss` also reads `gso_size`); nothing else in the stack sees them.
                 let (frame, frames) = match usize::from(gso) {
                     g if g != 0 && bytes.len() > g => (g, bytes.len().div_ceil(g)),
                     _ => (bytes.len(), 1),
                 };
+                if frames > 1 && self.gro_round == 0 && pool.gro.enabled() {
+                    pool.gro.advance(self.epoch, now);
+                    self.gro_round = pool.gro.join(self.rx_credit());
+                }
                 let frames = u8::try_from(frames).unwrap_or(u8::MAX);
                 let size = frame + options.saturating_sub(if self.timestamps { 12 } else { 0 });
                 if size >= self.rcv_mss {
@@ -722,6 +723,7 @@ impl Tcb {
             self.peer_fin.get_or_insert(original_end);
         }
         if self.peer_fin == Some(self.rcv_nxt) && !self.peer_fin_seen {
+            self.leave_gro(pool);
             self.peer_fin_seen = true;
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
             self.ack_due |= FIN_ACK;

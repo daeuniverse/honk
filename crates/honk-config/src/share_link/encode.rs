@@ -6,7 +6,7 @@ use base64::{
 };
 use serde_json::{Value, json};
 
-use crate::{ConfigError, datapath::TcpCongestionControl, node::*, options::vocab::packet_network};
+use crate::{ConfigError, node::*, options::vocab::packet_network};
 
 fn unsupported() -> ConfigError {
     ConfigError::Serialization("node cannot be represented by a share link".into())
@@ -300,7 +300,7 @@ fn wireguard_query(query: &mut QueryBuf<'_>, wg: &WireGuardConfig) {
     }
     query.number("mtu", Some(wg.mtu));
     query.number("keepalive", wg.persistent_keepalive);
-    if wg.tcp_congestion_control != TcpCongestionControl::Cubic {
+    if !wg.tcp_congestion_control.is_default() {
         query.pair(
             "tcp_congestion_control",
             Some(wg.tcp_congestion_control.as_str()),
