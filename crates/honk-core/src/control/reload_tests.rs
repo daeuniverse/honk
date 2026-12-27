@@ -486,6 +486,12 @@ fn native_api_settings_require_restart() {
             "{field}"
         );
     }
+    let mut replacement = current.clone();
+    let native = &mut replacement.experimental.native_api;
+    native.geosite_download_url = "https://mirror.example/geosite.dat".into();
+    native.geoip_download_url = "https://mirror.example/geoip.dat".into();
+    native.geodata_download_detour = "direct".into();
+    assert!(restart_required_changes(&current, &replacement).is_empty());
 }
 
 #[test]

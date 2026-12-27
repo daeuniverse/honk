@@ -37,7 +37,7 @@ assets {
 | `native_api` | Opt-in observation, bounded diagnostics, runtime and source control, and the local UI directory. |
 | `udp_nfqueue` | Deprecated; use `global.nfqueue_enable`. See [`udp_nfqueue`](#udp_nfqueue). |
 
-Every effective key in `native_api`, `clash_api` and `cache_file` is startup-owned. A configuration change takes effect only after a restart, and SIGHUP rejects a candidate that changes any of them, so the active listener and configuration generation stay in place. The legacy `cache_file` keys are the exception; see [Legacy keys](#legacy-keys).
+Every effective key in `native_api`, `clash_api` and `cache_file` is startup-owned. A configuration change takes effect only after a restart, and SIGHUP rejects a candidate that changes any of them, so the active listener and configuration generation stay in place. There are two exceptions. The legacy `cache_file` keys are described in [Legacy keys](#legacy-keys). The legacy geodata URL and route keys in `native_api` apply on reload, like [`assets.geodata`](./assets.md).
 
 ## `native_api`
 
@@ -197,7 +197,7 @@ To serve the UI from a single binary, use a full release build. Alternatively, b
 
 ### Geodata sources
 
-An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and unsupported content encodings are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
+An administrator controls file-configured geodata sources. Changed URLs and routes apply on reload, including after a source write. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and unsupported content encodings are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
 
 `assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
 
@@ -211,7 +211,7 @@ Traffic and memory histories share the one-second sampler. A missing sample stay
 
 Automatic flow, log and DNS-log capture each have their own 60-second grace. Ordinary events enable event capture only. A successful flow read or an explicit flow-event filter enables flow capture. `/logs` SSE enables log capture, and a successful `/dns/log` GET enables DNS-log capture. Other API requests, validation, failed GETs and HEAD never enable diagnostic capture; runtime On/Off and configuration prohibitions follow the [recorded userspace flows](./api.md#recorded-userspace-flows) contract.
 
-`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level (without enabling a disabled recorder), and can persist `geodata` sources and `subscriptions.auto_update` in the state db for authenticated callers. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured transient values (leaving persisted settings intact), and a provider or network refresh preserves all overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
+`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level (without enabling a disabled recorder), and can persist `geodata` sources and `subscriptions.auto_update` in the state db for authenticated callers. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured transient values (leaving persisted settings intact, except a geodata URL or route that changed in the file), and a provider or network refresh preserves all overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
 
 ### Configuration management trust boundary
 
@@ -220,7 +220,7 @@ Configuration metadata, validation and reload operations require a genuine `.dae
 - Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same masked data as bearer-authenticated requests, except that `GET /api/v1/x-honk/config/export?kind=archive` requires an authenticated credential whenever any listener secret exists.
 - Sources that declare or contain a listener secret refuse whole-source writes and retain original-byte hashes. Block edits of a group, node or provider work in them, because honk rewrites the original bytes; an edit that would change a secret declaration or add a copy of a secret value is refused.
 - Source `path` stays entry-directory-relative; `absolute_path` exposes the canonical absolute path.
-- To replace the main source as a whole through the API, move credentials to a dedicated include locally, then restart. The API cannot change or move API credentials, or alter native settings; both require a local edit and restart.
+- To replace the main source as a whole through the API, move credentials to a dedicated include locally, then restart. The API cannot change or move API credentials, or alter native settings other than the legacy geodata URLs and route; both require a local edit and restart.
 
 With `config_write: true`, every accepted noncredential include is writable as a whole, and ordinary `include` glob, ordering and no-match semantics remain unchanged. Accepted sources and their dependencies share one admission budget of 32 sources and 8 MiB, and a dependency referenced more than once is charged once per reference. HTTP JSON bodies stay capped at 64 KiB, except 1 MiB for `POST /api/v1/config/validate`.
 

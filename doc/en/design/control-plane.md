@@ -344,12 +344,12 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 | Process state | `global.log_level`, `global.log_file` (resolved destination), `global.data_dir`, `global.store_subscribe`, `global.syslog_addr`, `global.syslog_dns_enabled`, `global.syslog_cee_enabled`, `global.syslog_hostname`, `global.syslog_app_name` |
 | DNS listener | Semantic `dns.bind` endpoint or transport change, or effective `dns.cache.size` |
 | Clash API | `experimental.clash_api.external_controller`, `external_ui`, `secret`, `default_mode`; effective `assets.ui.url` and `assets.ui.route` |
-| Native API | Any `experimental.native_api` change; effective `assets.geodata.geosite`, `assets.geodata.geoip`, `assets.geodata.route`; `assets.geodata.auto_update`, `assets.geodata.cron`, `assets.geodata.checksum` |
+| Native API | Any `experimental.native_api` change except the geodata download URLs and route; `assets.geodata.auto_update`, `assets.geodata.cron`, `assets.geodata.checksum` |
 | Persistence | `experimental.cache_file.enabled`, `store_dns` |
 | NFQUEUE | `global.nfqueue_enable`, except after a recorded pre-admission startup downgrade ([exception](../reference/global.md)) |
 | Health probes and TLS | `global.check_interval`, the effective first `global.tcp_check_url`, `global.tcp_check_http_method` when HTTP probing is enabled, the selected `global.udp_check_dns` target, or a native TLS/uTLS mode change ([health-check reload semantics](../reference/global.md#reloading-health-checks-and-tls-mode)) |
 
-The effective UI and geodata settings include the fallback from `assets.route`; changing that fallback requires restart when it changes either startup-owned download route. `assets.subscription` defaults and individual subscription options are handled by subscription reconciliation.
+The effective UI and geodata settings include the fallback from `assets.route`; changing that fallback requires restart when it changes the startup-owned UI download route. A changed geodata URL or route applies on reload: publication updates the stored geodata settings in memory, and a blocking task then writes them to the state db. `assets.subscription` defaults and individual subscription options are handled by subscription reconciliation.
 
 TUN startup, SIGHUP and native offline/save use the same runtime-policy validator. `same_device_setup` compares the backend, the whole canonical `TunConfig` (including `host_facts` and `queues`), and XDP's effective setup; effective changes require restart. Omitted and explicit false are equal, as are omitted MTU and 1500. Policy updates retain the FD and scopes; rejected candidates preserve the active generation. Semantic `dns.bind` changes remain restart-required.
 

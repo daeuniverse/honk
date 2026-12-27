@@ -37,7 +37,7 @@ assets {
 | `native_api` | 需明確啟用的觀測、有界診斷、執行時與來源控制，並託管本機 UI 目錄。 |
 | `udp_nfqueue` | 已棄用，改用 `global.nfqueue_enable`。見 [`udp_nfqueue`](#udp_nfqueue)。 |
 
-`native_api`、`clash_api` 和 `cache_file` 中仍有效的鍵都只在啟動時生效：改設定後要重新啟動，SIGHUP 會拒絕改動其中任一鍵的候選設定，目前 listener 和設定 generation 保持不變。`cache_file` 的舊版欄位除外，見[舊版欄位](#舊版欄位)。
+`native_api`、`clash_api` 和 `cache_file` 中仍有效的鍵都只在啟動時生效：改設定後要重新啟動，SIGHUP 會拒絕改動其中任一鍵的候選設定，目前 listener 和設定 generation 保持不變。有兩個例外：`cache_file` 的舊版欄位，見[舊版欄位](#舊版欄位)；`native_api` 中舊的 geodata URL 和出口欄位，與 [`assets.geodata`](./assets.md) 一樣在 reload 後生效。
 
 ## `native_api`
 
@@ -197,7 +197,7 @@ Host 和 Origin 的檢查獨立於認證：
 
 ### Geodata 來源
 
-設定檔案裡的 geodata 來源由管理員決定，修改要重新啟動，來源寫入無法改變它。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和不支援的內容編碼。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。
+設定檔案裡的 geodata 來源由管理員決定。URL 和出口的修改在 reload 後生效，透過來源寫入修改也一樣。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和不支援的內容編碼。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。
 
 用 `assets.geodata.route` 或已儲存的路由，可以讓下載走路由規則，或改為經過某個代理群組；路由承載不了請求時不會退回直連。每次更新都用當時適用的設定來源、已儲存來源或內建來源。[主檔案項目與 geodata 契約](./api.md#主檔案項目與-geodata-管理)說明了網路期限、依已驗證位元組啟用和部分耐久替換，不承諾復原。
 
@@ -211,7 +211,7 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 
 流、日誌和 DNS 日誌三種自動擷取各有獨立的 60 秒寬限期。普通 events 請求只開啟事件擷取。成功的流讀取或明確的流事件過濾器開啟流擷取；`/logs` SSE 開啟日誌擷取；成功的 `/dns/log` GET 開啟 DNS 日誌擷取。其他 API 請求、設定驗證、失敗的 GET 和 HEAD 都不會開啟診斷擷取；執行時的 On/Off 和設定禁止依[使用者態記錄流](./api.md#使用者態記錄流)的契約處理。
 
-`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源與 `subscriptions.auto_update` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
+`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源與 `subscriptions.auto_update` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留，設定檔中改動過的 geodata URL 和出口除外）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
 
 ### 設定管理的信任邊界
 
@@ -220,7 +220,7 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 - 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份已遮蔽資料；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已認證憑證。
 - 宣告或含有 listener secret 的來源檔案不能整源寫入，hash 仍依原始位元組計算。群組、節點和 provider 的條目編輯仍可用，因為 honk 改寫的是原始位元組；會改變 secret 宣告或多寫入一處 secret 值的編輯會被拒絕。
 - 來源的 `path` 是相對入口目錄的名稱，`absolute_path` 給出正規化後的絕對路徑。
-- 如果要透過 API 整源替換主檔案，先在本機把認證資訊移進一個專用的 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
+- 如果要透過 API 整源替換主檔案，先在本機把認證資訊移進一個專用的 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊，除舊的 geodata URL 和出口欄位外也不能修改原生設定，這些只能由管理員在本機改完重新啟動。
 
 啟用 `config_write` 後，所有已接受的非認證資訊 `include` 都可以整源寫入；普通 `include` 的 glob、排序和無符合語意都不變。已接受的來源和依賴共用同一個 admission 額度：32 個來源、8 MiB；同一個依賴被引用多次時，每次引用都各佔一份。HTTP JSON 內容仍最多 64 KiB，`POST /api/v1/config/validate` 為 1 MiB。
 

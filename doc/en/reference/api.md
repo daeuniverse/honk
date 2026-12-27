@@ -733,7 +733,7 @@ Each response names the first failed check:
 | `configuration_unavailable` | the configuration coordinator is not running |
 | `listener_secret_source` | the source declares a native or Clash listener secret, the write would make it declare one, or a block edit would change its declarations |
 | `listener_secret_in_content` | the source or the written content contains a listener secret value, a block edit submits, moves, copies, tests or adds an occurrence of one, or in db mode a source path contains one |
-| `listener_settings_changed` | the candidate changes `experimental.native_api`, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
+| `listener_settings_changed` | the candidate changes `experimental.native_api` other than the geodata download URLs and route, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
 | `credential_sources_changed` | the write, or an edit on disk since the last reload, changes the sources that declare a listener secret; reload honk and retry |
 | `import_entry_changed` | the `-c` entry is not the entry of the db's active revision |
 | `unsafe_path` | the store refused the target path |
@@ -911,7 +911,7 @@ Db mode runs without the Clash API: a non-empty `experimental.clash_api.external
 
 Startup and API re-import compare configured values after restoring stripped credentials and reconciling parser-generated group and provider IDs and parse timestamps. Derived node identities, endpoints, group definitions and subscription fetch settings still participate in the strict comparison.
 
-Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A write that would leave a stored secret value in a source is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
+Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings other than the geodata download URLs and route, or `global.data_dir`; such a write returns 403. A write that would leave a stored secret value in a source is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
 
 In db mode source `absolute_path` is omitted, source paths are labels rather than files, and `If-Match` covers the stored source bytes.
 
@@ -946,7 +946,7 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
 
 - `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener secrets in db mode. An archive containing any effective or superseded listener secret requires a bearer credential or password session (`403 permission_denied` for anonymous loopback). Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded db revision or `honk.dae` otherwise.
-- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
+- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings other than the geodata download URLs and route, and `data_dir`. Otherwise the request returns 403.
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` is the previous head; `restored_from` is the historical revision selected for an activation. Pruning pre-accounts `active` first, then preserves named revisions ahead of unnamed ones within `max_revisions` per tier and the 16 MiB stored JSON budget. Each link becomes null if its target is pruned. Older revisions and ordinary writes have no recorded restoration source.
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. In the embedded recovery router, activation instead moves `head` to revision `n` without recording a new revision. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
@@ -1363,7 +1363,7 @@ An update that reaches activation sets `runtime.last_reload`. A failure before a
 
 ### Geodata sources and automatic updates
 
-With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true, and `runtime_settings.fields` lists `geodata`. The capability then reports `max_urls: 4` and `interval_hours: {min: 6, max: 168, default: 24}`. Under a cron schedule, `interval_hours` reads the default. It also reports `lifecycle: {file_values: start, overrides_persist: true}`: honk takes file values at startup only, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
+With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true, and `runtime_settings.fields` lists `geodata`. The capability then reports `max_urls: 4` and `interval_hours: {min: 6, max: 168, default: 24}`. Under a cron schedule, `interval_hours` reads the default. It also reports `lifecycle: {file_values: activation, overrides_persist: true}`: honk takes all file values at startup, a later activation takes only the URLs and the route that changed in the file, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
 
 The native API tries to open `<data_dir>/state/honk.db` whenever it is enabled. A failed open aborts startup in db mode. It also aborts startup when `password_auth` is set, when the application ID is foreign or the schema is newer, and when another honk instance holds the database. Other failures may continue without persistence.
 
@@ -1371,7 +1371,7 @@ When it opens, the settings live in its strict `geodata_settings` row and surviv
 
 `GET /runtime/settings` then carries `geodata`: `source`, `geosite.urls`, `geoip.urls`, `auto_update` (`enabled`, `interval_hours`, `cron`), `download` (`route`, `group_id`) and `verify_checksum`. The stored settings are the only ones in force. At startup, when `assets.geodata` names a download URL, a route, `auto_update`, `cron` or `checksum`, honk writes that value into the stored settings in place of a patched value.
 
-If the file names no URL for an asset, honk deletes a URL list from an earlier file and built-in URLs apply. A patched list is kept. The schedule and `verify_checksum` follow the same rule. When the file no longer names a value that an earlier file wrote, honk deletes it and the default applies. A patched value is kept. Configuration download URLs, routes, schedule and checksum switch are startup-owned. A reload that changes their effective values is rejected as restart-required. Other activations therefore never touch the stored settings, and a patch lasts until the next startup.
+If the file names no URL for an asset, honk deletes a URL list from an earlier file and built-in URLs apply. A patched list is kept. The schedule and `verify_checksum` follow the same rule. When the file no longer names a value that an earlier file wrote, honk deletes it and the default applies. A patched value is kept. A reload applies the same rule to each download URL and to the route, but only when its effective value in the file changed. Other activations never touch the stored settings, so a patch lasts until the file changes that value or until the next startup. The schedule and checksum switch are startup-owned. A reload that changes them is rejected as restart-required.
 
 | `source` | Meaning |
 | --- | --- |
@@ -1391,7 +1391,7 @@ Routed and group requests use the external UI download's route decision and tunn
 
 honk tries the next URL and never falls back to direct.
 
-The same failure applies just after startup, when the group selected by the route or rules has no reachable node. Through a node, a hostname is resolved at the node's egress. At startup, `assets.geodata.route` overrides `assets.route` and writes its effective route into the stored settings over an API patch.
+The same failure applies just after startup, when the group selected by the route or rules has no reachable node. Through a node, a hostname is resolved at the node's egress. At startup, and on a reload that changes the effective route, `assets.geodata.route` overrides `assets.route` and writes its effective route into the stored settings over an API patch.
 
 Without a file route, a patched route is retained. Otherwise the route follows routing and a previous file route is removed. The route does not affect `source`.
 
@@ -1415,7 +1415,7 @@ Cron grammar and calendar parsing are zone-independent. Geodata owner startup an
 
 A stored group that a later activation removes reads `group_id: null`, and its downloads fail with `group_unavailable` until the route changes. `verify_checksum` is stored on its own, and `assets.geodata.checksum` seeds it. `"geodata": null` deletes the stored row.
 
-The file's values are written again at the next startup. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
+The file's values are written again at the next startup; a reload writes only a URL or route that changed in the file. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
 
 The anonymous loopback principal cannot patch `geodata` (`403 permission_denied`). Every admitted caller reads the URLs as written, with listener secrets masked.
 
@@ -1586,7 +1586,7 @@ Supported fields are:
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
-| `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; not reset by activation |
+| `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; activation replaces only a URL or route that changed in the file |
 | `subscriptions.auto_update` | Boolean | `true`; stored in state db, not reset by activation |
 
 Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata` or `subscriptions` returns `403 permission_denied` before those settings are decoded.
