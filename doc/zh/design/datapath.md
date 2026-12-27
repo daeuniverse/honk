@@ -39,7 +39,7 @@ HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，
    bind 候选和 plain TUN 执行域。就绪和失败清理期间服务所有 driver；
    DNS、软件 flags 与订阅 authorization 均须 ready。true 模式在捕获激活前将
    source owner 绑定到真实 FD 与 attachment。
-   多队列模式等待全部队列工作任务就绪，并完成最终 FD 和队列回读，才发布捕获路由。
+   多队列模式等待全部队列工作线程就绪，并完成最终 FD 和队列回读，才发布捕获路由。
 5. 回读 link/address/rule，安装并回读 metric-1024 capture route；保留旧
    watch 的同时建立最终 `Topology::admit_tun` 订阅及完整 snapshot。全部准入成功
    后才开共享 gate，调用 `capture_ready()`，报告 `TUN datapath ready`、lifecycle
@@ -85,7 +85,8 @@ Endpoint/WireGuard 信任规则不变。借用 UDP 在下一次 read 前经 fund
 接纳/复制。source callback 仅检查该 scope/attachment 的真实 reverse consumer
 存活，不写 FD、不阻塞、不重入 scope mutex。
 
-多队列模式下，一个协调任务管理每队列各一个 Tokio 工作任务和 PacketDriver。
+在 64 MiB 捕获预算下启用 8 个队列时，每个队列为 56 个而非 64 个大帧发送缓冲区预留内存。缓冲区与线程栈合计不超过捕获预算的一半，无需减少 TCP 槽位。
+普通 TUN 的每个队列由独立的原生线程运行一个 `PacketDriver`。跨队列交接共用 64 个单元，每个收件队列最多容纳 32 条记录。空队列收到首条记录时，通过 `WakeFd` 直接唤醒目标线程。
 非分片报文若已在规范归属队列上，就直接从 RX buffer 处理。其他队列通过启动前已计费的
 有界 FIFO 传递自有报文。队列 0 负责 IP 重组，以 `RxMeta::VERIFY` 和重组完成入站时间
 将完整报文交给规范归属者。普通报文保留原 RX 元数据和入站时间。FIFO 满时计数并丢包。
@@ -99,19 +100,21 @@ UDP MTU。所有输出均带 10 字节 vnet 头，包括普通 ACK/UDP/control�
 Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall 尝试/包、1 MiB
 或 1 ms。TX 轮转 scope/class 组并保留 pending lease，共用有界 syscall/byte/time
 输出预算。EINTR 计数；这些是调度限额，不是可抢占 syscall 的硬期限。
-多队列模式下，各工作任务在有界轮次内服务自己的 driver。
+多队列模式下，各工作线程在有界轮次内服务自己的 driver。
 
 | TUN write 结果 | 所有权 |
 | --- | --- |
 | 完整 vnet+IP record 长度 | 内核已接受该记录。驱动在下次取包或本轮结束时释放暂存报文的租约。这不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
-| ENOBUFS/ENOMEM | 在本地记为写压丢包（`TunOutput::Dropped`，计入 `x-honk.tun_write_pressure_drops`，不计入 `tx_packets`）；连续丢包达到 `ENOBUFS_STREAK_LIMIT = 4` 后，裸 TUN 启动 1 ms 仅限输出的 `pressure_retry` 退避（RX 保持活跃），多队列 TUN 则协作让出调度。 |
+| ENOBUFS/ENOMEM | 在本地记为写压丢包（`TunOutput::Dropped`，计入 `x-honk.tun_write_pressure_drops`，不计入 `tx_packets`）；连续丢包达到 `ENOBUFS_STREAK_LIMIT = 4` 后，普通 TUN（1 到 8 个队列）和裸 TUN 启动 1 ms 仅限输出的 `pressure_retry` 退避，RX 保持活跃。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
 | 其他错误 | 致命 owner I/O failure，不回退后端或由其他 executor 重放；模糊提交结果保持模糊。 |
 
-单队列普通 TUN（`host_facts: false`）在活跃轮次直接非阻塞读取 TUN 并轮询 Direct I/O 的内层 epoll。
-仅在 `EAGAIN` 时清除陈旧的 TUN 就绪状态；休眠前先清除外层边沿，再排空内层 epoll，未取到事件时重新注册外层 waker。
+当 `host_facts: false` 时，每个 `honk-tun-q{i}` 线程使用 512 KiB 栈，独占本队列的协议栈、TUN 读写和 Direct 套接字。每个线程的 `honk_io::epoll::Poller` 监听设备、Direct 套接字、显式启用的 `io_uring` 环和唤醒描述符。写入遇到 `EAGAIN` 时先注册 `EPOLLOUT`，再重试同一记录一次。Tokio 负责拓扑监测、启动和停止。停止时先撤回捕获，等待线程结束和所有 Direct 租约归还后才关闭 FD。
+
+普通 TUN 的 Direct UDP 默认使用 epoll。显式设置 `HONK_UDP_IO_BACKEND=io_uring` 时，协调器先为全部队列预留 TCP 最低内存。协调器统一减半各队列的接收缓冲区数量，直到所有环都能放下。如果每队列 8 个缓冲区仍超出捕获预算或 UDP 上限，协调器只告警一次，全部队列都使用 epoll。在 Linux 和 Android 上，嵌入式裸 TUN 的 `honk-tun-pump` 原生线程独占队列、协议栈及 Direct 套接字。一个 epoll 实例监听设备、套接字和唤醒描述符。裸 TUN 不创建 `io_uring` 环，也不单独启动 Tokio 运行时。HostFacts 保留双作用域和认证读取路径。
+
 空闲前注册 readable，仅 blocked pending 注册 writable，
 并注册 topology/driver/close/supervisor waker 与最早真实 driver deadline，再重查。
 无 flow/deadline/pending 时没有周期数据面 timer；TUN 没有 XSK CQ/FILL 后备轮询。
@@ -126,13 +129,13 @@ guard，再停止 FD RX，同时保留 setup/watcher/FD/driver。`endpoints.clos
 initializer、source/receiver、retirement、DNS 与原 scope owner 真正 join。
 `shutdown_wait_connections` 不提供自然结束宽限。
 
-Supervisor 返回后，等待全部队列工作任务退出并关闭所有队列 FD。启用来源捕获时，在必需资源
+Supervisor 返回后，等待全部工作线程退出和所有 Direct 租约归还后才关闭队列 FD，避免中间队列出错时 Linux 重新编号。启用来源捕获时，在必需资源
 仍存活时排空单读者 source owner。确认自有链路消失后，只删除收据记录且仍可证明归属的对象。
 全部业务清理成功后先删除 P+4，
 再清 guard/table、bypass/return rule，最后删除 receipt。这个显式 stop 恢复普通
 main 路由；之后进行软件 policy cleanup 和已有 API/订阅 shutdown。
 
-任一工作任务或 FD 遭遇致命故障时，整个设备关闭准入。运行失败、崩溃或清理未经确认时，保留 blackhole、规则和收据，并返回错误。
+任一工作线程或 FD 遭遇致命故障时，整个设备关闭准入。运行失败、崩溃或清理未经确认时，保留 blackhole、规则和收据，并返回错误。
 先停源并核对精确归属再由操作者清理，不按名称/表盲删后重启。Drop 只同步关闭
 本地 admission/endpoint、处置本地 lease、归还驱动权并关闭 FD，不做 rtnetlink
 清理或成功 ack。原 supervisor 在原 Tokio runtime 上继续持有 joined cleanup，

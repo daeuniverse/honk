@@ -325,8 +325,10 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
                 .await
                 .unwrap();
-        let _fence = PacketDriver::prepare_tun_direct(&mut drivers, &budget)
-            .unwrap()
+        let poll = honk_io::epoll::Poller::new(&budget, 0).unwrap();
+        drop(drivers[0].make_local_tun(1).unwrap());
+        drivers[0]
+            .bind_worker_epoll(poll.fd.clone(), 0, None)
             .unwrap();
         let driver = &mut drivers[0];
         service_until_ready(driver, &mut owner).await;
@@ -337,13 +339,18 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
         for (i, data) in [b"\xc8".as_slice(), &initial, b""].into_iter().enumerate() {
             let client = SocketAddr::from(([192, 0, 2, 10], 41000 + i as u16));
             endpoints
-                .receive(scope, &packet(client, dst, 0, data), Instant::now())
+                .receive_local_tun_on(
+                    driver,
+                    &packet(client, dst, 0, data),
+                    RxMeta::VERIFY,
+                    Instant::now(),
+                )
                 .unwrap();
             let mut buf = [0; 1500];
             let (n, _) = {
                 let mut rx = std::pin::pin!(server.recv_from(&mut buf));
                 poll_fn(|cx| {
-                    driver.service_tun_direct(cx, Instant::now()).unwrap();
+                    driver.poll_worker(&poll, cx, Instant::now());
                     rx.as_mut().poll(cx)
                 })
                 .await
@@ -353,7 +360,6 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             let flow = endpoints.shared.udp_pool.get(scope, client, dst).unwrap();
             assert_eq!(flow.executor_name(), expected);
         }
-        driver.close_tun_direct();
         endpoints.close();
         drive_close(driver, endpoints.shutdown()).await;
         owner.run().await.unwrap();
@@ -748,14 +754,14 @@ async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn physical_split_dns_retains_the_peer_for_every_chunk() {
-    use crate::xdp::worker::epoll::WorkerEpoll;
+    use honk_io::epoll::Poller;
 
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (ep, mut owner, mut driver, _health) = start_physical_udp(&budget).await;
     driver.make_local(1).unwrap();
-    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    let poll = Poller::new(&budget, 0).unwrap();
     driver.enable_generated_udp();
-    driver.bind_worker_epoll(poll.fd.clone(), 0).unwrap();
+    driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
     service_until_ready(&mut driver, &mut owner).await;
     ep.capture_ready().unwrap();
     let scope = driver.owner_scope().clone();
@@ -2377,7 +2383,7 @@ pub(in crate::control) mod unreachable {
     use crate::control::netstack::OutputLease;
     use honk_outbound::util::{ProtectPolicy, SocketProtector};
     use std::cell::RefCell;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Waker};
 
     // Only substitute a send to this test's loopback peer. Keep the real selector,
     // protected socket, executor, queue admission, settlement and output ledger.
@@ -2425,6 +2431,7 @@ pub(in crate::control) mod unreachable {
         }
     }
     struct Fixture {
+        poll: honk_io::epoll::Poller,
         ep: PacketEndpoints,
         owner: PacketEndpointOwner,
         scope: PacketScope,
@@ -2484,15 +2491,14 @@ pub(in crate::control) mod unreachable {
             };
             let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                 &mut Some(plane),
+                &mut None,
                 (scope.clone(), owner),
                 (8, idle),
                 Arc::from([]),
             )
             .await
             .unwrap();
-            PacketDriver::prepare_bare_tun_direct(&mut drivers, &budget)
-                .unwrap()
-                .unwrap();
+            let poll = drivers[0].bind_bare(&budget);
             owner.bare_ready().await.unwrap();
             ep.capture_ready().unwrap();
             let src = if v6 {
@@ -2513,6 +2519,7 @@ pub(in crate::control) mod unreachable {
             Self {
                 ep,
                 owner,
+                poll,
                 scope,
                 driver: drivers.pop().unwrap(),
                 budget,
@@ -2545,28 +2552,21 @@ pub(in crate::control) mod unreachable {
             }
             pkt
         }
-        fn receive(&self, bytes: &[u8]) {
+        fn receive(&mut self, bytes: &[u8]) {
             let mut pump = bytes.to_vec();
             self.ep
-                .receive(self.scope.scope(), &pump, Instant::now())
+                .receive_local_tun_on(&mut self.driver, &pump, RxMeta::VERIFY, Instant::now())
                 .unwrap();
             pump.fill(0xaa);
         }
         fn turn(&mut self) {
             let mut cx = Context::from_waker(Waker::noop());
-            self.driver
-                .service_tun_direct(&mut cx, Instant::now())
-                .unwrap();
-            self.driver.service(&mut cx, Instant::now());
+            self.driver.poll_worker(&self.poll, &mut cx, Instant::now());
         }
-        fn output(&self) -> Option<OutputLease> {
-            match self
-                .scope
-                .poll_output(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Ready(out) => out,
-                Poll::Pending => None,
-            }
+        fn output(&mut self) -> Option<OutputLease> {
+            self.turn();
+            self.driver
+                .take_output(&mut Context::from_waker(Waker::noop()))
         }
         async fn sent(&mut self, count: usize) {
             while probe(|p| p.calls.len()) < count {
@@ -2586,7 +2586,7 @@ pub(in crate::control) mod unreachable {
             }
             self.turn();
         }
-        fn check(&self, original: &[u8]) {
+        fn check(&mut self, original: &[u8]) {
             let output = self
                 .output()
                 .expect("missing ICMP for failed direct UDP head");
@@ -2620,7 +2620,6 @@ pub(in crate::control) mod unreachable {
             assert!(self.output().is_none(), "unexpected ICMP output");
             PROBE.take();
             self.ep.close();
-            self.driver.close_tun_direct();
             let mut join = std::pin::pin!(self.owner.run());
             std::future::poll_fn(|cx| {
                 self.driver.service(cx, Instant::now());
@@ -2628,7 +2627,7 @@ pub(in crate::control) mod unreachable {
             })
             .await
             .unwrap();
-            drop((self.ep, self.scope, self.driver, self.published));
+            drop((self.ep, self.scope, self.driver, self.published, self.poll));
             assert_eq!(self.budget.used(), 0);
         }
     }
@@ -2798,13 +2797,11 @@ pub(in crate::control) mod unreachable {
                             }),
                             ..RxMeta::VERIFY
                         };
-                        f.ep.receive_with_meta_source(
-                            f.scope.scope(),
+                        f.ep.receive_local_tun_on(
+                            &mut f.driver,
                             &packet(f.src, f.dst, 0, &data),
                             meta,
                             Instant::now(),
-                            false,
-                            |_, _| true,
                         )
                         .unwrap();
                     } else {
@@ -3170,7 +3167,7 @@ pub(in crate::control) mod unreachable {
                     honk_outbound::util::current_network_epoch(),
                     original,
                     honk_netstack::UdpRefuse::HostUnreachable,
-                    || true,
+                    &f.ep.shared.shutdown,
                 )
             };
             refuse(&special, f.scope.scope(), f.scope.binding());

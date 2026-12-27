@@ -251,6 +251,14 @@ impl DirectUdpFlow {
                 self.receive(drive, turn)?;
             } else if turn.packets >= 2 {
                 let packets = turn.packets / 2;
+                // The ring has already selected these replies. Don't split a
+                // ready USO prefix again just because an earlier flow ran.
+                #[cfg(target_os = "linux")]
+                let packets = if drive.native.is_some() && drive.tun_reply.is_some() {
+                    (turn.packets - 1).min(TURN / 2)
+                } else {
+                    packets
+                };
                 let bytes = (turn.bytes / 2).max(budget::RECEIVE_BYTES.min(turn.bytes));
                 let mut rx = Turn {
                     packets,
@@ -521,9 +529,11 @@ impl DirectUdpFlow {
                 self.socket.wake();
                 return Ok(());
             }
-            let batch = self
-                .sink
-                .submit(&slices[..count], &mut Context::from_waker(&self.waker));
+            let batch = self.sink.submit(
+                &slices[..count],
+                &mut Context::from_waker(&self.waker),
+                drive.tun_reply.as_mut(),
+            );
             if batch.accepted != 0 {
                 let accepted_bytes = if batch.accepted == count {
                     bytes

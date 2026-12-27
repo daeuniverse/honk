@@ -360,7 +360,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                 );
                 flow = Some(scope.poll_accept().unwrap().1);
                 assert!(scope.poll_output(cx).is_pending());
-                Ok(poll_outputs::<true, _>(
+                Ok(poll_outputs(
                     &writer,
                     drivers,
                     &mut first,
@@ -486,7 +486,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                 &mut cx,
                 now,
                 |drivers, cx| {
-                    Ok(poll_outputs::<true, _>(
+                    Ok(poll_outputs(
                         &writer,
                         drivers,
                         &mut first,
@@ -558,7 +558,7 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
             let retry = poll_fn(|cx| {
                 let more =
                     service_turn(std::slice::from_mut(&mut driver), cx, now, |drivers, cx| {
-                        Ok(poll_outputs::<true, _>(
+                        Ok(poll_outputs(
                             &writer,
                             drivers,
                             &mut first,
@@ -638,7 +638,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
             &mut cx,
             now,
             |drivers, cx| {
-                Ok(poll_outputs::<true, _>(
+                Ok(poll_outputs(
                     &setup,
                     drivers,
                     &mut first,
@@ -668,7 +668,7 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
             &mut cx,
             now,
             |drivers, cx| {
-                Ok(poll_outputs::<true, _>(
+                Ok(poll_outputs(
                     &writer,
                     drivers,
                     &mut first,

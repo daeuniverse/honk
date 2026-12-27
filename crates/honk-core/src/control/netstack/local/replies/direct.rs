@@ -203,7 +203,14 @@ impl<const CAP: usize> PhysicalReceipts<CAP> {
         let result = self.collect_locked(&mut q, shared, None, on_ok);
         let mut wake = false;
         for id in &mut self.ids[..self.count] {
-            wake |= q.cancel_with(shared, id.take().expect("enrolled receipt"), delivery);
+            let id = id.take().expect("enrolled receipt");
+            let slot = &mut q.slots[usize::from(id.index)];
+            if slot.generation == id.generation && matches!(slot.phase, Phase::Emitting) {
+                slot.waiter = None;
+                slot.phase = Phase::Detached(delivery.cloned());
+            } else {
+                wake |= q.cancel(shared, id);
+            }
         }
         self.count = 0;
         let room = !q.room.is_empty();

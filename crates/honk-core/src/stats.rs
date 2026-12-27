@@ -459,6 +459,7 @@ impl Drop for TcpFlowGuard {
 pub(crate) mod xdp {
     use crate::control::udp_endpoint::direct::DirectUdpCounters;
     use honk_ebpf_common::xdp_gateway::GatewayReason;
+    pub(crate) use honk_io::epoll::WaitEdges;
     use honk_netstack::{MemoryBudget, MemoryReservation};
     use honk_xsk::{GatewayMaps, PortCounters, RingSnapshot, SocketStats, Wakeups};
     use parking_lot::Mutex;
@@ -509,22 +510,6 @@ pub(crate) mod xdp {
         pub idle: u64,
         pub burst_empty_or_short_cancelled: u64,
         pub missing_peer_disposed: u64,
-    }
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct WaitEdges {
-        pub sleep_aborted: u64,
-        pub service_retry_1ms: u64,
-        pub driver_due: u64,
-        pub driver_deadline_sub_ms: u64,
-        pub driver_deadline_ms_or_more: u64,
-        pub pressure_1s: u64,
-        pub drain_deadline: u64,
-        pub idle_infinite: u64,
-        pub timeout: u64,
-        pub wake_eventfd: u64,
-        pub fd_events: u64,
-        pub eintr: u64,
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -1320,13 +1305,38 @@ pub(crate) mod xdp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type TunDiagnostics = parking_lot::Mutex<Vec<read::TunQueue>>;
+
 pub mod read {
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct TunQueue {
+        pub(crate) queue_id: usize,
+        pub(crate) epoll: honk_io::epoll::WaitEdges,
+        pub(crate) backend: Option<honk_io::BackendKind>,
+        pub(crate) direct_udp: Option<crate::control::udp_endpoint::direct::DirectUdpCounters>,
+    }
+    #[cfg(target_os = "linux")]
+    #[derive(serde::Serialize)]
+    pub struct TunWire {
+        queues: Vec<TunQueue>,
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub type TunWire = ();
+
     #[cfg(target_os = "linux")]
     mod xdp;
     #[cfg(target_os = "linux")]
     pub use xdp::XdpWire;
     #[cfg(target_os = "linux")]
     impl super::StatsManager {
+        pub fn tun_json(&self) -> Option<TunWire> {
+            let queue = self.tun.read().upgrade()?;
+            Some(TunWire {
+                queues: queue.lock().clone(),
+            })
+        }
         pub fn xdp_json(&self, full: bool) -> Option<XdpWire> {
             self.xdp
                 .read()
@@ -1338,6 +1348,9 @@ pub mod read {
     pub type XdpWire = ();
     #[cfg(not(target_os = "linux"))]
     impl super::StatsManager {
+        pub fn tun_json(&self) -> Option<TunWire> {
+            None
+        }
         pub fn xdp_json(&self, _: bool) -> Option<XdpWire> {
             None
         }
@@ -1368,6 +1381,8 @@ pub struct StatsManager {
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
+    #[cfg(target_os = "linux")]
+    tun: parking_lot::RwLock<std::sync::Weak<TunDiagnostics>>,
     pub(crate) socket_errors: std::sync::OnceLock<std::sync::Weak<dyn SocketErrorSink>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
@@ -1449,6 +1464,8 @@ impl StatsManager {
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
+            #[cfg(target_os = "linux")]
+            tun: Default::default(),
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
             transport_quality_parked: AtomicBool::new(false),
@@ -1492,6 +1509,11 @@ impl StatsManager {
     #[cfg(target_os = "linux")]
     pub(crate) fn install_xdp(&self, diagnostics: Arc<xdp::Diagnostics>) {
         *self.xdp.write() = Some(diagnostics);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_tun(&self, diagnostics: &Arc<TunDiagnostics>) {
+        *self.tun.write() = Arc::downgrade(diagnostics);
     }
 
     pub(crate) fn with_tcp_flow_limit(limit: usize) -> Self {

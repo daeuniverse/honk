@@ -1,5 +1,12 @@
 use super::*;
+use honk_io::epoll::Poller;
 use honk_netstack::wire::tcp;
+
+pub(super) fn bind_poller(driver: &mut PacketDriver) -> Poller {
+    let poll = Poller::new(&driver.owner_scope().budget(), 0).unwrap();
+    driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
+    poll
+}
 
 pub(super) fn physical() -> (PacketScope, PacketOwner, PacketDriver) {
     physical_with_bulk(1)
@@ -641,6 +648,7 @@ async fn local_turn_wakes_for_late_tx_but_not_drained_tx() {
 #[tokio::test]
 async fn local_turn_defers_late_replies_until_the_next_standalone_poll() {
     let (scope, owner, mut driver) = physical();
+    let _poll = bind_poller(&mut driver);
     let shared = scope.0.local.get().unwrap();
     let now = Instant::now();
     let wake = Arc::new(TurnWake::default());
@@ -662,23 +670,23 @@ async fn local_turn_defers_late_replies_until_the_next_standalone_poll() {
             .unwrap()
             .is_none()
     );
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     driver.finish_turn(&mut cx, now);
     assert!(shared.has_replies.load(Ordering::Acquire));
     assert!(futures::poll!(&mut reply).is_pending());
     assert_eq!(scope.stats().unwrap().flows, 1);
 
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert!(matches!(futures::poll!(&mut reply), Poll::Ready(Ok(5))));
     assert!(!shared.has_replies.load(Ordering::Acquire));
     let held = take(&mut driver, TxClass::Bulk);
     let mut next = Box::pin(sender.send_to(b"second", client));
     assert!(futures::poll!(&mut next).is_pending());
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert!(shared.has_replies.load(Ordering::Acquire));
     held.release();
     assert!(shared.has_returns.load(Ordering::Acquire));
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert!(matches!(futures::poll!(&mut next), Poll::Ready(Ok(6))));
     assert!(!shared.has_replies.load(Ordering::Acquire));
     assert!(!shared.has_returns.load(Ordering::Acquire));
@@ -694,14 +702,14 @@ async fn local_turn_defers_late_replies_until_the_next_standalone_poll() {
     let mut interrupted = Box::pin(sender.send_to(b"third", client));
     assert!(futures::poll!(&mut interrupted).is_pending());
     driver.interrupt_turn(&cx);
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert!(matches!(
         futures::poll!(&mut interrupted),
         Poll::Ready(Ok(5))
     ));
     take(&mut driver, TxClass::Bulk).release();
     let (_, flow) = accept(&mut driver, now, 41000);
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert_eq!(scope.stats().unwrap().flows, 2);
     assert!(!scope.is_protocol_quiescent());
     drop((first_flow, flow));
@@ -755,4 +763,110 @@ async fn cancelled_replies_refund_bytes_and_frames_without_granting_output() {
     driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
     assert!(owner.reclaim().await);
     owner.run().await;
+}
+
+impl PacketDriver {
+    pub(crate) fn has_binding(&self, id: FlowId) -> bool {
+        self.local
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .flatten()
+            .any(|b| b.handle.0.id == id)
+    }
+    pub(crate) fn attached_flow(&self) -> Option<FlowId> {
+        let owner = self.local.as_ref()?;
+        owner
+            .bindings
+            .iter()
+            .flatten()
+            .find(|b| b.direct.is_some())
+            .map(|b| b.handle.0.id)
+    }
+}
+
+#[test]
+fn bare_profile_startup_budget_bound() {
+    let budget = MemoryBudget::new(24 << 20);
+    let profile = LocalOwnerProfile::bare_tun(&budget);
+    assert_eq!(profile.direct_tcp_slots, 256);
+    assert_eq!(profile.replies_slots, 64);
+    assert_eq!(profile.replies_live_cap, 512 << 10);
+    assert_eq!(profile.replies_cache_cap, 128 << 10);
+    assert_eq!(profile.remote_pool_cap, 256 << 10);
+    assert!(profile.deferred_syn && !profile.physical && !profile.direct_udp.allow_uring);
+    assert_eq!(profile.local_tcp_slots, 0);
+    #[cfg(feature = "embedded")]
+    assert_eq!(profile.udp_refuse_cap, 64);
+    assert!(size_of::<Binding>() <= 152);
+    assert!(size_of::<FlowSignal>() <= 168);
+}
+
+impl PacketDriver {
+    pub(crate) fn use_one_tun_tcp_slot(&mut self, poll: &Poller) -> io::Result<()> {
+        let owner = self.local.as_mut().unwrap();
+        let mut reactor =
+            DirectReactor::new_unbound(1, |bytes| self.scope.0.budget.reserve(bytes))?;
+
+        reactor.bind_worker_epoll(poll.fd.clone(), 0)?;
+        owner.direct = reactor;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "embedded")]
+mod refusals {
+    use super::*;
+
+    fn bare() -> (PacketScope, PacketOwner, PacketDriver, Poller) {
+        let budget = MemoryBudget::new(24 << 20);
+        let (scope, owner) = PacketScope::bare_tun(65535, &budget).unwrap();
+        let mut driver = owner.hand_off();
+        let poll = driver.bind_bare(&budget);
+        assert!(driver.local.as_ref().unwrap().inner.tun_payload.is_none());
+        (scope, owner, driver, poll)
+    }
+
+    fn refuse(shared: &LocalShared) {
+        shared.refuse(
+            &[0; 64],
+            honk_outbound::util::current_network_epoch(),
+            honk_netstack::UdpRefuse::HostUnreachable,
+            &Arc::default(),
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_refunds_queued_refusal_before_owner_drop() {
+        let (scope, owner, driver, poll) = bare();
+        let shared = scope.0.local.get().unwrap();
+        let before = scope.budget().used();
+        refuse(shared);
+        assert_eq!(scope.budget().used(), before + 64);
+        shared.shutdown(true);
+        assert_eq!(scope.budget().used(), before);
+        assert!(!shared.has_udp_refuses.load(Ordering::Acquire));
+        drop((driver, poll));
+        owner.run().await;
+    }
+
+    #[tokio::test]
+    async fn refusal_before_unarmed_registration_wakes_owner() {
+        let (scope, owner, mut driver, poll) = bare();
+        let local = driver.local.as_mut().unwrap();
+        let shared = scope.0.local.get().unwrap();
+        let now = Instant::now();
+        local.start_turn(&scope, now, None);
+        refuse(shared);
+        let waker = Waker::from(poll.wake.clone());
+        assert!(!poll.wake.is_pending());
+        local.finish_turn(&scope, &Context::from_waker(&waker), now, false);
+        assert!(poll.wake.is_pending());
+        local.start_turn(&scope, now, None);
+        assert!(!shared.has_udp_refuses.load(Ordering::Acquire));
+        scope.shutdown(true);
+        drop((driver, poll));
+        owner.run().await;
+    }
 }

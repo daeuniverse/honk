@@ -37,9 +37,9 @@ impl Fixture {
                 crate::control::netstack::capture_realm(1280, 64, 64, 1, 1, &budget).unwrap();
             let mut driver = owners[0].hand_off();
             driver.make_local(1).unwrap();
-            let epoll = WorkerEpoll::new(&budget, 0).unwrap();
+            let epoll = Poller::new(&budget, 0).unwrap();
             driver.enable_generated_udp();
-            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0, None).unwrap();
             Self::bound_device(driver, epoll, owners, dst)
         })
         .await?;
@@ -49,7 +49,7 @@ impl Fixture {
 
     fn bound_device(
         driver: PacketDriver,
-        epoll: WorkerEpoll,
+        epoll: Poller,
         owners: Vec<PacketOwner>,
         dst: SocketAddr,
     ) -> (Device, DatagramSender) {
@@ -253,6 +253,7 @@ impl Fixture {
             &mut Context::from_waker(Waker::noop()),
             Instant::now(),
             &mut Default::default(),
+            None,
         )
     }
 
@@ -282,6 +283,7 @@ impl Fixture {
                 now,
                 &mut Default::default(),
                 Some(n),
+                None,
             )
         });
     }
@@ -360,7 +362,7 @@ impl Fixture {
 impl PacketDriver {
     pub(crate) async fn check_bound_udp_exchange(
         self,
-        epoll: WorkerEpoll,
+        epoll: Poller,
         endpoints: &crate::control::packet_endpoint::PacketEndpoints,
     ) {
         let mut f = Fixture::with_device(|dst| Fixture::bound_device(self, epoll, vec![], dst))
@@ -491,6 +493,43 @@ async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
 }
 
 #[tokio::test]
+async fn tun_harvest_leaves_the_unfunded_suffix_on_the_cq() {
+    let Some(mut f) = Fixture::wide().await else {
+        return;
+    };
+    let (a, aa) = f.active(41000).await;
+    f.burst(aa, 1);
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.turn();
+    let (b, ba) = f.active(41001).await;
+    // Reproduce a TX-heavy turn with 24 of 32 TUN RX credits already spoken for.
+    f.burst(aa, 24);
+    let q = &a.socket.watch.queue;
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.rx_counts(&a), (24, 24));
+    f.burst(ba, 24);
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.rx_counts(&b), (8, 8), "overharvested the carried batch");
+    assert_eq!(f.cqes(), 16);
+    // A full credit window still permits CQ progress past an RX record.
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.cqes(), 15);
+    let mut next = [0u8; 2];
+    for _ in 0..4 {
+        f.turn();
+        while f.queued() != 0 {
+            let (port, data) = f.publish();
+            let seq = &mut next[usize::from(port - 41000)];
+            assert_eq!(data, [*seq]);
+            *seq += 1;
+        }
+    }
+    assert_eq!(next, [24, 24]);
+    f.close(vec![a, b]).await;
+}
+
+#[tokio::test]
 async fn burst_keeps_visible_cq_tail_for_the_next_turn() {
     let Some(mut f) = Fixture::wide().await else {
         return;
@@ -537,10 +576,12 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
         f.enqueue_ready(flow, &[0]);
     }
     let mut counts = DirectUdpCounters::default();
-    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    f.reactor()
+        .service(&mut cx, Instant::now(), &mut counts, None);
     assert_eq!(counts.submitted_packets, 0, "pending SQEs are not receipts");
     assert!(f.reactor().queue.table.lock().ready.is_empty());
-    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    f.reactor()
+        .service(&mut cx, Instant::now(), &mut counts, None);
     assert_eq!((counts.send_batches, counts.submitted_packets), (8, 8));
 
     let mut counts = DirectUdpCounters::default();
@@ -555,7 +596,10 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
             f.enqueue_ready(&flows[7], &[seq]);
             f.burst(addr, 1);
         }
-        assert!(f.reactor().service(&mut cx, Instant::now(), &mut counts));
+        assert!(
+            f.reactor()
+                .service(&mut cx, Instant::now(), &mut counts, None)
+        );
     }
     // The turn budget covers both collected receipts and still-pending prefixes.
     f.place().with(|n| {
@@ -629,7 +673,7 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
     f.turn();
     assert_eq!(f.rx_counts(&b), (16, 16), "carry only the oldest prefix");
     f.burst(ba, 2);
-    f.place().with(|n| n.harvest(&b.socket.watch.queue));
+    f.place().with(|n| n.harvest(&b.socket.watch.queue, false));
     assert_eq!(f.rx_counts(&b), (16, 16), "carried flow used the reserve");
     f.burst(ca, 4);
     f.turn();
@@ -818,7 +862,7 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
         while !n.send_drained(&a.socket) {
             assert!(Instant::now() < end);
             n.flush(None, Instant::now(), &mut None, &mut Default::default());
-            n.harvest(&q);
+            n.harvest(&q, false);
         }
     });
     let mut flow = {
@@ -887,7 +931,7 @@ pub(super) async fn allocations() {
             assert!(now < until, "warmed ring stalled");
             let reactor = f.reactor();
             let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
-            let more = reactor.service(&mut cx, now, &mut Default::default());
+            let more = reactor.service(&mut cx, now, &mut Default::default(), None);
             let delta = region.change();
             if seq != 0 {
                 assert_eq!(
@@ -909,12 +953,18 @@ pub(super) async fn allocations() {
             }
             if !more {
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
-                let n = f.device.epoll.as_ref().unwrap().wait_driver(
-                    Instant::now(),
-                    until,
-                    &mut events,
-                    &mut Default::default(),
-                );
+                let n = f
+                    .device
+                    .epoll
+                    .as_ref()
+                    .unwrap()
+                    .wait(
+                        Some((until, WaitCause::Driver)),
+                        Instant::now(),
+                        &mut events,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
                 for e in &events[..n] {
                     f.device.drivers[0].direct_socket_ready(e.u64, e.events);
                 }

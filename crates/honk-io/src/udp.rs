@@ -9,20 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerKind {
-    NativeThread,
-    MigratableTask,
-}
-
-/// Preferred backend. A Linux native owner must still create and register its ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum BackendKind {
-    Epoll,
-    #[cfg(target_os = "linux")]
-    IoUring,
-}
+pub use crate::{BackendKind, OwnerKind};
 
 impl BackendKind {
     fn preference() -> io::Result<String> {
@@ -143,7 +130,9 @@ mod batch;
 mod sys;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use batch::{BatchGrant, Buffer, BufferCharge, MAX_RECEIVE, MAX_SEND};
+pub use crate::BufferCharge;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND};
 
 #[cfg(test)]
 mod tests {

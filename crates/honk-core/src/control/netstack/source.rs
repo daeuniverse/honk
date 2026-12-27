@@ -858,8 +858,14 @@ impl SourceWork {
         if matches!(self.origin, SourceOrigin::Physical(_)) {
             return self.scope.0.local.get().is_some();
         }
-        matches!(self.origin, SourceOrigin::Plain)
-            && inner.active().is_some_and(|s| s.tun_direct.is_some())
+        if !matches!(self.origin, SourceOrigin::Plain) {
+            return false;
+        }
+        self.scope
+            .0
+            .local
+            .get()
+            .is_some_and(|local| !local.physical)
     }
     pub(in crate::control) fn udp_queue(
         &self,
@@ -1092,6 +1098,10 @@ impl ScopeState {
             .and_then(|r| r.retains_tcp_on(self.worker, source, destination))
         {
             return lineage.is_none() && retained;
+        }
+        #[cfg(packet_datapath)]
+        if let Some(tcp) = &self.local_tcp {
+            return lineage.is_none() && tcp.lock().contains_key(&(source, destination));
         }
         let Some(core) = self.active() else {
             return false;

@@ -430,7 +430,7 @@ async fn slot_index_nonlocal_admission_keeps_peer_with_shared_output() {
         let inner = scope.0.protocol().unwrap();
         assert!(inner.local_peers.is_none());
         assert!(
-            inner.physical.local_pending.is_empty(),
+            inner.protocol.local_pending.is_empty(),
             "shared SYN entered local_pending"
         );
         inner.assert_slot_index();
@@ -1430,6 +1430,7 @@ fn window_price(
             inner.frames.len(),
             inner.physical.tables.sources.len(),
             ancillary,
+            true,
         )
         .unwrap();
         new += local::window_bytes(
@@ -1437,6 +1438,7 @@ fn window_price(
             32 + bulk_frames,
             wide.peer_capacity.sources,
             ancillary,
+            true,
         )
         .unwrap();
     }

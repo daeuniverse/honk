@@ -23,6 +23,20 @@ pub(in crate::control) struct ReplyProgress {
     pub error: Option<io::Error>,
 }
 
+impl ReplyProgress {
+    fn published(sent: BatchSend, error: Option<io::Error>) -> Self {
+        Self {
+            consumed: sent.accepted,
+            accepted: sent.accepted,
+            #[cfg(target_os = "linux")]
+            bytes: sent.bytes,
+            #[cfg(target_os = "linux")]
+            last_failed: false,
+            error,
+        }
+    }
+}
+
 impl DirectReplySink {
     pub(in crate::control) fn new(
         sender: &DatagramSender,
@@ -54,9 +68,33 @@ impl DirectReplySink {
         &mut self,
         packets: &[&[u8]],
         cx: &mut Context<'_>,
+        tun_reply: Option<&mut crate::control::netstack::TunReplyCtx<'_>>,
     ) -> ReplyProgress {
-        #[cfg(target_os = "linux")]
         if let Some(shared) = self.scope.0.local.get() {
+            debug_assert!(self.credit.is_none());
+            if !shared.physical
+                && let Some(tun) = tun_reply.filter(|t| self.scope.same_owner(t.scope))
+            {
+                let mut sent = BatchSend::default();
+                let result = self.sender.send_cpu_batch(
+                    tun.scope,
+                    tun.inner,
+                    packets,
+                    self.client,
+                    &mut sent,
+                );
+                if matches!(result, Ok(false))
+                    && !tun.waiters.iter().any(|w| w.will_wake(cx.waker()))
+                {
+                    // At most one live signal per Direct slot. Recycle stale waiters on a full turnover.
+                    if tun.waiters.len() == tun.waiters.capacity() {
+                        tun.waiters.remove(0).wake();
+                    }
+                    tun.waiters.push(cx.waker().clone());
+                }
+                return ReplyProgress::published(sent, result.err());
+            }
+            #[cfg(target_os = "linux")]
             return self
                 .physical
                 .submit(shared, &self.sender, self.client, packets, cx);
@@ -77,15 +115,7 @@ impl DirectReplySink {
                     None
                 }
             };
-        ReplyProgress {
-            consumed: sent.accepted,
-            accepted: sent.accepted,
-            #[cfg(target_os = "linux")]
-            bytes: sent.bytes,
-            #[cfg(target_os = "linux")]
-            last_failed: false,
-            error,
-        }
+        ReplyProgress::published(sent, error)
     }
     pub(in crate::control) fn collect(
         &mut self,

@@ -22,6 +22,7 @@ impl PacketEndpoints {
         realm.dispatch_owner(0, view)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn check_owner(&self, owner: &PacketScope) -> io::Result<()> {
         if self
             .realm(owner.scope())
@@ -36,7 +37,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     fn auxiliary_driver_scope(&self, driver: &PacketDriver) -> io::Result<ScopeId> {
         let owner = driver.owner_scope();
         if !owner.is_auxiliary() {
@@ -49,7 +50,7 @@ impl PacketEndpoints {
         Ok(owner.scope())
     }
 
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     /// Retire one binding while continuing to drive its original scope.
     pub(crate) async fn pause_auxiliary(&self, driver: &mut PacketDriver) -> io::Result<()> {
         let scope = self.auxiliary_driver_scope(driver)?;
@@ -58,7 +59,7 @@ impl PacketEndpoints {
         driver.drain_auxiliary().await
     }
 
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     /// Open a fresh binding after scoped work and its output have drained.
     pub(crate) fn resume_auxiliary(&self, driver: &mut PacketDriver, mtu: u32) -> io::Result<()> {
         let scope = self.auxiliary_driver_scope(driver)?;
@@ -93,7 +94,7 @@ impl PacketEndpoints {
     }
 
     /// Receives an L3 TUN packet on the owner already selected by the device worker.
-    #[cfg(packet_datapath)]
+    #[cfg(all(test, packet_datapath))]
     pub(crate) fn receive_tun_on(
         &self,
         owner: &PacketScope,

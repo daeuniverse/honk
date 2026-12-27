@@ -165,10 +165,15 @@ impl Fixture {
                     unreplied: Duration::from_secs(10),
                     replied: Duration::from_secs(30),
                 };
-                let (endpoints, mut owner, mut drivers) =
-                    PacketEndpoints::start_bare(&mut Some(plane), pair, (4, idle), Arc::from([]))
-                        .await?;
-                PacketDriver::prepare_tun_direct(&mut drivers, &budget)?.unwrap();
+                let (endpoints, mut owner, mut drivers) = PacketEndpoints::start_bare(
+                    &mut Some(plane),
+                    &mut None,
+                    pair,
+                    (4, idle),
+                    Arc::from([]),
+                )
+                .await?;
+                let poller = drivers[0].bind_bare(&budget);
                 let mut cfg = honk_netstack::Config::new([61; 32]);
                 cfg.local_v4 = Some("10.0.0.2".parse()?);
                 owner.bare_ready().await?;
@@ -178,6 +183,7 @@ impl Fixture {
                         endpoints,
                         driver: drivers.pop().unwrap(),
                         peers: None,
+                        poller: Some(poller),
                         client: Stack::new(cfg, Instant::now()),
                         hold_bulk: false,
                         held: None,
@@ -334,7 +340,7 @@ async fn authenticated_socks5_transfers_the_winning_socket() -> anyhow::Result<(
             (false, Path::Single, true),
             (true, Path::Custom, false),
             (false, Path::Collapsed, false),
-            (true, Path::Sniffed, false),
+            (true, Path::Sniffed, true),
         ] {
             let mut f = Fixture::new(plain, path).await?;
             let mut s = f.open().await?;
@@ -432,11 +438,19 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
             f.read_client(s.id, b"tail").await?;
             f.until(|f| !f.wire.attached(s.source, f.destination))
                 .await?;
-            assert!(f.wire.held.as_ref().unwrap().flow_id().is_some());
-            assert!(
+            let held = f.wire.held.as_ref().unwrap().flow_id().unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(f.handle.stats.tcp_snapshot().active_flows, 1);
+            assert!(f.wire.driver.has_binding(held));
+            #[cfg(feature = "embedded")]
+            let indexed = path != Path::Bare;
+            #[cfg(not(feature = "embedded"))]
+            let indexed = true;
+            assert_eq!(
                 f.wire
                     .endpoints
-                    .retains(f.wire.driver.scope(), s.source, f.destination, 6)
+                    .retains(f.wire.driver.scope(), s.source, f.destination, 6),
+                indexed
             );
             assert_eq!(f.handle.connection_tracker.snapshot().len(), 1);
             assert!(futures::poll!(std::pin::pin!(f.listener.accept())).is_pending());
@@ -446,6 +460,7 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
                     .await
                     .expect("post-retire SOCKS5 refill did not dial")??;
             assert!(f.handle.connection_tracker.snapshot().is_empty());
+            assert!(!f.wire.driver.has_binding(held));
             assert!(
                 !f.wire
                     .endpoints
@@ -489,7 +504,9 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
 async fn full_reactor_returns_the_authenticated_bare_pool_socket_to_copy() -> anyhow::Result<()> {
     tokio::time::timeout(RELAY_WAIT, async {
         let mut f = Fixture::new(true, Path::Single).await?;
-        f.wire.driver.use_one_tun_tcp_slot()?;
+        f.wire
+            .driver
+            .use_one_tun_tcp_slot(f.wire.poller.as_ref().unwrap())?;
         let first = f.open().await?;
         assert!(f.wire.attached(first.source, f.destination));
         let addr = f.listener.local_addr()?;
@@ -523,7 +540,7 @@ async fn full_reactor_returns_the_authenticated_bare_pool_socket_to_copy() -> an
             CloseOutcome::Closed
         );
         assert!(
-            !f.wire.driver.tun_direct_attached(),
+            f.wire.driver.attached_flow().is_none(),
             "the refused connection must still be on the copy relay"
         );
         peer.shutdown().await?;
@@ -557,7 +574,7 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
         f.wire
             .driving(handshake(&mut peer, f.destination, None, false))
             .await??;
-        f.until(|f| f.wire.driver.tun_direct_attached()).await?;
+        f.until(|f| f.wire.driver.attached_flow().is_some()).await?;
         let [entry]: [_; 1] = f.handle.connection_tracker.snapshot().try_into().unwrap();
         assert_eq!((entry.upload, entry.download), (0, 0));
         {
@@ -579,7 +596,7 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
             f.wire.driving(tracker.close_id(&entry.id)).await?,
             CloseOutcome::Closed
         );
-        assert!(!f.wire.driver.tun_direct_attached());
+        assert!(f.wire.driver.attached_flow().is_none());
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(50),
@@ -661,7 +678,7 @@ async fn upstream_reset_before_socks_payload_counts_unless_original_generation_s
             f.wire
                 .driving(handshake(&mut peer, f.destination, None, false))
                 .await??;
-            f.until(|f| f.wire.driver.tun_direct_attached()).await?;
+            f.until(|f| f.wire.driver.attached_flow().is_some()).await?;
             f.wire.client.tcp_shutdown(id).unwrap();
             assert_eq!(f.wire.driving(peer.read(&mut [0])).await??, 0);
             if shutdown {
@@ -699,7 +716,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                 let id = f.start_client().await?;
                 let (mut peer, _) = f.wire.driving(f.listener.accept()).await??;
                 let mut greeting = [0; 4];
-                peer.read_exact(&mut greeting).await?;
+                f.wire.driving(peer.read_exact(&mut greeting)).await??;
                 assert_eq!(greeting, [5, 2, 0, 2]);
                 peer.write_all(&[5, 0xff]).await?;
                 drop(peer);
@@ -744,7 +761,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                         })
                         .await
                         .expect("live packet controller");
-                    f.until(|f| !f.wire.driver.tun_direct_attached()).await?;
+                    f.until(|f| f.wire.driver.attached_flow().is_none()).await?;
                     assert_eq!(f.handle.connection_tracker.snapshot().len(), 1);
                     assert_eq!(f.handle.stats.tcp_snapshot().active_flows, 1);
                     f.wire.held.take().unwrap().release();
@@ -775,7 +792,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                     );
                 }
             }
-            assert!(!f.wire.driver.tun_direct_attached());
+            assert!(f.wire.driver.attached_flow().is_none());
             assert!(
                 !f.handle.connection_pool.note_target(&key),
                 "non-success added target hotness"

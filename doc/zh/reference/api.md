@@ -1583,6 +1583,8 @@ XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。摘要视图省略 `
 
 `kind:"userspace"`（PacketUserspace）在数据面不健康或观测出错时报告 `degraded`；否则准入关闭为 `disabled`，准入开放且已验证路由代次为 `active`，证据不足为 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
+Linux 普通 TUN 运行时，`GET /api/v1/datapath` 的两种视图都包含 `x-honk.tun.queues`。每个队列各占一行，包含 `queue_id`（从 0 到 `queues - 1`）、`udp_io_backend`（默认 `epoll`，显式设置 `HONK_UDP_IO_BACKEND=io_uring` 时可为 `io_uring`）、`epoll` 等待计数和 `direct_udp` 提交与重试计数（可为 null）。计数均为十进制字符串。各线程在启动和退出时采样，运行期间每秒最多采样一次，不设置空闲定时器。停止后移除 `x-honk.tun`；TUN 和裸 TUN 的 `x-honk.tun_write_pressure_drops` 仍是独立的十进制计数。
+
 仅嵌入式裸 TUN 的 `GET /api/v1/datapath` 返回 `x-honk.tcp_admission`（默认、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 统计因容量不足在 SYN-ACK 前静默丢弃的新 SYN；`post_accept_budget_aborts` 统计准入后因本地必要资源预留失败而中止的连接。两项均为累计的 `UInt64` 十进制字符串，不含地址或 UID，降级成功不计数。`EmbeddedEngine::tcp_admission()` 读取同源计数，同一控制面重启隧道不清零。当 TUN 或嵌入式裸 TUN 处于活跃状态且 `kind:"userspace"` 时，`x-honk.tun_write_pressure_drops` 同样以 `UInt64` 十进制字符串报告累计的 `ENOBUFS`/`ENOMEM` TUN 写入丢包。
 
 | 字段 | 取值 |

@@ -184,10 +184,7 @@ impl Control {
     pub fn fail_pending(&self) {
         self.finish(Err("packet owner retained or returned during startup"));
     }
-    pub fn register_fair(
-        &self,
-        epoll: &crate::xdp::worker::epoll::WorkerEpoll,
-    ) -> std::io::Result<()> {
+    pub fn register_fair(&self, epoll: &honk_io::epoll::Poller) -> std::io::Result<()> {
         use nix::sys::eventfd::{EfdFlags, EventFd};
         use std::os::fd::AsRawFd;
         let fd = EventFd::from_flags(EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)?;

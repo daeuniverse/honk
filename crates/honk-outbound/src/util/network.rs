@@ -44,6 +44,7 @@ struct Policy {
     sockets: ProtectPolicy,
     engine: Option<NetworkResolver>,
     tunnel: Option<NetworkResolver>,
+    tunnel_generation: u64,
 }
 
 #[cfg(feature = "socket-protect")]
@@ -51,6 +52,7 @@ static POLICY: parking_lot::RwLock<Policy> = parking_lot::RwLock::new(Policy {
     sockets: ProtectPolicy::Inactive,
     engine: None,
     tunnel: None,
+    tunnel_generation: 0,
 });
 #[cfg(feature = "socket-protect")]
 static DISABLE_IPV6: AtomicBool = AtomicBool::new(false);
@@ -119,6 +121,51 @@ pub fn set_protect_policy(policy: ProtectPolicy) -> NetworkEpoch {
     policy.install(None, false)
 }
 
+/// Owned RAII lease for an installed socket protection policy. Dropping or
+/// withdrawing restores `ProtectPolicy::Inactive` only if no newer installation
+/// superseded it.
+#[cfg(feature = "socket-protect")]
+#[derive(Debug)]
+pub struct ProtectLease {
+    generation: u64,
+}
+
+#[cfg(feature = "socket-protect")]
+impl ProtectLease {
+    fn withdraw_inner(&mut self) {
+        let generation = std::mem::replace(&mut self.generation, 0);
+        if generation == 0 {
+            return;
+        }
+        let transition = TRANSITION.write();
+        let mut state = POLICY.write();
+        if state.tunnel_generation != generation {
+            return;
+        }
+        DISABLE_IPV6.store(false, Ordering::Release);
+        let old = std::mem::replace(&mut state.sockets, ProtectPolicy::Inactive);
+        let previous = state.tunnel.take();
+        state.tunnel_generation = state
+            .tunnel_generation
+            .checked_add(1)
+            .expect("tunnel generation exhausted");
+        advance_locked(transition);
+        drop(state);
+        drop((old, previous));
+    }
+
+    pub fn withdraw(mut self) {
+        self.withdraw_inner();
+    }
+}
+
+#[cfg(feature = "socket-protect")]
+impl Drop for ProtectLease {
+    fn drop(&mut self) {
+        self.withdraw_inner();
+    }
+}
+
 #[cfg(feature = "socket-protect")]
 impl ProtectPolicy {
     /// Install the engine default, inherited unless a tunnel overrides it.
@@ -131,19 +178,43 @@ impl ProtectPolicy {
         drop(old);
     }
 
-    /// Switch socket and resolver authority together. Inactive restores the
-    /// engine default even when a packet worker exits without an explicit stop.
-    pub fn install(self, resolver: Option<NetworkResolver>, disable_ipv6: bool) -> NetworkEpoch {
+    fn install_inner(
+        self,
+        resolver: Option<NetworkResolver>,
+        disable_ipv6: bool,
+    ) -> (NetworkEpoch, u64) {
         let transition = TRANSITION.write();
         let mut state = POLICY.write();
         let active = matches!(self, Self::Active(_));
         DISABLE_IPV6.store(active && disable_ipv6, Ordering::Release);
         let old = std::mem::replace(&mut state.sockets, self);
         let previous = std::mem::replace(&mut state.tunnel, if active { resolver } else { None });
+        state.tunnel_generation = state
+            .tunnel_generation
+            .checked_add(1)
+            .expect("tunnel generation exhausted");
+        let generation = if active { state.tunnel_generation } else { 0 };
         let epoch = advance_locked(transition);
         drop(state);
         drop((old, previous));
-        epoch
+        (epoch, generation)
+    }
+
+    /// Switch socket and resolver authority together. Inactive restores the
+    /// engine default even when a packet worker exits without an explicit stop.
+    pub fn install(self, resolver: Option<NetworkResolver>, disable_ipv6: bool) -> NetworkEpoch {
+        self.install_inner(resolver, disable_ipv6).0
+    }
+
+    /// Install socket and resolver authority together and return a generation-bound
+    /// RAII lease that withdraws protection on drop unless superseded.
+    pub fn install_lease(
+        self,
+        resolver: Option<NetworkResolver>,
+        disable_ipv6: bool,
+    ) -> (NetworkEpoch, ProtectLease) {
+        let (epoch, generation) = self.install_inner(resolver, disable_ipv6);
+        (epoch, ProtectLease { generation })
     }
 
     pub(crate) fn resolver() -> Option<(NetworkResolver, NetworkEpoch)> {

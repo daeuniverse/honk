@@ -1,20 +1,23 @@
 use super::{EmbedStartError, TunnelEvents, TunnelExitCode, TunnelState};
 use crate::control::{
     ControlPlane,
-    netstack::PacketScope,
-    packet_endpoint::{PacketEndpointOwner, PacketEndpoints, TunPump},
+    netstack::{DirectRelayFence, PacketScope},
+    packet_endpoint::{PacketEndpointOwner, PacketEndpoints},
 };
-use crate::tun::pump::{PumpError, poll_turns};
+use crate::tun::worker::{PumpError, READ, ReceiveBuffer, TUN, run_bare_tun};
+use honk_io::epoll::Poller;
 use honk_netstack::MemoryBudget;
 use std::{
-    future::poll_fn,
     net::IpAddr,
+    os::fd::AsRawFd,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
     thread,
+    time::Instant,
 };
 use tokio::sync::oneshot;
 
@@ -97,8 +100,8 @@ impl Drop for UnexpectedExit<'_> {
     }
 }
 
-// Publishes STATE_FAILED on the lock-free state tag only after `pump.shutdown()`
-// finishes (or unwinds), preserving the invariant that `state() == "failed"`
+// Publishes STATE_FAILED on the lock-free state tag only after packet supervision
+// finishes, including on unwind, preserving the invariant that `state() == "failed"`
 // implies socket protection has already been withdrawn.
 struct PublishFailedOnExit<'a>(&'a TunnelEvents);
 impl Drop for PublishFailedOnExit<'_> {
@@ -119,6 +122,7 @@ impl Tunnel {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
+        protect: &mut Option<honk_outbound::util::ProtectLease>,
         (fd, mtu): (std::os::fd::OwnedFd, u16),
         suppress_client_aaaa: Option<Arc<AtomicBool>>,
         udp: (usize, crate::control::udp_endpoint::ReplyIdle),
@@ -130,9 +134,10 @@ impl Tunnel {
         let budget = MemoryBudget::new(limit);
         let (scope, owner) =
             PacketScope::bare_tun(mtu, &budget).map_err(|_| EmbedStartError::budget(limit))?;
-        let id = scope.scope();
         let (endpoints, mut owner, drivers) =
-            match PacketEndpoints::start_bare(plane, (scope, owner), udp, virtual_dns_ips).await {
+            match PacketEndpoints::start_bare(plane, protect, (scope, owner), udp, virtual_dns_ips)
+                .await
+            {
                 Ok(parts) => parts,
                 Err(error) => {
                     return Err(if budget.used() == 0 {
@@ -153,74 +158,144 @@ impl Tunnel {
         let worker_ep = endpoints.clone();
         let memory = budget.clone();
         let admission = gate.clone();
-        let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
-            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
+        let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(
+            move || -> anyhow::Result<()> {
                 let _publish_failed = PublishFailedOnExit(&events);
-                let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
-                let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, code: TunnelExitCode::WorkerError, os_errno: None };
-                if let Some(policy) = unexpected.suppress_client_aaaa {
-                    policy.store(true, Ordering::Relaxed);
-                }
-                let _ = armed.send(());
-                let timer = None;
-                tokio::pin!(timer);
-                let mut running = Some(running);
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        signal = &mut stopping => {
-                            if signal.is_err() {
-                                unexpected.code = TunnelExitCode::OwnerDropped;
-                                break Err(anyhow::anyhow!(unexpected.code.state_message()));
-                            }
-                            break Ok(unexpected.epoch.take());
-                        },
-                        signal = &mut activated, if running.is_some() => {
-                            if signal.is_err() { break Ok(None); }
-                            unexpected.epoch = Some(events.activate());
-                            tracing::info!(phase = "started", reason = "activated", message = "Embedded tunnel state changed");
-                            let _ = running.take().unwrap().send(());
-                            #[cfg(test)]
-                            assert!(!events.panic_worker.swap(false, Ordering::Relaxed), "injected tunnel worker panic");
-                        },
-                        turn = poll_fn(|cx| poll_turns(cx, |cx| {
-                            if worker_ep.is_closing() {
-                                return Poll::Ready(Some(Ok(())));
-                            }
-                            pump.poll_turn(cx, timer.as_mut()).map(|res| match res {
-                                Ok(()) if worker_ep.is_closing() => Some(Ok(())),
-                                Ok(()) => None,
-                                Err(e) => Some(Err(e)),
-                            })
-                        })), if running.is_none() => match turn {
-                            Err(e) => {
-                                unexpected.code = TunnelExitCode::from_pump(&e);
-                                unexpected.os_errno = e
+                let mut was_activated = false;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> anyhow::Result<()> {
+                        let [mut driver] = drivers
+                            .try_into()
+                            .unwrap_or_else(|_| unreachable!("single bare queue"));
+                        let mut unexpected = UnexpectedExit {
+                            gate: &admission,
+                            suppress_client_aaaa: suppress_client_aaaa.as_deref(),
+                            events: &events,
+                            epoch: None,
+                            code: TunnelExitCode::WorkerError,
+                            os_errno: None,
+                        };
+                        let size = usize::from(mtu.max(1500)) + 1;
+                        let _rx = memory
+                            .reserve(size + size_of::<ReceiveBuffer>())
+                            .ok_or(std::io::ErrorKind::OutOfMemory)
+                            .map_err(std::io::Error::from)?;
+                        let mut rx = ReceiveBuffer::new(size, false);
+                        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+                        let flags = OFlag::from_bits_retain(fcntl(&fd, FcntlArg::F_GETFL)?);
+                        fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+                        let poller = Poller::new(&memory, 1)?;
+                        let fence = DirectRelayFence::new(&memory)?;
+                        driver.bind_bare_epoll(&poller, fence.clone())?;
+                        poller.add_fd(fd.as_raw_fd(), READ, TUN)?;
+                        if let Some(policy) = unexpected.suppress_client_aaaa {
+                            policy.store(true, Ordering::Relaxed);
+                        }
+                        let _ = armed.send(());
+                        let mut running = Some(running);
+                        let result = run_bare_tun(
+                            &fd,
+                            &poller,
+                            &mut driver,
+                            &worker_ep,
+                            &admission,
+                            &mut rx,
+                            |cx| {
+                                if let Poll::Ready(signal) = Pin::new(&mut stopping).poll(cx) {
+                                    if signal.is_err() && unexpected.epoch.is_some() {
+                                        unexpected.code = TunnelExitCode::OwnerDropped;
+                                        anyhow::bail!(unexpected.code.state_message());
+                                    }
+                                    return Ok(None);
+                                }
+                                if worker_ep.is_closing() {
+                                    if unexpected.epoch.is_none() {
+                                        return Ok(None);
+                                    }
+                                    unexpected.code = TunnelExitCode::EndpointClosed;
+                                    anyhow::bail!(unexpected.code.state_message());
+                                }
+                                if running.is_some() {
+                                    match Pin::new(&mut activated).poll(cx) {
+                                        Poll::Pending => return Ok(Some(false)),
+                                        Poll::Ready(Err(_)) => return Ok(None),
+                                        Poll::Ready(Ok(())) => (),
+                                    }
+                                    unexpected.epoch = Some(events.activate());
+                                    tracing::info!(
+                                        phase = "started",
+                                        reason = "activated",
+                                        message = "Embedded tunnel state changed"
+                                    );
+                                    let _ = running.take().unwrap().send(());
+                                    #[cfg(test)]
+                                    assert!(
+                                        !events.panic_worker.swap(false, Ordering::Relaxed),
+                                        "injected tunnel worker panic"
+                                    );
+                                }
+                                Ok(Some(true))
+                            },
+                        );
+                        match &result {
+                            Ok(()) => was_activated = unexpected.epoch.take().is_some(),
+                            Err(error) if unexpected.code == TunnelExitCode::WorkerError => {
+                                unexpected.code = TunnelExitCode::from_pump(error);
+                                unexpected.os_errno = error
                                     .chain()
-                                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                                    .filter_map(|e| e.downcast_ref::<std::io::Error>())
                                     .find_map(std::io::Error::raw_os_error);
-                                break Err(e);
                             }
-                            Ok(()) => {
-                                unexpected.code = TunnelExitCode::EndpointClosed;
-                                break Err(anyhow::anyhow!(unexpected.code.state_message()));
+                            Err(_) => (),
+                        }
+                        drop(unexpected);
+                        let removed = poller.del_fd(&fd);
+                        fence.close();
+                        worker_ep.close();
+                        let wake = std::task::Waker::from(poller.wake.clone());
+                        let mut cx = std::task::Context::from_waker(&wake);
+                        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+                        while !driver.is_returned() {
+                            if poller.wake.is_pending() {
+                                poller.wake.drain()?;
                             }
-                        },
-                    }
-                };
-                drop(activated);
-                drop(unexpected);
-                let cleanup = pump.shutdown().await;
-                if let Ok(Some(_)) = result {
-                    if cleanup.is_ok() {
-                        tracing::info!(phase = "stopped", reason = "requested", message = "Embedded tunnel state changed");
+                            if !driver.service_closing(&mut cx, Instant::now())
+                                && !driver.is_returned()
+                            {
+                                poller.wait(
+                                    honk_io::epoll::earliest(driver.deadline(), None, None, None),
+                                    Instant::now(),
+                                    &mut events,
+                                    &mut Default::default(),
+                                )?;
+                            }
+                        }
+                        drop(driver);
+                        result.and(removed.map_err(Into::into))
+                    },
+                ));
+                // On unwind the driver has already yielded Abandoned to the parked owner.
+                worker_ep.close();
+                worker_ep.wait_closed_blocking();
+                let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                if was_activated {
+                    if result.is_ok() {
+                        tracing::info!(
+                            phase = "stopped",
+                            reason = "requested",
+                            message = "Embedded tunnel state changed"
+                        );
                     } else {
-                        tracing::error!(phase = "failed", reason = "cleanup_failed", message = "Embedded tunnel state changed");
+                        tracing::error!(
+                            phase = "failed",
+                            reason = "cleanup_failed",
+                            message = "Embedded tunnel state changed"
+                        );
                     }
                 }
-                result.and(cleanup)
-            })
-        });
+                result
+            },
+        );
         let worker = match worker {
             Ok(t) => t,
             Err(e) => {

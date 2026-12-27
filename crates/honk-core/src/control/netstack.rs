@@ -45,7 +45,7 @@ pub use device::capture_scope_with_output;
 pub(in crate::control) mod direct_reply;
 #[cfg(target_os = "linux")]
 mod fragment_peer;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) mod local;
 #[cfg(target_os = "linux")]
 mod physical;
@@ -55,8 +55,6 @@ mod slot_index;
 use slot_index::SlotIndex;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod remote;
-#[cfg(packet_datapath)]
-mod tun_direct;
 #[cfg(target_os = "linux")]
 pub(crate) use self::{
     auxiliary::auxiliary_scope,
@@ -73,15 +71,14 @@ pub(crate) fn congestion_control(
         honk_config::datapath::TcpCongestionControl::Bbr => CongestionControl::Bbr,
     }
 }
+#[cfg(packet_datapath)]
+pub(in crate::control) use self::remote::{RemoteCounters, RemoteProgress};
+#[cfg(target_os = "linux")]
+pub(in crate::control) use self::source::gateway::GatewayDnsQuery;
 #[cfg(target_os = "linux")]
 use self::{
     fragment_peer::FragmentPeer,
     physical::{PeerCapacity, PeerTables, PhysicalState, Reassembled, output_obligation},
-};
-#[cfg(target_os = "linux")]
-pub(in crate::control) use self::{
-    remote::{RemoteCounters, RemoteProgress},
-    source::gateway::GatewayDnsQuery,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use realm::capture_realm;
@@ -185,9 +182,21 @@ pub(crate) struct DirectRelayFence {
 
 pub(in crate::control) struct DirectRelayLease(Arc<DirectRelayFence>);
 
-impl DirectRelayLease {
-    pub(in crate::control) async fn wait_closed(&self) {
-        self.0.wait_closed().await;
+#[cfg(packet_datapath)]
+pub(in crate::control) struct TunReplyCtx<'a> {
+    inner: &'a mut Inner,
+    scope: &'a PacketScope,
+    waiters: &'a mut Vec<Waker>,
+}
+
+#[cfg(packet_datapath)]
+impl TunReplyCtx<'_> {
+    pub(in crate::control) fn reborrow(&mut self) -> TunReplyCtx<'_> {
+        TunReplyCtx {
+            inner: self.inner,
+            scope: self.scope,
+            waiters: self.waiters,
+        }
     }
 }
 
@@ -219,6 +228,7 @@ impl DirectRelayFence {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn join_closed(&self) {
         loop {
             let notified = self.changed.notified();
@@ -229,6 +239,7 @@ impl DirectRelayFence {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn close_and_join(&self) {
         self.close();
         self.join_closed().await;
@@ -275,7 +286,7 @@ struct Shared {
     // Host binding is one-way. Publish it under the scope lock before handing off the driver.
     is_host: AtomicBool,
     tcp_capacity_saturated: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     local: OnceLock<Box<local::LocalShared>>,
     owner_wake: Notify,
     #[cfg(test)]
@@ -403,6 +414,8 @@ enum Rights {
 }
 
 struct Custody {
+    #[cfg(packet_datapath)]
+    local_tcp: Option<local::TcpPins>,
     worker: usize,
     rights: Rights,
     source_work: Sources,
@@ -419,7 +432,7 @@ struct Custody {
 )]
 enum ScopeState {
     Shared(Inner),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     Local(Custody),
 }
 
@@ -427,21 +440,21 @@ impl ScopeState {
     fn active(&self) -> Option<&Inner> {
         match self {
             Self::Shared(inner) => Some(inner),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             Self::Local(_) => None,
         }
     }
     fn active_mut(&mut self) -> Option<&mut Inner> {
         match self {
             Self::Shared(inner) => Some(inner),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             Self::Local(_) => None,
         }
     }
     fn set_accepting(&mut self, _scope: &PacketScope, open: bool) -> io::Result<()> {
         match self {
             Self::Shared(inner) => inner.stack.as_mut().ok_or_else(closed)?.set_accepting(open),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             Self::Local(_) => _scope.0.local.get().expect("local owner").accepting(open),
         }
         Ok(())
@@ -457,7 +470,7 @@ impl std::ops::Deref for ScopeState {
     fn deref(&self) -> &Custody {
         match self {
             Self::Shared(s) => &s.custody,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             Self::Local(c) => c,
         }
     }
@@ -466,7 +479,7 @@ impl std::ops::DerefMut for ScopeState {
     fn deref_mut(&mut self) -> &mut Custody {
         match self {
             Self::Shared(s) => &mut s.custody,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             Self::Local(c) => c,
         }
     }
@@ -476,13 +489,12 @@ struct Inner {
     protocol: ProtocolCore,
     custody: Custody,
     #[cfg(packet_datapath)]
-    tun_direct: Option<Box<tun_direct::Bindings>>,
-    #[cfg(packet_datapath)]
     tun_payload: Option<Box<honk_netstack::TcpPayload>>,
     #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
     host_process: Option<host::HostProcessBinding>,
     #[cfg(target_os = "linux")]
     local_peers: Option<local::LocalPeers>,
+    local_owner: bool,
     output_waker: Option<Waker>,
     endpoint_prepared: bool,
     bare_stats: Option<Arc<crate::stats::StatsManager>>,
@@ -504,6 +516,8 @@ impl std::ops::DerefMut for Inner {
 struct ProtocolCore {
     #[cfg(target_os = "linux")]
     physical: PhysicalState,
+    #[cfg(packet_datapath)]
+    local_pending: Vec<FlowId>,
     stack: Option<Stack>,
     ledger: FrameLedger<Option<FlowId>>,
     frames: Box<[Option<Box<[u8]>>]>,
@@ -712,59 +726,81 @@ impl PacketScope {
         network: honk_outbound::util::NetworkEpoch,
         original: &[u8],
         how: honk_netstack::UdpRefuse,
-        current: impl FnOnce() -> bool,
+        shutdown: &Arc<super::ShutdownIntent>,
     ) {
-        self.0.with(|inner| {
-            if inner.bare_stats.is_none()
-                || self.scope() != scope
-                || self.binding() != binding
-                || binding & 1 != 0
-                || inner.custody.closing
-                || inner.custody.aborted
-                || inner.custody.finished
-                || inner.custody.rights != Rights::Driven
-                || inner
-                    .custody
-                    .capture_admission
-                    .as_ref()
-                    .is_some_and(|gate| !gate.load(Ordering::Acquire))
-                || !inner.protocol.stack.as_ref().is_some_and(Stack::accepting)
-            {
+        if self.scope() != scope
+            || self.binding() != binding
+            || binding & 1 != 0
+            || shutdown.requested()
+        {
+            return;
+        }
+        if let Some(shared) = self.0.local.get() {
+            shared.refuse(original, network, how, shutdown);
+        } else {
+            self.0
+                .with(|inner| inner.send_refusal(Instant::now(), network, original, how, shutdown));
+        }
+    }
+}
+#[cfg(all(feature = "embedded", packet_datapath))]
+impl Inner {
+    fn send_refusal(
+        &mut self,
+        now: Instant,
+        network: honk_outbound::util::NetworkEpoch,
+        original: &[u8],
+        how: honk_netstack::UdpRefuse,
+        shutdown: &super::ShutdownIntent,
+    ) {
+        let inner = self;
+        if inner.bare_stats.is_none()
+            || inner.custody.closing
+            || inner.custody.aborted
+            || inner.custody.finished
+            || inner.custody.rights != Rights::Driven
+            || inner
+                .custody
+                .capture_admission
+                .as_ref()
+                .is_some_and(|gate| !gate.load(Ordering::Acquire))
+            || !inner.protocol.stack.as_ref().is_some_and(Stack::accepting)
+        {
+            return;
+        }
+        let _ = network.with_current(|| {
+            if shutdown.requested() {
                 return;
             }
-            let _ = network.with_current(|| {
-                if !current() {
-                    return;
-                }
-                let Ok(Some(lease)) = inner.reserve_output(TxClass::Control) else {
-                    return;
-                };
-                let mut reservation = OutputReservation {
-                    inner,
-                    lease: Some(lease),
-                };
-                let index = reservation.inner.index(lease);
-                let core = &mut reservation.inner.protocol;
-                let Some(stack) = core.stack.as_mut() else {
-                    return;
-                };
-                let out = core.frames[index].as_mut().expect("reserved control frame");
-                let Ok(Some(len)) = stack.udp_refuse(Instant::now(), how, original, out) else {
-                    return;
-                };
-                let tx = Transmit {
-                    len,
-                    gso: None,
-                    csum: honk_netstack::TxCsum::Full,
-                    flow: None,
-                    source: None,
-                };
-                reservation.lease = None;
-                reservation.inner.publish(lease, tx, TxClass::Control, None);
-            });
+            let Ok(Some(lease)) = inner.reserve_output(TxClass::Control) else {
+                return;
+            };
+            let mut reservation = OutputReservation {
+                inner,
+                lease: Some(lease),
+            };
+            let index = reservation.inner.index(lease);
+            let core = &mut reservation.inner.protocol;
+            let Some(stack) = core.stack.as_mut() else {
+                return;
+            };
+            let out = core.frames[index].as_mut().expect("reserved control frame");
+            let Ok(Some(len)) = stack.udp_refuse(now, how, original, out) else {
+                return;
+            };
+            let tx = Transmit {
+                len,
+                gso: None,
+                csum: honk_netstack::TxCsum::Full,
+                flow: None,
+                source: None,
+            };
+            reservation.lease = None;
+            reservation.inner.publish(lease, tx, TxClass::Control, None);
         });
     }
-
+}
+impl PacketScope {
     /// The returned owner must be run and joined by the embedding endpoint/task owner.
     /// No task is spawned and no network/capture authority is granted here.
     pub fn new(
@@ -889,6 +925,8 @@ impl PacketScope {
             tcp_capacity_saturated: AtomicBool::new(false),
             inner: Mutex::new(ScopeState::Shared(Inner {
                 custody: Custody {
+                    #[cfg(packet_datapath)]
+                    local_tcp: None,
                     worker,
                     rights: Rights::Task,
                     source_work: frames.source_work,
@@ -901,6 +939,8 @@ impl PacketScope {
                 protocol: ProtocolCore {
                     #[cfg(target_os = "linux")]
                     physical: PhysicalState::new(frames.physical, fragment_slots),
+                    #[cfg(packet_datapath)]
+                    local_pending: Vec::new(),
                     stack: Some(stack),
                     ledger,
                     frames: frames.frames,
@@ -936,19 +976,18 @@ impl PacketScope {
                     _storage: storage,
                 },
                 #[cfg(packet_datapath)]
-                tun_direct: None,
-                #[cfg(packet_datapath)]
                 tun_payload: None,
                 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
                 host_process: None,
                 #[cfg(target_os = "linux")]
                 local_peers: None,
+                local_owner: false,
                 output_waker: None,
                 endpoint_prepared: false,
                 bare_stats: None,
             })),
             owner_wake: Notify::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             local: OnceLock::new(),
             #[cfg(test)]
             startup_pause: Mutex::new(None),
@@ -1043,7 +1082,7 @@ impl PacketScope {
     }
 
     fn reserve_memory(&self, bytes: usize) -> Option<MemoryReservation> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(shared) = self.0.local.get() {
             return shared.reserve(bytes);
         }
@@ -1331,16 +1370,12 @@ impl PacketScope {
         let Some(inner) = state.active_mut() else {
             state.closing = true;
             drop(state);
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             self.0.local.get().expect("local owner").shutdown(abort);
             return;
         };
         let wake_credit = !inner.custody.closing && inner.credit_waiters != 0;
         inner.custody.closing = true;
-        #[cfg(packet_datapath)]
-        if inner.tun_direct.is_some() {
-            self.0.device.tun_work.store(true, Ordering::Release);
-        }
         if let Some(aux) = &self.0.auxiliary {
             aux.close();
         }
@@ -1420,7 +1455,7 @@ impl PacketScope {
         class: Option<TxClass>,
         outputs: &mut [Option<OutputLease>],
     ) -> Poll<Option<usize>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if self.is_local() {
             return Poll::Ready(None);
         }
@@ -1435,7 +1470,7 @@ impl PacketScope {
 
     /// No live TCP/TIME_WAIT/control protocol state and no flow slot; exported leases may remain.
     pub fn is_protocol_quiescent(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = self.0.local.get() {
             return local.snapshot.lock().1;
         }
@@ -1443,7 +1478,7 @@ impl PacketScope {
     }
 
     pub fn stats(&self) -> Option<StackStats> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = self.0.local.get() {
             return local.snapshot.lock().0;
         }
@@ -1652,7 +1687,7 @@ impl Shared {
     /// Applies `Inner::device_wake` after unlocking. Notify carries a permit even if the
     /// owner has not started awaiting yet.
     fn wake_owner(&self, device: Option<Option<Waker>>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = self.local.get() {
             local.wake.wake();
         }
@@ -1833,33 +1868,70 @@ impl ProtocolCore {
 }
 
 impl Inner {
-    fn send_reserved_udp(
+    #[cfg(packet_datapath)]
+    #[inline]
+    fn retry_on_udp_busy<T, C>(
+        &mut self,
+        lease: FrameLease,
+        mut cache: C,
+        drain: impl FnOnce(&mut C),
+        send: impl Fn(&mut Self, FrameLease, &C) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = send(self, lease, &cache);
+        if result
+            .as_ref()
+            .err()
+            .and_then(io::Error::get_ref)
+            .and_then(|e| e.downcast_ref::<UdpError>())
+            != Some(&UdpError::Busy)
+        {
+            return result;
+        }
+        drain(&mut cache);
+        let retry = self
+            .reserve_output(TxClass::Bulk)?
+            .expect("cancelled grant");
+        send(self, retry, &cache)
+    }
+
+    fn udp_prefix(&self, _client: SocketAddr, payloads: &[&[u8]], _plain: bool) -> (usize, usize) {
+        #[cfg(packet_datapath)]
+        if _plain
+            && payloads.len() > 1
+            && self.cpu_tx_caps.uso(_client.is_ipv6())
+            && payloads[0].len()
+                <= self
+                    .stack
+                    .as_ref()
+                    .unwrap()
+                    .udp_segment_capacity(_client.is_ipv6())
+        {
+            let cap = self
+                .frame_size
+                .min(usize::from(u16::MAX))
+                .saturating_sub(honk_netstack::wire::ip_header_len(_client.is_ipv6()) + 8);
+            return honk_netstack::udp_gso_prefix(payloads, cap);
+        }
+        (1, payloads[0].len())
+    }
+
+    fn send_run(
         &mut self,
         lease: FrameLease,
         source: SocketAddr,
         client: SocketAddr,
-        payload: &[u8],
+        run: &[&[u8]],
         context: Option<SourceContext>,
-    ) -> io::Result<usize> {
-        let index = self.index(lease);
-        let stack = self.protocol.stack.as_mut().expect("open scope stack");
-        let out = self.protocol.frames[index]
-            .as_mut()
-            .expect("reserved frame storage");
-        let result = if let Some(context) = context {
-            stack.udp_send_from_with_context(source, client, payload, context, out)
-        } else {
-            stack.udp_send_from_with(source, client, payload, self.protocol.cpu_tx_caps, out)
-        };
-        self.finish_reserved_udp(lease, result)?;
-        Ok(payload.len())
-    }
-
-    fn finish_reserved_udp(
-        &mut self,
-        lease: FrameLease,
-        result: Result<Transmit, UdpError>,
     ) -> io::Result<()> {
+        let index = self.index(lease);
+        let core = &mut self.protocol;
+        let stack = core.stack.as_mut().expect("open scope stack");
+        let out = core.frames[index].as_mut().expect("reserved frame storage");
+        let result = match (run, context) {
+            ([one], Some(ctx)) => stack.udp_send_from_with_context(source, client, one, ctx, out),
+            ([one], None) => stack.udp_send_from_with(source, client, one, core.cpu_tx_caps, out),
+            _ => stack.udp_send_gso_slices_from((source, client), run, core.cpu_tx_caps, out),
+        };
         match result {
             Ok(tx) => {
                 self.publish(lease, tx, TxClass::Bulk, None);
@@ -2093,6 +2165,7 @@ impl Inner {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn note_empty_output_class(&mut self, class: TxClass) {
         #[cfg(target_os = "linux")]
         self.refresh_local_pending();
@@ -2251,14 +2324,6 @@ impl Inner {
             }
         }
         while let Some((id, ready)) = self.stack.as_mut().and_then(Stack::poll_event) {
-            #[cfg(packet_datapath)]
-            if self
-                .tun_direct
-                .as_mut()
-                .is_some_and(|bindings| bindings.mark(id))
-            {
-                continue;
-            }
             let Some(index) = self.slot_index(id) else {
                 continue;
             };
@@ -2349,7 +2414,7 @@ impl PacketOwner {
     /// keeps the joined finish obligation: park it in `reclaim`, then run it.
     pub(in crate::control) fn hand_off(&self) -> PacketDriver {
         let mut inner = self.scope.0.inner.lock();
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         assert!(
             self.scope.0.local.get().is_none(),
             "a physical driving right is single-use"
@@ -2371,10 +2436,8 @@ impl PacketOwner {
             });
         drop(inner);
         PacketDriver {
-            #[cfg(target_os = "linux")]
-            local: None,
             #[cfg(packet_datapath)]
-            tun_pump: None,
+            local: None,
             #[cfg(packet_datapath)]
             serial_tun,
             #[cfg(packet_datapath)]
@@ -2395,7 +2458,7 @@ impl PacketOwner {
             notified.as_mut().enable();
             {
                 let mut inner = self.scope.0.inner.lock();
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 if let Some(local) = self.scope.0.local.get() {
                     MutexGuard::unlocked(&mut inner, || local.deliver_callbacks());
                 }
@@ -2403,7 +2466,7 @@ impl PacketOwner {
                     let returned = inner.rights == Rights::Returned && inner.finished;
                     inner.rights = Rights::Task;
                     drop(inner);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     if let Some(local) = self.scope.0.local.get() {
                         local.deliver_callbacks();
                     }
@@ -2415,7 +2478,7 @@ impl PacketOwner {
     }
 
     pub async fn run(self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = self.scope.0.local.get() {
             local.finish_abandoned(&self.scope).await;
             return;
@@ -2479,6 +2542,7 @@ impl Drop for PacketOwner {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[allow(
     clippy::large_enum_variant,
     reason = "boxing the original frame owner would allocate for every generated packet"
@@ -2491,6 +2555,7 @@ pub(crate) enum MaterializedOutput {
     Packet(DirectOutput),
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct DirectOutput {
     pub(crate) owner: OutputOwner,
     pub(crate) l3_len: usize,
@@ -2506,10 +2571,8 @@ pub(crate) struct DirectOutput {
 /// The exclusive driving right handed to one device owner. Not Clone; only `hand_off` makes
 /// one. Keep it in the outer device owner, never inside a scope callback or lock holder.
 pub struct PacketDriver {
-    #[cfg(target_os = "linux")]
-    local: Option<Box<local::LocalOwner>>,
     #[cfg(packet_datapath)]
-    tun_pump: Option<Box<crate::control::direct_io::tcp::DirectReactor>>,
+    local: Option<Box<local::LocalOwner>>,
     #[cfg(packet_datapath)]
     serial_tun: bool,
     #[cfg(packet_datapath)]
@@ -2521,20 +2584,18 @@ pub struct PacketDriver {
 }
 
 impl PacketDriver {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn scope(&self) -> ScopeId {
         self.scope.scope()
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn worker(&self) -> usize {
         self.scope.worker()
     }
 
     /// The protocol or conditional refund-readiness deadline found by the last service.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        #[cfg(packet_datapath)]
-        if let Some(pump) = &self.tun_pump {
-            return self.deadline.into_iter().chain(pump.deadline()).min();
-        }
         self.deadline
     }
 
@@ -2545,6 +2606,7 @@ impl PacketDriver {
     }
 
     /// Complete CPU service for startup-only driving and realms using the CPU/SG path.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         let more = self.begin(now, Some(cx), |inner| inner.fill(now));
         self.finish_turn(cx, now);
@@ -2552,6 +2614,7 @@ impl PacketDriver {
     }
 
     /// Advance timers and pending closes before a bounded direct-output turn.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn begin_turn(&mut self, now: Instant) {
         self.begin(now, None, |inner| {
             inner.turn_needs_scan.get_or_insert([false; 2]);
@@ -2565,7 +2628,7 @@ impl PacketDriver {
         _cx: Option<&Context<'_>>,
         output: impl FnOnce(&mut Inner) -> bool,
     ) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(owner) = &mut self.local {
             owner.start_turn(&self.scope, now, _cx);
             if self.scope.local_failed() {
@@ -2616,9 +2679,9 @@ impl PacketDriver {
         continuing: bool,
         outputs_deferred: bool,
     ) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(owner) = &mut self.local {
-            self.deadline = owner.finish_turn(&self.scope, cx, now);
+            self.deadline = owner.finish_turn(&self.scope, cx, now, outputs_deferred);
             return false;
         }
         let shared = &self.scope.0;
@@ -2677,12 +2740,6 @@ impl PacketDriver {
             .take()
             .filter(|_| !outputs_deferred)
             .is_some_and(|classes| classes.contains(&true));
-        #[cfg(packet_datapath)]
-        let rescan = rescan
-            || inner
-                .tun_direct
-                .as_ref()
-                .is_some_and(|bindings| !bindings.ready.is_empty());
         let wake =
             (rescan && !inline).then(|| inner.output_waker.take().expect("armed driving device"));
         drop(state);
@@ -2694,20 +2751,21 @@ impl PacketDriver {
     }
 
     /// Emit into an already-reserved L3 frame, only after older CPU work of this class.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn materialize_into(
         &mut self,
         now: Instant,
         class: TxClass,
         l3: &mut [u8],
     ) -> io::Result<MaterializedOutput> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if self.scope.local_failed() {
             return Ok(MaterializedOutput::Closed);
         }
         let mut shared: Option<parking_lot::MappedMutexGuard<'_, Inner>> = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let local = self.local.as_deref_mut().map(|o| &mut o.inner);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(packet_datapath))]
         let local = None;
         let inner = local.unwrap_or_else(|| {
             &mut **shared.insert(self.scope.0.protocol().expect("shared driver"))
@@ -2833,13 +2891,14 @@ impl PacketDriver {
     }
 
     /// `PacketScope::poll_outputs_class` for the driving device, without `Shared::with`.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn poll_outputs_class(
         &mut self,
         cx: &mut Context<'_>,
         class: TxClass,
         outputs: &mut [Option<OutputLease>],
     ) -> Poll<Option<usize>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(owner) = &mut self.local {
             if self.scope.local_failed() {
                 return Poll::Ready(None);
@@ -2861,8 +2920,6 @@ impl Drop for PacketDriver {
     /// The parked original owner retains protocol/output cleanup after abandonment.
     fn drop(&mut self) {
         #[cfg(packet_datapath)]
-        self.close_tun_direct();
-        #[cfg(target_os = "linux")]
         if let Some(owner) = self.local.take() {
             owner.return_right(&self.scope);
             return;
@@ -2905,6 +2962,7 @@ impl OutputLease {
             .cpu_bytes(self.tx.len)
             .expect("CPU output storage")
     }
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn transmit(&self) -> Transmit {
         self.tx
     }
@@ -2940,13 +2998,16 @@ impl OutputLease {
         drop(self);
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn into_owner(self) -> OutputOwner {
-        let mut owner = self.owner;
         #[cfg(target_os = "linux")]
         {
+            let mut owner = self.owner;
             owner.local_peer = self.local_peer.map(crate::xdp::worker::PeerHold::into_pin);
+            owner
         }
-        owner
+        #[cfg(not(target_os = "linux"))]
+        self.owner
     }
 
     /// Return completed or explicitly disposed outputs without moving their owners.
@@ -3000,7 +3061,7 @@ impl OutputOwner {
 
     pub(crate) fn release_batch(outputs: &mut [Option<&mut OutputOwner>]) {
         assert!(outputs.len() <= BATCH);
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         for entry in &mut *outputs {
             if let Some(owner) = entry
                 && owner.return_local()
@@ -3049,7 +3110,7 @@ impl fmt::Debug for OutputLease {
 
 impl Drop for OutputOwner {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if self.return_local() {
             return;
         }
@@ -3119,9 +3180,12 @@ impl DatagramSender {
         let Ok(scope) = self.output_scope(client) else {
             return false;
         };
-        #[cfg(target_os = "linux")]
-        if scope.is_local() {
-            return false;
+        #[cfg(packet_datapath)]
+        if let Some(local) = scope.0.local.get() {
+            return self.binding == scope.binding()
+                && self.binding & 1 == 0
+                && !local.physical
+                && local.cpu_tx_caps.uso(client.is_ipv6());
         }
         scope.0.protocol().is_some_and(|inner| {
             self.binding == scope.binding()
@@ -3135,7 +3199,7 @@ impl DatagramSender {
         client: SocketAddr,
     ) -> io::Result<Option<PacketScope>> {
         let _scope = self.output_scope(client)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if _scope.is_local() {
             return Ok(Some(_scope.clone()));
         }
@@ -3145,7 +3209,7 @@ impl DatagramSender {
     /// A packet is accepted only after funded Stack or physical producer publication.
     pub async fn send_to(&self, payload: &[u8], client: SocketAddr) -> io::Result<usize> {
         let scope = self.output_scope(client)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = scope.0.local.get() {
             return local.send_udp(self, payload, client).await;
         }
@@ -3176,7 +3240,7 @@ impl DatagramSender {
         suffix_current: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<()> {
         let scope = self.output_scope(client)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = scope.0.local.get() {
             return local
                 .send_udp_batch(self, payloads, client, sent, suffix_current)
@@ -3211,79 +3275,75 @@ impl DatagramSender {
         let result = scope
             .0
             .with(|inner| {
-                let current = scope.binding();
-                if self.binding != current || current & 1 != 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        AuxiliaryBindingRetired,
-                    )));
-                }
-                if inner.custody.closing || inner.custody.aborted {
-                    return Poll::Ready(Err(closed()));
-                }
-                if self.packet_source.is_none() && inner.custody.source_work.is_host() {
-                    return Poll::Ready(Err(invalid("Host output requires original source")));
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
-                    inner.remember_peer(peer);
-                }
-                let context = self.source_context();
-                #[cfg(packet_datapath)]
-                let (segment_cap, payload_cap) = if payloads.len() > 1
-                    && context.is_none()
-                    && inner.cpu_tx_caps.uso(client.is_ipv6())
-                {
-                    (
-                        inner
-                            .stack
-                            .as_ref()
-                            .expect("open scope stack")
-                            .udp_segment_capacity(client.is_ipv6()),
-                        inner.frame_size.min(usize::from(u16::MAX)).saturating_sub(
-                            honk_netstack::wire::ip_header_len(client.is_ipv6()) + 8,
-                        ),
-                    )
+                if self.send_cpu_batch(scope, inner, payloads, client, sent)? {
+                    Poll::Ready(Ok(()))
                 } else {
-                    (0, 0)
-                };
-                while let Some(&first) = payloads.get(sent.accepted) {
-                    let Some(lease) = inner.reserve_output(TxClass::Bulk)? else {
-                        let (poll, old) = waiter.pending(inner, cx, WaitFor::Credit);
-                        displaced = old;
-                        return poll;
-                    };
-                    let (n, bytes) = {
-                        #[cfg(packet_datapath)]
-                        if !first.is_empty() && first.len() <= segment_cap {
-                            honk_netstack::udp_gso_prefix(&payloads[sent.accepted..], payload_cap)
-                        } else {
-                            (1, first.len())
-                        }
-                        #[cfg(not(packet_datapath))]
-                        {
-                            (1, first.len())
-                        }
-                    };
-                    if n == 1 {
-                        inner.send_reserved_udp(lease, self.source, client, first, context)?;
-                    } else {
-                        #[cfg(packet_datapath)]
-                        inner.send_reserved_udp_gso(
-                            lease,
-                            self.source,
-                            client,
-                            &payloads[sent.accepted..sent.accepted + n],
-                        )?;
-                    }
-                    sent.accepted += n;
-                    sent.bytes += bytes;
+                    let (poll, old) = waiter.pending(inner, cx, WaitFor::Credit);
+                    displaced = old;
+                    poll
                 }
-                Poll::Ready(Ok(()))
             })
             .unwrap_or_else(|| Poll::Ready(Err(closed())));
         drop(displaced);
         result
+    }
+
+    /// False means the owner must register for Bulk credit before releasing the scope.
+    fn send_cpu_batch(
+        &self,
+        scope: &PacketScope,
+        inner: &mut Inner,
+        payloads: &[&[u8]],
+        client: SocketAddr,
+        sent: &mut BatchSend,
+    ) -> io::Result<bool> {
+        let current = scope.binding();
+        if self.binding != current || current & 1 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                AuxiliaryBindingRetired,
+            ));
+        }
+        if inner.custody.closing || inner.custody.aborted || inner.custody.finished {
+            return Err(closed());
+        }
+        if self.packet_source.is_none() && inner.custody.source_work.is_host() {
+            return Err(invalid("Host output requires original source"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
+            inner.remember_peer(peer);
+        }
+        let context = self.source_context();
+        while sent.accepted < payloads.len() {
+            let Some(lease) = inner.reserve_output(TxClass::Bulk)? else {
+                return Ok(false);
+            };
+            let rest = &payloads[sent.accepted..];
+            let (n, bytes) = inner.udp_prefix(client, rest, context.is_none());
+            let send = |inner: &mut Inner, lease| {
+                inner.send_run(lease, self.source, client, &rest[..n], context)
+            };
+            #[cfg(packet_datapath)]
+            if let Some(shared) = scope.0.local.get() {
+                inner.retry_on_udp_busy(
+                    lease,
+                    shared,
+                    |shared| {
+                        shared.pool.drain();
+                        shared.drain_reply_cache();
+                    },
+                    |inner, lease, _| send(inner, lease),
+                )?;
+            } else {
+                send(inner, lease)?;
+            }
+            #[cfg(not(packet_datapath))]
+            send(inner, lease)?;
+            sent.accepted += n;
+            sent.bytes += bytes;
+        }
+        Ok(true)
     }
 }
 

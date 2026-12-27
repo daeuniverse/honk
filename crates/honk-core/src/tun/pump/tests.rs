@@ -1,9 +1,15 @@
 use super::*;
+use honk_netstack::MemoryBudget;
 use honk_netstack::TxCaps;
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::task::{Wake, Waker};
+use std::{future::poll_fn, os::fd::OwnedFd, time::Duration};
 
 mod vnet_scatter;
 
@@ -133,102 +139,6 @@ fn bare_writev_sends_one_exact_record_and_rejects_offload() {
         .kind(),
         io::ErrorKind::WriteZero
     );
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let budget = MemoryBudget::new(24 << 20);
-        let (scope, owner) = crate::control::netstack::capture_scope_with_output(
-            1500,
-            1,
-            64,
-            1500,
-            TxCaps::NONE,
-            honk_netstack::CongestionControl::Cubic,
-            &budget,
-        )
-        .unwrap();
-        let (endpoints, joined, mut drivers) =
-            crate::tun::tests::start_driven_scopes(vec![(scope.clone(), owner)]).await;
-        let gate = Arc::new(AtomicBool::new(true));
-        let (fd, mut peer) = pair();
-        let mut pump = TunPump::from_fd(
-            fd,
-            1500,
-            drivers.pop().unwrap(),
-            endpoints,
-            scope.scope(),
-            gate.clone(),
-            &budget,
-        )
-        .unwrap();
-        assert!(pump.direct_fence.is_some() && pump.drivers[0].tun_direct_udp_ready());
-        assert_eq!(pump.rx.bytes.len(), 1501);
-        assert!(
-            budget.limit() - budget.used() >= 4 << 20,
-            "mobile flow headroom exhausted: {}",
-            budget.used()
-        );
-        use nix::fcntl::{FcntlArg, OFlag, fcntl};
-        assert!(
-            OFlag::from_bits_retain(
-                fcntl(pump.io.as_ref().unwrap().get_ref(), FcntlArg::F_GETFL).unwrap()
-            )
-            .contains(OFlag::O_NONBLOCK)
-        );
-        peer.write_all(b"invalid").unwrap();
-        for v6 in [false, true] {
-            let mut packet = datagram(v6, b"body");
-            *packet.last_mut().unwrap() ^= 1;
-            peer.write_all(&packet).unwrap()
-        }
-        let before = scope.stats().unwrap();
-        let sentinel = tokio::time::Instant::now() + Duration::from_secs(60);
-        let timer = Some(tokio::time::sleep_until(sentinel));
-        tokio::pin!(timer);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(matches!(
-            pump.poll_with::<()>(
-                &mut cx,
-                timer.as_mut(),
-                false,
-                true,
-                |_, _| unreachable!(),
-                |_, _, _, _, _, _, _| unreachable!()
-            ),
-            Poll::Ready(Ok(()))
-        ));
-        assert_eq!(timer.as_ref().as_pin_ref().unwrap().deadline(), sentinel);
-        poll_fn(|cx| {
-            if let Poll::Ready(r) = pump.poll_turn(cx, timer.as_mut()) {
-                r?;
-            }
-            let stats = scope.stats().unwrap();
-            if stats.rx_packets >= before.rx_packets + 2 {
-                Poll::Ready(Ok::<_, anyhow::Error>(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(pump.rx.malformed, 1);
-        assert_eq!(
-            scope.stats().unwrap().drops[honk_netstack::DropReason::Checksum as usize]
-                - before.drops[honk_netstack::DropReason::Checksum as usize],
-            2
-        );
-        pump.shutdown().await.unwrap();
-        joined.run().await.unwrap();
-        assert!(!gate.load(Ordering::Acquire));
-        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
-        drop(scope);
-        assert_eq!(budget.used(), 0);
-    })
-    .await
-    .expect("bare packet pump failed to finish");
 }
 
 #[cfg(target_os = "linux")]
@@ -383,16 +293,16 @@ async fn later_deadline_replaces_the_short_sleep_without_a_stale_wake() {
 }
 
 #[cfg(target_os = "linux")]
-struct BarePump {
+struct OutputFixture {
     budget: Arc<MemoryBudget>,
     scope: crate::control::netstack::PacketScope,
-    pump: TunPump<false>,
-    peer: UnixStream,
+    drivers: Vec<PacketDriver>,
+    endpoints: PacketEndpoints,
     joined: crate::control::packet_endpoint::PacketEndpointOwner,
 }
 
 #[cfg(target_os = "linux")]
-impl BarePump {
+impl OutputFixture {
     async fn start() -> Self {
         let budget = MemoryBudget::new(24 << 20);
         let (scope, owner) = crate::control::netstack::capture_scope_with_output(
@@ -407,257 +317,31 @@ impl BarePump {
         .unwrap();
         let (endpoints, joined, mut drivers) =
             crate::tun::tests::start_driven_scopes(vec![(scope.clone(), owner)]).await;
-        let (fd, peer) = pair();
-        let pump = TunPump::from_fd(
-            fd,
-            1500,
-            drivers.pop().unwrap(),
-            endpoints,
-            scope.scope(),
-            Arc::new(AtomicBool::new(true)),
-            &budget,
-        )
-        .unwrap();
+        for driver in &mut drivers {
+            driver.prepare_tun_output().unwrap();
+        }
         Self {
             budget,
             scope,
-            pump,
-            peer,
+            drivers,
+            endpoints,
             joined,
         }
     }
 
     async fn finish(self) {
-        self.pump.shutdown().await.unwrap();
-        self.joined.run().await.unwrap();
-        drop((self.peer, self.scope));
-        assert_eq!(self.budget.used(), 0);
-    }
-}
-
-fn rx_pair() -> (AsyncFd<OwnedFd>, UnixStream) {
-    let (fd, peer) = pair();
-    let reader = UnixStream::from(fd);
-    reader.set_nonblocking(true).unwrap();
-    let io = crate::control::direct_io::epoll::register_readable(reader.into()).unwrap();
-    (io, peer)
-}
-
-fn rx_batch(
-    io: &AsyncFd<OwnedFd>,
-    cx: &mut Context<'_>,
-    active: bool,
-    mut read: impl FnMut(RawFd, &mut [u8]) -> io::Result<usize>,
-) -> (bool, usize) {
-    let packet = datagram(false, b"rx");
-    let mut delivered = 0;
-    let (more, any) = ReceiveBuffer::new(1501, false)
-        .read_batch::<false, _, _>(
-            io,
-            cx,
-            pump_now::<false>(),
-            active,
-            || true,
-            |fd, buf| read(fd, buf).map(|n| Some((n, ()))),
-            |(), bytes, _| {
-                assert_eq!(bytes, packet);
-                delivered += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-    assert_eq!(any, delivered != 0);
-    (more, delivered)
-}
-
-#[tokio::test]
-async fn active_rx_reads_before_tokio_observes_the_packet() {
-    let (io, mut peer) = rx_pair();
-    let mut cx = Context::from_waker(Waker::noop());
-    peer.write_all(&datagram(false, b"rx")).unwrap();
-    assert!(io.poll_read_ready(&mut cx).is_pending());
-    assert_eq!(
-        rx_batch(&io, &mut cx, false, |_, _| unreachable!()),
-        (false, 0)
-    );
-    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 1));
-}
-
-#[tokio::test]
-async fn active_rx_retries_the_blocked_read_before_clearing_a_stale_edge() {
-    let (io, mut peer) = rx_pair();
-    peer.write_all(b"old").unwrap();
-    io.readable().await.unwrap().retain_ready();
-    assert_eq!(read_packet(io.as_raw_fd(), &mut [0; 3]).unwrap(), 3);
-    let (flag, waker) = deadline_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut first = true;
-    let result = rx_batch(&io, &mut cx, true, |fd, buf| {
-        let result = read_packet(fd, buf);
-        if first {
-            assert_eq!(
-                result.as_ref().unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            peer.write_all(&datagram(false, b"rx"))?;
-            first = false;
-        }
-        result
-    });
-    assert_eq!(result, (false, 1));
-    assert!(futures::FutureExt::now_or_never(io.readable()).is_none());
-    peer.write_all(&datagram(false, b"rx")).unwrap();
-    io.readable().await.unwrap().retain_ready();
-    assert!(flag.0.load(Ordering::Acquire));
-    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 1));
-}
-
-#[tokio::test(start_paused = true)]
-async fn active_rx_defers_a_stale_guard_at_the_batch_limit() {
-    let (io, mut peer) = rx_pair();
-    for _ in 1..BATCH {
-        peer.write_all(&datagram(false, b"rx")).unwrap();
-    }
-    io.readable().await.unwrap().retain_ready();
-    let mut cx = Context::from_waker(Waker::noop());
-    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (true, BATCH - 1));
-    assert!(io.poll_read_ready(&mut cx).is_ready());
-    assert_eq!(rx_batch(&io, &mut cx, true, read_packet), (false, 0));
-    assert!(io.poll_read_ready(&mut cx).is_pending());
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
-async fn active_pump_wakes_on_one_tun_record_or_one_direct_reply() {
-    fn park(pump: &mut TunPump<false>, cx: &mut Context<'_>) {
-        let mut timer = std::pin::pin!(None);
-        for _ in 0..BATCH {
-            match pump.poll_turn(cx, timer.as_mut()) {
-                Poll::Ready(result) => result.unwrap(),
-                Poll::Pending => return,
-            }
-        }
-        panic!("idle pump did not park");
-    }
-
-    let mut fixture = BarePump::start().await;
-    let pump = &mut fixture.pump;
-    assert!(!pump.active_rx);
-    pump.active_rx = true;
-    pump.drivers[0].enable_tun_direct_active_poll();
-    let (flow, _) = crate::control::netstack::tests::handshake(
-        &fixture.scope,
-        pump_now::<false>(),
-        "192.0.2.1:41000".parse().unwrap(),
-        90,
-    );
-    let (mut observer, mut upstream, socket) = flow.connect_tun_peer(&fixture.budget);
-    for direct in [false, true] {
-        let (flag, waker) = deadline_waker();
-        park(pump, &mut Context::from_waker(&waker));
-        assert!(!flag.0.load(Ordering::Acquire));
-        if direct {
-            upstream.write_all(b"x").unwrap();
-            crate::control::direct_io::tcp::tests::wait_for_fd(socket, libc::POLLIN);
-        } else {
-            fixture.peer.write_all(b"malformed").unwrap();
-        }
-        // No timer survives park(), and no owner poll runs until the wake.
-        for _ in 0..BATCH {
-            tokio::task::yield_now().await;
-            if flag.0.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        assert!(flag.0.load(Ordering::Acquire), "lost wake: direct={direct}");
-    }
-    assert_eq!(pump.rx.malformed, 1);
-    let mut cx = Context::from_waker(Waker::noop());
-    park(pump, &mut cx);
-    assert!(matches!(observer.poll_update(&mut cx), Poll::Ready((s, None)) if s.download == 1));
-    drop((flow, observer, upstream));
-    fixture.finish().await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
-async fn bare_tun_ready_io_yields_to_concurrent_timer() {
-    let BarePump {
-        budget,
-        scope,
-        mut pump,
-        mut peer,
-        joined,
-    } = BarePump::start().await;
-    peer.set_nonblocking(true).unwrap();
-    let packet = datagram(false, b"coop-ready");
-    for _ in 0..=BATCH {
-        if peer.write(&packet).is_err() {
-            break;
-        }
-    }
-    let started = Arc::new(tokio::sync::Notify::new());
-    let started_tx = Arc::clone(&started);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
-    let pump_task = tokio::spawn(async move {
-        let timer = None;
-        tokio::pin!(timer);
-        let mut notified = false;
+        let mut drivers = self.drivers;
+        self.endpoints.close();
+        let mut joined = std::pin::pin!(self.joined.run());
         poll_fn(|cx| {
-            poll_turns(cx, |cx| {
-                if stop_flag.load(Ordering::Acquire) {
-                    return Poll::Ready(Some(Ok::<_, anyhow::Error>(())));
-                }
-                for _ in 0..=BATCH {
-                    if peer.write(&packet).is_err() {
-                        break;
-                    }
-                }
-                let res = pump.poll_turn(cx, timer.as_mut());
-                if res.is_ready() && !notified {
-                    notified = true;
-                    started_tx.notify_one();
-                }
-                res.map(|res| match res {
-                    Ok(()) => None,
-                    Err(e) => Some(Err(e)),
-                })
-            })
+            drivers[0].service_closing(cx, Instant::now());
+            joined.as_mut().poll(cx)
         })
         .await
         .unwrap();
-        (pump, peer)
-    });
-    let timer_done = Arc::new(AtomicBool::new(false));
-    let done_flag = Arc::clone(&timer_done);
-    let sleep = tokio::time::sleep(Duration::from_millis(20));
-    let timer_task = tokio::spawn(async move {
-        sleep.await;
-        done_flag.store(true, Ordering::Release);
-    });
-    started.notified().await;
-    assert!(
-        scope.stats().unwrap().rx_packets > 0,
-        "pump did not process ready RX packets before cooperative yield"
-    );
-    tokio::time::advance(Duration::from_millis(20)).await;
-    timer_task.await.unwrap();
-    assert!(
-        timer_done.load(Ordering::Acquire),
-        "ready TUN pump starved concurrent 20ms timer on current_thread runtime"
-    );
-    stop.store(true, Ordering::Release);
-    let (pump, peer) = pump_task.await.unwrap();
-    BarePump {
-        budget,
-        scope,
-        pump,
-        peer,
-        joined,
+        drop((drivers, self.scope, self.endpoints));
+        assert_eq!(self.budget.used(), 0);
     }
-    .finish()
-    .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -670,7 +354,7 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
     // Part 1: Verify ENOBUFS drops do NOT inflate scope tx_packets on BOTH !staged
     // and staged write paths, and bound each turn at ENOBUFS_STREAK_LIMIT while arming pressure_retry.
     for staged in [false, true] {
-        let mut f = BarePump::start().await;
+        let mut f = OutputFixture::start().await;
         let accepted = staged.then(|| {
             let mut syn = [0u8; 128];
             let len = wire::tcp::emit_packet(
@@ -690,7 +374,8 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
                 [&[][..], &[]],
             )
             .unwrap();
-            f.scope.receive(&syn[..len], pump_now::<false>());
+            f.scope
+                .receive(&syn[..len], tokio::time::Instant::now().into_std());
             f.scope.poll_accept().expect("staged flow must accept SYN")
         });
         let expected_remaining = if staged { 11 } else { 10 } - u64::from(ENOBUFS_STREAK_LIMIT);
@@ -700,14 +385,15 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
         for _ in 0..10 {
             sender.send_to(b"reply", client).await.unwrap();
         }
-        let now = pump_now::<false>();
+        let now = Instant::now();
         let mut first_group = 0;
         let mut pressure_retry = None;
-        f.pump.drivers[0].begin_turn(now);
+        let mut pressure_streak = 0;
+        f.drivers[0].begin_turn(now);
         let more = write_output_turn::<false>(
-            &mut f.pump.drivers,
+            &mut f.drivers,
             &mut first_group,
-            Some(&mut pressure_retry),
+            Some((&mut pressure_retry, &mut pressure_streak)),
             now,
             || true,
             |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
@@ -715,16 +401,13 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
         .unwrap();
         let mut noop = Context::from_waker(Waker::noop());
         assert!(
-            !more
-                && !f.pump.drivers[0].finish_tun_turn(
-                    &mut noop,
-                    now,
-                    more,
-                    pressure_retry.is_some()
-                ),
+            !more && !f.drivers[0].finish_tun_turn(&mut noop, now, more, pressure_retry.is_some()),
             "outputs_deferred must suppress rescan spin"
         );
-        assert_eq!(pressure_retry, Some(now + PRESSURE_RETRY_DELAY));
+        assert!(
+            (now + PRESSURE_RETRY_DELAY..=Instant::now() + PRESSURE_RETRY_DELAY)
+                .contains(&pressure_retry.unwrap())
+        );
         assert_eq!(
             crate::stats::tun_write_pressure_drops() - before_drops,
             u64::from(ENOBUFS_STREAK_LIMIT),
@@ -736,9 +419,9 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
             "staged={staged}: ENOBUFS drops must be subtracted from tx_packets"
         );
         let mut sent = 0u64;
-        f.pump.drivers[0].begin_turn(now);
+        f.drivers[0].begin_turn(now);
         let _ = write_output_turn::<false>(
-            &mut f.pump.drivers,
+            &mut f.drivers,
             &mut first_group,
             None,
             now,
@@ -749,7 +432,7 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
             },
         )
         .unwrap();
-        let _ = f.pump.drivers[0].finish_tun_turn(&mut noop, now, false, false);
+        let _ = f.drivers[0].finish_tun_turn(&mut noop, now, false, false);
         assert_eq!(sent, expected_remaining);
         assert_eq!(
             f.scope.stats().unwrap().tx_packets - before_tx,
@@ -759,78 +442,6 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
         drop((accepted, sender));
         f.finish().await;
     }
-
-    // Part 2: Across a 50ms ENOBUFS storm on TunPump<false>, drops stay bounded,
-    // backoff parks Poll::Pending, and RX packets drain immediately during TX backoff.
-    let mut f = BarePump::start().await;
-    let sender = f.scope.datagram_sender(server);
-    let rx_packet = datagram(false, b"rx-during-enobufs");
-    let before_drops = crate::stats::tun_write_pressure_drops();
-    let before_tx = f.scope.stats().unwrap().tx_packets;
-    let before_rx = f.scope.stats().unwrap().rx_packets;
-    let timer = None;
-    tokio::pin!(timer);
-    let (flag, waker) = deadline_waker();
-    let mut cx = Context::from_waker(&waker);
-    sender.send_to(b"backlog", client).await.unwrap();
-    for step in 0..50u64 {
-        for _ in 0..ENOBUFS_STREAK_LIMIT {
-            sender.send_to(b"storm", client).await.unwrap();
-        }
-        let now = pump_now::<false>();
-        f.pump.drivers[0].begin_turn(now);
-        let more = write_output_turn::<false>(
-            &mut f.pump.drivers,
-            &mut f.pump.first_group,
-            Some(&mut f.pump.pressure_retry),
-            now,
-            || true,
-            |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
-        )
-        .unwrap();
-        assert!(!more && f.pump.pressure_retry == Some(now + PRESSURE_RETRY_DELAY));
-        assert!(!f.pump.drivers[0].finish_tun_turn(&mut cx, now, false, true));
-
-        let expected_rx = before_rx + step + 1;
-        f.peer.write_all(&rx_packet).unwrap();
-        poll_fn(|cx| {
-            let _ = f.pump.poll_turn(cx, timer.as_mut());
-            if f.scope.stats().unwrap().rx_packets >= expected_rx {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        assert!(
-            f.pump.pressure_retry.is_some(),
-            "RX drain must not clear active ENOBUFS TX backoff early"
-        );
-        flag.0.store(false, Ordering::Release);
-        assert!(
-            f.pump.poll_turn(&mut cx, timer.as_mut()).is_pending(),
-            "backed-off pump spun Ready instead of parking during ENOBUFS backoff"
-        );
-        tokio::time::advance(PRESSURE_RETRY_DELAY).await;
-        tokio::task::yield_now().await;
-        assert!(
-            flag.0.load(Ordering::Acquire),
-            "pressure_retry timer failed to wake pump after 1ms backoff"
-        );
-        f.pump.pressure_retry = None;
-    }
-    assert_eq!(
-        crate::stats::tun_write_pressure_drops() - before_drops,
-        50 * u64::from(ENOBUFS_STREAK_LIMIT)
-    );
-    assert_eq!(f.scope.stats().unwrap().rx_packets - before_rx, 50);
-    assert_eq!(
-        f.scope.stats().unwrap().tx_packets - before_tx,
-        1,
-        "200 ENOBUFS drops must contribute 0 to tx_packets (only the 1 queued frame counts)"
-    );
-    drop(sender);
-    f.finish().await;
 }
 
 #[cfg(target_os = "linux")]
@@ -839,7 +450,7 @@ async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling()
     let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
     let client: std::net::SocketAddr = "192.0.2.7:41001".parse().unwrap();
     let server: std::net::SocketAddr = "198.51.100.9:53".parse().unwrap();
-    let mut f = BarePump::start().await;
+    let mut f = OutputFixture::start().await;
     let sender = f.scope.datagram_sender(server);
     let queued = usize::from(ENOBUFS_STREAK_LIMIT) + 3;
     for _ in 0..queued {
@@ -848,9 +459,9 @@ async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling()
     let before_drops = crate::stats::tun_write_pressure_drops();
     let now = Instant::now();
     let mut first_group = 0;
-    f.pump.drivers[0].begin_turn(now);
+    f.drivers[0].begin_turn(now);
     let more = write_output_turn::<true>(
-        &mut f.pump.drivers,
+        &mut f.drivers,
         &mut first_group,
         None,
         now,
@@ -867,12 +478,12 @@ async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling()
         u64::from(ENOBUFS_STREAK_LIMIT)
     );
     let mut noop = Context::from_waker(Waker::noop());
-    let _ = f.pump.drivers[0].finish_tun_turn(&mut noop, now, more, false);
+    let _ = f.drivers[0].finish_tun_turn(&mut noop, now, more, false);
 
     let mut delivered = 0usize;
-    f.pump.drivers[0].begin_turn(now);
+    f.drivers[0].begin_turn(now);
     let _ = write_output_turn::<true>(
-        &mut f.pump.drivers,
+        &mut f.drivers,
         &mut first_group,
         None,
         now,
@@ -883,7 +494,7 @@ async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling()
         },
     )
     .unwrap();
-    let _ = f.pump.drivers[0].finish_tun_turn(&mut noop, now, false, false);
+    let _ = f.drivers[0].finish_tun_turn(&mut noop, now, false, false);
     assert_eq!(delivered, queued - usize::from(ENOBUFS_STREAK_LIMIT));
     drop(sender);
     f.finish().await;

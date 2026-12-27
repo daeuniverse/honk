@@ -23,7 +23,13 @@ fn connect(stack: &mut Stack) -> FlowId {
 }
 
 pub(crate) fn new_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
-    DirectReactor::new(max_slots, |bytes| budget.reserve(bytes)).unwrap()
+    DirectReactor::new_unbound(max_slots, |bytes| budget.reserve(bytes)).unwrap()
+}
+fn bound_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
+    let epoll = Arc::new(EpollFd::create(budget.reserve(FD_BYTES).unwrap()).unwrap());
+    let mut reactor = new_reactor(max_slots, budget);
+    reactor.bind_worker_epoll(epoll, 0).unwrap();
+    reactor
 }
 
 pub(crate) fn attach_flow(
@@ -97,41 +103,45 @@ fn expect_update(observer: &mut DirectObserver) -> (DirectSnapshot, Option<Direc
     update
 }
 
-fn owned_notification(reactor: &DirectReactor) -> &AsyncFd<OwnedFd> {
-    let ReactorEpoll::Owned {
-        notification: Some(notification),
-        ..
-    } = &reactor.epoll
-    else {
-        panic!("expected a registered standalone epoll");
-    };
-    notification
+use honk_io::epoll::FD_BYTES;
+fn dispatch(reactor: &mut DirectReactor) -> usize {
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
+    let n = reactor
+        .epoll
+        .as_ref()
+        .unwrap()
+        .fd
+        .wait_nonblocking(&mut events)
+        .unwrap();
+    for event in &events[..n] {
+        reactor.socket_ready(event.u64, event.events);
+    }
+    n
 }
-
-fn owned_kernel_ready(reactor: &DirectReactor) -> bool {
-    matches!(
-        reactor.epoll,
-        ReactorEpoll::Owned {
-            kernel_ready: true,
-            ..
-        }
-    )
+fn ready(reactor: &mut DirectReactor, cx: &mut Context<'_>) -> bool {
+    if reactor.epoll_waiters() != 0 {
+        dispatch(reactor);
+    }
+    if !reactor.has_pending_work() {
+        cx.waker().wake_by_ref();
+    }
+    reactor.has_pending_work()
 }
-
 #[test]
 fn stale_epoll_ready_and_abort_do_not_schedule_a_reused_slot() {
     let (mut client, old_client, mut stack, old, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (attachment, mut first, mut peer, _) = attach(&budget);
     let stale = attach_flow(&mut reactor, old, attachment, now);
     let token = reactor
         .epoll
+        .as_ref()
+        .unwrap()
         .token(reactor.slots[stale.index].watch_generation, stale.index);
     reactor.abort(stale);
     assert_eq!(reactor.live_index(stale), None);
     assert_eq!(reactor.epoll_waiters, 0);
-    assert!(!owned_kernel_ready(&reactor));
     assert!(matches!(
         expect_update(&mut first).1,
         Some(DirectOutcome::Cancelled)
@@ -193,7 +203,7 @@ fn stale_epoll_ready_and_abort_do_not_schedule_a_reused_slot() {
 fn exhausted_software_generation_retires_the_slot() {
     let mut stack = client();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(2, &budget);
+    let mut reactor = bound_reactor(2, &budget);
     let now = Instant::now();
     reactor.slots[0].generation = u64::MAX - 1;
     let (attachment, _, _, _) = attach(&budget);
@@ -216,7 +226,7 @@ fn exhausted_software_generation_retires_the_slot() {
 fn close_discards_ready_entries_and_cancels_the_remaining_pump() {
     let mut stack = client();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(2, &budget);
+    let mut reactor = bound_reactor(2, &budget);
     let now = Instant::now();
     let old = connect(&mut stack);
     let (first, _, _first_peer, _) = attach(&budget);
@@ -315,7 +325,7 @@ fn mark_stack_events(
 async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
     let (mut client, client_id, mut server, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (a, mut observer, mut peer, counters) = attach(&budget);
     let handle = attach_flow(&mut reactor, id, a, now);
     let request = b"complete request before FIN";
@@ -336,13 +346,13 @@ async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
     let response = (0..(24 << 10)).map(|i| (i % 193) as u8).collect::<Vec<_>>();
     // Arm the real aggregate AsyncFd before the upstream supplies any response.
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    reactor.poll_ready(&mut cx).unwrap();
+    ready(&mut reactor, &mut cx);
     peer.write_all(&response).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
         poll_fn(|cx| {
-            while reactor.poll_ready(cx).unwrap() {
+            while ready(&mut reactor, cx) {
                 reactor.service(&mut server, now).unwrap();
                 if counters.download.load(Ordering::Relaxed) > 0 {
                     return Poll::Ready(());
@@ -374,7 +384,7 @@ async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
         }
         transfer(&mut client, &mut server, now);
         mark_stack_events(&mut server, &mut reactor, (id, handle));
-        reactor.poll_ready(&mut cx).unwrap();
+        ready(&mut reactor, &mut cx);
         reactor.service(&mut server, now).unwrap();
         if eof {
             break;
@@ -397,14 +407,14 @@ async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
 async fn upstream_fin_allows_client_to_finish_its_request() {
     let (mut client, client_id, mut server, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (a, mut observer, mut peer, _) = attach(&budget);
     peer.shutdown(Shutdown::Write).unwrap();
     let handle = attach_flow(&mut reactor, id, a, now);
     tokio::time::timeout(
         Duration::from_secs(2),
         poll_fn(|cx| {
-            while reactor.poll_ready(cx).unwrap() {
+            while ready(&mut reactor, cx) {
                 reactor.service(&mut server, now).unwrap();
                 if reactor.deadline().is_some() {
                     return Poll::Ready(());
@@ -441,7 +451,7 @@ async fn upstream_fin_allows_client_to_finish_its_request() {
 async fn preconsumption_refusal_returns_the_same_connected_socket() {
     let mut stack = client();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (active, _active_observer, _active_peer, _) = attach(&budget);
     let now = Instant::now();
     assert!(reactor.attach(connect(&mut stack), active, now).is_ok());
@@ -473,7 +483,7 @@ async fn reset_retains_original_error_and_socket_side() {
     for client_reset in [true, false] {
         let (mut client, client_id, mut server, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = new_reactor(1, &budget);
+        let mut reactor = bound_reactor(1, &budget);
         let (a, mut observer, peer, _) = attach(&budget);
         let handle = attach_flow(&mut reactor, id, a, now);
         if client_reset {
@@ -494,7 +504,7 @@ async fn reset_retains_original_error_and_socket_side() {
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
             poll_fn(|cx| {
-                while reactor.poll_ready(cx).unwrap() {
+                while ready(&mut reactor, cx) {
                     reactor.service(&mut server, now).unwrap();
                 }
                 loop {
@@ -532,7 +542,7 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
     for observe_live in [false, true] {
         let (mut client, client_id, mut server, id, stack_now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = new_reactor(1, &budget);
+        let mut reactor = bound_reactor(1, &budget);
         let (attach, mut observer, mut peer, counters) =
             attach_with_live_observation(&budget, observe_live);
         let started = stack_now.max(Instant::now());
@@ -628,7 +638,7 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
 fn drain_arm_and_renewal_allow_full_idle_time_after_an_old_turn() {
     let (mut client, client_id, mut server, id, mut stack_now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (attach, mut observer, mut peer, _) = attach_with_live_observation(&budget, false);
     let old_turn = Instant::now() - Duration::from_secs(1);
     peer.shutdown(Shutdown::Write).unwrap();
@@ -636,6 +646,7 @@ fn drain_arm_and_renewal_allow_full_idle_time_after_an_old_turn() {
     let handle = attach_flow(&mut reactor, id, attach, old_turn);
     assert!(expect_update(&mut observer).0.attached);
 
+    dispatch(&mut reactor);
     let before_fin = Instant::now();
     reactor.service(&mut server, old_turn).unwrap();
     let after_fin = Instant::now();
@@ -673,7 +684,7 @@ async fn upstream_reset_while_client_fin_and_stack_credit_held() {
     for release_credit in [false, true] {
         let (mut client, client_id, mut server, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = new_reactor(1, &budget);
+        let mut reactor = bound_reactor(1, &budget);
         let (attach, mut observer, mut peer, counters) = attach(&budget);
         let handle = attach_flow(&mut reactor, id, attach, now);
         client.tcp_shutdown(client_id).unwrap();
@@ -692,7 +703,7 @@ async fn upstream_reset_while_client_fin_and_stack_credit_held() {
         tokio::time::timeout(
             Duration::from_secs(2),
             poll_fn(|cx| {
-                while reactor.poll_ready(cx).unwrap() {
+                while ready(&mut reactor, cx) {
                     reactor.service(&mut server, now).unwrap();
                     if counters.download.load(Ordering::Relaxed) == 4096 {
                         return Poll::Ready(());
@@ -718,18 +729,8 @@ async fn upstream_reset_while_client_fin_and_stack_credit_held() {
         drop(peer);
         // Wait for the real error without clearing SO_ERROR or touching the buffered byte.
         wait_for_fd(pump.socket.as_raw_fd(), libc::POLLERR);
-        {
-            // Retain the real outer readiness while no pump can use a socket event.
-            let notifier = owned_notification(&reactor);
-            let _ready = tokio::time::timeout(Duration::from_secs(2), notifier.readable())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(!reactor.poll_ready(&mut cx).unwrap());
         assert!(!reactor.service(&mut server, now).unwrap());
-        wait_for_fd(reactor.epoll.as_raw_fd(), libc::POLLIN);
+        wait_for_fd(reactor.epoll.as_ref().unwrap().fd.as_raw_fd(), libc::POLLIN);
         assert!(
             reactor.live_index(handle).is_some(),
             "credit pressure must preserve the buffered byte"
@@ -772,5 +773,14 @@ async fn upstream_reset_while_client_fin_and_stack_credit_held() {
                 .poll_update(&mut Context::from_waker(futures::task::noop_waker_ref()))
                 .is_pending()
         );
+    }
+}
+
+// XDP's shared-dispatch fixture checks software readiness without consuming another
+// realm's kernel events. Only the worker may read this epoll descriptor.
+impl DirectReactor {
+    pub(crate) fn poll_ready(&self, _: &mut Context<'_>) -> io::Result<bool> {
+        self.epoll.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        Ok(self.has_pending_work())
     }
 }

@@ -6,6 +6,7 @@ use crate::control::packet_endpoint::{PacketEndpointOwner, PacketEndpoints};
 use crate::test_support::{Socks5Relay, socks5_chain, socks5_relay};
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
 use honk_datapath::{ScopeId, buffer::TxClass};
+use honk_io::epoll::Poller;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -26,6 +27,7 @@ struct WorkerWire {
     endpoints: PacketEndpoints,
     driver: PacketDriver,
     peers: Option<Arc<PeerAuthority>>,
+    poller: Option<Poller>,
     client: Stack,
     hold_bulk: bool,
     held: Option<OutputLease>,
@@ -36,6 +38,7 @@ impl WorkerWire {
         plane: ControlPlane,
         plain: bool,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Arc<MemoryBudget>)> {
+        let capacity = plane.resource_budget.udp_endpoints.min(4);
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = if plain {
             capture_tun_realm(
@@ -50,13 +53,18 @@ impl WorkerWire {
         };
         let admission = Arc::new(AtomicBool::new(false));
         realm.install_admission_fence(Arc::clone(&admission))?;
-        let (endpoints, mut owner, mut drivers) =
-            PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
-                .await?;
+        let (endpoints, mut owner, mut drivers) = PacketEndpoints::start_driven(
+            plane,
+            vec![(realm, owners)],
+            capacity,
+            None,
+            ScopeId::HOST,
+        )
+        .await?;
         let mut driver = drivers.pop().unwrap();
+        let poller = Some(Poller::new(&budget, 0)?);
         let peers = if plain {
-            PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)?
-                .expect("TUN Direct funded");
+            drop(driver.make_local_tun(1)?);
             None
         } else {
             driver.make_local(1)?;
@@ -66,13 +74,13 @@ impl WorkerWire {
                 &budget,
             )?)
         };
-        let mut client_config = honk_netstack::Config::new([61; 32]);
-        client_config.local_v4 = Some("10.0.0.2".parse()?);
+        driver.bind_worker_epoll(poller.as_ref().unwrap().fd.clone(), 0, None)?;
         let mut wire = Self {
             endpoints,
             driver,
             peers,
-            client: Stack::new(client_config, Instant::now()),
+            poller,
+            client: Self::client(Instant::now()),
             hold_bulk: false,
             held: None,
         };
@@ -82,12 +90,14 @@ impl WorkerWire {
         Ok((wire, owner, budget))
     }
 
+    fn client(epoch: Instant) -> Stack {
+        let mut config = honk_netstack::Config::new([61; 32]);
+        config.local_v4 = Some("10.0.0.2".parse().unwrap());
+        Stack::new(config, epoch)
+    }
+
     fn attached(&self, source: SocketAddr, destination: SocketAddr) -> bool {
-        if self.peers.is_some() {
-            self.driver.local_direct_attached(source, destination)
-        } else {
-            self.driver.tun_direct_attached()
-        }
+        self.driver.local_direct_attached(source, destination)
     }
 
     fn pump(&mut self) -> anyhow::Result<()> {
@@ -98,13 +108,17 @@ impl WorkerWire {
         let mut probes = 0;
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         if self.endpoints.is_closing() {
-            self.driver.close_tun_direct();
             self.driver.service_closing(&mut cx, now);
             return Ok(0);
         }
         let scope = self.driver.scope();
-        if self.peers.is_some() {
-            self.driver.poll_local_io(&mut cx, now)?;
+        if let Some(poll) = &self.poller {
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
+            let n = poll.poll_nonblocking(&mut events)?;
+            for event in &events[..n] {
+                self.driver.direct_socket_ready(event.u64, event.events);
+            }
+            self.driver.poll_local_io_sync(&mut cx, now)?;
         }
         self.client.handle_timeout(now);
         let mut packet = [0; 2048];
@@ -119,10 +133,14 @@ impl WorkerWire {
                     |source, pending| peers.retain(scope, source, LAN_PATH, now, pending),
                 )?;
             } else {
-                self.endpoints.receive(scope, &packet[..len], now)?;
+                self.endpoints.receive_local_tun_on(
+                    &mut self.driver,
+                    &packet[..len],
+                    honk_netstack::RxMeta::VERIFY,
+                    now,
+                )?;
             }
         }
-        self.driver.service_tun_direct(&mut cx, now)?;
         self.driver.service(&mut cx, now);
         for class in [TxClass::Control, TxClass::Bulk] {
             let mut batch = [None];
@@ -428,7 +446,7 @@ async fn plain_tun_refusal_relays_once_with_one_first_reply() -> anyhow::Result<
 }
 
 async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> anyhow::Result<()> {
-    let direct_attached = matches!(route, WorkerRoute::Direct) && prefix.is_empty();
+    let direct_attached = matches!(route, WorkerRoute::Direct);
     let exits = match route {
         WorkerRoute::Chain(front, land) => Some((front, land)),
         _ => None,
@@ -501,7 +519,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         .map_err(|error| anyhow::anyhow!("packet client connect: {error:?}"))?;
     if matches!(route, WorkerRoute::DirectRefused) {
         if plain {
-            wire.driver.refuse_tun_direct_for_test();
+            wire.driver.close_local_direct();
         } else {
             while !wire.driver.has_submitted_direct() {
                 wire.pump()?;
@@ -610,6 +628,191 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
     }
     drop((wire, handle));
     drop(native);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_tun_direct_permit_follows_both_eofs_not_retirement() -> anyhow::Result<()> {
+    for path in [
+        "xdp", "fallback", "timeout", "cancel", "shutdown", "direct", "reopen",
+    ] {
+        tokio::time::timeout(RELAY_WAIT, direct_permit(path)).await??;
+    }
+    Ok(())
+}
+
+async fn direct_permit(path: &str) -> anyhow::Result<()> {
+    use crate::connection_tracker::{CloseOutcome, ConnectionFilter};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dst = listener.local_addr()?;
+    let mut plane = plane(config())?;
+    // No idle non-TCP headroom to borrow from the descriptor scaler.
+    let resources = &mut plane.resource_budget;
+    resources.active_tcp_flows = 1;
+    resources.tcp_pool_entries = 0;
+    resources.udp_endpoints = 1;
+    resources.fixed_reserve = 0;
+    resources.transient_dials = 1;
+    resources.dns_sockets = 0;
+    resources.vless_carriers = 0;
+    plane.tcp_admission_target.store(1, Ordering::Relaxed);
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    plane.concurrency_limit = permits.clone();
+    let drain = plane.drain_tracker.clone();
+    let generation = plane.published().load().runtime_registry.clone();
+    let tracker = plane.connection_tracker.clone();
+    tracker.enable();
+    let stats = plane.stats_handle();
+    let outbound = stats.outbound_tracker("direct", crate::stats::OutboundKind::Builtin);
+    let admission = || {
+        (
+            permits.available_permits(),
+            stats.tcp_snapshot().active_flows,
+        )
+    };
+    let (mut wire, owner, budget) = WorkerWire::start(plane, path != "xdp").await?;
+    if path == "fallback" {
+        wire.driver.close_local_direct();
+    }
+    let id = wire.client.tcp_connect(Instant::now(), dst).unwrap();
+    let (mut peer, _) = wire.driving(listener.accept()).await??;
+    wire.hold_bulk = true;
+    peer.write_all(b"d").await?;
+    peer.shutdown().await?;
+    let mut data = Vec::new();
+    loop {
+        wire.pump()?;
+        let mut byte = [0];
+        match wire.client.tcp_read(id, &mut byte) {
+            Ok(0) => break,
+            Ok(1) => data.push(byte[0]),
+            Err(StreamError::WouldBlock) => tokio::task::yield_now().await,
+            result => panic!("{path}: {result:?}"),
+        }
+    }
+    assert_eq!(data, b"d");
+    let held = wire.held.take().unwrap();
+    let original = held.flow_id().unwrap();
+    assert_eq!(
+        wire.driver.attached_flow(),
+        (path != "fallback").then_some(original)
+    );
+    assert_eq!(admission(), (0, 1), "{path}: upstream FIN alone");
+    let close = || {
+        let entry = tracker
+            .snapshot_close(ConnectionFilter::network("tcp"), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        tracker.start_close(entry).wait()
+    };
+    let mut fin = [0; 128];
+    let mut late_fin = &[][..];
+    if path == "timeout" {
+        wire.pump_at(Instant::now() + crate::relay::splice::DRAIN_DEADLINE, true)?;
+    } else {
+        wire.client.tcp_shutdown(id).unwrap();
+        if path == "direct" {
+            let now = Instant::now();
+            let n = wire.client.poll_transmit(now, &mut fin).unwrap();
+            late_fin = &fin[..n];
+            wire.endpoints.receive_local_tun_on(
+                &mut wire.driver,
+                late_fin,
+                honk_netstack::RxMeta::VERIFY,
+                now,
+            )?;
+        }
+        wire.pump()?;
+        wire.pump()?;
+    }
+    assert!(wire.driver.attached_flow().is_none(), "{path}: detached");
+    // Race an already published terminal with cancellation before the worker polls.
+    let cancelled = (path == "cancel").then(close);
+    if path == "shutdown" {
+        generation.begin_retirement();
+    }
+    assert_eq!(wire.driving(peer.read(&mut [0])).await??, 0);
+    tokio::task::yield_now().await;
+    assert_eq!(drain.active_count(), 1);
+    assert_eq!(outbound.snapshot().active_conns, 1);
+    assert!(wire.driver.has_binding(original));
+    assert_eq!(tracker.snapshot().len(), 1);
+    if matches!(path, "direct" | "reopen") {
+        let scope = wire.driver.owner_scope().clone();
+        let time_wait = || scope.stats().unwrap().timewait_entries;
+        assert_eq!(time_wait(), 1);
+        let source = tracker.snapshot()[0].source.clone();
+        if path == "reopen" {
+            // The same port sequence with a newer ISN and timestamp.
+            wire.client = WorkerWire::client(Instant::now() - RELAY_WAIT);
+        }
+        let mut closing = std::pin::pin!(close());
+        assert!(futures::poll!(&mut closing).is_pending());
+        let next = wire.client.tcp_connect(Instant::now(), dst).unwrap();
+        let before_syn = admission();
+        wire.pump()?;
+        assert_eq!(
+            wire.client.tcp_state(next),
+            Some(TcpState::Established),
+            "one permit, before SYN: {before_syn:?}"
+        );
+        assert_eq!(before_syn, (1, 0));
+        let (_next_peer, _) = wire.driving(listener.accept()).await??;
+        while wire.driver.attached_flow().is_none() {
+            wire.pump()?;
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(wire.driver.attached_flow(), Some(original));
+        assert_eq!(admission(), (0, 1));
+        assert_eq!(drain.active_count(), 2);
+        let active = tracker.snapshot();
+        assert_eq!(active.len(), 2);
+        assert_eq!(
+            active.iter().all(|entry| entry.source == source),
+            path == "reopen"
+        );
+        if path == "direct" {
+            let now = Instant::now();
+            let late = now + Duration::from_secs(55);
+            wire.endpoints.receive_local_tun_on(
+                &mut wire.driver,
+                late_fin,
+                honk_netstack::RxMeta::VERIFY,
+                late,
+            )?;
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            wire.driver.service(&mut cx, late);
+            let ack = wire.driver.take_output(&mut cx).expect("late FIN ACK");
+            assert_eq!(ack.flow_id(), Some(original));
+            ack.release();
+            wire.pump_at(now + Duration::from_secs(65), true)?;
+            assert_eq!(time_wait(), 1, "late FIN renewed the original timer");
+            wire.pump_at(late + Duration::from_secs(65), true)?;
+        }
+        assert_eq!(time_wait(), 0);
+        assert!(futures::poll!(&mut closing).is_pending());
+        let waiting = budget.used();
+        held.release();
+        assert_eq!(wire.driving(closing).await?, CloseOutcome::Closed);
+        while drain.active_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(waiting >= budget.used() + crate::control::TASK_BOOKKEEPING);
+        assert_eq!(tracker.snapshot().len(), 1);
+        assert_eq!(admission(), (0, 1), "old output cannot refund the new flow");
+    } else {
+        assert_eq!(admission(), (0, 1), "{path}: premature refund");
+        held.release();
+        drop(cancelled);
+    }
+    wire.endpoints.close();
+    wire.driving(owner.run()).await??;
+    assert_eq!(admission(), (1, 0));
+    assert_eq!(drain.active_count(), 0);
+    assert!(tracker.snapshot().is_empty());
+    drop(wire);
     assert_eq!(budget.used(), 0);
     Ok(())
 }

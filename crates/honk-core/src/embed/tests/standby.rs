@@ -717,3 +717,59 @@ async fn flush_usage_sqlite_stall_does_not_block_life_callers_and_state_is_lock_
     assert_eq!(engine.state().await, "standby");
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn supervisor_panic_withdraws_socket_protection_before_failed_state() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::supervisor_panic_withdraws_socket_protection_before_failed_state",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let protector = Protect::new();
+    let (cfg, peer) = pair(protector.clone());
+    engine.start_tunnel(cfg).await.unwrap();
+    assert_eq!(engine.state().await, "running");
+    let (_, active) = honk_outbound::util::open_outbound_socket(
+        None,
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(active.uses_protector());
+    let calls_before = protector.ids.lock().len();
+
+    crate::control::packet_endpoint::PANIC_SUPERVISOR_TEARDOWN.store(true, Ordering::Release);
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.state().await != "failed" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lock-free state() did not transition to failed");
+    assert!(
+        !crate::control::packet_endpoint::PANIC_SUPERVISOR_TEARDOWN.load(Ordering::Acquire),
+        "injected supervisor teardown panic was not triggered"
+    );
+    let (_, after_panic) = honk_outbound::util::open_outbound_socket(
+        None,
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !after_panic.uses_protector(),
+        "socket protection remained active after state() reported failed on supervisor panic"
+    );
+    assert_eq!(protector.ids.lock().len(), calls_before);
+    assert!(engine.stop_tunnel().await.is_err());
+    assert_eq!(engine.state().await, "failed");
+    assert!(engine.shutdown().await.is_err());
+}

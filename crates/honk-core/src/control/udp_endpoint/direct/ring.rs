@@ -31,27 +31,43 @@ impl Place {
 
 pub(super) struct Owner(pub Place);
 
+fn owner_bytes(slots: usize, buffers: usize) -> usize {
+    size_of::<Native>()
+        + size_of::<Option<Box<Native>>>()
+        + slots * size_of::<Entry>()
+        + WATCH_BYTES
+        + buffers * size_of::<Buffer>()
+}
+
+pub(super) fn ring_bytes(slots: usize, buffers: usize) -> usize {
+    owner_bytes(slots, buffers)
+        + UdpRing::<Arc<Socket>, QueuedDatagram>::required_bytes(
+            slots,
+            buffers,
+            budget::RECEIVE_BYTES,
+        )
+        .expect("validated TUN Direct UDP ring sizing")
+}
+
 impl Owner {
-    pub fn open(
+    pub(super) fn open(
         budget: &Arc<MemoryBudget>,
         live_cap: Option<&Arc<MemoryBudget>>,
-        epoll: &Arc<BudgetedEpollFd>,
+        epoll: &Arc<EpollFd>,
         tag: u64,
         slots: usize,
+        max_buffers: usize,
     ) -> io::Result<Self> {
         RINGS.with_borrow_mut(|rings| {
             let index = rings
                 .iter()
                 .position(Option::is_none)
                 .ok_or(io::ErrorKind::OutOfMemory)?;
-            let mut buffers = slots.next_power_of_two().clamp(MIN_SLABS, 64);
-            let fixed = size_of::<Native>()
-                + size_of::<Option<Box<Native>>>()
-                + slots * size_of::<Entry>()
-                + WATCH_BYTES;
+            debug_assert!(max_buffers.is_power_of_two());
+            let mut buffers = slots.next_power_of_two().clamp(MIN_SLABS, max_buffers);
             let (credit, io) = loop {
                 let reserve = |bytes| reserve_with_cap(budget, live_cap, bytes);
-                let attempt = reserve(fixed + buffers * size_of::<Buffer>())
+                let attempt = reserve(owner_bytes(slots, buffers))
                     .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
                     .and_then(|credit| {
                         Ok((
@@ -171,12 +187,12 @@ pub(in crate::control::udp_endpoint) struct Native {
     io: UdpRing<Arc<Socket>, QueuedDatagram>,
     buffers: usize,
     entries: Box<[Entry]>,
-    epoll: Arc<BudgetedEpollFd>,
+    epoll: Arc<EpollFd>,
     tag: u64,
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
-    _credit: MemoryCharge,
+    _credit: BufferCharge,
 }
 
 impl Native {
@@ -322,12 +338,24 @@ impl Native {
         }
     }
 
-    pub(super) fn harvest(&mut self, q: &Queue) {
+    pub(super) fn harvest(&mut self, q: &Queue, local_tun: bool) {
         let cap = DirectUdpFlow::flow_rx_cap(self.buffers);
         let reserve = DirectUdpFlow::resident_rx_reserve(self.buffers);
+        // A TUN turn spends one packet quota on both directions. Don't prefetch
+        // another full batch over unserved replies and then trim the reserve.
+        // Always let the CQ advance: a send or cancellation can follow this RX.
+        let limit = if local_tun {
+            let held = self.buffers - self.io.available_buffers();
+            cap.saturating_sub(held).max(1)
+        } else {
+            cap
+        };
+        // Retained flows pin the socket through its terminal CQE. No service,
+        // wakes or flow destruction under this bounded batch lock.
+        let mut batch = None;
         let mut accepted = 0;
         for _ in 0..self.buffers {
-            if accepted == cap {
+            if accepted == limit {
                 break;
             }
             let Some(event) = self.io.next_event() else {
@@ -341,7 +369,7 @@ impl Native {
             let i = h.slot as usize;
             let e = &mut self.entries[i];
             assert_eq!(e.handle, Some(h));
-            let mut table = q.table.lock();
+            let table = batch.get_or_insert_with(|| q.table.lock());
             let slot = &mut table.slots[i];
             if let Some(flow) = slot.flow.as_deref_mut() {
                 match event {
@@ -352,7 +380,6 @@ impl Native {
                             cap
                         };
                         if let Err(cell) = flow.borrow_mut().try_queue_selected(b, limit) {
-                            drop(table);
                             self.io.recycle(cell);
                             continue;
                         }
@@ -366,7 +393,6 @@ impl Native {
                     table.ready.push_back(i);
                 }
             } else if let RingEvent::Received(_, b, _) = event {
-                drop(table);
                 self.io.recycle(b);
             }
         }
@@ -436,7 +462,11 @@ impl Native {
     }
 
     pub(super) fn drain(&mut self, q: &Queue) {
-        if self.failed || std::thread::panicking() {
+        // fail() already abandoned kernel storage before unwinding.
+        if self.failed {
+            return;
+        }
+        if std::thread::panicking() {
             self.io.abandon();
             return;
         }
@@ -531,25 +561,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_issuer_survives_reactor_drop_after_unwind() {
-        let name = "control::udp_endpoint::direct::ring::tests::failed_issuer_survives_reactor_drop_after_unwind";
-        if crate::test_support::run_exact_in_child("HONK_UDP_FAILED_RING_CHILD", name) {
+    async fn ring_fatal_abandons_without_epoll_replay() {
+        let name =
+            "control::udp_endpoint::direct::ring::tests::ring_fatal_abandons_without_epoll_replay";
+        if super::super::tests::run_exact_in_child_with_udp_backend(
+            "HONK_UDP_FAILED_RING_CHILD",
+            name,
+            Some(std::ffi::OsStr::new("io_uring")),
+        ) {
             return;
         }
-        let (mut device, sender) = super::super::tests::Device::new(
-            0,
-            "192.0.2.1:41000".parse().unwrap(),
-            "127.0.0.1:9".parse().unwrap(),
-            false,
-        );
-        if !super::super::tests::native_available(&device.scopes[0]) {
-            drop(sender);
-            device.stop().await;
+        let budget = MemoryBudget::new(64 << 20);
+        let (realm, mut owners) = crate::control::netstack::capture_tun_realm(
+            1500,
+            1,
+            honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
+            &budget,
+        )
+        .unwrap();
+        let owner = owners.pop().unwrap();
+        let mut driver = owner.hand_off();
+        let floor = driver.make_local_tun(1).unwrap();
+        let poller = honk_io::epoll::Poller::new(&budget, 1).unwrap();
+        driver
+            .bind_worker_epoll(poller.fd.clone(), 0, None)
+            .unwrap();
+        drop(floor);
+        if !super::super::tests::native_available(driver.owner_scope()) {
+            driver.owner_scope().shutdown(true);
+            driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+            owner.run().await;
             return;
         }
-        let budget = device.scopes[0].budget();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            device.drivers[0]
+            driver
                 .direct_udp_for_test()
                 .native
                 .as_ref()
@@ -568,8 +614,14 @@ mod tests {
                 .unwrap()
                 .contains("active UDP issuer failed")
         );
-        drop(sender);
-        device.stop().await;
+        assert_eq!(
+            driver.udp_backend(),
+            Some(BackendKind::IoUring),
+            "midflight epoll fallback"
+        );
+        driver.fail_local_applications();
+        drop((driver, poller, realm));
+        owner.run().await;
         assert!(
             budget.used() > 0,
             "failed issuer storage was released after catch_unwind"

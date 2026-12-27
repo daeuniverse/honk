@@ -1545,7 +1545,9 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
         plane.resource_budget = ResourceBudget::for_nofile(fds);
         let valid = fds == 8192 && matches!(n, 64 | 256);
         let mut plane = Some(plane);
-        let result = PacketEndpoints::start_bare(&mut plane, pair, (n, idle), Arc::from([])).await;
+        let result =
+            PacketEndpoints::start_bare(&mut plane, &mut None, pair, (n, idle), Arc::from([]))
+                .await;
         if !valid {
             let error = result.err().expect("invalid exact request must fail");
             assert!(
@@ -1565,16 +1567,17 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
             SockFlag::SOCK_CLOEXEC,
         )
         .unwrap();
-        let pump = TunPump::<false, _, Vec<_>>::from_drivers(
-            fd,
-            1500,
-            drivers,
-            endpoints.clone(),
-            id,
-            Arc::new(AtomicBool::new(true)),
-            &budget,
+        let mut driver = drivers.into_iter().next().unwrap();
+        let poll = driver.bind_bare(&budget);
+        poll.add_fd(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            libc::EPOLLIN as u32,
+            1,
         )
         .unwrap();
+        let rx = budget
+            .reserve(1501 + size_of::<crate::tun::worker::ReceiveBuffer>())
+            .unwrap();
         owner.bare_ready().await.unwrap();
         let used = budget.used();
         let free = budget.limit() - used;
@@ -1618,8 +1621,15 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
         ));
         assert!(cap.used() <= cap.limit());
         drop(leases);
-        pump.shutdown().await.unwrap();
-        owner.run().await.unwrap();
+        endpoints.close();
+        let mut joined = std::pin::pin!(owner.run());
+        std::future::poll_fn(|cx| {
+            driver.service_closing(cx, Instant::now());
+            joined.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        drop((driver, poll, rx, fd));
         drop(endpoints);
         assert_eq!(budget.used(), 0);
     }

@@ -1,13 +1,14 @@
 use super::*;
 use crate::control::netstack::{RealmRxBatch, TcpClaim};
 mod adaptive;
-pub(crate) mod epoll;
+pub(super) mod epoll;
 mod runtime;
 #[cfg(test)]
 pub(in crate::xdp) mod startup_tests;
 #[cfg(test)]
 mod tests;
 use futures::task::AtomicWaker;
+use honk_io::epoll::Poller;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
@@ -1876,11 +1877,11 @@ impl Drop for WindowLoan {
 }
 
 impl StartupGrant {
-    async fn bind(mut self, epoll: &WorkerEpoll) -> anyhow::Result<Vec<Realm>> {
+    async fn bind(mut self, epoll: &Poller) -> anyhow::Result<Vec<Realm>> {
         for (index, realm) in self.realms.iter_mut().enumerate() {
             realm
                 .driver
-                .bind_worker_epoll(Arc::clone(&epoll.fd), index)?;
+                .bind_worker_epoll(Arc::clone(&epoll.fd), index, None)?;
         }
         if let Some((loan, bound, resume)) = self.window {
             loan.groups.lock()[loan.index] = self.realms;

@@ -317,7 +317,6 @@ impl PeerTables {
 
 pub(super) struct PhysicalState {
     pub(super) tables: PeerTables,
-    pub(super) local_pending: Vec<FlowId>,
     // Holes below this bound retain their indices.
     pub(super) peer_end: usize,
     pub(super) fragment_peers: Box<[Option<FragmentPeer>]>,
@@ -328,7 +327,6 @@ impl PhysicalState {
     pub(super) fn new(tables: PeerTables, fragment_slots: usize) -> Self {
         Self {
             tables,
-            local_pending: Vec::new(),
             peer_end: 0,
             fragment_peers: (0..fragment_slots).map(|_| None).collect(),
             fragment_peer_count: 0,

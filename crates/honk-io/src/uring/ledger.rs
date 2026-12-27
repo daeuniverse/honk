@@ -1,9 +1,9 @@
 use linux_raw_sys::io_uring as u;
 
-pub(super) const CANCEL: u64 = 2;
+pub(crate) const CANCEL: u64 = 2;
 
 #[derive(Clone, Copy)]
-pub(super) struct Cqe {
+pub(crate) struct Cqe {
     pub id: u64,
     pub result: i32,
     pub flags: u32,
@@ -28,7 +28,7 @@ enum Phase {
 }
 
 #[derive(Default)]
-pub(super) struct Operation {
+pub(crate) struct Operation {
     phase: Phase,
     cancel_receipt_due: bool,
 }
