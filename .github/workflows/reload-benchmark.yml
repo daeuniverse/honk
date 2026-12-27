@@ -143,6 +143,26 @@ jobs:
           workspaces: |
             baseline -> ${{ runner.temp }}/reload-main-target
             candidate -> ${{ runner.temp }}/reload-candidate-target
+      # Nearly all of this job is two release builds, each largely one long serial step.
+      # Build them side by side, then measure one after the other.
+      - name: Build both benchmarks
+        run: |
+          set -euo pipefail
+          build() {
+            cd "$1"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/$2" \
+              cargo bench -p honk-core --bench reload --no-default-features \
+                --features "$3" --no-run
+          }
+          (build baseline reload-main-target reload-bench,reload-alloc-bench) > main-build.log 2>&1 &
+          main=$!
+          status=0
+          (build candidate reload-candidate-target reload-bench-counters,reload-alloc-bench) || status=$?
+          wait "$main" || status=$?
+          echo "::group::main build"
+          cat main-build.log
+          echo "::endgroup::"
+          exit "$status"
       - name: Benchmark main
         run: |
           set -euo pipefail
