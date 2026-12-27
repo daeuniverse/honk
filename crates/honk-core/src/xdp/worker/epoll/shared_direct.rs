@@ -1,5 +1,6 @@
-use super::{TEST_TOKEN, WorkerEpoll};
-use crate::control::direct_io::{epoll::TOKEN_DIRECT_BIT, tcp::tests::*};
+use super::TEST_TOKEN;
+use crate::control::direct_io::tcp::{TOKEN_DIRECT_BIT, tests::*};
+use honk_io::epoll::{Poller, WaitCause};
 use honk_netstack::MemoryBudget;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -8,12 +9,19 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
-fn wait_for_direct_event(worker: &WorkerEpoll, token: u64, flag: u32, missing: &str) -> u32 {
+fn wait_for_direct_event(worker: &Poller, token: u64, flag: u32, missing: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     loop {
         let now = Instant::now();
-        let count = worker.wait_driver(now, deadline, &mut events, &mut Default::default());
+        let count = worker
+            .wait(
+                Some((deadline, WaitCause::Driver)),
+                now,
+                &mut events,
+                &mut Default::default(),
+            )
+            .unwrap();
         for event in &events[..count] {
             if event.u64 == token && event.events & flag != 0 {
                 return event.events;
@@ -28,7 +36,7 @@ fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
     let (mut left_client, left_client_id, mut left_stack, left_id, now) = connected();
     let (mut right_client, right_client_id, mut right_stack, right_id, _) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 1).unwrap();
+    let worker = Poller::new(&budget, 1).unwrap();
     let mut left = new_reactor(1, &budget);
     let mut right = new_reactor(1, &budget);
     left.bind_worker_epoll(Arc::clone(&worker.fd), 3).unwrap();
@@ -97,12 +105,14 @@ fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 3];
     let mut saw_topology = false;
     for _ in 0..3 {
-        let count = worker.wait_driver(
-            Instant::now(),
-            deadline,
-            &mut events,
-            &mut Default::default(),
-        );
+        let count = worker
+            .wait(
+                Some((deadline, WaitCause::Driver)),
+                Instant::now(),
+                &mut events,
+                &mut Default::default(),
+            )
+            .unwrap();
         assert_ne!(count, 0, "Shared Direct consumed a worker source");
         for event in &events[..count] {
             let token = event.u64;

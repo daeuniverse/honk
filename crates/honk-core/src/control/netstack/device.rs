@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static WRITER_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(super) const BARE_FIN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const CAPTURE_CONTROL_FRAMES: usize = 32;
 
 pub fn capture_scope_with_output(
@@ -50,7 +51,6 @@ pub(super) struct DeviceBindings {
     pub(super) configured_slots: usize,
     #[cfg(feature = "embedded")]
     live_flows: usize,
-    pub(super) tun_work: AtomicBool,
     pub(super) published: AtomicBool,
     pub(super) direct_relay_runtime: OnceLock<DirectRelayOwner>,
     udp_queue: Mutex<std::sync::Weak<crate::control::udp_endpoint::direct::Queue>>,
@@ -62,7 +62,6 @@ impl DeviceBindings {
             configured_slots,
             #[cfg(feature = "embedded")]
             live_flows: _live_flows as usize,
-            tun_work: AtomicBool::new(false),
             published: AtomicBool::new(false),
             direct_relay_runtime: OnceLock::new(),
             udp_queue: Mutex::default(),
@@ -87,7 +86,7 @@ impl PacketScope {
         cfg.mtu = mtu;
         cfg.max_flows = live as u32;
         cfg.memory_limit = budget.limit() / 2;
-        cfg.fin_wait2_timeout = std::time::Duration::from_secs(15);
+        cfg.fin_wait2_timeout = BARE_FIN_WAIT;
         // At 24 MiB, keep 256 live floors and 640 more slab slots for compact TIME_WAIT.
         let limits = RuntimeLimits {
             max_slots: live * 7 / 2,
@@ -121,10 +120,12 @@ impl PacketScope {
         self.0.device.udp_queue.lock().upgrade()
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn direct_relay_published(&self) -> bool {
         self.0.device.direct_relay_runtime.get().is_some()
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn publish_direct_relay_runtime(
         &self,
         runtime: tokio::runtime::Handle,
@@ -139,27 +140,6 @@ impl PacketScope {
 }
 
 impl Inner {
-    pub(super) fn send_reserved_udp_gso(
-        &mut self,
-        lease: FrameLease,
-        source: SocketAddr,
-        client: SocketAddr,
-        segments: &[&[u8]],
-    ) -> io::Result<()> {
-        let index = self.index(lease);
-        let stack = self.protocol.stack.as_mut().expect("open scope stack");
-        let out = self.protocol.frames[index]
-            .as_mut()
-            .expect("reserved frame storage");
-        let result = stack.udp_send_gso_slices_from(
-            (source, client),
-            segments,
-            self.protocol.cpu_tx_caps,
-            out,
-        );
-        self.finish_reserved_udp(lease, result)
-    }
-
     fn tun_idle(&mut self, class_index: usize) -> TunOutput {
         let core = &mut self.protocol;
         if core.pending_closes == 0
@@ -248,6 +228,7 @@ impl Inner {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn prepare_pins(&mut self) -> io::Result<()> {
         if self.tun_payload.is_none() {
             let len = self.frame_size;
@@ -268,21 +249,6 @@ impl PacketDriver {
         &self.scope
     }
 
-    pub(crate) fn bare_tun_budget(&self, budget: &Arc<MemoryBudget>) -> bool {
-        Arc::ptr_eq(&self.scope.0.budget, budget)
-            && self
-                .scope
-                .0
-                .inner
-                .lock()
-                .active()
-                .is_some_and(|s| s.cpu_tx_caps == TxCaps::NONE)
-    }
-
-    pub(crate) fn tun_direct_udp_ready(&self) -> bool {
-        self.tun_pump.is_some() && self.scope.direct_udp_queue().is_some()
-    }
-
     /// Discard only locally queued packets. Exported owners still need their actual CQ.
     pub(crate) fn service_closing(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         let more = self.begin(now, Some(cx), |inner| {
@@ -299,6 +265,7 @@ impl PacketDriver {
         more
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn prepare_tun_output(&mut self) -> io::Result<()> {
         if !self.serial_tun {
             self.scope.0.protocol().ok_or_else(closed)?.prepare_pins()?;
@@ -314,69 +281,65 @@ impl PacketDriver {
     }
 }
 
-impl TunWriter<'_> {
-    fn lock(&mut self) -> MutexGuard<'_, ScopeState> {
-        #[cfg(test)]
-        WRITER_LOCKS.update(|n| n + 1);
-        let shared = &self.driver.scope.0;
-        let mut state = shared.inner.lock();
-        if let Some(frame) = self.frame.take() {
-            let inner = state.active_mut().expect("exclusive TUN driver");
-            if frame.accepted && frame.queued.tun_staged && !frame.dropped {
-                shared.device.published.store(false, Ordering::Release);
-            }
-            if frame.finish(inner) && inner.credit_waiters != 0 && !inner.custody.closing {
-                Self::notify_credit(&mut state);
-            }
-        }
-        state
+enum Write {
+    Inline(TunOutput),
+    Export(TunFrame, usize),
+}
+
+impl Inner {
+    fn complete_write(&mut self, queued: Queued, written: bool) -> Write {
+        self.release(queued.into());
+        Write::Inline(if written {
+            TunOutput::Packet(queued.tx.len)
+        } else {
+            self.dropped_tun += 1;
+            TunOutput::Dropped
+        })
     }
 
-    fn notify_credit(state: &mut MutexGuard<'_, ScopeState>) {
-        let mut wakes = Ok(());
-        Shared::wake_terminal_waiters(state, WaitFor::Credit, &mut wakes);
-        resume_wake_panic(wakes);
-    }
-
-    /// Write a single standalone TUN record. The sink can only do synchronous device I/O;
-    /// `Ok(true)` accepts the whole record, `Ok(false)` consumes it as a local drop without
-    /// counting it as transmitted, and `Err` leaves it uncommitted.
-    pub(crate) fn write_tun(
+    fn prepare_write(
         &mut self,
         now: Instant,
         class: TxClass,
-        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<bool>,
-    ) -> io::Result<TunOutput> {
-        let serial = self.driver.serial_tun;
-        let mut scope = self.lock();
-        let Some(inner) = scope.active_mut() else {
-            return Ok(TunOutput::Closed);
-        };
-        if inner.custody.rights != Rights::Driven
-            || inner.custody.aborted
-            || inner.custody.finished
-            || inner.stack.is_none()
+        serial: bool,
+        local: bool,
+        emit: &mut impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<bool>,
+    ) -> io::Result<Write> {
+        if self.custody.rights != Rights::Driven
+            || self.custody.aborted
+            || self.custody.finished
+            || self.stack.is_none()
         {
-            return Ok(TunOutput::Closed);
+            return Ok(Write::Inline(TunOutput::Closed));
         }
         // A concurrent stream must be able to acquire the scope during writev.
-        let staged = !serial && inner.shared_apps != 0;
-        if staged && class == TxClass::Bulk && inner.tun_payload.is_none() {
-            inner.prepare_pins()?;
+        let staged = !serial && self.shared_apps != 0;
+        #[cfg(any(target_os = "linux", test))]
+        if staged && class == TxClass::Bulk && self.tun_payload.is_none() {
+            self.prepare_pins()?;
         }
         let class_index = usize::from(class == TxClass::Bulk);
-        if inner.exported_cpu[class_index] != 0 {
-            return Ok(inner.tun_idle(class_index));
+        if self.exported_cpu[class_index] != 0 {
+            return Ok(Write::Inline(self.tun_idle(class_index)));
         }
-        let (queued, at, split) = if let Some(at) = inner.queue_offset(Some(class)) {
-            let queued = inner.pop_at(at);
+        let (queued, at, split) = if let Some(at) = self.queue_offset(Some(class)) {
+            if local {
+                // Keep the original frame in the FIFO until writev accepts the whole record.
+                let pos = (self.head + at) % self.queue.len();
+                let queued = self.queue[pos].as_ref().expect("selected TUN output");
+                let bytes = self.frames[self.index(queued.lease)].as_ref().unwrap();
+                let written = emit(&bytes[..queued.tx.len], &[], queued.tx)?;
+                let queued = self.pop_at(at);
+                return Ok(self.complete_write(queued, written));
+            }
+            let queued = self.pop_at(at);
             (queued, at, queued.tx.len)
         } else {
-            let Some(lease) = inner.reserve_output(class)? else {
-                return Ok(inner.tun_idle(class_index));
+            let Some(lease) = self.reserve_output(class)? else {
+                return Ok(Write::Inline(self.tun_idle(class_index)));
             };
             let mut reservation = OutputReservation {
-                inner,
+                inner: self,
                 lease: Some(lease),
             };
             let state = &mut *reservation.inner;
@@ -475,21 +438,7 @@ impl TunWriter<'_> {
                         .expect("complete reserved TUN output");
                     reservation.lease = None;
                     if !staged {
-                        if !written {
-                            reservation.inner.dropped_tun += 1;
-                        }
-                        reservation.inner.release(queued.into());
-                        let notify = reservation.inner.credit_waiters != 0
-                            && !reservation.inner.custody.closing;
-                        drop(reservation);
-                        if notify {
-                            Self::notify_credit(&mut scope);
-                        }
-                        return Ok(if written {
-                            TunOutput::Packet(tx.len)
-                        } else {
-                            TunOutput::Dropped
-                        });
+                        return Ok(reservation.inner.complete_write(queued, written));
                     }
                     // The protocol has handed off to the lease, not to the kernel.
                     // No older packet of this class exists. Retry ahead of new producers.
@@ -503,29 +452,100 @@ impl TunWriter<'_> {
                         split,
                     )
                 }
-                IovTransmit::Progress => return Ok(TunOutput::Progress),
-                IovTransmit::Idle | IovTransmit::Deferred => return Ok(state.tun_idle(class_index)),
+                IovTransmit::Progress => return Ok(Write::Inline(TunOutput::Progress)),
+                IovTransmit::Idle | IovTransmit::Deferred => {
+                    return Ok(Write::Inline(state.tun_idle(class_index)));
+                }
                 IovTransmit::BufferTooSmall => {
                     return Err(invalid("TUN output exceeds funded frame extent"));
                 }
                 IovTransmit::NeedsIcmp => unreachable!("ICMP limiter supplied"),
             }
         };
-        let index = inner.index(queued.lease);
-        inner.exported_cpu[class_index] += 1;
+        let index = self.index(queued.lease);
+        self.exported_cpu[class_index] += 1;
         let payload = if queued.tun_staged && class == TxClass::Bulk {
-            inner.tun_payload.take()
+            self.tun_payload.take()
         } else {
             None
         };
         let frame = TunFrame {
             queued,
             at,
-            bytes: inner.frames[index].take(),
+            bytes: self.frames[index].take(),
             payload,
             accepted: false,
             dropped: false,
         };
+        Ok(Write::Export(frame, split))
+    }
+}
+
+impl TunWriter<'_> {
+    fn lock(&mut self) -> MutexGuard<'_, ScopeState> {
+        #[cfg(test)]
+        WRITER_LOCKS.update(|n| n + 1);
+        let shared = &self.driver.scope.0;
+        let mut state = shared.inner.lock();
+        if let Some(frame) = self.frame.take() {
+            let inner = state.active_mut().expect("exclusive TUN driver");
+            if frame.accepted && frame.queued.tun_staged && !frame.dropped {
+                shared.device.published.store(false, Ordering::Release);
+            }
+            if frame.finish(inner) && inner.credit_waiters != 0 && !inner.custody.closing {
+                Self::notify_credit(&mut state);
+            }
+        }
+        state
+    }
+
+    fn notify_credit(state: &mut MutexGuard<'_, ScopeState>) {
+        let mut wakes = Ok(());
+        Shared::wake_terminal_waiters(state, WaitFor::Credit, &mut wakes);
+        resume_wake_panic(wakes);
+    }
+
+    /// Write a single standalone TUN record. The sink can only do synchronous device I/O;
+    /// `Ok(true)` accepts the whole record, `Ok(false)` consumes it as a local drop without
+    /// counting it as transmitted, and `Err` leaves it uncommitted.
+    pub(crate) fn write_tun(
+        &mut self,
+        now: Instant,
+        class: TxClass,
+        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<bool>,
+    ) -> io::Result<TunOutput> {
+        if let Some(owner) = &mut self.driver.local {
+            let Write::Inline(out) = owner
+                .inner
+                .prepare_write(now, class, true, true, &mut emit)?
+            else {
+                unreachable!("local TUN never exports frames")
+            };
+            if class == TxClass::Bulk && matches!(out, TunOutput::Packet(_) | TunOutput::Dropped) {
+                for waiter in owner.local_udp_credit_waiters.drain(..) {
+                    waiter.wake();
+                }
+            }
+            return Ok(out);
+        }
+        let serial = self.driver.serial_tun;
+        let mut scope = self.lock();
+        let Some(inner) = scope.active_mut() else {
+            return Ok(TunOutput::Closed);
+        };
+        let (frame, split) = match inner.prepare_write(now, class, serial, false, &mut emit)? {
+            Write::Inline(out) => {
+                if matches!(out, TunOutput::Packet(_) | TunOutput::Dropped)
+                    && inner.credit_waiters != 0
+                    && !inner.custody.closing
+                {
+                    Self::notify_credit(&mut scope);
+                }
+                return Ok(out);
+            }
+            Write::Export(frame, split) => (frame, split),
+        };
+        let queued = frame.queued;
         drop(scope);
         let frame = self.frame.insert(frame);
         let packet = frame.bytes.as_deref().expect("TUN lease owns storage");

@@ -81,8 +81,12 @@ pub(super) struct RemoteChunkPool {
 }
 
 impl RemoteChunkPool {
+    #[cfg(test)]
     pub(super) fn new(budget: &Arc<MemoryBudget>, total_pools: usize) -> io::Result<Arc<Self>> {
         let cap_bytes = (budget.limit() / 16 / total_pools.max(1)).min(MAX_CACHED * BULK_CHUNK);
+        Self::with_cap(budget, cap_bytes)
+    }
+    pub(super) fn with_cap(budget: &Arc<MemoryBudget>, cap_bytes: usize) -> io::Result<Arc<Self>> {
         let bulk = cap_bytes / BULK_CHUNK;
         let large = cap_bytes / LARGE_CHUNK;
         let memory = budget
@@ -770,6 +774,11 @@ impl Drop for RemoteOwner {
 }
 
 impl RemoteEndpoint {
+    pub(super) fn rx_eof_drained(&self) -> bool {
+        let wire = &self.0.wire;
+        matches!(wire.rx_end.get(), Some(None)) && wire.rx.occupied.load(Ordering::Acquire) == 0
+    }
+
     pub(super) fn progress(&self) -> RemoteProgress {
         self.0.progress.clone()
     }

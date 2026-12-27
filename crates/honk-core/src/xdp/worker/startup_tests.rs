@@ -71,15 +71,13 @@ async fn check_four_issuers(tight: bool) {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let gate = Arc::new(false.into());
     let (endpoints, supervisor, mut sets) = local_groups(4, &budget, Arc::clone(&gate)).await;
-    let polls: Vec<_> = (0..4)
-        .map(|_| WorkerEpoll::new(&budget, 0).unwrap())
-        .collect();
+    let probe_poll = Poller::new(&budget, 0).unwrap();
     let (probe_endpoints, probe_supervisor, mut probe_sets) =
         local_groups(1, &budget, Arc::new(false.into())).await;
     let before = budget.used();
     probe_sets[0][0]
         .driver
-        .bind_worker_epoll(polls[0].fd.clone(), 0)
+        .bind_worker_epoll(probe_poll.fd.clone(), 0, None)
         .unwrap();
     let primary_tier = probe_sets[0][0]
         .driver
@@ -95,7 +93,7 @@ async fn check_four_issuers(tight: bool) {
     }
     drop(probe_sets);
     probe_supervisor.run().await.unwrap();
-    drop(probe_endpoints);
+    drop((probe_endpoints, probe_poll));
     if let Some(Err(Some(errno @ (libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)))) =
         primary_tier
     {
@@ -119,13 +117,6 @@ async fn check_four_issuers(tight: bool) {
         !widen_local_group_across(&mut sets, 1, 448),
         "missing issuer reactors"
     );
-    // The epoll sets are already funded, as they are before real driver grants.
-    // Leave the other three issuers their actual charge, but not a window replacement.
-    let pressure = tight.then(|| {
-        budget
-            .reserve(budget.limit() - budget.used() - 4 * per_issuer)
-            .unwrap()
-    });
     let state = |d: &PacketDriver| {
         (
             d.worker(),
@@ -134,11 +125,13 @@ async fn check_four_issuers(tight: bool) {
         )
     };
     let mut widened = false;
-    std::thread::scope(|threads| {
+    let pressure = std::thread::scope(|threads| {
         let mut grants = Vec::new();
         let mut finishes = Vec::new();
         let (report, tiers) = std::sync::mpsc::channel();
-        for poll in polls {
+        for _ in 0..4 {
+            let (ready, registered) = std::sync::mpsc::channel();
+            let budget = &budget;
             let (send, startup) = oneshot::channel::<StartupGrant>();
             let (finish, released) = std::sync::mpsc::channel::<bool>();
             let report = report.clone();
@@ -146,6 +139,8 @@ async fn check_four_issuers(tight: bool) {
             let runtime = tokio::runtime::Handle::current();
             let capture = &endpoints;
             let worker = threads.spawn(move || {
+                let poll = Poller::new(budget, 0).unwrap();
+                ready.send(()).unwrap();
                 let mut bound = futures::executor::block_on(async {
                     startup.await.unwrap().bind(&poll).await.unwrap()
                 });
@@ -161,9 +156,18 @@ async fn check_four_issuers(tight: bool) {
                     );
                 }
             });
+            registered.recv().unwrap();
             finishes.push((finish, worker));
         }
         drop(report);
+        // The epoll sets are already funded, as they are before real driver grants.
+        // Leave all four issuers their actual charge, but not a window replacement.
+        let pressure = tight.then(|| {
+            budget
+                .reserve(budget.limit() - budget.used() - 4 * per_issuer)
+                .unwrap()
+        });
+
         futures::executor::block_on(StartupGrant::dispatch(
             grants,
             &mut sets,
@@ -191,6 +195,7 @@ async fn check_four_issuers(tight: bool) {
             endpoints.close();
         }
         drop(finishes);
+        pressure
     });
     drop(sets);
     supervisor.run().await.unwrap();
@@ -223,8 +228,9 @@ async fn cancelled_window_loan_returns_bound_drivers_on_the_issuer() {
         realms: secondary,
         window: Some((loan, bound, resume)),
     };
-    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    let worker_budget = budget.clone();
     let worker = std::thread::spawn(move || {
+        let poll = Poller::new(&worker_budget, 0).unwrap();
         futures::executor::block_on(grant.bind(&poll))
             .err()
             .unwrap()
@@ -270,13 +276,15 @@ async fn funded_epoll_reactors_allow_local_window_growth() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (endpoints, supervisor, mut groups) =
         local_groups(2, &budget, Arc::new(false.into())).await;
-    let polls = [(); 2].map(|_| WorkerEpoll::new(&budget, 0).unwrap());
+    let polls = [(); 2].map(|_| Poller::new(&budget, 0).unwrap());
     // Enough for both epoll queues, less than the eight-slab minimum for even one ring.
     let pressure = budget
         .reserve(budget.limit() - budget.used() - (256 << 10))
         .unwrap();
     for (r, poll) in groups.iter_mut().flatten().zip(&polls) {
-        r.driver.bind_worker_epoll(poll.fd.clone(), 0).unwrap();
+        r.driver
+            .bind_worker_epoll(poll.fd.clone(), 0, None)
+            .unwrap();
         assert!(matches!(
             r.driver.owner_scope().bound_native_udp_buffers(),
             Some(Err(_))
@@ -439,7 +447,7 @@ fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
     let workers = shared(2, &budget);
     assert!(workers.prepare_relays(&budget).unwrap());
     let _primary = workers.start_relay(0).unwrap().unwrap();
-    let peer = WorkerEpoll::new(&budget, 0).unwrap();
+    let peer = Poller::new(&budget, 0).unwrap();
     workers
         .coordinator_wake
         .register(&std::task::Waker::from(Arc::new(FailedWake)));
@@ -626,7 +634,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
         );
         assert!(!after.admission.load(Ordering::Acquire));
         after.ready(last);
-        let poll = WorkerEpoll::new(&budget, 0).unwrap();
+        let poll = Poller::new(&budget, 0).unwrap();
         after.slots[last]
             .wake
             .register(&std::task::Waker::from(Arc::clone(&poll.wake)));
@@ -845,9 +853,7 @@ fn calibration_binds_all_four_queue_contexts_in_owner_order() {
         shared.combined_polling_context(),
         Err("context_unavailable")
     );
-    let epolls: Vec<_> = (0..4)
-        .map(|_| WorkerEpoll::new(&budget, 0).unwrap())
-        .collect();
+    let epolls: Vec<_> = (0..4).map(|_| Poller::new(&budget, 0).unwrap()).collect();
     for (slot, epoll) in shared.slots.iter().zip(&epolls) {
         slot.wake
             .register(&std::task::Waker::from(epoll.wake.clone()));

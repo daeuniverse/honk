@@ -1649,6 +1649,8 @@ Map capacity may be known while occupancy remains null. Attached hooks alone do 
 
 For `kind:"userspace"` (PacketUserspace), an unhealthy datapath or observation error yields `degraded`; otherwise closed admission yields `disabled`, open admission with a verified routing generation yields `active`, and incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
 
+While plain Linux TUN runs, `GET /api/v1/datapath` includes `x-honk.tun.queues` in both views. Each of the 1–8 queues has a row with `queue_id` (0 through `queues - 1`), `udp_io_backend` (`epoll` by default, or `io_uring` when explicitly opted in via `HONK_UDP_IO_BACKEND=io_uring`), `epoll` wait counters and `direct_udp` submission and retry counters (nullable). Counters are decimal strings. Each owner samples at startup, at most once a second on active turns and at exit, without an idle timer. Stopping removes `x-honk.tun`; `x-honk.tun_write_pressure_drops` remains a separate decimal counter for TUN and bare TUN.
+
 Only embedded bare TUN includes `x-honk.tcp_admission` in `GET /api/v1/datapath` (default, `summary` and `full`). `pre_accept_capacity_drops` counts new SYNs silently refused for capacity before SYN-ACK. `post_accept_budget_aborts` counts admitted flows aborted because a required local reservation failed. Both are cumulative `UInt64` decimal strings, without addresses or UIDs. Successful fallbacks count neither. `EmbeddedEngine::tcp_admission()` reads the same counters, which survive tunnel restarts on the same plane. When TUN or embedded bare TUN is active with `kind:"userspace"`, `x-honk.tun_write_pressure_drops` also reports cumulative `ENOBUFS`/`ENOMEM` TUN write drops as a `UInt64` decimal string.
 
 | Field | Values |

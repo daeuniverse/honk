@@ -1,8 +1,6 @@
-use super::{
-    kernel::{GROUP, Kernel, Map, page},
-    ledger::Cqe,
-};
+use super::GROUP;
 use crate::udp::{Buffer, BufferCharge, UdpRxMeta, sys};
+use crate::uring::{Cqe, Kernel, Map, page};
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
 use std::{
@@ -42,18 +40,29 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    fn layout(count: usize, capacity: usize) -> (usize, usize) {
+        (
+            page(count * size_of::<u::io_uring_buf>()),
+            HEADER + NAME + sys::FULL_CONTROL + capacity,
+        )
+    }
+
+    pub(super) fn required_bytes(count: usize, capacity: usize) -> usize {
+        let (ring_bytes, slab) = Self::layout(count, capacity);
+        ring_bytes
+            + count * (slab + size_of::<Option<Buffer>>())
+            + size_of::<BufferCharge>()
+            + 2 * size_of::<usize>()
+    }
+
     pub fn new(
         k: &Kernel,
         count: usize,
         capacity: usize,
         reserve: impl FnOnce(usize) -> Option<BufferCharge>,
     ) -> io::Result<Self> {
-        let ring_bytes = page(count * size_of::<u::io_uring_buf>());
-        let slab = HEADER + NAME + sys::FULL_CONTROL + capacity;
-        let bytes = ring_bytes
-            + count * (slab + size_of::<Option<Buffer>>())
-            + size_of::<BufferCharge>()
-            + 2 * size_of::<usize>();
+        let (ring_bytes, slab) = Self::layout(count, capacity);
+        let bytes = Self::required_bytes(count, capacity);
         let credit = Arc::new(reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?);
         let desc = Map::new(-1, ring_bytes, 0)?;
         let cells = (0..count)

@@ -18,6 +18,7 @@ pub(in crate::control) enum Check {
 }
 
 pub(super) async fn exercise(
+    mut tun: crate::control::netstack::TunReplyCtx<'_>,
     check: Check,
     socket: &Socket,
     endpoint: &UdpEndpoint,
@@ -59,7 +60,7 @@ pub(super) async fn exercise(
                 .fetch_or(READ | WRITE, Ordering::Relaxed);
             socket.wake();
             let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
-            reactor.service(&mut cx, Instant::now(), &mut counts);
+            reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
             let delta = region.change();
             if seq != 0 {
                 assert_eq!(
@@ -85,7 +86,7 @@ pub(super) async fn exercise(
                 enqueue(payload);
             }
             socket.wake();
-            reactor.service(&mut cx, Instant::now(), &mut counts);
+            reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
             for payload in batch {
                 let mut b = [0; 2];
                 let (n, source) = peer.try_recv_from(&mut b).unwrap();
@@ -98,7 +99,7 @@ pub(super) async fn exercise(
         enqueue(b"aa");
         enqueue(b"b");
         socket.wake();
-        reactor.service(&mut cx, Instant::now(), &mut counts);
+        reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
         assert_eq!((counts.send_batches, counts.submitted_packets), (8, 11));
         assert_eq!((counts.gso_batches, counts.gso_packets), (1, 2));
         return;
@@ -167,7 +168,7 @@ pub(super) async fn exercise(
         for i in 1..=4u8 {
             enqueue(&[i]);
             let before = wakes.0.load(Ordering::SeqCst);
-            reactor.service(&mut cx, now, &mut counts);
+            reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow()));
             assert_eq!(
                 wakes.0.load(Ordering::SeqCst),
                 before,
@@ -182,12 +183,12 @@ pub(super) async fn exercise(
             assert_eq!(byte, [i]);
         }
         assert_eq!(down.load(Ordering::Relaxed), 64);
-        reactor.service(&mut cx, now, &mut counts);
+        reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow()));
         assert_eq!(down.load(Ordering::Relaxed), 96);
         assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire) - epoch, 96);
     } else {
         assert!(
-            !reactor.service(&mut cx, now, &mut counts),
+            !reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow())),
             "read through the actual EAGAIN"
         );
         assert_eq!(
@@ -208,7 +209,7 @@ pub(super) async fn exercise(
             assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire) - epoch, 1);
         }
     }
-    assert!(!reactor.service(&mut cx, now, &mut counts));
+    assert!(!reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow())));
     assert!(!socket.interested(READ));
     let before = wakes.0.load(Ordering::SeqCst);
     std::thread::scope(|s| {
@@ -219,16 +220,21 @@ pub(super) async fn exercise(
         before + 1,
         "lost external wake after idle"
     );
-    assert!(!reactor.service(&mut cx, now, &mut counts));
+    assert!(!reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow())));
     let deadline = now + REPLY_IDLE_TIMEOUT;
     assert_eq!(reactor.deadline(), Some(deadline));
-    reactor.service(&mut cx, deadline - Duration::from_nanos(1), &mut counts);
+    reactor.service(
+        &mut cx,
+        deadline - Duration::from_nanos(1),
+        &mut counts,
+        Some(tun.reborrow()),
+    );
     assert!(
         q.table.lock().slots[socket.watch.signal.index]
             .flow
             .is_some()
     );
-    reactor.service(&mut cx, deadline, &mut counts);
+    reactor.service(&mut cx, deadline, &mut counts, Some(tun.reborrow()));
     assert!(
         q.table.lock().slots[socket.watch.signal.index]
             .flow

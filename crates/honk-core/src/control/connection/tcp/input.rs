@@ -36,7 +36,10 @@ pub(in crate::control) struct BareTcp {
     shutdown: Arc<ShutdownIntent>,
     #[cfg(all(feature = "embedded", packet_datapath))]
     pub(super) app: parking_lot::Mutex<(Option<uid::app::AppFlow>, MemoryReservation)>,
-    launch: Option<((MemoryReservation, MemoryReservation), MemoryReservation)>,
+    launch: Option<(
+        (MemoryReservation, Option<MemoryReservation>),
+        MemoryReservation,
+    )>,
     ack: parking_lot::Mutex<Option<PacketCompletion>>,
     refill: parking_lot::Mutex<Option<DeferredRefill>>,
     _memory: MemoryReservation,
@@ -75,10 +78,22 @@ impl BareTcp {
 impl FlowIo {
     pub(in crate::control) fn fund_bare(&mut self, shutdown: &Arc<ShutdownIntent>) -> Option<()> {
         let reserve = |n| self.try_reserve_memory(n);
-        let buffers = (
-            reserve(relay::COPY_BUFFER_BASE)?,
-            reserve(sniffing::SNIFF_MEMORY)?,
-        );
+        let buffers = if self.is_local() {
+            #[cfg(packet_datapath)]
+            {
+                (
+                    reserve(crate::control::netstack::remote::LOOKAHEAD_MEMORY)?,
+                    None,
+                )
+            }
+            #[cfg(not(packet_datapath))]
+            unreachable!()
+        } else {
+            (
+                reserve(relay::COPY_BUFFER_BASE)?,
+                Some(reserve(sniffing::SNIFF_MEMORY)?),
+            )
+        };
         let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
         let bytes = size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN;
         self.bare = Some(Arc::new(BareTcp {
@@ -97,7 +112,7 @@ impl FlowIo {
     pub(in crate::control) fn prepare_bare(
         &mut self,
         admission: &mut TcpAdmissionGuard,
-    ) -> Option<(MemoryReservation, MemoryReservation)> {
+    ) -> Option<(MemoryReservation, Option<MemoryReservation>)> {
         let bare = self.bare.as_mut()?;
         let (buffers, credit) = Arc::get_mut(bare)?.launch.take()?;
         let bare = Arc::clone(bare);
@@ -242,8 +257,11 @@ impl TcpFlow {
     }
 
     pub(super) async fn sniff(&mut self) -> std::io::Result<sniffing::SniffResult> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(local) = self.local() {
+            if !local.is_established() {
+                local.wait_established().await?;
+            }
             return local.sniff().await;
         }
         Ok(match self {
@@ -266,6 +284,9 @@ impl TcpFlow {
         let Self::Packet(flow) = self else {
             return Ok(false);
         };
+        if flow.stream.is_local() {
+            flow.stream.attach_remote().await?;
+        }
         crate::control::dns_control::serve_app_direct_tcp_dns(&mut flow.stream, &|| {
             auxiliary.is_some_and(|w| !w.is_active())
         })
@@ -286,7 +307,7 @@ impl TcpFlow {
                     .await
             }
             Self::Packet(flow) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 if flow.stream.local().is_some() {
                     flow.stream.attach_remote().await?;
                 }
@@ -359,11 +380,11 @@ impl TcpFlow {
         progress: relay::RelayProgress,
         prefix: SniffPrefix,
         close: Option<&Arc<CloseSignal>>,
-        #[cfg(target_os = "linux")] worker: Option<super::physical::WorkerRemote<'_>>,
+        #[cfg(packet_datapath)] worker: Option<super::physical::WorkerRemote<'_>>,
         #[cfg(packet_datapath)] buffered_tun: bool,
         observer: Option<&FlowObserver>,
     ) -> Option<(Self, RelayCompletion)> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(worker) = worker {
             debug_assert!(
                 prefix.bytes.is_empty(),

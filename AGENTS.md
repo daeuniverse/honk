@@ -65,7 +65,7 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
     ├── honk-ebpf-common      # no_std shared eBPF/userspace types (workspace member)
     ├── honk-nfqueue          # Raw-netlink NFQUEUE 320 + owned nftables table/chain (workspace member)
     ├── honk-netstack         # Sans-I/O IPv4/IPv6 TCP/UDP: WireGuard Endpoint and explicit core packet termination; consumed by outbound, datapath and core (workspace member)
-    ├── honk-io               # Protocol-neutral, budgeted UDP batch I/O for readiness owners (workspace member)
+    ├── honk-io               # Budgeted Linux/Android epoll, Linux io_uring core and UDP batch I/O (workspace member)
     ├── honk-datapath         # Scoped frame ownership and L2 output headers; device authority stays in adapters (workspace member)
     ├── honk-xsk              # Linux XDP/AF_XDP device primitives for explicit consumers and the configured daemon; UMEM retained until process exit (workspace member)
     ├── honk-outbound         # Proxy handlers, groups, health checks (workspace member)
@@ -80,7 +80,7 @@ Notable absences (referenced by older docs but **not in this tree**): `Makefile`
 
 - **Language:** Rust, edition 2024 in the workspace and the separate eBPF crate.
 - **Async runtime:** Tokio (`full`).
-- **Direct UDP I/O:** eligible native Linux XDP workers try one `io_uring` per owned realm shard; plain TUN uses epoll. Backend fallback occurs only during setup, never to replay in-flight sends.
+- **Direct UDP I/O:** eligible native Linux XDP workers try one `io_uring` per owned realm shard; plain Linux TUN (1–8 queues) defaults to epoll. `HONK_UDP_IO_BACKEND=io_uring` opts in only if all queues fit after reserving TCP floors. HostFacts and bare TUN stay on epoll. Backend fallback occurs only during setup, never to replay in-flight sends.
 - **Allocator:** default-on `jemalloc` makes **jemalloc** global in shipped `honk-core` (musl malloc is slow under contention). Static musl builds compile `tikv-jemallocator` natively in `alpine:3.24` via `ci/build-musl.sh` (Rust uses jemalloc, C/C++ such as BoringSSL uses musl `mallocng`; `-stock` uses pure `mallocng`). `tikv-jemalloc-sys` lists `musl` in `NO_BG_THREAD_TARGETS`, so runtime `background_thread` stays off and unsupported on musl. Linux `main.rs` disables THP before Tokio, builds the runtime explicitly, and dispatches the top-level future onto a worker. jemalloc returns unused pages on its own decay schedule (no worker park hook or idle sweep); tune via `_RJEM_MALLOC_CONF` (`MALLOC_CONF` is ignored because symbols are `_rjem_`-prefixed).
 - **eBPF:** userspace [aya](https://github.com/aya-rs/aya) 0.16 (optional `ebpf` feature in `honk-core`); kernel side `aya-ebpf` 0.3 targeting `bpfel-unknown-none` (nightly + `-Zbuild-std=core` + `bpf-linker`). `honk-ebpf-common` defaults to `ebpf-types` (covering `aya-ebpf-bindings` and `network-types` for `honk-ebpf`, `honk-tool`, and Linux `honk-core`); `honk-outbound` and non-Linux `honk-core` opt out via `default-features = false`, and `aya-obj` / `control::routing_matcher::codegen` stay Linux-only so Android embedded builds pull zero kernel-eBPF crates.
 - **Embedded bare TUN (`embed/`):** opt-in `embedded` (with `socket-protect` on Android/Linux) exposes `EmbeddedEngine` over a caller-supplied bare-IP TUN FD with in-process `native-api` routing, standby/recovery states, and `honk_core::routing::validate_geo_file(&Path, bool)` for pure file-level geo validation without global `set_data_dir` mutation.

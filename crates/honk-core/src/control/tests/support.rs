@@ -803,6 +803,21 @@ impl std::io::Write for UdpDecisionLog {
 }
 
 impl UdpDecisionLog {
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn warnings(&self) -> impl tracing::Subscriber + use<> {
+        let writer = self.clone();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish()
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().clone()).unwrap()
+    }
+
     pub(in crate::control) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let log = Self::default();
         let writer = log.clone();
@@ -828,5 +843,64 @@ impl UdpDecisionLog {
             })
             .map(|row| row["fields"].clone())
             .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod tun {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::net::UnixDatagram};
+
+    pub(crate) fn test_tun_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.ensure_builtin_nodes();
+        cfg.global.tcp_check_url.clear();
+        cfg.global.udp_check_dns = Some(vec!["127.0.0.1:9".into()]);
+        cfg.global.preconnect_node_count = 0;
+        cfg.global.udp_warm_node_count = 0;
+        cfg
+    }
+
+    pub(crate) fn nonblocking_pair() -> (Arc<UnixDatagram>, UnixDatagram) {
+        let (fd, peer) = UnixDatagram::pair().unwrap();
+        fd.set_nonblocking(true).unwrap();
+        (Arc::new(fd), peer)
+    }
+
+    pub(crate) fn run_backend_child(
+        name: &str,
+        guard: &str,
+        case: &str,
+        backend: Option<&OsStr>,
+    ) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(guard, case)
+            .env_remove("HONK_UDP_IO_BACKEND");
+        if let Some(value) = backend {
+            cmd.env("HONK_UDP_IO_BACKEND", value);
+        }
+        let result = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{name} child {case} failed"
+        );
+        stdout.into_owned()
+    }
+
+    pub(crate) fn count_io_uring_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                std::fs::read_link(e.path())
+                    .ok()
+                    .and_then(|t| t.to_str().map(|s| s.contains("io_uring")))
+                    .unwrap_or(false)
+            })
+            .count()
     }
 }

@@ -1,14 +1,19 @@
 //! Device-owned protocol state. The shared endpoint carries commands and original output receipts.
 use super::remote::RemoteChunkPool;
-use super::tun_direct::DirectBindings;
 use super::*;
 use crate::connection_tracker::CloseSignal;
 use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor};
+#[cfg(target_os = "linux")]
+use crate::control::udp_endpoint::direct::DirectUdpReactor;
+use crate::control::udp_endpoint::direct::UdpRingBudget;
 use crate::sniffing::{MAX_CLIENT_HELLO_SIZE, SNIFF_TIMEOUT, SniffResult};
+#[cfg(target_os = "linux")]
 use crate::xdp::worker::PeerHold;
 use futures::task::AtomicWaker;
 use honk_netstack::{StreamError, TcpState};
-use std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, LinkedList, VecDeque};
 use std::sync::{
     Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64},
@@ -17,12 +22,17 @@ use std::task::Wake;
 use tokio::sync::oneshot;
 
 const UDP_FRAMES: usize = 256;
+#[cfg(target_os = "linux")]
 const UDP_BYTES: usize = 2 << 20;
 const QUOTA: usize = 256 << 10;
 const CLOSE: u8 = 1;
 const ABORT: u8 = 2;
 const ADMITTED: u8 = 4;
 const DIRECT_CLAIMED: u8 = 8;
+const DROP_SYN: u8 = 16;
+const DROP_SYN_CAP: u8 = 32;
+const SYN_COMMITTED: u8 = 32;
+const RX_CLEAN_EOF: u8 = 64;
 const ESTABLISHED: u8 = 1;
 const TERMINAL: u8 = 2;
 const RETIRED: u8 = 4;
@@ -31,12 +41,102 @@ const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
 mod replies;
+#[cfg(target_os = "linux")]
 pub(super) use replies::PhysicalReceipts;
+use replies::Replies;
+#[cfg(target_os = "linux")]
 pub(crate) use replies::ReplyBatch;
-use replies::{Replies, ReplyRoute};
+#[cfg(target_os = "linux")]
+use replies::ReplyRoute;
 
 type Returned = (QueuedOwner, Option<Box<[u8]>>);
 
+pub(super) type TcpPins = Arc<Mutex<HashMap<(SocketAddr, SocketAddr), usize>>>;
+
+// The caller chooses the working set before the parked owner gives up the Stack.
+pub(crate) struct LocalOwnerProfile {
+    physical: bool,
+    deferred_syn: bool,
+    direct_tcp_slots: usize,
+    replies_slots: usize,
+    replies_live_cap: usize,
+    replies_cache_cap: usize,
+    remote_pool_cap: usize,
+    local_tcp_slots: usize,
+    #[cfg(feature = "embedded")]
+    udp_refuse_cap: usize,
+    direct_udp: UdpRingBudget,
+}
+
+fn checked_sum(parts: &[Option<usize>]) -> Option<usize> {
+    parts
+        .iter()
+        .try_fold(0usize, |sum, &part| sum.checked_add(part?))
+}
+
+impl LocalOwnerProfile {
+    #[cfg(target_os = "linux")]
+    fn xdp(driver: &PacketDriver, pools: usize) -> Self {
+        let limit = driver.scope.0.budget.limit() / pools.max(1);
+        Self {
+            physical: true,
+            deferred_syn: false,
+            direct_tcp_slots: driver.scope.0.device.configured_slots,
+            replies_slots: UDP_FRAMES,
+            replies_live_cap: UDP_BYTES,
+            replies_cache_cap: (limit / 32).min(2 << 20),
+            remote_pool_cap: (limit / 16).min(1 << 20),
+            local_tcp_slots: 0,
+            #[cfg(feature = "embedded")]
+            udp_refuse_cap: 0,
+            direct_udp: UdpRingBudget {
+                budget_denied: false,
+                allow_uring: true,
+                max_buffers: 64,
+            },
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn standalone_tun(driver: &PacketDriver, queues: usize) -> Self {
+        Self {
+            physical: false,
+            local_tcp_slots: driver.scope.0.device.configured_slots,
+            direct_udp: UdpRingBudget {
+                allow_uring: std::env::var_os("HONK_UDP_IO_BACKEND")
+                    .is_some_and(|v| v == "io_uring"),
+                // Provided-buffer rings need a power of two even for uneven queue counts.
+                max_buffers: 1 << (64 / queues).clamp(8, 64).ilog2(),
+                budget_denied: false,
+            },
+            ..Self::xdp(driver, queues)
+        }
+    }
+    #[cfg(any(test, feature = "embedded"))]
+    pub(crate) fn bare_tun(budget: &MemoryBudget) -> Self {
+        Self {
+            physical: false,
+            deferred_syn: true,
+            direct_tcp_slots: realm::flow_limits(budget.limit(), 1).0,
+            replies_slots: 64,
+            replies_live_cap: 512 << 10,
+            replies_cache_cap: 128 << 10,
+            remote_pool_cap: 256 << 10,
+            local_tcp_slots: 0,
+            #[cfg(feature = "embedded")]
+            udp_refuse_cap: 64,
+            direct_udp: UdpRingBudget::default(),
+        }
+    }
+}
+
+#[cfg(feature = "embedded")]
+struct UdpRefusal {
+    original: Box<[u8]>,
+    network: honk_outbound::util::NetworkEpoch,
+    how: honk_netstack::UdpRefuse,
+    shutdown: Arc<crate::control::ShutdownIntent>,
+    _memory: MemoryReservation,
+}
 pub(super) struct LocalShared {
     pub(super) wake: AtomicWaker,
     admission: AtomicU8,
@@ -54,16 +154,75 @@ pub(super) struct LocalShared {
     pub(super) pool: Arc<RemoteChunkPool>,
     udp_queue_full: AtomicU64,
     pub(super) snapshot: Mutex<(Option<StackStats>, bool)>,
-    retained: Arc<Mutex<SourceView>>,
+    pub(super) physical: bool,
+    #[cfg(feature = "embedded")]
+    has_udp_refuses: AtomicBool,
+    #[cfg(feature = "embedded")]
+    udp_refuses: Mutex<VecDeque<UdpRefusal>>,
+    bare_stats: Option<Arc<crate::stats::StatsManager>>,
+    pub(super) cpu_tx_caps: TxCaps,
+    local_tcp: Option<TcpPins>,
+    #[cfg(target_os = "linux")]
+    retained: Option<Arc<Mutex<SourceView>>>,
+    #[cfg(target_os = "linux")]
     window_growth: OnceLock<MemoryReservation>,
     _memory: MemoryReservation,
 }
 
+#[inline]
+fn is_pure_syn(source: honk_netstack::ValidatedSource) -> bool {
+    use honk_netstack::wire::tcp::{ACK, FIN, RST, SYN};
+    source
+        .tcp_flags
+        .is_some_and(|flags| flags & (SYN | ACK | RST | FIN) == SYN)
+}
+
 impl LocalShared {
+    #[inline]
+    fn drain_if_below_syn_floor(
+        &self,
+        budget: &MemoryBudget,
+        floor: usize,
+        source: honk_netstack::ValidatedSource,
+    ) {
+        if is_pure_syn(source) && budget.limit().saturating_sub(budget.used()) < floor {
+            self.pool.drain();
+            if !self.physical {
+                self.drain_reply_cache();
+            }
+        }
+    }
+
     pub(super) fn reserve(&self, bytes: usize) -> Option<MemoryReservation> {
         self.pool.reserve(bytes)
     }
 
+    #[cfg(feature = "embedded")]
+    pub(super) fn refuse(
+        &self,
+        original: &[u8],
+        network: honk_outbound::util::NetworkEpoch,
+        how: honk_netstack::UdpRefuse,
+        shutdown: &Arc<crate::control::ShutdownIntent>,
+    ) {
+        let Some(memory) = self.reserve(original.len()) else {
+            return;
+        };
+        let mut queue = self.udp_refuses.lock();
+        if queue.len() == queue.capacity() || self.shutdown.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        queue.push_back(UdpRefusal {
+            original: original.into(),
+            network,
+            how,
+            shutdown: shutdown.clone(),
+            _memory: memory,
+        });
+        self.has_udp_refuses.store(true, Ordering::Release);
+        drop(queue);
+        self.wake.wake();
+    }
     pub(super) fn accepting(&self, open: bool) {
         self.admission
             .store(if open { 1 } else { 2 }, Ordering::Release);
@@ -72,7 +231,23 @@ impl LocalShared {
     pub(super) fn shutdown(&self, abort: bool) {
         self.shutdown
             .fetch_max(if abort { 2 } else { 1 }, Ordering::AcqRel);
+        #[cfg(feature = "embedded")]
+        {
+            let mut queue = self.udp_refuses.lock();
+            queue.clear();
+            self.has_udp_refuses.store(false, Ordering::Release);
+        }
         self.close_replies();
+    }
+    fn has_unarmed_work(&self) -> bool {
+        #[cfg(feature = "embedded")]
+        if self.has_udp_refuses.load(Ordering::Acquire) {
+            return true;
+        }
+        self.has_returns.load(Ordering::Acquire)
+            || self.has_replies.load(Ordering::Acquire)
+            || self.admission.load(Ordering::Relaxed) != 0
+            || self.shutdown.load(Ordering::Acquire) != 0
     }
     pub(super) fn deliver_callbacks(&self) {
         let mut outcome = Ok(());
@@ -88,6 +263,94 @@ impl LocalShared {
             flow.0.changed.notify_waiters();
         }
         resume_wake_panic(outcome);
+    }
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+    #[cfg(target_os = "linux")]
+    fn source_update(&self, address: Option<IpAddr>) -> SourceUpdate<'_> {
+        let Some(view) = &self.retained else {
+            return SourceUpdate(None);
+        };
+        if let Some(address) = address {
+            let mut view = view.lock();
+            debug_assert!(view.publishing.is_none());
+            view.publishing = Some(address.to_canonical());
+        }
+        SourceUpdate(address.map(|_| view.as_ref()))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn retains_source(&self, address: IpAddr) -> bool {
+        let canonical = address.to_canonical();
+        self.retained.as_ref().is_some_and(|view| {
+            let view = view.lock();
+            view.publishing == Some(canonical) || view.contains(address)
+        }) || self.local_tcp.as_ref().is_some_and(|tcp| {
+            tcp.lock()
+                .keys()
+                .any(|(client, _)| client.ip().to_canonical() == canonical)
+        }) || (self.retained.is_none()
+            && self
+                .replies
+                .lock()
+                .retains(|r| r.client.ip().to_canonical() == canonical))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn retains_gateway_work(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+        protocol: u8,
+    ) -> bool {
+        // Publication installs the output before releasing the corresponding reply slot.
+        if protocol == honk_netstack::wire::PROTO_UDP
+            && self
+                .replies
+                .lock()
+                .retains(|r| r.client == client && r.source == destination)
+        {
+            return true;
+        }
+        self.retained.as_ref().is_some_and(|retained| {
+            let view = retained.lock();
+            view.pending_flows
+                .iter()
+                .any(|q| q.retains(client, destination, protocol))
+                || (!view.outputs.is_empty()
+                    && view
+                        .gateway_outputs
+                        .iter()
+                        .flatten()
+                        .any(|q| q.retains(client, destination, protocol)))
+        })
+    }
+
+    pub(super) async fn finish_abandoned(&self, scope: &PacketScope) {
+        if self.failed() {
+            self.deliver_callbacks();
+            return;
+        }
+        let owner = self.abandoned.lock().take();
+        let Some(mut owner) = owner else {
+            self.deliver_callbacks();
+            return;
+        };
+        poll_fn(|cx| {
+            let now = Instant::now();
+            owner.start_turn(scope, now, Some(cx));
+            if owner.dispatch(scope, now) {
+                cx.waker().wake_by_ref();
+            }
+            self.deliver_callbacks();
+            owner.finish_turn(scope, cx, now, false);
+            if owner.inner.custody.finished {
+                self.deliver_callbacks();
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -109,12 +372,17 @@ pub(crate) struct LocalOwner {
     tcp_capacity_saturated: AtomicBool,
     pub(super) turn: LocalTurn,
     generated_udp: bool,
+    deferred_syn: bool,
+    clock: Instant,
+    direct_udp: UdpRingBudget,
+    pub(super) physical: bool,
     direct: DirectReactor,
+    pub(super) local_udp_credit_waiters: Vec<Waker>,
     bindings: Box<[Option<Binding>]>,
-    tuples: HashMap<(SocketAddr, SocketAddr), FlowId>,
+    tuples: Option<HashMap<(SocketAddr, SocketAddr), FlowId>>,
     retiring: Vec<FlowId>,
     writer_retry: Option<Instant>,
-    // Only sniffing and globally credit-blocked remote streams enter this ordered set.
+    // Sniff, remote credit retry and interrupted bare half-close deadlines.
     deadlines: BTreeMap<(Instant, usize), FlowId>,
     // The sole publisher keeps its last exact value. make_local funds the owner inline.
     published_snapshot: (Option<StackStats>, bool),
@@ -151,6 +419,7 @@ impl Binding {
 }
 
 enum Request {
+    Syn(stream::BareSynOp, oneshot::Sender<stream::SynResult>),
     Sniff(oneshot::Sender<io::Result<SniffResult>>),
     Remote(
         Option<remote::RemoteCounters>,
@@ -161,6 +430,7 @@ enum Request {
 
 struct LocalRetirement {
     callback: RetirementCallback,
+    #[cfg(any(target_os = "linux", test))]
     on_failure: Option<Arc<CloseSignal>>,
 }
 
@@ -258,7 +528,7 @@ impl LocalFlow {
     pub(super) fn set_retirement_callback(
         &self,
         callback: RetirementCallback,
-        on_failure: Option<Arc<CloseSignal>>,
+        _on_failure: Option<Arc<CloseSignal>>,
     ) -> io::Result<()> {
         let mut cell = self.0.callback.lock();
         if self.0.status.load(Ordering::Acquire) & FAILED != 0 {
@@ -275,7 +545,8 @@ impl LocalFlow {
         }
         *cell = Some(LocalRetirement {
             callback,
-            on_failure,
+            #[cfg(any(target_os = "linux", test))]
+            on_failure: _on_failure,
         });
         Ok(())
     }
@@ -314,6 +585,40 @@ impl LocalFlow {
         } else {
             closed()
         }
+    }
+    pub(crate) fn is_established(&self) -> bool {
+        self.0.status.load(Ordering::Acquire) & ESTABLISHED != 0
+    }
+    pub(super) fn clean_eof(&self) -> bool {
+        self.0.status.load(Ordering::Acquire) & (RX_CLEAN_EOF | FAILED | CANCELLED) == RX_CLEAN_EOF
+    }
+    pub(super) fn drop_syn(&self, capacity: bool) {
+        self.set(DROP_SYN | if capacity { DROP_SYN_CAP } else { 0 });
+    }
+    pub(in crate::control) fn record_budget_abort(&self) {
+        if self.0.status.load(Ordering::Acquire) & (TERMINAL | CANCELLED | RETIRED) == 0
+            && let Some(scope) = self.0.scope.upgrade()
+            && let Some(shared) = scope.local.get()
+            && shared.shutdown.load(Ordering::Acquire) == 0
+            && let Some(stats) = &shared.bare_stats
+        {
+            stats.record_post_accept_abort();
+        }
+    }
+    pub(super) async fn syn(&self, op: stream::BareSynOp) -> stream::SynResult {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut request = self.0.request.lock();
+            if self.0.detached.load(Ordering::Acquire)
+                || request.is_some()
+                || self.0.flags.load(Ordering::Acquire) & (CLOSE | ABORT) != 0
+            {
+                return Err(StreamError::Closed);
+            }
+            *request = Some(Request::Syn(op, tx));
+        }
+        self.0.wake_by_ref();
+        rx.await.unwrap_or(Err(StreamError::Closed))
     }
     fn can_bind(&self) -> bool {
         let state = self.0.status.load(Ordering::Acquire);
@@ -364,7 +669,12 @@ impl LocalFlow {
         done: Option<oneshot::Sender<io::Result<()>>>,
     ) -> io::Result<()> {
         let mut request = self.0.request.lock();
-        if !self.can_bind() || self.0.flags.load(Ordering::Acquire) & (CLOSE | ABORT) != 0 {
+        if (!self.can_bind()
+            && self.0.status.load(Ordering::Acquire)
+                & (SYN_COMMITTED | TERMINAL | CANCELLED | RETIRED | FAILED)
+                != SYN_COMMITTED)
+            || self.0.flags.load(Ordering::Acquire) & (CLOSE | ABORT) != 0
+        {
             drop(request);
             attach.cancel();
             return Err(self.unavailable());
@@ -394,6 +704,14 @@ impl PacketScope {
             .then(|| SourceWork::plain(self, &mut parked, client))
             .transpose()
     }
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn local_counters(&self) -> Option<(u64, u64)> {
+        let local = self.0.local.get()?;
+        Some((
+            local.udp_queue_full.load(Ordering::Relaxed),
+            local.remote_backpressure.load(Ordering::Relaxed),
+        ))
+    }
 }
 
 impl OutputOwner {
@@ -402,6 +720,7 @@ impl OutputOwner {
             return false;
         };
         if let Some(queued) = self.queued.take() {
+            #[cfg(target_os = "linux")]
             self.local_peer.take();
             let mut returns = local.returns.lock();
             returns.push_back((queued, self.bytes.take()));
@@ -414,9 +733,11 @@ impl OutputOwner {
 }
 
 impl PacketDriver {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_local(&self) -> bool {
         self.local.is_some()
     }
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn fail_local_applications(&mut self) {
         let Some(owner) = &mut self.local else {
             return;
@@ -464,6 +785,7 @@ impl PacketDriver {
         self.scope.0.owner_wake.notify_one();
     }
     // A single CQ holds only this owner's view, and only for non-flow outputs.
+    #[cfg(target_os = "linux")]
     pub(crate) fn local_completer(&mut self) -> impl FnMut(&mut OutputOwner) -> bool + '_ {
         let (scope, local) = (&self.scope, &mut self.local);
         let mut view = None;
@@ -477,10 +799,11 @@ impl PacketDriver {
             if let Some(queued) = output.queued.take() {
                 output.local_peer.take();
                 let inner = &mut owner.inner;
-                if !inner.local_flow_accounts_output(queued.flow) {
+                if owner.physical && !inner.local_flow_accounts_output(queued.flow) {
                     let index = inner.index(queued.lease);
                     let shared = scope.0.local.get().expect("local output owner");
-                    let retained = view.get_or_insert_with(|| shared.retained.lock());
+                    let retained =
+                        view.get_or_insert_with(|| shared.retained.as_ref().unwrap().lock());
                     // Consume the address exactly once; the common release still owns
                     // the frame, ledger, flow and any remaining physical sidecars.
                     if let Some(address) = inner.output_peers[index].take()
@@ -494,6 +817,7 @@ impl PacketDriver {
             true
         }
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn complete_local(&mut self, output: &mut OutputOwner) -> bool {
         self.local_completer()(output)
     }
@@ -505,14 +829,71 @@ impl PacketDriver {
     ) -> bool {
         self.local.as_ref().is_some_and(|owner| {
             owner
-                .tuples
-                .get(&(client, destination))
+                .inner
+                .slots
+                .iter()
+                .flatten()
+                .find(|slot| slot.client == client && slot.destination == destination)
+                .map(|slot| &slot.id)
                 .and_then(|id| owner.active_slot(*id))
                 .and_then(|index| owner.bindings[index].as_ref())
                 .is_some_and(|binding| binding.direct.is_some())
         })
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn make_local(&mut self, total_pools: usize) -> io::Result<()> {
+        self.make_local_with(LocalOwnerProfile::xdp(self, total_pools))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn make_local_tun(&mut self, total_pools: usize) -> io::Result<MemoryReservation> {
+        self.make_local_with(LocalOwnerProfile::standalone_tun(self, total_pools))?;
+        let owner = self.local.as_mut().unwrap();
+        owner.direct.standalone_tun = true;
+        let stack = owner.inner.stack.as_ref().unwrap();
+        let floor = self.scope.0.device.configured_slots * stack.passive_floor_bytes();
+        self.scope.0.budget.reserve(floor).ok_or_else(capacity)
+    }
+
+    // Shard zero has the largest partition. Hold every floor while sizing the
+    // optional rings, including the live UDP ceiling shared by all workers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_ring_budget(&self, queues: usize) -> UdpRingBudget {
+        use honk_io::epoll::{FD_BYTES, WATCH_BYTES};
+        let mut ring = self.local.as_ref().expect("local TUN owner").direct_udp;
+        if !ring.allow_uring {
+            return ring;
+        }
+        let slots = self.scope.0.device.configured_slots;
+        let per_queue = |b: &MemoryBudget| b.limit().saturating_sub(b.used()) / queues;
+        let poller = 2 * (FD_BYTES + WATCH_BYTES);
+        let mut available = per_queue(&self.scope.0.budget).saturating_sub(poller);
+        if let Some(cap) = &self.udp_live_cap {
+            available = available.min(per_queue(cap));
+        }
+        ring.max_buffers = ring.max_buffers.min(slots.next_power_of_two().max(8));
+        loop {
+            let required = DirectUdpReactor::ring_bytes(slots, ring.max_buffers);
+            if required <= available {
+                return ring;
+            }
+            if ring.max_buffers == 8 {
+                tracing::warn!(
+                    queues,
+                    available,
+                    required,
+                    "HONK_UDP_IO_BACKEND=io_uring exceeds capture memory budget per queue; using epoll"
+                );
+                ring.allow_uring = false;
+                ring.budget_denied = true;
+                return ring;
+            }
+            ring.max_buffers /= 2;
+        }
+    }
+
+    pub(crate) fn make_local_with(&mut self, profile: LocalOwnerProfile) -> io::Result<()> {
+        let physical = profile.physical;
         let shared = &self.scope.0;
         let mut state = shared.inner.lock();
         let guard = state
@@ -528,10 +909,11 @@ impl PacketDriver {
                 .capture_admission
                 .as_ref()
                 .is_some_and(|gate| gate.load(Ordering::Acquire))
-            || custody
-                .resources
-                .as_ref()
-                .is_none_or(|resources| !resources.local_eligible)
+            || (physical
+                && custody
+                    .resources
+                    .as_ref()
+                    .is_none_or(|resources| !resources.local_eligible))
             || custody.source_work.is_host()
             || guard.queued != 0
             || guard.slots.iter().any(Option::is_some)
@@ -542,27 +924,47 @@ impl PacketDriver {
                 s.is_quiescent() && s.stats().rx_packets == 0 && s.stats().tx_packets == 0
             })
         {
-            return Err(invalid(
-                "local handoff requires the original unused physical driver",
-            ));
+            return Err(invalid("local handoff requires the original unused driver"));
         }
         let budget = &shared.budget;
-        let pool = RemoteChunkPool::new(budget, total_pools)?;
+        let pool = RemoteChunkPool::with_cap(budget, profile.remote_pool_cap)?;
         let slots = guard.slots.len();
-        let max_slots = guard.half_open.len();
+        let max_slots = shared.device.configured_slots;
         let frames = guard.frames.len();
-        let peers = guard.physical.tables.sources.len();
-        let ancillary = guard
-            .stack
-            .as_ref()
-            .expect("checked local stack")
-            .pending_source_bound();
-        let bytes = window_bytes(slots, frames, peers, ancillary)
-            .and_then(|n| n.checked_add(Replies::metadata_bytes()?))
-            .and_then(|n| n.checked_add(size_of::<LocalOwner>() + size_of::<LocalShared>()))
-            .ok_or_else(capacity)?;
+        #[cfg(target_os = "linux")]
+        let (peers, ancillary) = (
+            guard.physical.tables.sources.len(),
+            guard.stack.as_ref().unwrap().pending_source_bound(),
+        );
+        let storage = if physical {
+            #[cfg(target_os = "linux")]
+            {
+                window_bytes(slots, frames, peers, ancillary, true)
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(invalid("physical capture requires Linux"));
+        } else {
+            checked_sum(&[
+                slots.checked_mul(size_of::<Option<Binding>>() + 3 * size_of::<FlowId>()),
+                profile
+                    .local_tcp_slots
+                    .checked_mul(4 * (size_of::<((SocketAddr, SocketAddr), usize)>() + 1)),
+                frames.checked_mul(size_of::<Returned>()),
+                Some(UDP_FRAMES * size_of::<Waker>() + 512),
+            ])
+        };
+        let bytes = checked_sum(&[
+            storage,
+            #[cfg(feature = "embedded")]
+            profile.udp_refuse_cap.checked_mul(size_of::<UdpRefusal>()),
+            max_slots.checked_mul(size_of::<FlowId>()),
+            Replies::metadata_bytes(profile.replies_slots),
+            Some(size_of::<LocalOwner>() + size_of::<LocalShared>()),
+        ])
+        .ok_or_else(capacity)?;
         let memory = pool.reserve(bytes).ok_or_else(capacity)?;
-        let direct = DirectReactor::new(max_slots, |bytes| pool.reserve(bytes))?;
+        let direct =
+            DirectReactor::new_unbound(profile.direct_tcp_slots, |bytes| pool.reserve(bytes))?;
         let snapshot = (guard.stack.as_ref().map(Stack::stats), true);
         let local = LocalShared {
             wake: AtomicWaker::new(),
@@ -574,22 +976,41 @@ impl PacketDriver {
             returns: Mutex::new(VecDeque::with_capacity(frames)),
             has_returns: AtomicBool::new(false),
             callbacks: Mutex::new(LinkedList::new()),
-            replies: Mutex::new(Replies::new()),
+            #[cfg(feature = "embedded")]
+            has_udp_refuses: AtomicBool::new(false),
+            #[cfg(feature = "embedded")]
+            udp_refuses: Mutex::new(VecDeque::with_capacity(profile.udp_refuse_cap)),
+            bare_stats: guard.bare_stats.clone(),
+            replies: Mutex::new(Replies::new(
+                profile.replies_slots,
+                profile.replies_live_cap,
+                profile.replies_cache_cap,
+            )),
             has_replies: AtomicBool::new(false),
             abandoned: Mutex::new(None),
             remote_backpressure: Arc::new(AtomicU64::new(0)),
             pool,
             udp_queue_full: AtomicU64::new(0),
             snapshot: Mutex::new(snapshot),
-            retained: Arc::new(Mutex::new(SourceView::new(
-                ancillary,
-                frames,
-                std::mem::take(&mut guard.physical.tables.quotes),
-            ))),
+            physical,
+            cpu_tx_caps: guard.protocol.cpu_tx_caps,
+            local_tcp: (profile.local_tcp_slots != 0)
+                .then(|| Arc::new(Mutex::new(HashMap::with_capacity(profile.local_tcp_slots)))),
+            #[cfg(target_os = "linux")]
+            retained: physical.then(|| {
+                Arc::new(Mutex::new(SourceView::new(
+                    ancillary,
+                    frames,
+                    std::mem::take(&mut guard.physical.tables.quotes),
+                )))
+            }),
+            #[cfg(target_os = "linux")]
             window_growth: OnceLock::new(),
             _memory: memory,
         };
+        guard.custody.local_tcp = local.local_tcp.clone();
         let custody = Custody {
+            local_tcp: local.local_tcp.clone(),
             source_work: std::mem::replace(&mut guard.custody.source_work, Sources::new(0)),
             resources: guard.custody.resources.clone(),
             capture_admission: guard.custody.capture_admission.clone(),
@@ -605,21 +1026,28 @@ impl PacketDriver {
             unreachable!()
         };
         shared.stack_present.store(false, Ordering::Release);
-        inner.physical.local_pending = Vec::with_capacity(inner.half_open.len());
-        inner.local_peers = Some(LocalPeers::new(
-            peers,
-            slots,
-            ancillary,
-            Arc::clone(&local.retained),
-        ));
+        inner.local_owner = true;
+        inner.protocol.local_pending = Vec::with_capacity(max_slots);
+        #[cfg(target_os = "linux")]
+        {
+            inner.local_peers = local
+                .retained
+                .as_ref()
+                .map(|view| LocalPeers::new(peers, slots, ancillary, Arc::clone(view)));
+        }
         self.local = Some(Box::new(LocalOwner {
             inner,
             tcp_capacity_saturated: AtomicBool::new(false),
+            deferred_syn: profile.deferred_syn,
+            clock: Instant::now(),
+            direct_udp: profile.direct_udp,
             turn: LocalTurn::Idle,
             generated_udp: false,
+            physical,
             direct,
+            local_udp_credit_waiters: Vec::with_capacity(if physical { 0 } else { UDP_FRAMES }),
             bindings: (0..slots).map(|_| None).collect(),
-            tuples: HashMap::with_capacity(slots),
+            tuples: physical.then(|| HashMap::with_capacity(slots)),
             retiring: Vec::with_capacity(slots),
             writer_retry: None,
             deadlines: BTreeMap::new(),
@@ -628,16 +1056,19 @@ impl PacketDriver {
         assert!(shared.local.set(Box::new(local)).is_ok());
         Ok(())
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn local_retains_tcp(&self, client: SocketAddr, destination: SocketAddr) -> bool {
         self.local
             .as_ref()
             .and_then(|owner| owner.inner.stack.as_ref())
             .is_some_and(|stack| stack.retains_tcp_with_lineage(client, destination, None))
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn local_peer_hold(&self, address: IpAddr) -> Option<PeerHold> {
         let state = &self.local.as_ref()?.inner;
         state.peer_hold_at(address).cloned()
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn reassemble_for_dispatch_with_peer(
         &mut self,
         packet: &[u8],
@@ -662,6 +1093,81 @@ impl PacketDriver {
         owner.refresh_pending_source(source);
         result
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reassemble_tun_local(
+        &mut self,
+        packet: &[u8],
+        ingress: Instant,
+    ) -> Option<honk_netstack::OwnedPacket> {
+        debug_assert_eq!(self.worker(), 0);
+        if self.scope.local_failed() {
+            return None;
+        }
+        let owner = self.local.as_mut()?;
+        owner.clock = owner.clock.max(Instant::now()).max(ingress);
+        let now = owner.clock;
+        owner.prepare_rx(&self.scope, now);
+        owner
+            .inner
+            .stack
+            .as_mut()?
+            .reassemble_for_dispatch(ingress, now, packet)
+            .ok()?
+            .packet
+    }
+
+    pub(in crate::control) fn receive_tun_local(
+        &mut self,
+        packet: &[u8],
+        meta: RxMeta,
+        ingress_at: Instant,
+        service_at: Instant,
+    ) -> io::Result<Received> {
+        let owner = self.local.as_mut().ok_or_else(closed)?;
+        if self.scope.local_failed() {
+            return Err(worker_failed());
+        }
+        // A queued record can outlive its ingress turn. Preserve the original
+        // timestamp without rewinding the receiving owner's protocol clock.
+        let service_at = if self.scope.0.workers > 1 {
+            Instant::now().max(service_at)
+        } else {
+            service_at
+        };
+        owner.prepare_rx(&self.scope, service_at);
+        let shared = self.scope.0.local.get().expect("local TUN owner");
+        let budget = &self.scope.0.budget;
+        let floor = owner.syn_floor();
+        owner.clock = owner.clock.max(service_at);
+        let service_at = owner.clock;
+        let ingress_at = if owner.deferred_syn {
+            service_at
+        } else {
+            ingress_at
+        };
+        let (rx, report) =
+            owner
+                .inner
+                .receive_checked(packet, meta, ingress_at, service_at, None, |source| {
+                    shared.drain_if_below_syn_floor(budget, floor, source);
+                    true
+                });
+        let received = owner.inner.receive_result(report);
+        let completion = match &rx {
+            Rx::Transparent { src, .. }
+            | Rx::TransparentOwned { src, .. }
+            | Rx::TransparentSplit { src, .. } => {
+                let Some(work) = self.scope.local_source_work(*src)? else {
+                    return Ok((Rx::Dropped(DropReason::Stale), received, None));
+                };
+                Some(work)
+            }
+            _ => None,
+        };
+        Ok((rx, received, completion))
+    }
+
+    #[cfg(target_os = "linux")]
     pub(in crate::control) fn receive_realm_timed(
         &mut self,
         packet: &PhysicalPacket<'_>,
@@ -680,11 +1186,7 @@ impl PacketDriver {
         let shared = self.scope.0.local.get().expect("physical owner");
         let _source_update = shared.source_update(source);
         let budget = &self.scope.0.budget;
-        let floor = owner
-            .inner
-            .stack
-            .as_ref()
-            .map_or(0, Stack::passive_floor_bytes);
+        let floor = owner.syn_floor();
         let result = owner.inner.receive_realm_timed(
             &self.scope,
             (packet.bytes(), source),
@@ -693,16 +1195,9 @@ impl PacketDriver {
             admission,
             check_output,
             |source, pending| {
-                use honk_netstack::wire::tcp::{ACK, FIN, RST, SYN};
-
                 let peer = on_source(source, pending);
-                if peer.is_some()
-                    && source
-                        .tcp_flags
-                        .is_some_and(|flags| flags & (SYN | ACK | RST | FIN) == SYN)
-                    && budget.limit().saturating_sub(budget.used()) < floor
-                {
-                    shared.pool.drain();
+                if peer.is_some() {
+                    shared.drain_if_below_syn_floor(budget, floor, source);
                 }
                 peer
             },
@@ -724,6 +1219,9 @@ impl PacketDriver {
             return Ok(None);
         };
         let Some(memory) = local.reserve(FLOW_SIGNAL_BYTES) else {
+            if let Some(stats) = &inner.bare_stats {
+                stats.record_pre_accept_drop();
+            }
             inner.protocol.reap_pending = true;
             stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
             return Ok(None);
@@ -733,7 +1231,7 @@ impl PacketDriver {
             stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
             return Ok(None);
         }
-        if !ProtocolCore::accept(stack, syn.id) {
+        if !owner.deferred_syn && !ProtocolCore::accept(stack, syn.id) {
             stack.tcp_abort(syn.id);
             stack.tcp_close(syn.id);
             inner.protocol.reap_pending = true;
@@ -762,17 +1260,18 @@ impl PacketDriver {
         inner.protocol.pending_routing -= 1;
         if let Some(i) = inner
             .protocol
-            .physical
             .local_pending
             .iter()
             .position(|&id| id == syn.id)
         {
-            inner.protocol.physical.local_pending.swap_remove(i);
+            inner.protocol.local_pending.swap_remove(i);
         }
         let mut flow =
             FlowIo::new_local(self.scope.clone(), syn, handle.clone(), process, source_mac);
         flow.set_routing(routing);
-        owner.tuples.insert((syn.client, syn.original_dst), syn.id);
+        if let Some(tuples) = &mut owner.tuples {
+            tuples.insert((syn.client, syn.original_dst), syn.id);
+        }
         let previous = owner.bindings[index].replace(Binding {
             handle,
             remote: None,
@@ -789,6 +1288,7 @@ impl PacketDriver {
             owner.start_turn(&self.scope, now, Some(cx));
         }
     }
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn local_turn_open(&self) -> bool {
         self.local
             .as_ref()
@@ -809,24 +1309,52 @@ impl PacketDriver {
     pub(crate) fn close_local_direct(&mut self) {
         self.local.as_mut().expect("local driver").close_direct();
     }
+    #[cfg(feature = "embedded")]
+    pub(crate) fn bind_bare_epoll(
+        &mut self,
+        poll: &honk_io::epoll::Poller,
+        fence: Arc<DirectRelayFence>,
+    ) -> io::Result<()> {
+        let profile = LocalOwnerProfile::bare_tun(&self.scope.0.budget);
+        let ring = profile.direct_udp;
+        self.make_local_with(profile)?;
+        self.bind_worker_epoll(poll.fd.clone(), 0, Some((fence, ring)))?;
+        self.udp_backend().ok_or_else(capacity).map(drop)
+    }
     pub(crate) fn bind_worker_epoll(
         &mut self,
-        epoll: Arc<crate::control::direct_io::epoll::BudgetedEpollFd>,
+        epoll: Arc<honk_io::epoll::EpollFd>,
         realm_index: usize,
+        tun: Option<(Arc<DirectRelayFence>, UdpRingBudget)>,
     ) -> io::Result<()> {
         if let Some(owner) = &mut self.local {
             owner.direct.bind_worker_epoll(epoll, realm_index)?;
-            if owner.generated_udp
-                && let Ok(fence) = DirectRelayFence::new(&self.scope.0.budget)
-            {
-                owner
-                    .direct
-                    .enable_udp(&self.scope, fence, self.udp_live_cap.as_ref());
+            let udp = tun.or_else(|| {
+                if owner.physical && !owner.generated_udp {
+                    return None;
+                }
+                Some((
+                    DirectRelayFence::new(&self.scope.0.budget).ok()?,
+                    owner.direct_udp,
+                ))
+            });
+            if let Some((fence, ring)) = udp {
+                owner.direct.enable_udp_budgeted(
+                    &self.scope,
+                    fence,
+                    self.udp_live_cap.as_ref(),
+                    ring,
+                );
             }
         }
         Ok(())
     }
 
+    pub(crate) fn udp_backend(&self) -> Option<honk_io::udp::BackendKind> {
+        self.local.as_ref()?.direct.udp_backend()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn direct_udp_counters(
         &self,
     ) -> Option<crate::control::udp_endpoint::direct::DirectUdpCounters> {
@@ -849,18 +1377,21 @@ impl PacketDriver {
             owner.direct.socket_ready(token, events);
         }
     }
+    // Quota-limited readers requeue every turn. A short read clears socket
+    // readiness, so give its refill the same opportunity even under bulk load.
+    pub(crate) fn tun_poll_due(&self, turns: usize) -> bool {
+        turns >= 16
+            || self
+                .local
+                .as_ref()
+                .is_some_and(|owner| owner.direct.tcp_waiting())
+            || (turns >= 4 && self.direct_epoll_waiters() != 0)
+    }
+
     pub(crate) fn direct_epoll_waiters(&self) -> usize {
         self.local
             .as_ref()
             .map_or(0, |owner| owner.direct.epoll_waiters())
-    }
-    #[cfg(test)]
-    pub(crate) fn poll_local_io(&mut self, cx: &mut Context<'_>, now: Instant) -> io::Result<bool> {
-        let ready = match &mut self.local {
-            Some(owner) => owner.direct.poll_ready(cx)?,
-            None => return Ok(false),
-        };
-        Ok(self.poll_local_io_sync(cx, now)? || ready)
     }
     pub(crate) fn poll_local_io_sync(
         &mut self,
@@ -877,6 +1408,7 @@ impl PacketDriver {
         let standalone = owner.turn == LocalTurn::Idle;
         owner.start_turn(&self.scope, now, Some(cx));
         let more = owner.dispatch(&self.scope, now);
+        let now = owner.clock.max(now);
         let socket = if owner.inner.stack.is_some() {
             let mut turn = owner.direct.begin_service().inspect_err(|_| {
                 if standalone {
@@ -895,6 +1427,27 @@ impl PacketDriver {
                 assert!(binding.direct.take().is_some());
                 binding.closing = true;
                 binding.handle.0.flags.fetch_or(CLOSE, Ordering::Release);
+                if owner.deferred_syn {
+                    let stack = owner.inner.stack.as_mut().unwrap();
+                    match stack.tcp_peek_rx(id, 1).map(|(_, n, eof)| (n, eof)) {
+                        Ok((0, true)) => {
+                            binding
+                                .handle
+                                .0
+                                .status
+                                .fetch_or(RX_CLEAN_EOF, Ordering::Release);
+                        }
+                        // tcp_close invalidates the handle. Keep a failed half-close
+                        // interruptible by UID policy until peer FIN or the orphan limit.
+                        Err(StreamError::WouldBlock) if stack.tcp_shutdown(id).is_ok() => {
+                            binding
+                                .schedule(&mut owner.deadlines, Some(now + device::BARE_FIN_WAIT));
+                            publish();
+                            continue;
+                        }
+                        _ => (),
+                    }
+                }
                 let slot = owner.inner.slot(id).expect("attached Direct slot");
                 if slot.app_open {
                     slot.app_open = false;
@@ -904,97 +1457,20 @@ impl PacketDriver {
                 }
                 publish();
             }
-            owner.direct.service_udp(cx, now) || turn.worked
+            let reply = (!owner.physical).then_some(TunReplyCtx {
+                inner: &mut owner.inner,
+                scope: &self.scope,
+                waiters: &mut owner.local_udp_credit_waiters,
+            });
+            owner.direct.service_udp(cx, now, reply) || turn.worked
         } else {
             false
         };
         if standalone {
-            self.deadline = owner.finish_turn(&self.scope, cx, now);
+            self.deadline = owner.finish_turn(&self.scope, cx, now, false);
         }
         Ok(more || socket)
     }
-}
-
-impl LocalShared {
-    pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
-    }
-    fn source_update(&self, address: Option<IpAddr>) -> SourceUpdate<'_> {
-        if let Some(address) = address {
-            let mut view = self.retained.lock();
-            debug_assert!(view.publishing.is_none());
-            view.publishing = Some(address.to_canonical());
-        }
-        SourceUpdate(address.map(|_| self.retained.as_ref()))
-    }
-    pub(super) fn retains_source(&self, address: IpAddr) -> bool {
-        let view = self.retained.lock();
-        view.publishing == Some(address.to_canonical()) || view.contains(address)
-    }
-    pub(super) fn retains_gateway_work(
-        &self,
-        client: SocketAddr,
-        destination: SocketAddr,
-        protocol: u8,
-    ) -> bool {
-        // Publication installs the output before releasing the corresponding reply slot.
-        if protocol == honk_netstack::wire::PROTO_UDP
-            && self.replies.lock().retains(client, destination)
-        {
-            return true;
-        }
-        let view = self.retained.lock();
-        view.pending_flows
-            .iter()
-            .any(|q| q.retains(client, destination, protocol))
-            || (!view.outputs.is_empty()
-                && view
-                    .gateway_outputs
-                    .iter()
-                    .flatten()
-                    .any(|q| q.retains(client, destination, protocol)))
-    }
-
-    pub(super) async fn finish_abandoned(&self, scope: &PacketScope) {
-        if self.failed() {
-            self.deliver_callbacks();
-            return;
-        }
-        let owner = self.abandoned.lock().take();
-        let Some(mut owner) = owner else {
-            self.deliver_callbacks();
-            return;
-        };
-        poll_fn(|cx| {
-            let now = Instant::now();
-            owner.start_turn(scope, now, Some(cx));
-            if owner.dispatch(scope, now) {
-                cx.waker().wake_by_ref();
-            }
-            self.deliver_callbacks();
-            owner.finish_turn(scope, cx, now);
-            if owner.inner.custody.finished {
-                self.deliver_callbacks();
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-}
-
-impl PacketScope {
-    pub(crate) fn local_counters(&self) -> Option<(u64, u64)> {
-        let local = self.0.local.get()?;
-        Some((
-            local.udp_queue_full.load(Ordering::Relaxed),
-            local.remote_backpressure.load(Ordering::Relaxed),
-        ))
-    }
-}
-
-impl PacketDriver {
     pub(in crate::control) fn local_accept_saturation(&self) -> Option<&AtomicBool> {
         self.local
             .as_ref()
@@ -1014,6 +1490,14 @@ impl PacketDriver {
 }
 
 impl LocalOwner {
+    #[inline]
+    fn syn_floor(&self) -> usize {
+        self.inner
+            .stack
+            .as_ref()
+            .map_or(0, Stack::passive_floor_bytes)
+    }
+    #[cfg(target_os = "linux")]
     fn refresh_pending_source(&mut self, address: Option<IpAddr>) {
         self.inner.refresh_local_pending();
         if let Some(address) = address {
@@ -1064,6 +1548,26 @@ impl LocalOwner {
             shared.has_returns.store(false, Ordering::Release);
         }
         self.advance(shared, now, true);
+        #[cfg(feature = "embedded")]
+        if self.deferred_syn && shared.has_udp_refuses.load(Ordering::Acquire) {
+            // Bound the turn to its initial backlog. Never hold the queue across the epoch check.
+            let pending = shared.udp_refuses.lock().len();
+            for _ in 0..pending {
+                let mut queue = shared.udp_refuses.lock();
+                let Some(cmd) = queue.pop_front() else { break }; // shutdown drained it
+                shared
+                    .has_udp_refuses
+                    .store(!queue.is_empty(), Ordering::Release);
+                drop(queue);
+                self.inner.send_refusal(
+                    self.clock,
+                    cmd.network,
+                    &cmd.original,
+                    cmd.how,
+                    &cmd.shutdown,
+                );
+            }
+        }
         if !self.inner.custody.closing && !self.generated_udp {
             self.reply_turn(shared);
         }
@@ -1074,6 +1578,9 @@ impl LocalOwner {
         }
     }
     fn advance(&mut self, shared: &LocalShared, now: Instant, starting: bool) {
+        self.clock = self.clock.max(now);
+        let now = self.clock;
+
         if shared.admission.load(Ordering::Relaxed) != 0
             && let state @ (1 | 2) = shared.admission.swap(0, Ordering::AcqRel)
             && let Some(stack) = &mut self.inner.protocol.stack
@@ -1106,6 +1613,7 @@ impl LocalOwner {
             return;
         }
         self.inner.advance(now);
+        #[cfg(target_os = "linux")]
         if timed || aborting {
             self.inner.refresh_local_pending();
             self.inner.reap_fragment_peers();
@@ -1128,15 +1636,15 @@ impl LocalOwner {
             ) {
                 return;
             }
-            let id = replies.claim(shared).expect("funded queued reply");
-            if replies.refused_follower(id) {
+            let first_id = replies.claim(shared).expect("funded queued reply");
+            if replies.refused_follower(first_id) {
                 if let Ok(lease) = grant {
                     self.inner
                         .ledger
                         .cancel_tx(lease)
                         .expect("unpublished UDP credit");
                 }
-                let waker = replies.finish(id, Err(closed()));
+                let waker = replies.finish(first_id, Err(closed()));
                 drop(replies);
                 if let Some(waker) = waker {
                     waker.wake();
@@ -1144,22 +1652,69 @@ impl LocalOwner {
                 shared.wake_room();
                 continue;
             }
-            let (route, payload) = replies.packet(id);
-            let _source_update = shared.source_update(Some(route.client.ip()));
-            let result = grant
-                .map_err(io::Error::other)
-                .and_then(|lease| self.send_cpu_reply(shared, lease, route, payload));
-            if result.is_err() {
-                self.inner.release_unused_local_peer(route.client.ip());
+            let route = replies.packet(first_id).0;
+            let client = route.client;
+            let source = route.source;
+            #[cfg(target_os = "linux")]
+            let _source_update = shared.source_update(Some(client.ip()));
+            let mut ids = [first_id; honk_netstack::MAX_USO_TX];
+            let count = if !self.physical && grant.is_ok() {
+                replies.claim_prefix(shared, &self.inner, &mut ids)
+            } else {
+                1
+            };
+            let lengths = std::array::from_fn::<_, { honk_netstack::MAX_USO_TX }, _>(|i| {
+                if i < count {
+                    replies.packet(ids[i]).1.len()
+                } else {
+                    0
+                }
+            });
+            let result = grant.map_err(io::Error::other).and_then(|lease| {
+                #[cfg(target_os = "linux")]
+                if self.physical {
+                    let (route, payload) = replies.packet(first_id);
+                    return self.send_cpu_reply(shared, lease, route, payload).map(drop);
+                }
+                self.inner.retry_on_udp_busy(
+                    lease,
+                    &mut *replies,
+                    |replies| {
+                        // We already hold the FIFO lock. Only unclaimed cache storage is disposable.
+                        replies.drain_cached();
+                        shared.pool.drain();
+                    },
+                    |inner, lease, replies| {
+                        let mut slices = [&[][..]; honk_netstack::MAX_USO_TX];
+                        for i in 0..count {
+                            slices[i] = replies.packet(ids[i]).1;
+                        }
+                        inner.send_run(lease, source, client, &slices[..count], None)
+                    },
+                )
+            });
+            let mut error = result.err();
+            let kind = error.as_ref().map(io::Error::kind);
+            #[cfg(target_os = "linux")]
+            if error.is_some() {
+                self.inner.release_unused_local_peer(client.ip());
             }
-            let waiter = replies.finish(id, result);
+            let mut waiters = [const { None }; honk_netstack::MAX_USO_TX];
+            for i in 0..count {
+                let receipt = match error.take() {
+                    Some(e) => Err(e),
+                    None => kind.map_or(Ok(lengths[i]), |k| Err(io::Error::from(k))),
+                };
+                waiters[i] = replies.finish(ids[i], receipt);
+            }
             let room = !replies.room.is_empty();
+            #[cfg(target_os = "linux")]
             drop(_source_update);
             drop(replies);
             if room {
                 shared.wake_room();
             }
-            if let Some(waiter) = waiter {
+            for waiter in waiters.into_iter().take(count).flatten() {
                 waiter.wake();
             }
         }
@@ -1167,6 +1722,7 @@ impl LocalOwner {
             shared.wake.wake();
         }
     }
+    #[cfg(target_os = "linux")]
     fn send_cpu_reply(
         &mut self,
         shared: &LocalShared,
@@ -1181,28 +1737,18 @@ impl LocalOwner {
                 .expect("original reply credit");
             return Err(error);
         }
-        let result = self
-            .inner
-            .send_reserved_udp(lease, route.source, route.client, payload, None);
-        if result
-            .as_ref()
-            .err()
-            .and_then(|error| error.get_ref())
-            .and_then(|error| error.downcast_ref::<UdpError>())
-            == Some(&UdpError::Busy)
-        {
-            shared.pool.drain();
-            let retry = self
-                .inner
-                .ledger
-                .reserve_tx(TxClass::Bulk)
-                .expect("retry keeps the original reply grant available");
-            self.inner
-                .send_reserved_udp(retry, route.source, route.client, payload, None)
-        } else {
-            result
-        }
+        self.inner.retry_on_udp_busy(
+            lease,
+            &shared.pool,
+            |pool| pool.drain(),
+            |inner, lease, _| {
+                inner
+                    .send_run(lease, route.source, route.client, &[payload], None)
+                    .map(|()| payload.len())
+            },
+        )
     }
+    #[cfg(target_os = "linux")]
     fn remember_reply_peer(&mut self, route: &ReplyRoute) -> io::Result<()> {
         if let Some(peer) = route.peer.as_ref().filter(|peer| peer.learned()) {
             let index = self.inner.peer_cell(peer.address()).ok_or_else(capacity)?;
@@ -1243,6 +1789,9 @@ impl LocalOwner {
         self.inner.slot_index.active(&id).copied()
     }
     fn dispatch(&mut self, scope: &PacketScope, now: Instant) -> bool {
+        self.clock = self.clock.max(now);
+        let now = self.clock;
+
         let shared = scope.0.local.get().expect("local owner");
         if shared.has_ready.load(Ordering::Acquire) {
             let mut queue = shared.ready.lock();
@@ -1291,6 +1840,9 @@ impl LocalOwner {
         more || shared.has_ready.load(Ordering::Acquire)
     }
     fn service_flow(&mut self, scope: &PacketScope, id: FlowId, work: FlowWork, now: Instant) {
+        self.clock = self.clock.max(now);
+        let now = self.clock;
+
         let Some(index) = self.active_slot(id) else {
             return;
         };
@@ -1316,6 +1868,19 @@ impl LocalOwner {
             .0
             .flags
             .fetch_and(CLOSE | DIRECT_CLAIMED, Ordering::AcqRel);
+        // Refuse an uncommitted SYN before tcp_close can turn a silent drop into RST.
+        if flags & DROP_SYN != 0
+            && let Some(stack) = &mut self.inner.protocol.stack
+        {
+            if flags & DROP_SYN_CAP != 0
+                && stack.accepting()
+                && stack.tcp_state(id) == Some(TcpState::SynReceived)
+                && let Some(stats) = &self.inner.bare_stats
+            {
+                stats.record_pre_accept_drop();
+            }
+            stack.tcp_refuse(id, honk_netstack::Refuse::Drop);
+        }
         binding.closing |= flags & CLOSE != 0;
         let state = self
             .inner
@@ -1374,7 +1939,36 @@ impl LocalOwner {
                 && binding.remote.is_none()
                 && binding.sniff.is_none();
             match request {
+                Request::Syn(op, done) => {
+                    let commits = op.commits;
+                    let result = if !self.deferred_syn
+                        || binding.closing
+                        || flags & ABORT != 0
+                        || done.is_closed()
+                        || handle.0.callback.lock().is_none()
+                    {
+                        Err(StreamError::Closed)
+                    } else {
+                        op.apply(&mut self.inner, id, &mut self.clock)
+                    };
+                    if commits && result.is_ok() {
+                        handle.0.status.fetch_or(SYN_COMMITTED, Ordering::Release);
+                    }
+                    let _ = done.send(result);
+                }
                 Request::Direct(attach, done) => {
+                    // Deferred Direct has a socket before the client's final ACK. CONNECTED
+                    // (or cancellation) services the original request without a ready loop.
+                    if state == Some(TcpState::SynReceived)
+                        && !terminal
+                        && !binding.closing
+                        && !self.inner.custody.closing
+                        && !attach.cancelled()
+                        && handle.0.status.load(Ordering::Acquire) & SYN_COMMITTED != 0
+                    {
+                        *handle.0.request.lock() = Some(Request::Direct(attach, done));
+                        return;
+                    }
                     if available && done.as_ref().is_some_and(oneshot::Sender::is_closed) {
                         // The original waiter withdrew before the socket or any prefix was used.
                         attach.reject();
@@ -1384,19 +1978,13 @@ impl LocalOwner {
                             let _ = done.send(Err(closed()));
                         }
                     } else {
-                        let registered = match DirectBindings::vacant(
-                            id,
-                            Some(handle.0.id),
-                            &mut binding.direct,
-                        ) {
-                            Some(slot) => self.direct.attach_deferred(id, attach, now).map(
-                                |(handle, wake)| {
-                                    *slot = Some(handle);
+                        let registered =
+                            self.direct
+                                .attach_deferred(id, attach, now)
+                                .map(|(handle, wake)| {
+                                    binding.direct = Some(handle);
                                     wake
-                                },
-                            ),
-                            None => Err(attach),
-                        };
+                                });
                         match registered {
                             Ok(wake) => {
                                 if let Some(wake) = wake {
@@ -1491,6 +2079,19 @@ impl LocalOwner {
                 }
             }
         }
+        if binding.closing
+            && binding.remote.is_none()
+            && due.is_some()
+            && self.deferred_syn
+            && !terminal
+            && let Some(stack) = &mut self.inner.protocol.stack
+            && matches!(stack.tcp_peek_rx(id, 1), Err(StreamError::WouldBlock))
+        {
+            if !timed {
+                return;
+            }
+            stack.tcp_abort(id);
+        }
         let mut can_close = true;
         if let (Some(remote), Some(stack)) = (&mut binding.remote, &mut self.inner.protocol.stack) {
             if timed {
@@ -1501,7 +2102,8 @@ impl LocalOwner {
                 && (remote.has_unread_rx()
                     || stack.tcp_peek_rx(id, 1).is_ok_and(|(_, n, _)| n != 0));
             if !unread && handle.0.status.load(Ordering::Acquire) & CANCELLED == 0 {
-                let (again, pending) = pump_remote(stack, id, remote, binding.closing, now);
+                let (again, pending) =
+                    pump_remote(stack, id, remote, binding.closing, now, &handle);
                 if again {
                     handle.0.wake_by_ref();
                 }
@@ -1550,12 +2152,13 @@ impl LocalOwner {
         if !std::mem::take(&mut self.inner.reap_pending) && !changed {
             return;
         }
+        #[cfg(target_os = "linux")]
         if changed {
             self.inner.refresh_local_pending();
         }
         let mut pending = 0;
-        while pending < self.inner.physical.local_pending.len() {
-            let id = self.inner.physical.local_pending[pending];
+        while pending < self.inner.protocol.local_pending.len() {
+            let id = self.inner.protocol.local_pending[pending];
             if self
                 .inner
                 .stack
@@ -1565,7 +2168,7 @@ impl LocalOwner {
                 pending += 1;
                 continue;
             }
-            self.inner.physical.local_pending.swap_remove(pending);
+            self.inner.protocol.local_pending.swap_remove(pending);
             let slot = self.inner.slot(id).expect("original unaccepted admission");
             slot.app_open = false;
             slot.routing.take();
@@ -1606,10 +2209,16 @@ impl LocalOwner {
         let slot = self.inner.protocol.slots[index]
             .take()
             .expect("original retirement");
-        if self.tuples.get(&(slot.client, slot.destination)) == Some(&id) {
-            self.tuples.remove(&(slot.client, slot.destination));
+        if let Some(tuples) = &mut self.tuples
+            && tuples.get(&(slot.client, slot.destination)) == Some(&id)
+        {
+            tuples.remove(&(slot.client, slot.destination));
         }
+        #[cfg(target_os = "linux")]
         self.inner.unpin_local_tcp(slot.client.ip());
+        if let Some(tcp) = &self.inner.custody.local_tcp {
+            decrement(&mut tcp.lock(), (slot.client, slot.destination));
+        }
         if let Some(resources) = &self.inner.custody.resources {
             resources.retire_tcp(self.inner.custody.worker, id, slot.client, slot.destination);
         }
@@ -1644,7 +2253,16 @@ impl LocalOwner {
         true
     }
     fn publish_snapshot(&mut self, shared: &LocalShared, empty: bool) {
-        let snapshot = (self.inner.stack.as_ref().map(Stack::stats), empty);
+        let snapshot = (
+            self.inner.stack.as_ref().map(|stack| {
+                let stats = stack.stats();
+                StackStats {
+                    tx_packets: stats.tx_packets.saturating_sub(self.inner.dropped_tun),
+                    ..stats
+                }
+            }),
+            empty,
+        );
         if self.published_snapshot != snapshot {
             *shared.snapshot.lock() = snapshot;
             self.published_snapshot = snapshot;
@@ -1656,7 +2274,11 @@ impl LocalOwner {
         scope: &PacketScope,
         cx: &Context<'_>,
         now: Instant,
+        outputs_deferred: bool,
     ) -> Option<Instant> {
+        self.clock = self.clock.max(now);
+        let now = self.clock;
+
         let local = scope.0.local.get().expect("local owner");
         local.wake.register(cx.waker());
         let turn = std::mem::replace(&mut self.turn, LocalTurn::Idle);
@@ -1672,28 +2294,25 @@ impl LocalOwner {
             // A shortened RX round may reach finish without the post-RX I/O poll.
             self.observe_shutdown(local, now);
         }
-        if turn == LocalTurn::Unarmed
-            && (local.has_returns.load(Ordering::Acquire)
-                || local.has_replies.load(Ordering::Acquire)
-                || local.admission.load(Ordering::Relaxed) != 0
-                || local.shutdown.load(Ordering::Acquire) != 0)
-        {
+        if turn == LocalTurn::Unarmed && local.has_unarmed_work() {
             // A standalone begin_turn has no Context. A producer may have raced registration.
             cx.waker().wake_by_ref();
         }
         if self.dispatch(scope, now) || self.direct.has_pending_work() {
             cx.waker().wake_by_ref();
         }
-        let rescan = self
-            .inner
-            .turn_needs_scan
-            .take()
-            .is_some_and(|classes| classes.contains(&true));
+        let rescan = !outputs_deferred
+            && self
+                .inner
+                .turn_needs_scan
+                .take()
+                .is_some_and(|classes| classes.contains(&true));
         let queued = self.inner.queued != 0;
-        let tx = self.inner.stack.as_mut().is_some_and(|stack| {
-            stack.take_tx_wakeup()
-                && (queued || stack.may_have_transmit(false) || stack.may_have_transmit(true))
-        });
+        let tx = !outputs_deferred
+            && self.inner.stack.as_mut().is_some_and(|stack| {
+                stack.take_tx_wakeup()
+                    && (queued || stack.may_have_transmit(false) || stack.may_have_transmit(true))
+            });
         if rescan || tx {
             cx.waker().wake_by_ref();
         }
@@ -1710,7 +2329,10 @@ impl LocalOwner {
             parked.finished = true;
             parked.source_work = Sources::new(0);
             self.publish_snapshot(local, true);
-            debug_assert!(local.retained.lock().outputs.is_empty());
+            #[cfg(target_os = "linux")]
+            if let Some(retained) = &local.retained {
+                debug_assert!(retained.lock().outputs.is_empty());
+            }
             if parked.rights == Rights::Driven {
                 parked.rights = Rights::Returned;
             }
@@ -1749,6 +2371,7 @@ impl LocalOwner {
             local.shutdown(true);
             if !self.inner.custody.aborted {
                 self.abort(local);
+                #[cfg(target_os = "linux")]
                 self.inner.refresh_local_pending();
             }
             // The original joined owner can now drain application and actual CQ receipts. The
@@ -1768,6 +2391,7 @@ fn pump_remote(
     remote: &mut remote::RemoteOwner,
     closing: bool,
     now: Instant,
+    handle: &LocalFlow,
 ) -> (bool, bool) {
     let mut read = 0;
     let mut wake_reader = false;
@@ -1778,6 +2402,7 @@ fn pump_remote(
                 let (n, wake) = remote.push_rx_deferred(&slices[..count]);
                 wake_reader |= wake;
                 if eof && n == total {
+                    handle.0.status.fetch_or(RX_CLEAN_EOF, Ordering::Release);
                     remote.finish_rx(None);
                 }
                 if n == 0 {
@@ -1825,6 +2450,7 @@ fn sniff_slices(slices: &[io::IoSlice<'_>], done: bool) -> Option<SniffResult> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl PacketDriver {
     pub(crate) fn try_local_established<'a>(
         &mut self,
@@ -1878,7 +2504,7 @@ impl PacketDriver {
             SocketAddr::new(ip.src, hdr.src_port),
             SocketAddr::new(ip.dst, hdr.dst_port),
         );
-        let Some(&id) = owner.tuples.get(&tuple) else {
+        let Some(&id) = owner.tuples.as_ref().and_then(|tuples| tuples.get(&tuple)) else {
             return Ok(None);
         };
         let Some(index) = state.protocol.slot_index.active(&id) else {
@@ -1921,6 +2547,7 @@ impl PacketDriver {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct LocalWindowGrowth {
     bindings: Box<[Option<Binding>]>,
     tuples: HashMap<(SocketAddr, SocketAddr), FlowId>,
@@ -1932,6 +2559,7 @@ pub(super) struct LocalWindowGrowth {
     growth: MemoryReservation,
     _overlap: MemoryReservation,
 }
+#[cfg(target_os = "linux")]
 impl LocalOwner {
     pub(super) fn udp_ready_for_growth(&self) -> bool {
         !self.generated_udp || self.direct.has_udp()
@@ -1957,8 +2585,9 @@ impl LocalOwner {
             self.inner.frames.len(),
             self.inner.physical.tables.sources.len(),
             ancillary,
+            self.physical,
         )?;
-        let new = window_bytes(slots, frames, peers, ancillary)?;
+        let new = window_bytes(slots, frames, peers, ancillary, self.physical)?;
         let growth = local.reserve(new.checked_sub(old)?)?;
         let overlap = local.reserve(old)?;
         Some(LocalWindowGrowth {
@@ -1967,18 +2596,24 @@ impl LocalOwner {
             retiring: Vec::with_capacity(slots),
             ready: VecDeque::with_capacity(slots),
             returns: VecDeque::with_capacity(frames),
-            peers: LocalPeers::new(peers, slots, ancillary, Arc::clone(&local.retained)),
+            peers: LocalPeers::new(
+                peers,
+                slots,
+                ancillary,
+                Arc::clone(local.retained.as_ref().expect("physical retained view")),
+            ),
             outputs: HashMap::with_capacity(frames),
             growth,
             _overlap: overlap,
         })
     }
 }
+#[cfg(target_os = "linux")]
 impl LocalWindowGrowth {
     pub(super) fn install(mut self, owner: &mut LocalOwner, scope: &PacketScope) {
         let shared = scope.0.local.get().expect("local owner startup");
         owner.bindings = self.bindings;
-        owner.tuples = self.tuples;
+        owner.tuples = Some(self.tuples);
         owner.retiring = self.retiring;
         owner.inner.local_peers = Some(self.peers);
         {
@@ -1995,33 +2630,35 @@ impl LocalWindowGrowth {
                 .has_returns
                 .store(!returns.is_empty(), Ordering::Release);
         }
-        shared.retained.lock().outputs = self.outputs;
+        if let Some(retained) = &shared.retained {
+            retained.lock().outputs = self.outputs;
+        }
         assert!(shared.window_growth.set(self.growth).is_ok());
     }
 }
 
 // Hashbrown reserves control bytes, a load-factor margin and power-of-two buckets. Four
 // buckets per requested item also cover the allocation header and the old/new map peaks.
+#[cfg(target_os = "linux")]
 pub(super) fn window_bytes(
     slots: usize,
     frames: usize,
     peers: usize,
     ancillary: usize,
+    physical: bool,
 ) -> Option<usize> {
+    debug_assert!(physical);
     let per_slot = 4 * (size_of::<((SocketAddr, SocketAddr), FlowId)>() + 1)
         + size_of::<Option<Binding>>()
         + 3 * size_of::<FlowId>();
-    slots
-        .checked_mul(per_slot + 4 * (size_of::<(IpAddr, usize)>() + 1))?
-        .checked_add(
-            frames.checked_mul(size_of::<Returned>() + 4 * (size_of::<(IpAddr, usize)>() + 1))?,
-        )?
-        .checked_add(
-            peers.checked_mul(size_of::<usize>() + 4 * (size_of::<(IpAddr, usize)>() + 1))?,
-        )?
-        .checked_add(ancillary.checked_mul(8 * (size_of::<IpAddr>() + 1))?)?
-        .checked_add(ancillary.checked_mul(size_of::<Quote>())?)?
-        .checked_add(512)
+    checked_sum(&[
+        slots.checked_mul(per_slot + 4 * (size_of::<(IpAddr, usize)>() + 1)),
+        frames.checked_mul(size_of::<Returned>() + 4 * (size_of::<(IpAddr, usize)>() + 1)),
+        peers.checked_mul(size_of::<usize>() + 4 * (size_of::<(IpAddr, usize)>() + 1)),
+        ancillary.checked_mul(8 * (size_of::<IpAddr>() + 1)),
+        ancillary.checked_mul(size_of::<honk_netstack::wire::icmp::Quote>()),
+        Some(512),
+    ])
 }
 
 #[cfg(test)]
@@ -2038,6 +2675,7 @@ impl Wake for TurnWake {
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
 struct SourceView {
     publishing: Option<IpAddr>,
     pending: HashSet<IpAddr>,
@@ -2046,6 +2684,7 @@ struct SourceView {
     // One counted reference per original scope frame, independent of NIC frame reuse.
     gateway_outputs: Box<[Option<Quote>]>,
 }
+#[cfg(target_os = "linux")]
 impl SourceView {
     fn new(pending: usize, frames: usize, gateway_outputs: Box<[Option<Quote>]>) -> Self {
         Self {
@@ -2071,6 +2710,7 @@ impl SourceView {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) struct LocalPeers {
     index: HashMap<IpAddr, usize>,
     free: Vec<usize>,
@@ -2083,6 +2723,7 @@ pub(super) struct LocalPeers {
     #[cfg(test)]
     pending_visits: usize,
 }
+#[cfg(target_os = "linux")]
 impl LocalPeers {
     pub(super) fn exchange_gateway_outputs(&self, other: &mut Box<[Option<Quote>]>) {
         std::mem::swap(&mut self.view.lock().gateway_outputs, other);
@@ -2124,6 +2765,7 @@ impl LocalPeers {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Inner {
     pub(super) fn output_peer(&mut self, target: OutputTarget) -> Option<&PeerHold> {
         let (Some(local), Some(index)) = (&self.local_peers, target.slot) else {
@@ -2183,9 +2825,10 @@ impl Inner {
         }
     }
     fn unpin_local_tcp(&mut self, address: IpAddr) {
-        let local = self.local_peers.as_mut().expect("local TCP source index");
-        decrement(&mut local.tcp, address);
-        self.release_unused_local_peer(address);
+        if let Some(local) = self.local_peers.as_mut() {
+            decrement(&mut local.tcp, address);
+            self.release_unused_local_peer(address);
+        }
     }
     pub(super) fn local_flow_accounts_output(&self, flow: Option<FlowId>) -> bool {
         self.local_peers.is_some() && flow.is_some_and(|id| self.slot_index.get(&id).is_some())
@@ -2267,8 +2910,8 @@ impl Inner {
     }
 }
 
-fn decrement(counts: &mut HashMap<IpAddr, usize>, address: IpAddr) {
-    let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(address) else {
+fn decrement<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: K) {
+    let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(key) else {
         unreachable!("original source pin");
     };
     if *entry.get() == 1 {
@@ -2278,6 +2921,7 @@ fn decrement(counts: &mut HashMap<IpAddr, usize>, address: IpAddr) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn release_peer(local: &mut LocalPeers, peers: &mut [Option<PeerHold>], address: IpAddr) {
     if local.index.contains_key(&address) && !local.retains(address) {
         local.remove_peer(peers, address);
@@ -2293,7 +2937,9 @@ mod source_work_tests;
 
 // Collector reads cannot confuse an obligation being created with a retired source. A panic
 // leaves the exact source pinned along with the failed owner's other unproven obligations.
+#[cfg(target_os = "linux")]
 struct SourceUpdate<'a>(Option<&'a Mutex<SourceView>>);
+#[cfg(target_os = "linux")]
 impl Drop for SourceUpdate<'_> {
     fn drop(&mut self) {
         if let Some(view) = self.0

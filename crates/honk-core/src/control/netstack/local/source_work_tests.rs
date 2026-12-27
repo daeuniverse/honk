@@ -1,4 +1,4 @@
-use super::tests::{physical, physical_with_bulk};
+use super::tests::{bind_poller, physical, physical_with_bulk};
 use super::*;
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
 use honk_netstack::wire::{self, tcp};
@@ -287,7 +287,15 @@ async fn physical_headers_preserve_source_publication_peer_and_stack_verdict() {
         expected[reason as usize] += 1;
         assert_eq!(unverified(&mut driver, &parsed), Rx::Dropped(reason));
         assert_eq!(drops(&driver), expected);
-        assert!(shared.retained.lock().publishing.is_none());
+        assert!(
+            shared
+                .retained
+                .as_ref()
+                .unwrap()
+                .lock()
+                .publishing
+                .is_none()
+        );
         assert!(
             driver.local_peer_hold(v4.ip()).is_none() && driver.local_peer_hold(v6.ip()).is_none()
         );
@@ -329,7 +337,10 @@ async fn physical_headers_preserve_source_publication_peer_and_stack_verdict() {
         };
         let (rx, report, work) = driver
             .receive_realm_timed(&parsed, now, now, &mut None, true, |source, pending| {
-                assert_eq!(shared.retained.lock().publishing, Some(src.ip()));
+                assert_eq!(
+                    shared.retained.as_ref().unwrap().lock().publishing,
+                    Some(src.ip())
+                );
                 // Both incomplete datagrams retain output until their last fragment arrives.
                 assert_eq!(pending, packet == &tail || src == v6);
                 assert_eq!(source, expected);
@@ -344,7 +355,15 @@ async fn physical_headers_preserve_source_publication_peer_and_stack_verdict() {
                 ..Default::default()
             }
         );
-        assert!(shared.retained.lock().publishing.is_none());
+        assert!(
+            shared
+                .retained
+                .as_ref()
+                .unwrap()
+                .lock()
+                .publishing
+                .is_none()
+        );
         if is_tcp {
             assert_eq!(rx, Rx::Consumed);
             assert!(work.is_none());
@@ -698,6 +717,7 @@ async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (scope, owner, mut driver) = physical();
+    let poll = bind_poller(&mut driver);
     let authority = PeerAuthority::test_open(&scope.0.budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
@@ -724,9 +744,12 @@ async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
     tokio::time::timeout(
         Duration::from_secs(2),
         poll_fn(|cx| {
-            if driver.poll_local_io(cx, now).unwrap() {
-                cx.waker().wake_by_ref();
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 1];
+            if poll.poll_nonblocking(&mut events).unwrap() != 0 {
+                driver.direct_socket_ready(events[0].u64, events[0].events);
             }
+            driver.poll_local_io_sync(cx, now).unwrap();
+            cx.waker().wake_by_ref();
             while let Poll::Ready((snapshot, outcome)) = observer.poll_update(cx) {
                 if let Some(outcome) = outcome {
                     assert!(snapshot.attached);
@@ -803,6 +826,7 @@ async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
     use tokio::io::AsyncReadExt;
 
     let (scope, owner, mut driver) = physical();
+    let _poll = bind_poller(&mut driver);
     let budget = &scope.0.budget;
     let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
@@ -879,6 +903,7 @@ async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (scope, owner, mut driver) = physical();
+    let _poll = bind_poller(&mut driver);
     let budget = &scope.0.budget;
     let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
@@ -897,7 +922,7 @@ async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
         io::ErrorKind::WouldBlock
     );
     drop(waiting);
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert!(!driver.local_direct_attached(client, dst));
     for (mut observer, mut peer, byte) in [(first, one, 1), (second, two, 2)] {
         let Poll::Ready((snapshot, Some(DirectOutcome::Fallback(socket)))) =
@@ -920,6 +945,7 @@ async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
     for abort in [false, true] {
         for post_rx in [false, true] {
             let (scope, owner, mut driver) = physical();
+            let _poll = bind_poller(&mut driver);
             let budget = &scope.0.budget;
             let authority = PeerAuthority::test_open(budget);
             let now = Instant::now();
@@ -947,7 +973,7 @@ async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
             scope.shutdown(abort);
 
             if post_rx {
-                driver.poll_local_io(&mut cx, now).unwrap();
+                driver.poll_local_io_sync(&mut cx, now).unwrap();
             } else {
                 driver.finish_turn(&mut cx, now);
             }
@@ -985,6 +1011,7 @@ async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
 #[tokio::test]
 async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
     let (scope, owner, mut driver) = physical();
+    let _poll = bind_poller(&mut driver);
     let now = Instant::now();
     let authority = PeerAuthority::test_open(&scope.0.budget);
     let client = "192.0.2.1:45000".parse().unwrap();
@@ -1064,13 +1091,13 @@ async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
         &input(direct_client, destination, 101, direct_ack, tcp::ACK, b"rx"),
         now,
     );
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     assert_eq!(progress.upload.load(Ordering::Relaxed), 2);
     driver.finish_turn(&mut cx, now);
     let remote_packet = input(remote_client, destination, 101, remote_ack, tcp::ACK, b"r");
     let report = receive(&mut driver, &authority, &remote_packet, now);
     assert!(report.taken_over && report.qualified_rx);
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     let mut remote_byte = [0];
     tokio::io::AsyncReadExt::read_exact(&mut remote, &mut remote_byte)
         .await

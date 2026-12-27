@@ -208,7 +208,7 @@ An exhausted [compiled-routing publication counter](../design/routing.md#synchro
 | `NO_COLOR` | Omitted; unset | `honk-core` console: a nonempty value disables ANSI color. Otherwise color is on only when stdout is a terminal. |
 | `HONK_UI_DOWNLOAD_URL` | Omitted; unset | Highest-precedence dashboard ZIP URL; overrides `assets.ui.url`. See [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url). |
 | `HONK_POOL_DISABLE` | Omitted; unset | Bypass the ready-stream and bare-TCP pools. See [`HONK_POOL_DISABLE`](#honk_pool_disable). |
-| `HONK_UDP_IO_BACKEND` | `auto` | Private Direct UDP: `auto` tries `io_uring` on native Linux XDP workers, otherwise epoll. `epoll` skips ring setup. An explicit `io_uring` request that fails at startup warns and uses epoll; in-flight requests never migrate. TUN stays on epoll. |
+| `HONK_UDP_IO_BACKEND` | `auto` | Private Direct UDP: `auto` tries `io_uring` on native Linux XDP workers and selects epoll on plain Linux TUN (1–8 queues); setting `io_uring` explicitly opts plain Linux TUN (1–8 queues) into `io_uring`. The coordinator reserves all TCP floors first. If the remaining budget cannot fund a minimum ring on every queue, all queues use epoll. HostFacts and embedded bare TUN always use epoll. `epoll` skips ring setup. An explicit `io_uring` request that fails at startup warns and uses epoll; in-flight requests never migrate. |
 | `HONK_QUIC_GSO` | Omitted; unset | Force UDP GSO on or off for QUIC outbounds. See [`HONK_QUIC_GSO`](#honk_quic_gso). |
 | `HONK_QUIC_BBR` | Omitted | Legacy BBR v1 request; see [`HONK_QUIC_BBR`](#honk_quic_bbr). |
 | `TOKIO_WORKER_THREADS` | Omitted; core count | Tokio worker count for `honk-core`. See [`TOKIO_WORKER_THREADS`](#tokio_worker_threads). |

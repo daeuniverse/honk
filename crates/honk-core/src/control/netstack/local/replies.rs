@@ -1,12 +1,16 @@
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::control::netstack::direct_reply::ReplyDelivery;
 
+#[cfg(target_os = "linux")]
 mod direct;
+#[cfg(target_os = "linux")]
 pub(in crate::control::netstack) use direct::PhysicalReceipts;
 
 pub(super) struct ReplyRoute {
     pub source: SocketAddr,
     pub client: SocketAddr,
+    #[cfg(target_os = "linux")]
     pub peer: Option<PeerHold>,
 }
 
@@ -22,9 +26,10 @@ enum Phase {
     Empty,
     Queued,
     Claimed,
+    #[cfg(target_os = "linux")]
     Emitting,
     // The waiter left after claim. Only the owner can release this generation.
-    Detached(Option<Arc<dyn ReplyDelivery>>),
+    Detached(#[cfg(target_os = "linux")] Option<Arc<dyn ReplyDelivery>>),
     Done(io::Result<usize>),
 }
 
@@ -54,39 +59,72 @@ pub(super) struct Replies {
     pub(super) room: Vec<(usize, Waker)>,
     live_bytes: usize,
     cached_bytes: usize,
+    cache_cap: usize,
+    live_cap: usize,
     closed: bool,
     previous_failed: bool,
 }
 
 impl Replies {
-    pub(super) fn metadata_bytes() -> Option<usize> {
-        UDP_FRAMES
-            .checked_mul(size_of::<Slot>() + 2 * size_of::<u8>() + size_of::<(usize, Waker)>())
+    pub(super) fn metadata_bytes(slots: usize) -> Option<usize> {
+        slots.checked_mul(size_of::<Slot>() + 2 * size_of::<u8>() + size_of::<(usize, Waker)>())
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(slots: usize, live_cap: usize, cache_cap: usize) -> Self {
         const { assert!(UDP_FRAMES == u8::MAX as usize + 1) };
         Self {
-            slots: (0..UDP_FRAMES).map(|_| Slot::default()).collect(),
-            free: (0..=u8::MAX).rev().collect(),
-            fifo: VecDeque::with_capacity(UDP_FRAMES),
-            room: Vec::with_capacity(UDP_FRAMES),
+            slots: (0..slots).map(|_| Slot::default()).collect(),
+            free: (0..slots).rev().map(|i| i as u8).collect(),
+            fifo: VecDeque::with_capacity(slots),
+            room: Vec::with_capacity(slots),
             live_bytes: 0,
             cached_bytes: 0,
+            cache_cap,
+            live_cap,
             closed: false,
             previous_failed: false,
         }
     }
 
-    pub(super) fn retains(&self, client: SocketAddr, destination: SocketAddr) -> bool {
+    #[cfg(target_os = "linux")]
+    pub(super) fn retains(&self, matches: impl Fn(&ReplyRoute) -> bool) -> bool {
         self.free.len() != self.slots.len()
-            && self.slots.iter().any(|slot| {
-                slot.route
-                    .as_ref()
-                    .is_some_and(|r| r.client == client && r.source == destination)
-            })
+            && self
+                .slots
+                .iter()
+                .filter_map(|s| s.route.as_ref())
+                .any(matches)
     }
 
+    pub(super) fn claim_prefix(
+        &mut self,
+        shared: &LocalShared,
+        inner: &Inner,
+        ids: &mut [ReplyId; honk_netstack::MAX_USO_TX],
+    ) -> usize {
+        let (route, first) = self.packet(ids[0]);
+        if !inner.cpu_tx_caps.uso(route.client.is_ipv6()) {
+            return 1;
+        }
+        let mut payloads = [first; honk_netstack::MAX_USO_TX];
+        let mut n = 1;
+        for &index in self.fifo.iter().take(payloads.len() - 1) {
+            let slot = &self.slots[usize::from(index)];
+            let next = slot.route.as_ref().unwrap();
+            if next.source != route.source || next.client != route.client {
+                break;
+            }
+            payloads[n] = &slot.payload;
+            n += 1;
+        }
+        let (count, _) = inner.udp_prefix(route.client, &payloads[..n], true);
+        for id in &mut ids[1..count] {
+            *id = self.claim(shared).expect("peeked reply");
+        }
+        count
+    }
+
+    #[cfg(target_os = "linux")]
     fn wait_for_room(&mut self, index: usize, waker: &Waker) {
         if let Some((_, old)) = self.room.iter_mut().find(|(i, _)| *i == index) {
             old.clone_from(waker);
@@ -98,10 +136,10 @@ impl Replies {
 
     fn poll_ready(&mut self, id: ReplyId, cx: Option<&Context<'_>>) -> Poll<()> {
         let slot = &mut self.slots[usize::from(id.index)];
-        if slot.generation != id.generation
-            || matches!(slot.phase, Phase::Done(_))
-            || (self.closed && !matches!(slot.phase, Phase::Emitting))
-        {
+        let closed = self.closed;
+        #[cfg(target_os = "linux")]
+        let closed = closed && !matches!(slot.phase, Phase::Emitting);
+        if closed || slot.generation != id.generation || matches!(slot.phase, Phase::Done(_)) {
             return Poll::Ready(());
         }
         if let Some(cx) = cx {
@@ -148,7 +186,7 @@ impl Replies {
         let Some(&index) = self
             .free
             .last()
-            .filter(|_| payload.len() <= UDP_BYTES - self.live_bytes)
+            .filter(|_| payload.len() <= self.live_cap - self.live_bytes)
         else {
             shared.udp_queue_full.fetch_add(1, Ordering::Relaxed);
             return Err(capacity());
@@ -161,12 +199,7 @@ impl Replies {
             let memory = shared
                 .reserve(payload.len())
                 .or_else(|| {
-                    for slot in &mut self.slots {
-                        if matches!(slot.phase, Phase::Empty | Phase::Done(_)) {
-                            slot.discard_storage();
-                        }
-                    }
-                    self.cached_bytes = 0;
+                    self.drain_cached();
                     shared.reserve(payload.len())
                 })
                 .ok_or_else(capacity)?;
@@ -179,6 +212,7 @@ impl Replies {
         slot.route = Some(ReplyRoute {
             source: sender.source,
             client,
+            #[cfg(target_os = "linux")]
             peer: sender
                 .packet_source
                 .as_ref()
@@ -226,11 +260,22 @@ impl Replies {
         slot.route = None;
         self.live_bytes -= slot.payload.len();
         slot.payload.clear();
-        if !self.closed && slot.payload.capacity() <= UDP_BYTES - self.cached_bytes {
+        if !self.closed
+            && slot.payload.capacity() <= self.cache_cap.saturating_sub(self.cached_bytes)
+        {
             self.cached_bytes += slot.payload.capacity();
         } else {
             slot.discard_storage();
         }
+    }
+
+    pub(super) fn drain_cached(&mut self) {
+        for slot in &mut self.slots {
+            if matches!(slot.phase, Phase::Empty | Phase::Done(_)) {
+                slot.discard_storage();
+            }
+        }
+        self.cached_bytes = 0;
     }
 
     pub(super) fn refused_follower(&self, id: ReplyId) -> bool {
@@ -243,8 +288,12 @@ impl Replies {
         self.release_packet(id.index);
         let slot = &mut self.slots[usize::from(id.index)];
         match slot.phase {
-            Phase::Claimed | Phase::Emitting => slot.phase = Phase::Done(result),
-            Phase::Detached(None) => {
+            Phase::Claimed => slot.phase = Phase::Done(result),
+            #[cfg(target_os = "linux")]
+            Phase::Emitting => slot.phase = Phase::Done(result),
+            #[cfg(target_os = "linux")]
+            Phase::Detached(Some(_)) => unreachable!("delivery not collected"),
+            Phase::Detached(..) => {
                 slot.phase = Phase::Empty;
                 self.free.push(id.index);
             }
@@ -254,15 +303,6 @@ impl Replies {
     }
 
     fn cancel(&mut self, shared: &LocalShared, id: ReplyId) -> bool {
-        self.cancel_with(shared, id, None)
-    }
-
-    fn cancel_with(
-        &mut self,
-        shared: &LocalShared,
-        id: ReplyId,
-        delivery: Option<&Arc<dyn ReplyDelivery>>,
-    ) -> bool {
         let slot = &mut self.slots[usize::from(id.index)];
         if slot.generation != id.generation {
             return false;
@@ -285,11 +325,15 @@ impl Replies {
                 pos == 0
             }
             Phase::Claimed => {
-                slot.phase = Phase::Detached(None);
+                slot.phase = Phase::Detached(
+                    #[cfg(target_os = "linux")]
+                    None,
+                );
                 false
             }
+            #[cfg(target_os = "linux")]
             Phase::Emitting => {
-                slot.phase = Phase::Detached(delivery.cloned());
+                slot.phase = Phase::Detached(None);
                 false
             }
             Phase::Done(_) => {
@@ -297,7 +341,7 @@ impl Replies {
                 self.free.push(id.index);
                 false
             }
-            Phase::Empty | Phase::Detached(_) => false,
+            Phase::Empty | Phase::Detached(..) => false,
         }
     }
 
@@ -307,11 +351,8 @@ impl Replies {
         shared.has_replies.store(false, Ordering::Release);
         self.cached_bytes = 0;
         std::array::from_fn(|i| {
-            let slot = &mut self.slots[i];
-            if !matches!(
-                slot.phase,
-                Phase::Claimed | Phase::Emitting | Phase::Detached(_)
-            ) {
+            let slot = self.slots.get_mut(i)?;
+            if matches!(slot.phase, Phase::Empty | Phase::Queued | Phase::Done(_)) {
                 if matches!(slot.phase, Phase::Queued) {
                     self.live_bytes -= slot.payload.len();
                     slot.phase = Phase::Empty;
@@ -325,6 +366,7 @@ impl Replies {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ClaimedReply {
     id: ReplyId,
     route: ReplyRoute,
@@ -334,6 +376,7 @@ struct ClaimedReply {
     output: Option<usize>,
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct ReplyBatch<'a> {
     scope: &'a PacketScope,
     shared: &'a LocalShared,
@@ -346,6 +389,7 @@ pub(crate) struct ReplyBatch<'a> {
     first_output: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl PacketDriver {
     pub(crate) fn enable_generated_udp(&mut self) {
         self.local
@@ -375,6 +419,7 @@ impl PacketDriver {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl PacketScope {
     // The device owner services generated CQ and queued returns only after this batch.
     // Producers, cancellation and close may run during encoding.
@@ -427,11 +472,13 @@ impl PacketScope {
     }
 }
 
+#[cfg(target_os = "linux")]
 enum ReplyNotice {
     Wake(Waker),
     Detached(Arc<dyn ReplyDelivery>, Option<usize>),
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ReplyBatch<'_> {
     fn drop(&mut self) {
         if self.len == 0 {
@@ -529,6 +576,7 @@ impl Drop for ReplyBatch<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ReplyBatch<'_> {
     // The FIFO still owns each exact tuple, and SourceUpdate covers this IP. Transfer
     // the run before either protection ends, including a publisher's interrupted head.
@@ -537,18 +585,20 @@ impl ReplyBatch<'_> {
         let mut view = None;
         for claim in self.claims[start..self.used].iter().flatten() {
             if let Some(index) = claim.output {
+                let Some(retained) = &self.shared.retained else {
+                    continue;
+                };
                 let route = &claim.route;
-                view.get_or_insert_with(|| self.shared.retained.lock())
-                    .pin_output(
-                        index,
-                        route.client.ip(),
-                        Some(Quote {
-                            source: route.client.ip(),
-                            destination: route.source.ip(),
-                            protocol: honk_netstack::wire::PROTO_UDP,
-                            ports: Some((route.client.port(), route.source.port())),
-                        }),
-                    );
+                view.get_or_insert_with(|| retained.lock()).pin_output(
+                    index,
+                    route.client.ip(),
+                    Some(Quote {
+                        source: route.client.ip(),
+                        destination: route.source.ip(),
+                        protocol: honk_netstack::wire::PROTO_UDP,
+                        ports: Some((route.client.port(), route.source.port())),
+                    }),
+                );
             }
         }
     }
@@ -660,6 +710,7 @@ impl ReplyBatch<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl LocalOwner {
     fn encode_udp_reply(
         &mut self,
@@ -845,6 +896,10 @@ impl LocalShared {
         }
     }
 
+    pub(crate) fn drain_reply_cache(&self) {
+        self.replies.lock().drain_cached();
+    }
+
     fn reply_closed(&self) -> io::Error {
         if self.failed() {
             worker_failed()
@@ -899,7 +954,8 @@ impl LocalShared {
                 let mut replies = self.replies.lock();
                 for &data in payloads[start..end].iter().take(wait.ids.len()) {
                     if wait.len != 0
-                        && (replies.free.is_empty() || data.len() > UDP_BYTES - replies.live_bytes)
+                        && (replies.free.is_empty()
+                            || data.len() > replies.live_cap - replies.live_bytes)
                     {
                         break;
                     }
@@ -948,6 +1004,22 @@ impl LocalShared {
 
 #[cfg(test)]
 impl PacketScope {
+    pub(in crate::control::netstack) fn reply_errors(&self) -> Vec<io::ErrorKind> {
+        self.0
+            .local
+            .get()
+            .unwrap()
+            .replies
+            .lock()
+            .slots
+            .iter()
+            .filter_map(|s| match &s.phase {
+                Phase::Done(Err(e)) => Some(e.kind()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(in crate::control) fn reply_queue_usage(&self) -> (usize, usize, usize) {
         let q = self
             .0
@@ -957,6 +1029,13 @@ impl PacketScope {
             .replies
             .lock();
         (q.fifo.len(), q.free.len(), q.live_bytes)
+    }
+}
+
+#[cfg(test)]
+impl PacketScope {
+    pub(in crate::control::netstack) fn tun_reply_cache_cap(&self) -> usize {
+        self.0.local.get().unwrap().replies.lock().cache_cap
     }
 }
 

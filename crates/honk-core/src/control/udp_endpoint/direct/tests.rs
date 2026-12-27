@@ -2,8 +2,8 @@ use super::*;
 use crate::control::netstack::{
     CAPTURE_MEMORY, DatagramSender, PacketDriver, PacketOwner, capture_tun_realm,
 };
-use crate::xdp::worker::epoll::WorkerEpoll;
 use honk_datapath::buffer::TxClass;
+use honk_io::epoll::{Poller, WaitCause};
 use honk_netstack::{TxCaps, TxCsum, wire};
 use tokio::net::UdpSocket;
 
@@ -62,18 +62,24 @@ fn four_queues_fit_full_receive_vectors_under_six_mib() {
 #[tokio::test]
 async fn four_tun_queues_fund_two_reply_batches_on_one_busy_flow() {
     let client = "192.0.2.1:41832".parse().unwrap();
-    let (device, sender) = Device::new(4, client, "198.51.100.4:53".parse().unwrap(), false);
+    let (mut device, sender) = Device::new(4, client, "198.51.100.4:53".parse().unwrap(), false);
     let budget = device.scopes[device.index].budget();
+    let index = device.index;
     for n in 0..(2 * crate::tun::pump::BATCH) {
+        let mut send = std::pin::pin!(sender.send_to(&[1], client));
+        assert!(futures::poll!(&mut send).is_pending());
+        device.drivers[index].service(&mut Context::from_waker(Waker::noop()), Instant::now());
         assert!(
-            matches!(
-                futures::poll!(std::pin::pin!(sender.send_to(&[1], client))),
-                std::task::Poll::Ready(Ok(1))
-            ),
+            matches!(futures::poll!(&mut send), std::task::Poll::Ready(Ok(1))),
             "bulk credit ran out at reply {n}"
         );
     }
-    assert!(futures::poll!(std::pin::pin!(sender.send_to(&[1], client))).is_pending());
+    {
+        let mut send = std::pin::pin!(sender.send_to(&[1], client));
+        assert!(futures::poll!(&mut send).is_pending());
+        device.drivers[index].service(&mut Context::from_waker(Waker::noop()), Instant::now());
+        assert!(futures::poll!(&mut send).is_pending());
+    }
     drop(sender);
     device.stop().await;
     assert_eq!(budget.used(), 0);
@@ -117,11 +123,11 @@ fn ring_setup_invalid_or_out_of_memory_must_fail() {
 #[test]
 fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
     let watch_budget = MemoryBudget::new(8192);
-    let epoll = WorkerEpoll::new(&watch_budget, 0).unwrap();
+    let epoll = Poller::new(&watch_budget, 0).unwrap();
     let mut limit = CAPTURE_MEMORY;
     for expected in [64, 32, 16, 8] {
         let budget = MemoryBudget::new(limit);
-        let owner = match ring::Owner::open(&budget, None, &epoll.fd, 0, 64) {
+        let owner = match ring::Owner::open(&budget, None, &epoll.fd, 0, 64, 64) {
             Ok(owner) => owner,
             Err(e) if expected == 64 && host_unavailable(e.raw_os_error()) => {
                 assert_eq!(budget.used(), 0);
@@ -138,7 +144,7 @@ fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
     }
     let budget = MemoryBudget::new(limit);
     assert!(
-        matches!(ring::Owner::open(&budget,None,&epoll.fd,0,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+        matches!(ring::Owner::open(&budget,None,&epoll.fd,0,64,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
     );
     assert_eq!(budget.used(), 0);
     drop(epoll);
@@ -170,7 +176,7 @@ impl UdpReplySocketFactory for Reply {
 }
 
 pub(super) struct Device {
-    epoll: Option<WorkerEpoll>,
+    epoll: Option<Poller>,
     index: usize,
     pub(super) drivers: Vec<PacketDriver>,
     pub(super) scopes: Vec<PacketScope>,
@@ -195,9 +201,9 @@ impl Device {
             };
             let (scope, owner, mut driver, sender) =
                 PacketScope::udp_reply_fixture(client, dst, path, honk_netstack::TxCaps::NONE);
-            let epoll = WorkerEpoll::new(&scope.budget(), 0).unwrap();
+            let epoll = Poller::new(&scope.budget(), 0).unwrap();
             driver.enable_generated_udp();
-            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0, None).unwrap();
             (
                 Self {
                     epoll: Some(epoll),
@@ -227,15 +233,17 @@ impl Device {
             let index = realm.worker_for_udp(client);
             let scopes = realm.owners().to_vec();
             let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
-            PacketDriver::prepare_tun_direct(&mut drivers, &budget)
-                .unwrap()
+            let poll = Poller::new(&budget, 0).unwrap();
+            drop(drivers[index].make_local_tun(queues).unwrap());
+            drivers[index]
+                .bind_worker_epoll(poll.fd.clone(), 0, None)
                 .unwrap();
             let sender = scopes[index]
                 .datagram_sender_for(dst, scopes[index].hold_udp_source(client).unwrap())
                 .unwrap();
             (
                 Self {
-                    epoll: None,
+                    epoll: Some(poll),
                     index,
                     drivers,
                     scopes,
@@ -260,8 +268,6 @@ impl Device {
                 driver.direct_socket_ready(e.u64, e.events);
             }
             driver.poll_local_io_sync(&mut cx, now).unwrap();
-        } else {
-            driver.service_tun_direct(&mut cx, now).unwrap();
         }
     }
 
@@ -273,7 +279,14 @@ impl Device {
         loop {
             let now = Instant::now();
             assert!(now < deadline, "missing ring EPOLLIN");
-            let count = epoll.wait_driver(now, deadline, &mut events, &mut Default::default());
+            let count = epoll
+                .wait(
+                    Some((deadline, WaitCause::Driver)),
+                    now,
+                    &mut events,
+                    &mut Default::default(),
+                )
+                .unwrap();
             if let Some(event) = events[..count]
                 .iter()
                 .find(|e| e.u64 == tag | ring::TOKEN && e.events & libc::EPOLLIN as u32 != 0)
@@ -542,9 +555,17 @@ pub(in crate::control) async fn run_exchange(
     if let Some(check) = check {
         let (tx, mut removed) = mpsc::channel(1);
         pool.set_remove_sink(tx);
-        turns::exercise(check, &socket, &endpoint, &peer, addr, |b| {
-            assert!(matches!(enqueue(b), EndpointReservation::Enqueued));
-        })
+        turns::exercise(
+            device.drivers[device.index].tun_replies(),
+            check,
+            &socket,
+            &endpoint,
+            &peer,
+            addr,
+            |b| {
+                assert!(matches!(enqueue(b), EndpointReservation::Enqueued));
+            },
+        )
         .await;
         let watch = Arc::downgrade(&socket);
         drop((socket, endpoint));
@@ -773,7 +794,15 @@ pub(in crate::control) async fn run_exchange(
         )
         .unwrap();
         assert_eq!(
-            scope.receive(&challenge[..n], Instant::now()),
+            device.drivers[device.index]
+                .receive_tun_local(
+                    &challenge[..n],
+                    honk_netstack::RxMeta::VERIFY,
+                    Instant::now(),
+                    Instant::now()
+                )
+                .unwrap()
+                .0,
             honk_netstack::Rx::Dropped(honk_netstack::DropReason::NoFlow)
         );
         for i in 0..40u8 {
@@ -867,7 +896,7 @@ async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
     let mut sink = DirectReplySink::new(&sender, "192.0.2.1:4041".parse().unwrap(), 0).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     let parts: &[&[u8]] = &[b"abc", b"DEF", b"x", b"", b"z"];
-    let p = sink.submit(parts, &mut cx);
+    let p = sink.submit(parts, &mut cx, None);
     assert_eq!((p.consumed, p.accepted, p.error.is_none()), (3, 3, true));
     let attempt = driver.write_tun(Instant::now(), TxClass::Bulk, |b, _, t| {
         assert_eq!(&b[28..t.len], b"abcDEFx");
@@ -875,11 +904,11 @@ async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
         Err(io::ErrorKind::WouldBlock.into())
     });
     assert!(matches!(attempt, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-    let p = sink.submit(&parts[3..], &mut cx);
+    let p = sink.submit(&parts[3..], &mut cx, None);
     assert_eq!((p.consumed, p.accepted, p.error.is_none()), (0, 0, true));
     for (i, expected) in [b"abcDEFx".as_slice(), b"", b"z"].into_iter().enumerate() {
         if i != 0 {
-            let p = sink.submit(&parts[2 + i..], &mut cx);
+            let p = sink.submit(&parts[2 + i..], &mut cx, None);
             assert_eq!((p.consumed, p.accepted, p.error.is_none()), (1, 1, true));
         }
         let out = driver
@@ -904,7 +933,7 @@ async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
 }
 
 #[tokio::test]
-async fn tun_direct_uso_coalesces_fifteen_replies_after_one_foreign_drop() {
+async fn tun_worker_uso_coalesces_fifteen_replies_after_one_foreign_drop() {
     for queues in [1, 4] {
         exchange(queues, true, None).await;
     }
@@ -1055,7 +1084,14 @@ async fn blocked_worker_exchange() {
                 foreign.send_to(b"backoff", addr).unwrap();
                 let now = Instant::now();
                 let due = now + Duration::from_secs(2);
-                let n = poll.wait_driver(now, due, &mut events, &mut Default::default());
+                let n = poll
+                    .wait(
+                        Some((due, WaitCause::Driver)),
+                        now,
+                        &mut events,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
                 assert!(events[..n].iter().any(|e| e.u64 == tag));
                 place.with(|r| {
                     r.readable = false;
@@ -1169,7 +1205,7 @@ async fn xdp_direct_only_credits_registered_peer_after_publication() {
 }
 
 #[tokio::test]
-async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
+async fn tun_worker_scalar_retains_order_and_scope_on_one_and_four_queues() {
     for queues in [1, 4] {
         exchange(queues, false, None).await;
     }
@@ -1211,11 +1247,15 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
         let cap = pool.live_cap.clone().unwrap();
         let mut drivers = vec![owner.hand_off()];
         drivers[0].udp_live_cap = Some(cap.clone());
-        PacketDriver::prepare_tun_direct(&mut drivers, &root)
-            .unwrap()
+        let poll = Poller::new(&root, 0).unwrap();
+        drivers[0]
+            .make_local_with(crate::control::netstack::local::LocalOwnerProfile::bare_tun(&root))
+            .unwrap();
+        drivers[0]
+            .bind_worker_epoll(poll.fd.clone(), 0, None)
             .unwrap();
         let mut device = Device {
-            epoll: None,
+            epoll: Some(poll),
             index: 0,
             drivers,
             scopes: vec![scope.clone()],
@@ -1310,14 +1350,14 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
         }
         if pressure {
             let mut cx = Context::from_waker(Waker::noop());
-            let std::task::Poll::Ready(Some(out)) = scope.poll_output(&mut cx) else {
+            let Some(out) = device.drivers[0].take_output(&mut cx) else {
                 panic!("lost committed prefix")
             };
             assert!(out.packet().ends_with(b"reply"));
             out.release();
             device.tick_at(reply_at + Duration::from_secs(after + 1));
             assert!(
-                scope.poll_output(&mut cx).is_pending(),
+                device.drivers[0].take_output(&mut cx).is_none(),
                 "replayed expired output"
             );
             assert!(!a.has_reply() && b.has_reply());
@@ -1327,5 +1367,132 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
         drop(pool);
         device.stop().await;
         assert_eq!((cap.used(), root.used()), (0, 0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn run_exact_in_child_with_udp_backend(
+    guard_env: &str,
+    name: &str,
+    backend: Option<&std::ffi::OsStr>,
+) -> bool {
+    if std::env::var(guard_env).as_deref() == Ok(name) {
+        return false;
+    }
+    let executable = std::env::current_exe().unwrap();
+    let listed = std::process::Command::new(&executable)
+        .args(["--exact", name, "--list", "--format", "terse"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert_eq!(
+        String::from_utf8(listed.stdout).unwrap().trim(),
+        format!("{name}: test")
+    );
+    crate::control::tests::support::tun::run_backend_child(name, guard_env, name, backend);
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn plain_tun_invalid_env_and_optin_setup_failure_warn_and_use_epoll() {
+    use crate::control::tests::support::{
+        UdpDecisionLog,
+        tun::{count_io_uring_fds, run_backend_child},
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let name = "control::udp_endpoint::direct::tests::plain_tun_invalid_env_and_optin_setup_failure_warn_and_use_epoll";
+    let case_env = "HONK_UDP_TUN_WARN_CASE";
+    let Ok(case) = std::env::var(case_env) else {
+        let cases: [(&str, &OsStr); 3] = [
+            ("invalid", OsStr::new("bogus")),
+            ("non_utf8", OsStr::from_bytes(b"\xff")),
+            ("setup_fail", OsStr::new("io_uring")),
+        ];
+        for (case, value) in cases {
+            run_backend_child(name, case_env, case, Some(value));
+        }
+        return;
+    };
+    let before = count_io_uring_fds();
+    let budget = MemoryBudget::new(64 << 20);
+    let (realm, mut owners) = capture_tun_realm(
+        1500,
+        1,
+        TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
+    let owner = owners.pop().unwrap();
+    let mut driver = owner.hand_off();
+    let floor = driver.make_local_tun(1).unwrap();
+    if case == "setup_fail" {
+        // Large enough for Queue + Slots (~16 KiB), too small for MIN_SLABS * Buffer (~512 KiB).
+        driver.udp_live_cap = Some(MemoryBudget::new(64 << 10));
+    }
+    let poller = Poller::new(&budget, 1).unwrap();
+    let logs = UdpDecisionLog::default();
+    tracing::subscriber::with_default(logs.warnings(), || {
+        driver
+            .bind_worker_epoll(poller.fd.clone(), 0, None)
+            .unwrap();
+    });
+    assert_eq!(
+        driver.udp_backend(),
+        Some(BackendKind::Epoll),
+        "case={case}"
+    );
+    assert_eq!(
+        count_io_uring_fds(),
+        before,
+        "unexpected io_uring FD opened in case={case}"
+    );
+    let output = logs.text();
+    assert!(
+        output.contains("UDP I/O backend request unavailable; using epoll"),
+        "missing warning in case={case}: {output}"
+    );
+    assert!(
+        output.contains("NativeThread"),
+        "warning lost NativeThread owner in case={case}: {output}"
+    );
+    drop(floor);
+    driver.owner_scope().shutdown(true);
+    driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+    drop((driver, poller, realm));
+    owner.run().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdp_physical_worker_auto_still_selects_io_uring() {
+    let name =
+        "control::udp_endpoint::direct::tests::xdp_physical_worker_auto_still_selects_io_uring";
+    if run_exact_in_child_with_udp_backend("HONK_UDP_XDP_AUTO_CHILD", name, None) {
+        return;
+    }
+    let budget = MemoryBudget::new(64 << 20);
+    let (_, owners) = crate::control::netstack::capture_realm(1280, 16, 16, 1, 1, &budget).unwrap();
+    let mut xdp_driver = owners[0].hand_off();
+    xdp_driver.make_local(1).unwrap();
+    let xdp_poll = Poller::new(&budget, 0).unwrap();
+    xdp_driver.enable_generated_udp();
+    xdp_driver
+        .bind_worker_epoll(xdp_poll.fd.clone(), 0, None)
+        .unwrap();
+    match xdp_driver.owner_scope().bound_native_udp_buffers().unwrap() {
+        Ok(_) => assert_eq!(xdp_driver.udp_backend(), Some(BackendKind::IoUring)),
+        Err(Some(libc::EPERM | libc::ENOSYS)) => {
+            assert_eq!(xdp_driver.udp_backend(), Some(BackendKind::Epoll));
+        }
+        Err(other) => panic!("unexpected XDP auto backend result: {other:?}"),
+    }
+    xdp_driver.owner_scope().shutdown(true);
+    xdp_driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+    drop((xdp_driver, xdp_poll));
+    for owner in owners {
+        owner.run().await;
     }
 }

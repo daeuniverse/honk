@@ -86,7 +86,6 @@ use std::{
 use tokio::io::unix::AsyncFd;
 pub(crate) use topology::InterfaceRole;
 use topology::{CapturePlan, CaptureTopology};
-use worker::epoll::{self, WorkerEpoll};
 
 const PEERS: usize = 4096;
 const PEER_CONFLICT_HOLD: Duration = Duration::from_secs(60);

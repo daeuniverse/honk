@@ -116,7 +116,7 @@ impl Inner {
             {
                 stats.record_pre_accept_drop();
             }
-            if (routing.is_some() || self.bare_stats.is_some())
+            if (routing.is_some() || self.bare_stats.is_some() || self.local_owner)
                 && let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
             {
                 let vacant = self.protocol.slots.iter().position(Option::is_none);
@@ -155,9 +155,9 @@ impl Inner {
                     else {
                         return false;
                     };
-                    if track || routing.is_some() {
+                    if track || routing.is_some() || self.local_owner {
                         vacant_flow = self.protocol.slots.iter().position(Option::is_none);
-                        if track && vacant_flow.is_none() {
+                        if (track || self.local_owner) && vacant_flow.is_none() {
                             return false;
                         }
                     }
@@ -193,7 +193,7 @@ impl Inner {
             if let Some(claim) = claim {
                 claim.publish(id);
             }
-            if track || routing.is_some() {
+            if track || routing.is_some() || self.local_owner {
                 self.bind_new_flow(id, &report, routing, vacant_flow, None);
             }
         }
@@ -228,12 +228,15 @@ impl Inner {
             ..FlowSlot::new(id, source.src, source.dst)
         });
         self.slot_index.insert(id, index);
-        #[cfg(target_os = "linux")]
-        if self.local_peers.is_some() {
-            self.physical.local_pending.push(id);
+        #[cfg(packet_datapath)]
+        if self.local_owner {
+            self.protocol.local_pending.push(id);
+            #[cfg(target_os = "linux")]
+            self.pin_local_tcp(source.src.ip());
+            if let Some(tcp) = &self.custody.local_tcp {
+                *tcp.lock().entry((source.src, source.dst)).or_default() += 1;
+            }
         }
-        #[cfg(target_os = "linux")]
-        self.pin_local_tcp(source.src.ip());
         self.pending_routing += 1;
     }
 

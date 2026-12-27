@@ -12,14 +12,16 @@ thread_local! {
     pub(crate) static TX_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(target_os = "linux")]
+mod bare;
 mod driven;
 mod host;
+#[cfg(target_os = "linux")]
+mod local_tun;
 mod offload;
 mod progress;
 #[cfg(target_os = "linux")]
 mod realm;
-#[cfg(target_os = "linux")]
-mod tun_direct;
 
 #[cfg(target_os = "linux")]
 impl PacketScope {
@@ -370,7 +372,7 @@ fn assert_shared_slots(scope: &PacketScope, ids: &[FlowId]) {
     #[cfg(target_os = "linux")]
     {
         assert!(inner.local_peers.is_none());
-        assert!(inner.physical.local_pending.is_empty());
+        assert!(inner.protocol.local_pending.is_empty());
     }
 }
 

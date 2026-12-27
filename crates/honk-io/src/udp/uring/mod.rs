@@ -2,16 +2,13 @@
 //! until their target completions, never just an ASYNC_CANCEL receipt.
 
 mod buffers;
-mod kernel;
-mod ledger;
 mod send;
 #[cfg(feature = "uring-test-support")]
 mod test_support;
 
 use super::{Buffer, BufferCharge, MAX_SEND, UdpRxMeta, UdpTxMeta};
+use crate::uring::{CANCEL, Cqe, Kernel, Operation, Sqe, cancel, entry};
 use buffers::Pool;
-use kernel::Kernel;
-use ledger::{CANCEL, Cqe, Operation};
 use linux_raw_sys::io_uring as u;
 use send::SendMsg;
 use std::{
@@ -20,12 +17,32 @@ use std::{
     mem::ManuallyDrop,
     num::NonZeroI32,
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
+    ptr,
 };
 
 thread_local! { static ISSUER: NonZeroI32 = rustix::thread::gettid().as_raw_nonzero(); }
 
+const GROUP: u16 = 1;
 const RX: u64 = 0;
 const TX: u64 = 1;
+
+fn recvmsg(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
+    let mut e = entry(u::io_uring_op::IORING_OP_RECVMSG, fd, id);
+    e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
+    e.len = 1;
+    e.flags = 1 << u::io_uring_sqe_flags_bit::IOSQE_BUFFER_SELECT_BIT as u8;
+    e.ioprio = u::IORING_RECV_MULTISHOT as u16;
+    e.__bindgen_anon_4.buf_group = GROUP;
+    e
+}
+
+fn sendmsg(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
+    let mut e = entry(u::io_uring_op::IORING_OP_SENDMSG, fd, id);
+    e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
+    e.len = 1;
+    e.__bindgen_anon_3.msg_flags = libc::MSG_NOSIGNAL as u32;
+    e
+}
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct SocketHandle {
@@ -86,12 +103,7 @@ pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
 }
 
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
-    pub fn new(
-        reserve: impl Fn(usize) -> Option<BufferCharge>,
-        slots: usize,
-        buffers: usize,
-        capacity: usize,
-    ) -> io::Result<Self> {
+    fn validate_params(slots: usize, buffers: usize, capacity: usize) -> io::Result<()> {
         if !(1..=256).contains(&slots)
             || !buffers.is_power_of_two()
             || buffers > 256
@@ -99,6 +111,10 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Ok(())
+    }
+
+    fn state_bytes(slots: usize) -> io::Result<usize> {
         let slot_bytes = size_of::<P>()
             .checked_mul(MAX_SEND)
             .and_then(|n| {
@@ -107,15 +123,38 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
                 )
             })
             .ok_or(io::ErrorKind::OutOfMemory)?;
-        let bytes = slots
+        slots
             .checked_mul(slot_bytes)
             .and_then(|n| n.checked_add(size_of::<State<S, P>>() + 2 * size_of::<libc::msghdr>()))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    fn sq_entries(slots: usize, buffers: usize) -> u32 {
+        (4 * slots + buffers + 4).next_power_of_two() as u32
+    }
+
+    /// Peak initial budget bytes required to construct this ring without side effects.
+    pub fn required_bytes(slots: usize, buffers: usize, capacity: usize) -> io::Result<usize> {
+        Self::validate_params(slots, buffers, capacity)?;
+        let state = Self::state_bytes(slots)?;
+        let kernel = Kernel::upper_bytes(Self::sq_entries(slots, buffers));
+        let pool = Pool::required_bytes(buffers, capacity);
+        state
+            .checked_add(kernel)
+            .and_then(|n| n.checked_add(pool))
+            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    pub fn new(
+        reserve: impl Fn(usize) -> Option<BufferCharge>,
+        slots: usize,
+        buffers: usize,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        Self::validate_params(slots, buffers, capacity)?;
+        let bytes = Self::state_bytes(slots)?;
         let credit = reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
-        let k = Kernel::new(
-            (4 * slots + buffers + 4).next_power_of_two() as u32,
-            &reserve,
-        )?;
+        let k = Kernel::new(Self::sq_entries(slots, buffers), &reserve)?;
         let templates = Box::new([buffers::template(false), buffers::template(true)]);
         let starved = Vec::with_capacity(slots);
         let slots = (0..slots)
@@ -203,7 +242,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         }
         let n = s.send.stage(meta, queue, limit, s.gso)?;
         s.tx.start();
-        let sqe = kernel::tx(
+        let sqe = sendmsg(
             s.socket.as_ref().unwrap().as_fd().as_raw_fd(),
             &s.send.msg,
             h.id(TX),
@@ -237,7 +276,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
             && !s.closing
             && s.tx.cancel()
         {
-            st.k.push(kernel::cancel(h.id(TX), h.id(TX | CANCEL)));
+            st.k.push(cancel(h.id(TX), h.id(TX | CANCEL)));
         }
     }
 
@@ -348,7 +387,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
             return;
         }
         s.rx.start();
-        self.k.push(kernel::rx(
+        self.k.push(recvmsg(
             s.socket.as_ref().unwrap().as_fd().as_raw_fd(),
             &self.templates[usize::from(s.full)],
             h.id(RX),
@@ -365,7 +404,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
         let tx = s.tx.cancel();
         for (need, kind) in [(rx, RX), (tx, TX)] {
             if need {
-                self.k.push(kernel::cancel(h.id(kind), h.id(kind | CANCEL)))
+                self.k.push(cancel(h.id(kind), h.id(kind | CANCEL)))
             }
         }
         self.starved.retain(|x| *x != h);
@@ -402,7 +441,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
                 s.gso = false;
                 s.send.plain();
                 s.tx.start();
-                self.k.push(kernel::tx(
+                self.k.push(sendmsg(
                     s.socket.as_ref().unwrap().as_fd().as_raw_fd(),
                     &s.send.msg,
                     h.id(TX),

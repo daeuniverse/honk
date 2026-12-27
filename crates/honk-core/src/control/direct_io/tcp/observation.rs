@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 pub(crate) enum DirectOutcome {
+    TunEof(RelayStats),
     Finished(anyhow::Result<RelayStats>),
     Cancelled,
     Fallback(TcpStream),
@@ -303,6 +304,13 @@ mod tests {
     use super::*;
     use honk_netstack::MemoryBudget;
     use std::task::{Wake, Waker};
+
+    #[cfg(target_os = "linux")]
+    impl DirectObserver {
+        pub(in crate::control) fn register_reader(&self, waker: &Waker) {
+            self.shared.reader.as_ref().unwrap().register(waker);
+        }
+    }
 
     #[derive(Default)]
     struct WakeCount(AtomicU64);

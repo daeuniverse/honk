@@ -574,6 +574,7 @@ pub(in crate::control) mod bare {
         };
         let (ep, mut owner, drivers) = PacketEndpoints::start_bare(
             &mut Some(plane),
+            &mut None,
             (scope.clone(), owner),
             (opts.max_udp_endpoints, idle),
             Arc::from([]),
@@ -582,16 +583,10 @@ pub(in crate::control) mod bare {
         .unwrap();
         let (fd, peer) = UnixDatagram::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
-        let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(
-            fd.into(),
-            1500,
-            drivers,
-            ep.clone(),
-            scope.scope(),
-            Arc::new(AtomicBool::new(true)),
-            &budget,
-        )
-        .unwrap();
+        let mut driver = drivers.into_iter().next().unwrap();
+        let poll = driver.bind_bare(&budget);
+        fd.set_nonblocking(true).unwrap();
+        let last = std::cell::Cell::new(None);
         owner.bare_ready().await.unwrap();
         let used = budget.used();
         assert!(budget.limit() - used >= 4 << 20);
@@ -634,13 +629,20 @@ pub(in crate::control) mod bare {
         let mut peak = used;
         let mut max_index = 0;
         let mut last_ack = 0;
-        let mut timer = std::pin::pin!(None);
         let mut turn = || {
             peak = peak.max(budget.used());
-            if let Poll::Ready(r) =
-                pump.poll_turn(&mut Context::from_waker(Waker::noop()), timer.as_mut())
-            {
-                r.unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let now = tokio::time::Instant::now().into_std();
+            let mut packet = [0; 1501];
+            while let Ok(n) = fd.recv(&mut packet) {
+                ep.receive_local_tun_on(&mut driver, &packet[..n], RxMeta::VERIFY, now)
+                    .unwrap();
+            }
+            driver.poll_worker(&poll, &mut cx, now);
+            last.set(driver.attached_flow());
+            while let Some(out) = driver.take_output(&mut cx) {
+                assert_eq!(fd.send(out.packet()).unwrap(), out.packet().len());
+                out.release();
             }
             peak = peak.max(budget.used());
             let s = scope.stats().unwrap();
@@ -663,7 +665,7 @@ pub(in crate::control) mod bare {
             send(port, 0, SYN);
             let seq = until(&mut turn, || reply(port, SYN | ACK, 101), "SYN-ACK").await;
             send(port, seq.wrapping_add(1), ACK);
-            let id = until(&mut turn, || scope.attached_tun_flow(), "Direct handoff").await;
+            let id = until(&mut turn, || last.get(), "Direct handoff").await;
             max_index = max_index.max(id.index());
             let (upstream, _) = listener.accept().unwrap();
             upstream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -685,7 +687,7 @@ pub(in crate::control) mod bare {
                 usize::from(i + 1).min(600),
                 "port {port}"
             );
-            assert!(scope.attached_tun_flow().is_none());
+            assert!(last.get().is_none());
         }
         assert!(max_index >= 256);
         let steady = budget.used();
@@ -708,9 +710,9 @@ pub(in crate::control) mod bare {
             peak as f64 / budget.limit() as f64
         );
         assert!(5 * peak <= 3 * budget.limit());
-        pump.shutdown().await.unwrap();
-        owner.run().await.unwrap();
-        drop((ep, scope));
+        ep.close();
+        drive(&mut driver, owner.run()).await.unwrap();
+        drop((driver, poll, ep, scope));
         assert_eq!(budget.used(), 0);
     }
 
@@ -718,6 +720,7 @@ pub(in crate::control) mod bare {
         scope: PacketScope,
         ep: PacketEndpoints,
         owner: PacketEndpointOwner,
+        poll: Option<honk_io::epoll::Poller>,
         driver: PacketDriver,
         tracker: Arc<crate::connection_tracker::ConnectionTracker>,
         drain: Arc<crate::control::drain::DrainTracker>,
@@ -788,17 +791,14 @@ pub(in crate::control) mod bare {
             };
             let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                 &mut Some(plane),
+                &mut None,
                 (scope.clone(), owner),
                 (1, idle),
                 Arc::from([]),
             )
             .await
             .unwrap();
-            if reactor {
-                PacketDriver::prepare_tun_direct(&mut drivers, &budget)
-                    .unwrap()
-                    .unwrap();
-            }
+            let poll = reactor.then(|| drivers[0].bind_bare(&budget));
             owner.bare_ready().await.unwrap();
             ep.capture_ready().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -806,6 +806,7 @@ pub(in crate::control) mod bare {
                 scope,
                 ep,
                 owner,
+                poll,
                 driver: drivers.pop().unwrap(),
                 tracker,
                 drain,
@@ -826,27 +827,95 @@ pub(in crate::control) mod bare {
             .parse()
             .unwrap()
         }
-        fn syn(&self) {
+        fn syn(&mut self) {
             self.syn_at(tokio::time::Instant::now().into_std());
         }
-        fn syn_at(&self, now: Instant) {
+        fn syn_at(&mut self, now: Instant) {
             let mut packet = [0; 128];
             let len = syn_packet(self.dst, &mut packet);
+            if self.poll.is_some() {
+                self.ep
+                    .receive_local_tun_on(&mut self.driver, &packet[..len], RxMeta::VERIFY, now)
+                    .unwrap();
+            } else {
+                self.ep
+                    .receive(self.scope.scope(), &packet[..len], now)
+                    .unwrap();
+            }
+        }
+        fn send(&mut self, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+            if self.poll.is_none() {
+                return receive_segment(
+                    &self.scope,
+                    self.client(),
+                    self.dst,
+                    seq,
+                    ack,
+                    flags,
+                    data,
+                );
+            }
+            let client = self.client();
+            let destination = self.dst;
+            let payload = data;
+            let mut packet = [0; 128];
+            let length = wire::tcp::emit_packet(
+                &mut packet,
+                client.ip(),
+                destination.ip(),
+                &wire::tcp::Header {
+                    src_port: client.port(),
+                    dst_port: destination.port(),
+                    seq,
+                    ack,
+                    flags,
+                    window: 4096,
+                    urgent: 0,
+                    options: wire::tcp::Options::default(),
+                },
+                [payload, &[]],
+            )
+            .unwrap();
             self.ep
-                .receive(self.scope.scope(), &packet[..len], now)
+                .receive_local_tun_on(
+                    &mut self.driver,
+                    &packet[..length],
+                    RxMeta::VERIFY,
+                    tokio::time::Instant::now().into_std(),
+                )
                 .unwrap();
         }
-        fn send(&self, seq: u32, ack: u32, flags: u8, data: &[u8]) {
-            receive_segment(&self.scope, self.client(), self.dst, seq, ack, flags, data);
+        fn step(&mut self, now: Instant) {
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Some(poll) = &self.poll {
+                self.driver.poll_worker(poll, &mut cx, now);
+            } else {
+                self.driver.service(&mut cx, now);
+            }
+        }
+        async fn until<T>(&mut self, future: impl Future<Output = T>) -> T {
+            let mut f = std::pin::pin!(future);
+            loop {
+                if let Poll::Ready(value) = futures::poll!(&mut f) {
+                    return value;
+                }
+                self.step(tokio::time::Instant::now().into_std());
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn accept(&mut self) -> (tokio::net::TcpStream, SocketAddr) {
+            loop {
+                if let Poll::Ready(r) = futures::poll!(std::pin::pin!(self.listener.accept())) {
+                    return r.unwrap();
+                }
+                self.step(tokio::time::Instant::now().into_std());
+                tokio::task::yield_now().await;
+            }
         }
         fn turn(&mut self, now: Instant) -> Option<OutputLease> {
             let mut cx = Context::from_waker(Waker::noop());
-            self.driver.service_tun_direct(&mut cx, now).unwrap();
-            self.driver.service(&mut cx, now);
-            match self.scope.poll_output(&mut cx) {
-                Poll::Ready(out) => out,
-                Poll::Pending => None,
-            }
+            self.step(now);
+            self.driver.take_output(&mut cx)
         }
         async fn output(&mut self) -> (OutputLease, wire::tcp::Header) {
             loop {
@@ -882,7 +951,7 @@ pub(in crate::control) mod bare {
         }
         async fn finish(mut self) {
             self.ep.close();
-            self.driver.close_tun_direct();
+            drop(self.poll);
             drive(&mut self.driver, self.owner.run()).await.unwrap();
             drop((self.ep, self.scope, self.driver));
             assert_eq!(self.budget.used(), 0);
@@ -1015,7 +1084,7 @@ pub(in crate::control) mod bare {
         }
         async fn held(&mut self, dial: &Dial) {
             self.syn();
-            dial.started.notified().await;
+            self.until(dial.started.notified()).await;
             self.no_reply();
             self.syn();
             self.no_reply();
@@ -1113,11 +1182,11 @@ pub(in crate::control) mod bare {
                 let mut p = Peer::routed(worker, mode, rule, action, v6).await;
                 let d = Dial::install(p.dst, None);
                 p.held(&d).await;
-                let server = p.listener.accept().await.unwrap().0;
+                let server = p.accept().await.0;
                 d.commit.notify_one();
                 let ack = p.handshake().await;
                 if worker {
-                    while !p.driver.tun_direct_attached() {
+                    while p.driver.attached_flow().is_none() {
                         p.no_reply();
                         tokio::task::yield_now().await;
                     }
@@ -1260,7 +1329,7 @@ pub(in crate::control) mod bare {
                     assert!(p.listener.accept().now_or_never().is_none());
                     p.retired().await;
                 } else {
-                    let server = p.listener.accept().await.unwrap().0;
+                    let server = p.accept().await.0;
                     p.duplex(server, ack, request).await;
                 }
                 assert_eq!(d.count(), 1);
@@ -1339,7 +1408,7 @@ pub(in crate::control) mod bare {
                     let d = Dial::install(p.dst, errno);
                     p.held(&d).await;
                     let mut server = if errno.is_none() {
-                        Some(p.listener.accept().await.unwrap().0)
+                        Some(p.accept().await.0)
                     } else {
                         None
                     };
@@ -1435,10 +1504,10 @@ pub(in crate::control) mod bare {
             let d = Dial::install(p.dst, None);
             let mut server = if case == "late" {
                 tokio::time::timeout(LIMIT, p.held(&d)).await.unwrap();
-                Some(p.listener.accept().await.unwrap().0)
+                Some(p.accept().await.0)
             } else {
                 p.syn();
-                tokio::time::timeout(LIMIT, d.started.notified())
+                tokio::time::timeout(LIMIT, p.until(d.started.notified()))
                     .await
                     .unwrap();
                 p.no_reply();
@@ -1580,13 +1649,13 @@ pub(in crate::control) mod bare {
             let mut server = None;
             if case == "timeout" {
                 p.syn();
-                tokio::time::timeout(LIMIT, d.started.notified())
+                tokio::time::timeout(LIMIT, p.until(d.started.notified()))
                     .await
                     .unwrap();
             } else {
                 tokio::time::timeout(LIMIT, p.held(&d)).await.unwrap();
                 if errno.is_none() {
-                    server = Some(p.listener.accept().await.unwrap().0);
+                    server = Some(p.accept().await.0);
                 }
             }
             // Do not service the driver: the deciding owner itself must notice expiry.
@@ -1701,13 +1770,25 @@ pub(in crate::control) mod bare {
                 let outbound =
                     stats.outbound_tracker("direct", crate::stats::OutboundKind::Builtin);
                 if path == "fallback" {
-                    p.driver.refuse_tun_direct_for_test();
+                    p.driver.close_local_direct();
                 }
                 if path == "dns" {
                     p.dst = "198.51.100.53:53".parse().unwrap();
                 }
                 let baseline = p.budget.used();
                 let ack = p.open().await;
+                if path == "direct" {
+                    while !p.driver.has_submitted_direct() {
+                        p.no_reply();
+                        tokio::task::yield_now().await;
+                    }
+                    p.no_reply();
+                    assert!(
+                        p.driver.has_submitted_direct(),
+                        "SYN-RECEIVED must park the winning socket"
+                    );
+                    assert!(p.driver.attached_flow().is_none());
+                }
                 let mut seq = 101;
                 let mut fin_ack = ack;
                 if path == "dns" {
@@ -1720,22 +1801,20 @@ pub(in crate::control) mod bare {
                     };
                     p.send(seq, ack, ACK, prefix);
                     seq += prefix.len() as u32;
-                    let (mut upstream, _) = p.listener.accept().await.unwrap();
+                    let (mut upstream, _) = p.accept().await;
                     if !prefix.is_empty() {
                         let mut bytes = vec![0; prefix.len()];
-                        upstream.read_exact(&mut bytes).await.unwrap();
+                        p.until(upstream.read_exact(&mut bytes)).await.unwrap();
                         assert_eq!(bytes, prefix);
                     }
                     if path == "fallback" {
-                        while !p.driver.pending_tun_attach() {
-                            tokio::task::yield_now().await;
-                        }
+                        assert!(p.driver.attached_flow().is_none());
                     }
                     if path == "worker" {
-                        assert!(!p.driver.pending_tun_attach());
+                        assert!(!p.driver.has_submitted_direct());
                     }
                     if path == "direct" {
-                        while !p.driver.tun_direct_attached() {
+                        while p.driver.attached_flow().is_none() {
                             if let Some(out) = p.turn(Instant::now()) {
                                 out.release();
                             }
@@ -1754,15 +1833,9 @@ pub(in crate::control) mod bare {
                     }
                     assert_eq!(p.slots(), 0, "{path}: upstream EOF is not both directions");
                     p.send(seq, fin_ack, ACK | FIN, b"x");
-                    if path == "direct" {
-                        let mut cx = Context::from_waker(Waker::noop());
-                        p.driver
-                            .service_tun_direct(&mut cx, Instant::now())
-                            .unwrap();
-                    }
+                    p.step(Instant::now());
                     assert_eq!(
-                        upstream
-                            .read_u8()
+                        p.until(upstream.read_u8())
                             .await
                             .unwrap_or_else(|e| panic!("{path}: {e}")),
                         b'x'
@@ -1830,7 +1903,7 @@ pub(in crate::control) mod bare {
                     assert!(futures::poll!(&mut closing).is_pending());
                     assert_eq!(stats.tcp_snapshot().active_flows, 1);
                     held.release();
-                    assert_eq!(closing.await, CloseOutcome::Closed);
+                    assert_eq!(p.until(closing).await, CloseOutcome::Closed);
                     assert_eq!(outbound.snapshot().active_conns, 0);
                     assert_eq!(p.drain.active_count(), 0);
                     assert_eq!(stats.tcp_snapshot().active_flows, 0);
@@ -1854,6 +1927,56 @@ pub(in crate::control) mod bare {
     }
 
     #[tokio::test]
+    async fn bare_direct_fallback_api_close_resets_idle_flow() {
+        use crate::connection_tracker::{CloseOutcome, ConnectionFilter};
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut p = Peer::new(true, false).await;
+            p.tracker.enable();
+            p.driver.close_local_direct();
+            let ack = p.open().await;
+            p.send(101, ack, ACK, b"");
+            let (mut upstream, _) = p.accept().await;
+            while !p.driver.has_submitted_direct() {
+                tokio::task::yield_now().await;
+            }
+            // A delivered byte after refusal proves the copy is active. Leave both peers open.
+            p.send(101, ack, ACK, b"a");
+            assert_eq!(p.until(upstream.read_u8()).await.unwrap(), b'a');
+            assert!(p.driver.attached_flow().is_none());
+            let selected = p
+                .tracker
+                .snapshot_close(ConnectionFilter::network("tcp"), 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut closing = std::pin::pin!(p.tracker.start_close(selected).wait());
+            let reset = loop {
+                let (out, h) = p.output().await;
+                assert_eq!(h.flags & FIN, 0, "API close sent FIN on Direct fallback");
+                if h.flags & RST != 0 {
+                    break out;
+                }
+                out.release();
+            };
+            p.step(Instant::now());
+            assert!(futures::poll!(&mut closing).is_pending());
+            assert_eq!(p.slots(), 0, "held reset released admission");
+            reset.release();
+            assert_eq!(p.until(closing).await, CloseOutcome::Closed);
+            while p.slots() == 0 {
+                p.no_reply();
+                tokio::task::yield_now().await;
+            }
+            assert!(p.tracker.snapshot().is_empty());
+            assert_eq!(p.scope.stats().unwrap().timewait_entries, 0);
+            p.finish().await;
+        })
+        .await
+        .expect("API close waited for peer FIN on Direct fallback");
+    }
+
+    #[tokio::test]
     async fn bare_app_cancel_waits_for_reset_not_peer_fin() {
         for path in ["pending", "fallback", "attached"] {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -1861,12 +1984,12 @@ pub(in crate::control) mod bare {
                 let routes = p.tracker.app_routes.clone();
                 routes.replace(Some(bypass_unknown()), None).await.unwrap();
                 if path == "fallback" {
-                    p.driver.refuse_tun_direct_for_test();
+                    p.driver.close_local_direct();
                 }
                 let ack = p.open().await;
                 p.send(101, ack, ACK, b"");
-                let (server, _) = p.listener.accept().await.unwrap();
-                while !p.driver.pending_tun_attach() {
+                let (server, _) = p.accept().await;
+                while !p.driver.has_submitted_direct() {
                     tokio::task::yield_now().await;
                 }
                 if path != "pending" {
@@ -1888,7 +2011,7 @@ pub(in crate::control) mod bare {
                             other => panic!("{path}: {other:?}"),
                         }
                     }
-                    assert_eq!(p.driver.tun_direct_attached(), path == "attached");
+                    assert_eq!(p.driver.attached_flow().is_some(), path == "attached");
                 }
                 let mut replacing = std::pin::pin!(routes.replace(None, None));
                 assert!(futures::poll!(&mut replacing).is_pending());
@@ -1926,8 +2049,8 @@ pub(in crate::control) mod bare {
                 routes.replace(Some(bypass_unknown()), None).await.unwrap();
                 let ack = p.open().await;
                 p.send(101, ack, ACK, b"");
-                let (server, _) = p.listener.accept().await.unwrap();
-                while !p.driver.tun_direct_attached() {
+                let (server, _) = p.accept().await;
+                while p.driver.attached_flow().is_none() {
                     if let Some(out) = p.turn(Instant::now()) {
                         out.release();
                     }
@@ -1938,23 +2061,30 @@ pub(in crate::control) mod bare {
                     .set_linger(Some(Duration::ZERO))
                     .unwrap();
                 drop(server);
-                while p.driver.tun_direct_attached() {
-                    p.driver
-                        .service_tun_direct(&mut Context::from_waker(Waker::noop()), Instant::now())
-                        .unwrap();
-                    if p.driver.tun_direct_attached() {
+                while p.driver.attached_flow().is_some() {
+                    p.step(Instant::now());
+                    if p.driver.attached_flow().is_some() {
                         tokio::task::yield_now().await;
                     }
                 }
-                if !finished_ready {
-                    // Let the worker consume Finished and park in exact retirement.
-                    let (fin, h) = p.output().await;
-                    assert_ne!(h.flags & FIN, 0);
+                // The native owner has already staged the FIN. Hold its exact receipt
+                // across the control-class RST, or send its ACK before changing policy.
+                let fin = p
+                    .driver
+                    .take_output(&mut Context::from_waker(Waker::noop()))
+                    .expect("staged FIN");
+                let ip = wire::parse_ip(fin.packet()).unwrap();
+                let (h, _) = wire::tcp::parse(&fin.packet()[ip.payload]).unwrap();
+                assert_ne!(h.flags & FIN, 0);
+                let held = if finished_ready {
+                    Some(fin)
+                } else {
                     fin.release();
                     p.send(101, h.seq.wrapping_add(1), ACK, b"");
                     tokio::task::yield_now().await;
                     assert_eq!(p.slots(), 0);
-                }
+                    None
+                };
                 // Otherwise this current-thread task has not yielded since publishing
                 // Finished: both the policy signal and Finished are ready together.
                 let mut replacing = std::pin::pin!(routes.replace(None, None));
@@ -1967,7 +2097,15 @@ pub(in crate::control) mod bare {
                         break;
                     }
                 }
-                drive(&mut p.driver, replacing).await.unwrap();
+                if let Some(fin) = held {
+                    p.step(Instant::now());
+                    assert!(
+                        futures::poll!(&mut replacing).is_pending(),
+                        "retired before original FIN returned"
+                    );
+                    fin.release();
+                }
+                p.until(replacing).await.unwrap();
                 assert_eq!(p.scope.stats().unwrap().timewait_entries, 0);
                 assert!(p.tracker.snapshot().is_empty());
                 p.finish().await;
@@ -1987,7 +2125,7 @@ pub(in crate::control) mod bare {
             let stats = p.ep.shared.stats.clone();
             let ack = p.open().await;
             p.send(101, ack, ACK, b"");
-            let (_upstream, _) = p.listener.accept().await.unwrap();
+            let (_upstream, _) = p.accept().await;
             // Socket accept can win before the dialing task publishes its tracker entry.
             while p.tracker.snapshot().is_empty() {
                 tokio::task::yield_now().await;
@@ -2012,7 +2150,7 @@ pub(in crate::control) mod bare {
             assert!(futures::poll!(&mut closing).is_pending());
             assert_eq!(p.slots(), 0);
             held.release();
-            assert_eq!(closing.await, CloseOutcome::Closed);
+            assert_eq!(p.until(closing).await, CloseOutcome::Closed);
             p.finish().await;
             assert_eq!(stats.tcp_admission(), Default::default());
         })
@@ -2047,36 +2185,36 @@ pub(in crate::control) mod bare {
             (queued, accepted)
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut low = 0;
-            let mut high = 1 << 20;
-            let mut launch = 0;
-            while low + 1 < high {
-                let room = (low + high) / 2;
-                match attempt(false, room).await {
-                    (_, true) => high = room,
-                    (queued, false) => {
+            let mut thresholds = Vec::new();
+            for reactor in [false, true] {
+                let mut low = 0;
+                let mut high = 1 << 20;
+                while low + 1 < high {
+                    let room = (low + high) / 2;
+                    if attempt(reactor, room).await.1 {
+                        high = room;
+                    } else {
                         low = room;
-                        if queued {
-                            launch = room;
-                        }
                     }
                 }
-            }
-            assert!(launch > 0);
-            assert_eq!(attempt(true, high - 1).await, (true, false));
-            assert_eq!(attempt(true, high).await, (true, true));
-            low = 0;
-            while low + 1 < launch {
-                let room = (low + launch) / 2;
-                if attempt(false, room).await.0 {
-                    launch = room;
-                } else {
-                    low = room;
+                assert_eq!(attempt(reactor, high - 1).await, (true, false));
+                assert_eq!(attempt(reactor, high).await, (true, true));
+                let mut launch = high;
+                low = 0;
+                while low + 1 < launch {
+                    let room = (low + launch) / 2;
+                    if attempt(reactor, room).await.0 {
+                        launch = room;
+                    } else {
+                        low = room;
+                    }
                 }
+                assert_eq!(attempt(reactor, launch - 1).await, (false, false));
+                assert_eq!(attempt(reactor, launch).await, (true, false));
+                thresholds.push((launch, high));
+                eprintln!("bare SYN worker={reactor} ingress={launch} task-inclusive={high}");
             }
-            assert_eq!(attempt(true, launch - 1).await, (false, false));
-            assert_eq!(attempt(true, launch).await, (true, false));
-            eprintln!("bare SYN ingress={launch} task-inclusive={high}");
+            assert!(thresholds[1].0 < thresholds[0].0 && thresholds[1].1 < thresholds[0].1);
         })
         .await
         .unwrap();
@@ -2135,11 +2273,11 @@ pub(in crate::control) mod bare {
                 post_accept_budget_aborts: 0,
             };
             assert_eq!(stats.tcp_admission(), before);
-            p.driver.refuse_tun_direct_for_test();
+            p.driver.close_local_direct();
             let ack = p.open().await;
             p.send(101, ack, ACK, b"");
-            let (_upstream, _) = p.listener.accept().await.unwrap();
-            while !p.driver.pending_tun_attach() {
+            let (_upstream, _) = p.accept().await;
+            while !p.driver.has_submitted_direct() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(stats.tcp_admission(), before);
@@ -2169,7 +2307,7 @@ pub(in crate::control) mod bare {
     #[tokio::test]
     async fn bare_pending_capacity_never_answers_unfunded_syn() {
         tokio::time::timeout(Duration::from_secs(6), async {
-            let mut p = Peer::new(false, false).await;
+            let mut p = Peer::new(true, false).await;
             let stats = p.ep.shared.stats.clone();
             let drops = || stats.tcp_admission().pre_accept_capacity_drops;
             let budget = p.budget.clone();
@@ -2189,13 +2327,9 @@ pub(in crate::control) mod bare {
             }
             assert_eq!(stats.tcp_snapshot().capacity_rejections, 1);
             drop(permit);
-            for (n, headroom) in [
-                0,
-                16384,
-                crate::relay::COPY_BUFFER_BASE + crate::sniffing::SNIFF_MEMORY,
-            ]
-            .into_iter()
-            .enumerate()
+            for (n, headroom) in [0, 1024, crate::control::netstack::remote::LOOKAHEAD_MEMORY]
+                .into_iter()
+                .enumerate()
             {
                 let held = budget.reserve(free - headroom).unwrap();
                 p.syn();
@@ -2220,16 +2354,19 @@ pub(in crate::control) mod bare {
 
     #[tokio::test]
     async fn bare_tun_copy_base_fits_mtu65535_and_releases_before_retire() {
-        // (a) 24 MiB & 32 MiB bare-TUN startup at Android MTU 65535 must stay <= 9.0 MiB
-        // (control_frame_size=1500, bulk_frames=16, map_shards(256)=2, live_cap=budget/4).
+        // Count the native poller and receive buffer as well as the protocol owner.
         let idle = ReplyIdle {
             unreplied: Duration::from_secs(10),
             replied: Duration::from_secs(30),
         };
-        for (budget_bytes, max_startup) in [(24 << 20, 9 << 20), (32 << 20, 11 << 20)] {
+        for (budget_bytes, mtu, max_startup) in [
+            (24 << 20, 1500, 8 << 20),
+            (24 << 20, 65535, 9 << 20),
+            (32 << 20, 65535, 11 << 20),
+        ] {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let budget = MemoryBudget::new(budget_bytes);
-                let (scope, owner) = PacketScope::bare_tun(65535, &budget).unwrap();
+                let (scope, owner) = PacketScope::bare_tun(mtu, &budget).unwrap();
                 let (plane, _health) = local_plane_with(|cfg| {
                     cfg.groups.clear();
                     cfg.routing.default_outbound = "direct".into();
@@ -2237,36 +2374,36 @@ pub(in crate::control) mod bare {
                 .await;
                 let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                     &mut Some(plane),
+                    &mut None,
                     (scope.clone(), owner),
                     (256, idle),
                     Arc::from([]),
                 )
                 .await
                 .unwrap();
-                PacketDriver::prepare_tun_direct(&mut drivers, &budget)
-                    .unwrap()
+                let poll = drivers[0].bind_bare(&budget);
+                let rx = budget
+                    .reserve(usize::from(mtu) + 1 + size_of::<crate::tun::worker::ReceiveBuffer>())
                     .unwrap();
                 owner.bare_ready().await.unwrap();
                 ep.capture_ready().unwrap();
                 let startup = budget.used();
                 assert!(
                     startup <= max_startup,
-                    "bare MTU 65535 startup exceeded {max_startup} B for {budget_bytes}: {startup} B"
+                    "bare MTU {mtu} startup exceeded {max_startup} B for {budget_bytes}: {startup} B"
                 );
                 let mut driver = drivers.pop().unwrap();
                 ep.close();
-                driver.close_tun_direct();
+                drop((poll, rx));
                 drive(&mut driver, owner.run()).await.unwrap();
                 drop((ep, scope, driver));
                 assert_eq!(budget.used(), 0);
             })
             .await
-            .unwrap_or_else(|_| panic!("startup timeout for budget {budget_bytes}"));
+            .unwrap_or_else(|_| panic!("startup timeout for MTU {mtu}, budget {budget_bytes}"));
         }
 
-        // (b) Upfront fund_bare reserves COPY_BUFFER_BASE (24 KiB, not 144 KiB), drops sniff
-        // after sniffing, drops copy >= COPY_BUFFER_BASE strictly before retire() on BOTH task
-        // and worker paths, and reports 0 post_accept_budget_aborts.
+        // Both paths refund their own copy grant before exact retirement.
         for path in ["task", "worker"] {
             tokio::time::timeout(Duration::from_secs(6), async {
                 let mut p = Peer::new(path == "worker", true).await;
@@ -2275,12 +2412,12 @@ pub(in crate::control) mod bare {
                 let ack = p.open().await;
                 let prefix = b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n";
                 p.send(101, ack, ACK, prefix);
-                let (mut upstream, _) = p.listener.accept().await.unwrap();
+                let (mut upstream, _) = p.accept().await;
                 let mut received = vec![0; prefix.len()];
-                upstream.read_exact(&mut received).await.unwrap();
+                p.until(upstream.read_exact(&mut received)).await.unwrap();
                 assert_eq!(&received, prefix);
 
-                // Relay is live and sniffing is done; memory must reflect COPY_BUFFER_BASE, not 144 KiB.
+                // The live relay must not reserve the full 144 KiB copy path.
                 let used_during_relay = p.budget.used();
                 assert!(
                     used_during_relay - baseline < crate::relay::COPY_BUFFER_MEMORY,
@@ -2289,7 +2426,7 @@ pub(in crate::control) mod bare {
                 );
 
                 // Close upstream and send client FIN while holding the final output lease so
-                // retire() parks; copy credit (>= COPY_BUFFER_BASE) must already be refunded.
+                // retire() parks; copy credit must already be refunded.
                 upstream.shutdown().await.unwrap();
                 let fin_ack = loop {
                     let (out, h) = p.output().await;
@@ -2311,8 +2448,12 @@ pub(in crate::control) mod bare {
                 let used_in_retire = p.budget.used();
                 assert!(
                     used_during_relay.saturating_sub(used_in_retire)
-                        >= crate::relay::COPY_BUFFER_BASE,
-                    "{path}: pre-retire drop did not refund >= COPY_BUFFER_BASE ({} -> {})",
+                        >= if path == "task" {
+                            crate::relay::COPY_BUFFER_BASE
+                        } else {
+                            crate::control::netstack::remote::LOOKAHEAD_MEMORY
+                        },
+                    "{path}: pre-retire drop did not refund the copy grant ({} -> {})",
                     used_during_relay,
                     used_in_retire
                 );

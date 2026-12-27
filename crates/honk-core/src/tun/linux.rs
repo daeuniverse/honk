@@ -1,15 +1,16 @@
 //! Daemon-owned Linux TUN capture and topology supervision.
+use super::pump::*;
 use super::setup::{TunDevice, TunSetup};
 #[cfg(feature = "packet-ebpf")]
 use super::source;
-use super::{
-    multiqueue,
-    pump::{self, *},
-};
+use super::worker::TunWorkers;
 use crate::control::{
     ControlPlane,
-    netstack::{OutputLease, PacketDriver, capture_scope_with_output, congestion_control},
-    packet_endpoint::{PacketEndpointOwner, PacketEndpoints},
+    netstack::{
+        OutputLease, PacketDriver, PacketRealmPlan, capture_scope_with_output, capture_tun_realm,
+        congestion_control,
+    },
+    packet_endpoint::PacketEndpoints,
 };
 use anyhow::{Context as _, ensure};
 use honk_config::{Config, datapath::DatapathConfig};
@@ -99,192 +100,141 @@ pub(crate) fn validate_runtime(config: &Config, mock: bool) -> anyhow::Result<()
     Ok(())
 }
 
-struct Runtime {
-    pump: TunPump<true, TunDevice, Vec<PacketDriver>>,
-    topology: AsyncFd<Topology>,
-    setup: Option<TunSetup>,
-    host_scope: Option<ScopeId>,
-    #[cfg(feature = "packet-ebpf")]
-    source: Option<source::Source>,
-    pname_support: crate::ebpf::PnameSupportCell,
-    owner: PacketEndpointOwner,
-    closing: bool,
-    expired_sources: u64,
-    host_capacity_refusals: u64,
+/// One authenticated vnet reader services the plain and HostFacts scopes.
+struct HostPump {
+    io: AsyncFd<Arc<TunDevice>>,
+    drivers: Vec<PacketDriver>,
+    endpoints: PacketEndpoints,
+    admission: Arc<AtomicBool>,
+    plain_scope: ScopeId,
+    rx: ReceiveBuffer,
+    first_group: usize,
+    pressure_retry: Option<Instant>,
+    pressure_streak: u8,
+    _memory: honk_netstack::MemoryReservation,
+    host_scope: ScopeId,
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Keep the joined ControlPlane on the owner stack without an extra teardown allocation"
-)]
-enum Turn {
-    Joined(anyhow::Result<(ControlPlane, anyhow::Result<()>)>),
-    Serviced(anyhow::Result<()>),
-}
-
-impl Runtime {
-    fn close_capture(&mut self) -> anyhow::Result<()> {
-        *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
-        #[cfg(feature = "packet-ebpf")]
-        let source_close = self.source.as_mut().map(source::Source::close).transpose();
-        self.pump.admission.store(false, Ordering::Release);
-        if let Some(fence) = &self.pump.direct_fence {
-            fence.close();
-        }
-        let result = self
-            .setup
-            .as_mut()
-            .expect("live TUN setup")
-            .close_capture(self.pump.io.as_ref().expect("live TUN FD").get_ref());
-        self.closing = true;
-        for d in &mut self.pump.drivers {
-            d.close_tun_direct();
-        }
-        self.pump.endpoints.close();
-        #[cfg(feature = "packet-ebpf")]
-        if let Err(error) = source_close {
-            return match result {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(error.context(cleanup)),
-            };
-        }
-        result
-    }
-
-    fn poll_startup(
-        &mut self,
-        cx: &mut Context<'_>,
-        timer: Pin<&mut Option<tokio::time::Sleep>>,
-        plane: &mut Option<ControlPlane>,
-    ) -> Poll<anyhow::Result<()>> {
-        if let Poll::Ready(result) = self.owner.poll_ready_with(cx, |p| *plane = Some(p)) {
-            return Poll::Ready(result);
-        }
-        // Failed supervisor startup still needs its drivers until the join returns the plane.
-        self.closing |= self.pump.endpoints.is_closing();
-        match self.poll_service(cx, timer, false) {
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_turn(
-        &mut self,
-        cx: &mut Context<'_>,
-        timer: Pin<&mut Option<tokio::time::Sleep>>,
-    ) -> Poll<Turn> {
-        if let Poll::Ready(result) = self.owner.poll_join_plane(cx) {
-            return Poll::Ready(Turn::Joined(result));
-        }
-        self.poll_service(cx, timer, true).map(Turn::Serviced)
-    }
-
+impl HostPump {
     fn poll_service(
         &mut self,
         cx: &mut Context<'_>,
-        mut timer: Pin<&mut Option<tokio::time::Sleep>>,
+        timer: Pin<&mut Option<tokio::time::Sleep>>,
         active: bool,
+        #[cfg(feature = "packet-ebpf")] source: &mut Option<source::Source>,
     ) -> Poll<anyhow::Result<()>> {
-        let mut topology_more = false;
-        if active && !self.closing {
-            if self.pump.endpoints.is_closing() || !self.pump.admission.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            match poll_topology(&mut self.topology, cx, Topology::check_tun_changed)? {
-                Poll::Ready(true) => {
-                    return Poll::Ready(Err(anyhow::anyhow!(
-                        "TUN routing topology changed; capture closed and restart required"
-                    )));
-                }
-                Poll::Ready(false) => topology_more = true,
-                Poll::Pending => {}
-            }
+        let endpoints = &self.endpoints;
+        let open = || self.admission.load(Ordering::Acquire) && !endpoints.is_closing();
+        if active && !open() {
+            return Poll::Ready(Ok(()));
         }
-        let expired = std::cell::Cell::from_mut(&mut self.expired_sources);
-        self.pump.poll_with(
-            cx,
-            timer.as_mut(),
-            active && !self.closing,
-            topology_more,
-            |fd, rx| {
-                #[cfg(feature = "packet-ebpf")]
-                if let Some(source) = &mut self.source {
-                    return match source.read(fd, rx) {
-                        Ok(read) => Ok(Some((read.len, read.host))),
-                        Err(e) if source::is_expired(&e) => {
-                            expired.set(expired.get().saturating_add(1));
-                            Ok(None)
-                        }
-                        Err(e) => Err(e),
+        let now = Instant::now();
+        let mut latest = now;
+        let drivers = &mut self.drivers;
+        drivers.iter_mut().for_each(|d| d.begin_turn(now));
+        let result = (|| -> anyhow::Result<bool> {
+            if !active {
+                self.pressure_retry = None;
+                self.pressure_streak = 0;
+                return Ok(false);
+            }
+            let io = &self.io;
+            let (read_more, read_any) = if let Poll::Ready(ready) = io.poll_read_ready(cx) {
+                let mut ready = ready.context(PumpError::Read)?;
+                let plain_scope = self.plain_scope;
+                let host_scope = self.host_scope;
+                let read = |buf: &mut [u8]| {
+                    ready
+                        .try_io(|inner| {
+                            let fd = inner.get_ref().as_raw_fd();
+                            #[cfg(feature = "packet-ebpf")]
+                            if let Some(source) = &mut *source {
+                                return match source.read(fd, buf) {
+                                    Ok(read) => Ok(Some((read.len, read.host))),
+                                    Err(e) if source::is_expired(&e) => Ok(None),
+                                    Err(e) => Err(e),
+                                };
+                            }
+                            read_packet(fd, buf).map(|n| Some((n, None)))
+                        })
+                        .unwrap_or_else(|_| Err(io::ErrorKind::WouldBlock.into()))
+                };
+                let admit = |host: Option<crate::control::netstack::HostIngress>,
+                             packet: &[u8],
+                             meta| {
+                    let Some(host) = host else {
+                        return admit_packet(endpoints, plain_scope, packet, meta, now, |_, _| {
+                            open()
+                        });
                     };
-                }
-                read_packet(fd, rx).map(|n| Some((n, None)))
-            },
-            |endpoints,
-             admission,
-             plain_scope,
-             host: Option<crate::control::netstack::HostIngress>,
-             packet,
-             meta,
-             ingress| {
-                if let Some(host) = host {
-                    let scope = self
-                        .host_scope
-                        .context("Host read without prepared Host scope")?;
                     let result = endpoints.receive_host_with_source(
-                        scope,
+                        host_scope,
                         packet,
                         meta,
-                        ingress,
+                        now,
                         &host,
                         false,
-                        |_, _, _, _| admission.load(Ordering::Acquire) && !endpoints.is_closing(),
+                        |_, _, _, _| open(),
                     );
-                    match result {
-                        Ok(_) => {}
-                        Err(error)
-                            if error.kind() == io::ErrorKind::TimedOut
-                                && Instant::now() >= host.source_horizon =>
-                        {
-                            expired.set(expired.get().saturating_add(1))
-                        }
-                        Err(_) if endpoints.is_closing() => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                            ) =>
-                        {
-                            self.host_capacity_refusals =
-                                self.host_capacity_refusals.saturating_add(1)
-                        }
-                        Err(error) => return Err(error).context("TUN Host Endpoint admission"),
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+                        && Instant::now() >= host.source_horizon
+                    {
+                        return Ok(());
                     }
-                    Ok(())
-                } else {
-                    pump::admit_plain(endpoints, admission, plain_scope, packet, meta, ingress)
-                }
-            },
-        )
-    }
-}
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.pump.admission.store(false, Ordering::Release);
-        *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
-        #[cfg(feature = "packet-ebpf")]
-        if let Some(source) = &mut self.source {
-            let _ = source.close();
+                    admit_result(result, endpoints).context("TUN Host Endpoint admission")
+                };
+                self.rx.receive::<true, _>(
+                    now,
+                    open,
+                    read,
+                    || ready_again(io.poll_read_ready(cx)),
+                    admit,
+                )?
+            } else {
+                (false, false)
+            };
+            if read_any {
+                latest = Instant::now().max(latest);
+            }
+            let write_more = if self.pressure_retry.is_some_and(|until| latest < until) {
+                false
+            } else {
+                self.pressure_retry = None;
+                poll_outputs(
+                    &self.io,
+                    drivers,
+                    &mut self.first_group,
+                    Some((&mut self.pressure_retry, &mut self.pressure_streak)),
+                    cx,
+                    latest,
+                    open,
+                )
+                .context(PumpError::Write)?
+            };
+            if write_more {
+                latest = Instant::now().max(latest);
+            }
+            Ok(read_more || write_more)
+        })();
+        let serviced =
+            finish_turn_drivers(drivers, cx, latest, result, self.pressure_retry.is_some())?;
+        let deadline = drivers
+            .iter()
+            .filter_map(PacketDriver::deadline)
+            .chain(self.pressure_retry)
+            .min();
+        if serviced {
+            if self.pressure_retry.is_some() {
+                let _ = poll_deadline(timer, deadline, latest, cx);
+            }
+            return Poll::Ready(Ok(()));
         }
-        self.pump.endpoints.close();
-        self.pump.drivers.clear();
-        drop(self.pump.io.take());
+        poll_deadline(timer, deadline, latest, cx).map(Ok)
     }
 }
+
 pub(crate) fn poll_topology<T: AsRawFd, E: Default + PartialEq>(
     io: &mut AsyncFd<T>,
     cx: &mut Context<'_>,
@@ -339,18 +289,8 @@ pub(crate) fn poll_flush<T: AsRawFd>(
     if !open() {
         return Ok(true);
     }
-    let writable = if blocked {
-        // Clear only EAGAIN readiness, then register and recheck the next edge before sleeping.
-        match io.poll_write_ready(cx) {
-            Poll::Ready(result) => {
-                drop(result?);
-                true
-            }
-            Poll::Pending => false,
-        }
-    } else {
-        false
-    };
+    // Re-register even if this turn is runnable after partial progress.
+    let writable = blocked && ready_again(io.poll_write_ready(cx))?;
     Ok(runnable || writable || *bytes != accepted_before)
 }
 
@@ -424,31 +364,13 @@ pub(crate) async fn run(
     (plane, result)
 }
 
-pub(super) fn finish_failed_setup(setup: TunSetup, error: anyhow::Error) -> anyhow::Error {
-    match setup.finish(false) {
-        Ok(()) => error,
-        Err(cleanup) => error.context(cleanup),
+fn record(outcome: &mut anyhow::Result<()>, next: anyhow::Result<()>) {
+    if let Err(error) = next {
+        *outcome = Err(match std::mem::replace(outcome, Ok(())) {
+            Ok(()) => error,
+            Err(original) => original.context(error),
+        });
     }
-}
-
-fn finish_startup(
-    setup: Option<TunSetup>,
-    #[cfg(feature = "packet-ebpf")] source: Option<source::Source>,
-    mut error: anyhow::Error,
-) -> anyhow::Error {
-    #[cfg(feature = "packet-ebpf")]
-    if let Some(mut source) = source {
-        if let Err(close) = source.close() {
-            error = error.context(close);
-        }
-        if let Err(finish) = source.finish() {
-            error = error.context(finish);
-        }
-    }
-    if let Some(setup) = setup {
-        error = finish_failed_setup(setup, error);
-    }
-    error
 }
 
 async fn run_owned(
@@ -476,337 +398,172 @@ async fn run_owned(
         .as_ref()
         .and_then(|value| value.tun())
         .unwrap();
-    if tun.queues > 1 {
-        return multiqueue::run(plane, &config, budget, admission, dns, capacity).await;
-    }
-    let Some(memory) = budget.reserve(
-        size_of::<Runtime>()
-            + RX_BYTES
-            + 4 * size_of::<(
-                crate::control::netstack::PacketScope,
-                crate::control::netstack::PacketOwner,
-            )>(),
-    ) else {
-        return (
-            Some(plane),
-            Err(anyhow::anyhow!("TUN receive and runtime metadata capacity")),
-        );
-    };
+    let count = usize::from(tun.queues);
+    let stats = plane.stats_handle();
+    let mut plane = Some(plane);
     #[cfg(feature = "packet-ebpf")]
-    let mut source = if tun.host_facts {
-        match source::Source::prepare(&config, &budget, _pin_root) {
-            Ok(source) => Some(source),
-            Err(error) => return (Some(plane), Err(error)),
-        }
-    } else {
-        None
-    };
-    let (setup, devices, topology) = match TunSetup::prepare(
-        &config,
-        1,
+    let mut source = None;
+    let mut setup = None;
+    let mut outcome = async {
         #[cfg(feature = "packet-ebpf")]
-        source.as_mut(),
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            return (
-                Some(plane),
-                Err(finish_startup(
-                    None,
-                    #[cfg(feature = "packet-ebpf")]
-                    source,
-                    error,
-                )),
-            );
+        if tun.host_facts {
+            source = Some(source::Source::prepare(&config, &budget, _pin_root)?);
         }
-    };
-    let [device]: [TunDevice; 1] = devices
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("single-queue TUN setup returned another count"));
-    // SAFETY: these concrete owners never replace their descriptors while registered.
-    let io = match unsafe { AsyncFd::register(device) } {
-        Ok(io) => io,
-        Err(error) => {
-            let (device, error) = error.into_parts();
-            drop(device);
-            return (
-                Some(plane),
-                Err(finish_startup(
-                    Some(setup),
-                    #[cfg(feature = "packet-ebpf")]
-                    source,
-                    error.into(),
-                )),
-            );
-        }
-    };
-    // SAFETY: the subscribed watcher retains its descriptor unchanged while registered.
-    let topology = match unsafe { AsyncFd::register(topology) } {
-        Ok(topology) => topology,
-        Err(error) => {
-            let (topology, error) = error.into_parts();
-            drop(topology);
-            drop(io);
-            return (
-                Some(plane),
-                Err(finish_startup(
-                    Some(setup),
-                    #[cfg(feature = "packet-ebpf")]
-                    source,
-                    error.into(),
-                )),
-            );
-        }
-    };
-    let uso = setup.uso();
-    let mut pairs = Vec::with_capacity(1 + usize::from(tun.host_facts));
-    let prepared_scopes = (|| -> anyhow::Result<_> {
-        let realms = 1 + usize::from(tun.host_facts);
-        let cc = congestion_control(tun.tcp_congestion_control);
-        let pair = capture_scope_with_output(
-            u32::from(tun.mtu),
-            realms,
-            128,
-            u16::MAX as usize,
-            if tun.host_facts {
-                HOST_FACTS_TX_CAPS
-            } else {
-                TxCaps {
-                    uso4: uso,
-                    uso6: uso,
-                    ..STANDALONE_TX_CAPS
-                }
-            },
-            cc,
-            &budget,
+        let (prepared, devices, guarded) = TunSetup::prepare(&config, tun.queues,
+            #[cfg(feature = "packet-ebpf")]
+            source.as_mut(),
         )?;
-        let plain_scope = pair.0.scope();
-        pairs.push(pair);
-        let host_scope = if tun.host_facts {
-            let pair = capture_scope_with_output(
-                u32::from(tun.mtu),
-                realms,
-                128,
-                u16::MAX as usize,
-                HOST_FACTS_TX_CAPS,
-                cc,
-                &budget,
-            )?;
-            let scope = pair.0.scope();
-            pairs.push(pair);
-            pairs.last().unwrap().0.prepare_host()?;
-            Some(scope)
-        } else {
-            None
+        let setup = setup.insert(prepared);
+        ensure!(devices.len() == count, "incomplete TUN device set");
+        let devices: Vec<_> = devices.into_iter().map(Arc::new).collect();
+        let device = devices[0].clone();
+        let mut worker = if tun.host_facts { None } else {
+            Some(TunWorkers::new(devices, admission.clone(), &budget)?)
         };
-        Ok((plain_scope, host_scope))
-    })();
-    let (plain_scope, host_scope) = match prepared_scopes {
-        Ok(scopes) => scopes,
-        Err(error) => {
-            for (scope, _) in &pairs {
-                scope.shutdown(true);
+        let uso = setup.uso();
+        let mtu = u32::from(tun.mtu);
+        let cc = congestion_control(tun.tcp_congestion_control);
+        let mut host_scope = None;
+        let (plans, plain_scope) = if tun.host_facts {
+            let pair = || capture_scope_with_output(mtu, 2, 128, u16::MAX as usize, HOST_FACTS_TX_CAPS, cc, &budget);
+            let plain = pair()?;
+            let host = match pair() {
+                Ok(host) => host,
+                Err(error) => { plain.1.shutdown().await; return Err(error); }
+            };
+            if let Err(error) = host.0.prepare_host() {
+                plain.1.shutdown().await;
+                host.1.shutdown().await;
+                return Err(error.into());
             }
-            for (_, owner) in pairs {
-                owner.run().await;
+            host_scope = Some(host.0.scope());
+            let id = plain.0.scope();
+            (vec![PacketRealmPlan::from(plain), host.into()], id)
+        } else {
+            let caps = TxCaps { uso4: uso, uso6: uso, ..STANDALONE_TX_CAPS };
+            let (realm, owners) = capture_tun_realm(mtu, count, caps, cc, &budget)?;
+            let id = realm.scope();
+            let realm = realm.install_admission_fence(admission.clone()).map(|()| realm);
+            (vec![PacketRealmPlan { realm, owners }], id)
+        };
+        let (reclaimed, started) = PacketEndpoints::start_driven_reclaim(plane.take().unwrap(), plans, capacity, dns, plain_scope).await;
+        plane = reclaimed;
+        let (endpoints, mut owner, mut drivers) = started?;
+        let mut host = None;
+        let timer = None;
+        tokio::pin!(timer);
+        let mut joined = None;
+        let mut result = async {
+            if let Some(native) = &mut worker {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait() => anyhow::bail!("TUN shutdown before capture publication"),
+                    ready = native.start(std::mem::take(&mut drivers), &endpoints, uso) => ready?,
+                }
+            } else {
+                let memory = budget.reserve(size_of::<HostPump>() + RX_BYTES + 2 * size_of::<PacketDriver>()).context("TUN Host pump memory")?;
+                // SAFETY: the Arc holds the same owned descriptor through deregistration.
+                let io = unsafe { AsyncFd::register(device.clone()) }.map_err(io::Error::from)?;
+                let host = host.insert(HostPump {
+                    io, drivers: std::mem::take(&mut drivers),
+                    plain_scope, endpoints: endpoints.clone(), admission: admission.clone(),
+                    rx: ReceiveBuffer::new(RX_BYTES, false), first_group: 0, pressure_retry: None, pressure_streak: 0, _memory: memory,
+                    host_scope: host_scope.context("Host read without prepared Host scope")?,
+                });
+                for driver in &mut host.drivers { driver.prepare_tun_output()?; }
             }
-            drop(io);
-            return (
-                Some(plane),
-                Err(finish_startup(
-                    Some(setup),
-                    #[cfg(feature = "packet-ebpf")]
-                    source,
-                    error,
-                )),
-            );
-        }
-    };
-    let (mut plane, started) =
-        PacketEndpoints::start_driven_reclaim(plane, pairs, capacity, dns, plain_scope).await;
-    let (endpoints, owner, drivers) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            drop(io);
-            return (
-                plane,
-                Err(finish_startup(
-                    Some(setup),
-                    #[cfg(feature = "packet-ebpf")]
-                    source,
-                    error,
-                )),
-            );
-        }
-    };
-    let mut runtime = Runtime {
-        pump: TunPump {
-            io: Some(io),
-            drivers,
-            direct_fence: None,
-            plain_scope,
-            endpoints,
-            admission,
-            rx: ReceiveBuffer::new(RX_BYTES, uso),
-            active_rx: false,
-            first_group: 0,
-            pressure_retry: None,
-            _memory: memory,
-        },
-        topology,
-        setup: Some(setup),
-        host_scope,
+            poll_fn(|cx| {
+                if let Poll::Ready(result) = owner.poll_ready_with(cx, |p| plane = Some(p)) { return Poll::Ready(result); }
+                if let Some(h) = &mut host && h.poll_service(cx, timer.as_mut(), false, #[cfg(feature="packet-ebpf")] &mut source)?.is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }).await?;
+            ensure!(!endpoints.is_closing() && !shutdown.requested(), "TUN closed before capture publication");
+            ensure!(worker.as_ref().is_none_or(TunWorkers::starting), "TUN worker stopped before capture publication");
+            let files = worker.as_ref().map_or(std::slice::from_ref(&device), |w| &w.devices);
+            let topology = setup.activate(files.iter().map(AsRef::as_ref))?;
+            // SAFETY: Topology owns its subscribed file until deregistration.
+            let mut topology = unsafe { AsyncFd::register(topology) }.map_err(io::Error::from)?;
+            ensure!(!topology.get_mut().check_changed()?, "TUN topology changed before publication");
+            ensure!(!endpoints.is_closing() && !shutdown.requested(), "TUN closed during capture publication");
+            #[cfg(feature = "packet-ebpf")]
+            if let Some(source) = &mut source {
+                source.activate()?;
+                *pname_support.write() = source.pname_support();
+            }
+            admission.store(true, Ordering::Release);
+            endpoints.capture_ready()?;
+            if let Some(native) = &worker { native.activate(&stats)?; }
+            drop(guarded);
+            tracing::info!(queues = count, "TUN datapath ready");
+            if let Err(error) = libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Ready]) {
+                tracing::warn!(%error, "sd_notify readiness failed");
+            }
+            tokio::select! {
+                value = poll_fn(|cx| owner.poll_join_plane(cx)) => joined = Some(value),
+                _ = shutdown.wait() => {},
+                value = poll_fn(|cx| poll_turns(cx, |cx| {
+                    // More(false) retained readiness: keep draining within the cooperative budget.
+                    match poll_topology(&mut topology, cx, Topology::check_tun_changed)? {
+                        Poll::Ready(true) => Poll::Ready(Some(Err(anyhow::anyhow!("TUN topology changed; restart required")))),
+                        Poll::Ready(false) => Poll::Ready(None),
+                        Poll::Pending => Poll::Pending,
+                    }
+                })) => return value,
+                value = async {
+                    if let Some(native) = &worker { native.stopped().await; return Ok(()); }
+                    let pump = host.as_mut().unwrap();
+                    poll_fn(|cx| poll_turns(cx, |cx| {
+                        if endpoints.is_closing() || !admission.load(Ordering::Acquire) { return Poll::Ready(Some(Ok(()))); }
+                        pump.poll_service(cx, timer.as_mut(), true, #[cfg(feature="packet-ebpf")] &mut source)?.map(|()| None)
+                    })).await
+                } => return value,
+            }
+            Ok(())
+        }.await;
+        admission.store(false, Ordering::Release);
+        *pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
         #[cfg(feature = "packet-ebpf")]
-        source,
-        pname_support,
-        owner,
-        closing: false,
-        expired_sources: 0,
-        host_capacity_refusals: 0,
-    };
-    let timer = None;
-    tokio::pin!(timer);
-    let started = async {
-        for driver in &mut runtime.pump.drivers {
-            driver.prepare_tun_output()?;
-        }
-        if !tun.host_facts {
-            runtime.pump.active_rx = true;
-            runtime.pump.direct_fence =
-                PacketDriver::prepare_tun_direct(&mut runtime.pump.drivers, &budget)?;
-            if let Some(driver) = runtime.pump.drivers.first_mut() {
-                driver.enable_tun_direct_active_poll();
-                poll_fn(|cx| Poll::Ready(driver.register_tun_direct(cx))).await?;
-            }
-        }
-        poll_fn(|cx| runtime.poll_startup(cx, timer.as_mut(), &mut plane)).await
-    }
-    .await;
-    if let Err(mut error) = started {
-        if let Err(close) = runtime.close_capture() {
-            error = error.context(close);
-        }
-        while !runtime.owner.is_joined() {
-            match poll_fn(|cx| runtime.poll_turn(cx, timer.as_mut())).await {
-                Turn::Joined(Ok((reclaimed, result))) => {
-                    plane = Some(reclaimed);
-                    if let Err(cleanup) = result {
-                        error = error.context(cleanup);
+        if let Some(source) = &mut source { record(&mut result, source.close()); }
+        record(&mut result, setup.close_capture(&device));
+        if let Some(native) = &worker { native.drain(); }
+        endpoints.close();
+        drop(drivers);
+        if !owner.is_joined() {
+            joined = Some(poll_fn(|cx| {
+                if let Poll::Ready(join) = owner.poll_join_plane(cx) { return Poll::Ready(join); }
+                if let Some(h) = &mut host
+                    && let Poll::Ready(turn) = h.poll_service(cx, timer.as_mut(), false, #[cfg(feature="packet-ebpf")] &mut source)
+                {
+                    match turn {
+                        Ok(()) => cx.waker().wake_by_ref(),
+                        Err(error) => {
+                            record(&mut result, Err(error));
+                            host = None;
+                        }
                     }
                 }
-                Turn::Joined(Err(cleanup)) | Turn::Serviced(Err(cleanup)) => {
-                    error = error.context(cleanup);
-                }
-                Turn::Serviced(Ok(())) => {}
-            }
-            tokio::task::yield_now().await;
+                Poll::Pending
+            }).await);
         }
-        runtime.pump.drivers.clear();
-        drop(runtime.pump.io.take());
-        return (
-            plane,
-            Err(finish_startup(
-                runtime.setup.take(),
-                #[cfg(feature = "packet-ebpf")]
-                runtime.source.take(),
-                error,
-            )),
-        );
-    }
-    let activated = (|| -> anyhow::Result<()> {
-        let topology = runtime
-            .setup
-            .as_mut()
-            .unwrap()
-            .activate(std::iter::once(runtime.pump.io.as_ref().unwrap().get_ref()))?;
-        // SAFETY: the final watcher retains its subscribed descriptor unchanged.
-        runtime.topology = unsafe { AsyncFd::register(topology) }.map_err(io::Error::from)?;
-        ensure!(
-            !runtime.topology.get_mut().check_changed()?,
-            "TUN topology changed before publication"
-        );
-        ensure!(
-            !runtime.pump.endpoints.is_closing() && !shutdown.requested(),
-            "TUN closed before capture publication"
-        );
-        #[cfg(feature = "packet-ebpf")]
-        if let Some(source) = &mut runtime.source {
-            source.activate()?;
-            *runtime.pname_support.write() = source.pname_support();
+        if let Some(join) = joined {
+            record(&mut result, join.and_then(|(p, outcome)| { plane = Some(p); outcome }));
         }
-        runtime.pump.admission.store(true, Ordering::Release);
-        runtime.pump.endpoints.capture_ready()?;
-        Ok(())
-    })();
-    let mut failure = activated.err();
-    if failure.is_none() {
-        tracing::info!("TUN datapath ready");
-        if let Err(error) =
-            libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Ready])
-        {
-            tracing::warn!(%error, "sd_notify readiness failed");
-        }
-    }
-    let joined = loop {
-        if !runtime.closing
-            && (failure.is_some() || shutdown.requested() || runtime.pump.endpoints.is_closing())
-            && let Err(error) = runtime.close_capture()
-        {
-            failure.get_or_insert(error);
-        }
-        let turn = tokio::select! {
-            turn = poll_fn(|cx| poll_turns(cx, |cx| {
-                if !runtime.closing && (shutdown.requested() || runtime.pump.endpoints.is_closing()) {
-                    return Poll::Ready(Some(None));
-                }
-                runtime.poll_turn(cx,timer.as_mut()).map(|turn| match turn {
-                    Turn::Serviced(Ok(()))=>None,
-                    other=>Some(Some(other)),
-                })
-            })) => turn,
-            _ = shutdown.wait(), if !runtime.closing => None,
-        };
-        match turn {
-            Some(Turn::Joined(result)) => break result,
-            Some(Turn::Serviced(Err(error))) => {
-                if failure.is_none() {
-                    tracing::error!(cause = %error, message = "TUN owner failed closed");
-                }
-                failure.get_or_insert(error);
-            }
-            Some(Turn::Serviced(Ok(()))) | None => {}
-        }
-    };
-    if !runtime.closing
-        && let Err(error) = runtime.close_capture()
-    {
-        failure.get_or_insert(error);
-    }
-    let plane = match joined {
-        Ok((plane, result)) => {
-            if let Err(error) = result {
-                failure.get_or_insert(error);
-            }
-            Some(plane)
-        }
-        Err(error) => {
-            failure.get_or_insert(error);
-            None
-        }
-    };
-    if let Some(fence) = &runtime.pump.direct_fence {
-        fence.close_and_join().await;
-    }
-    runtime.pump.drivers.clear();
-    drop(runtime.pump.io.take());
+        if let Some(native) = worker { record(&mut result, native.join().await); }
+        result
+    }.await;
     #[cfg(feature = "packet-ebpf")]
-    if let Some(source) = runtime.source.take()
-        && let Err(error) = source.finish()
-    {
-        failure.get_or_insert(error);
+    if let Some(mut source) = source {
+        record(&mut outcome, source.close());
+        record(&mut outcome, source.finish());
     }
-    if let Err(error) = runtime.setup.take().unwrap().finish(failure.is_none()) {
-        failure.get_or_insert(error);
+    if let Some(setup) = setup {
+        let finish = setup.finish(outcome.is_ok());
+        record(&mut outcome, finish);
     }
-    (plane, failure.map_or(Ok(()), Err))
+    if !tun.host_facts && outcome.is_ok() {
+        debug_assert_eq!(budget.used(), 0);
+    }
+    (plane, outcome)
 }
