@@ -277,6 +277,7 @@ impl<D: AsFd + AsRawFd + Send + Sync + 'static> TunWorkers<D> {
 pub(super) struct Output {
     first: usize,
     pub(super) retry: Option<Instant>,
+    pressure_streak: u8,
     blocked: bool,
 }
 
@@ -295,7 +296,7 @@ impl Output {
             match write_output_turn::<VNET>(
                 std::slice::from_mut(driver),
                 &mut self.first,
-                Some(&mut self.retry),
+                Some((&mut self.retry, &mut self.pressure_streak)),
                 now,
                 open,
                 write,
@@ -646,7 +647,7 @@ pub(crate) fn consume_write(result: io::Result<()>) -> io::Result<bool> {
 pub(crate) fn write_output_turn<const VNET: bool>(
     drivers: &mut [PacketDriver],
     first_group: &mut usize,
-    mut pressure_retry: Option<&mut Option<Instant>>,
+    pressure_retry: Option<(&mut Option<Instant>, &mut u8)>,
     now: Instant,
     open: impl Fn() -> bool,
     mut write: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
@@ -655,7 +656,11 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     let mut attempts = 0;
     let mut bytes = 0;
     let mut more = false;
-    let mut pressure_streak = 0u8;
+    let mut local_streak = 0u8;
+    let (mut retry, pressure_streak) = match pressure_retry {
+        Some((retry, streak)) => (Some(retry), streak),
+        None => (None, &mut local_streak),
+    };
     let groups = drivers.len() * 2;
     let first = *first_group;
     *first_group = (first + 1) % groups;
@@ -687,7 +692,7 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 consume_write(write(header, parts, tx))
             }) {
                 Ok(TunOutput::Packet(len)) => {
-                    pressure_streak = 0;
+                    *pressure_streak = 0;
                     bytes += record_bytes::<VNET>(len);
                     // Every eighth attempt already refreshes at the budget check.
                     if attempts % 8 == 4 {
@@ -695,9 +700,10 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                     }
                 }
                 Ok(TunOutput::Dropped) => {
-                    pressure_streak = pressure_streak.saturating_add(1);
-                    if pressure_streak >= ENOBUFS_STREAK_LIMIT {
-                        if let Some(retry) = pressure_retry.as_deref_mut() {
+                    *pressure_streak = pressure_streak.saturating_add(1);
+                    if *pressure_streak >= ENOBUFS_STREAK_LIMIT {
+                        *pressure_streak = 0;
+                        if let Some(retry) = retry.as_deref_mut() {
                             *retry = Some(Instant::now().max(service_at) + PRESSURE_RETRY_DELAY);
                             return Ok(false);
                         }

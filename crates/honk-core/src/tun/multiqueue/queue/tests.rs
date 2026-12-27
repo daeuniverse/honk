@@ -214,7 +214,7 @@ impl Fixture {
             write_output_turn::<true>(
                 std::slice::from_mut(driver),
                 &mut 0,
-                Some(&mut None),
+                Some((&mut None, &mut 0)),
                 Instant::now(),
                 || f.admission.load(Ordering::Acquire),
                 |header, parts, tx| write_packet_iov::<true>(fd, header, parts, tx),
@@ -1066,5 +1066,128 @@ async fn enobufs_streak_arms_output_only_backoff_keeping_rx_live() {
     for _ in 0..2 {
         assert!(f.peers[1].recv(&mut record).unwrap() > VNET_BYTES);
     }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn enobufs_pressure_streak_persists_across_turns_and_resets_on_packet() {
+    let _serial = crate::stats::lock_tun_write_pressure_drops_for_test().await;
+    let mut f = Fixture::new().await;
+    let client = f.client(1);
+    let sender = f.realm.owners()[1].datagram_sender("203.0.113.10:443".parse().unwrap());
+    let driver = &mut f.setup.drivers[1];
+    let wake = Waker::from(f.pollers[1].wake.clone());
+    let mut cx = Context::from_waker(&wake);
+    let mut output = Output::default();
+    let enobufs = || Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+
+    async fn enqueue(
+        sender: &crate::control::netstack::DatagramSender,
+        client: SocketAddr,
+        driver: &mut PacketDriver,
+        cx: &Context<'_>,
+        now: Instant,
+        count: usize,
+    ) {
+        let batch = vec![&b""[..]; count];
+        let mut send = Box::pin(sender.send_batch(&batch, client));
+        let sent = match futures::poll!(&mut send) {
+            std::task::Poll::Ready(sent) => {
+                driver.begin_local_turn(cx, now);
+                sent
+            }
+            std::task::Poll::Pending => {
+                driver.begin_local_turn(cx, now);
+                send.await
+            }
+        };
+        assert_eq!(sent.accepted, count);
+    }
+
+    // (a) 2 ENOBUFS drops in turn 1 + 2 ENOBUFS drops in turn 2 arms 1ms retry
+    // and leaves the 3rd queued packet in turn 2 untouched until the retry deadline.
+    let now = Instant::now();
+    enqueue(&sender, client, driver, &cx, now, 2).await;
+    let mut attempts = 0;
+    assert!(
+        !output
+            .turn::<true>(
+                driver,
+                &mut cx,
+                now,
+                || true,
+                |_, _, _| {
+                    attempts += 1;
+                    enobufs()
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(attempts, 2);
+    assert!(output.retry.is_none());
+
+    enqueue(&sender, client, driver, &cx, now, 3).await;
+    let mut attempts = 0;
+    assert!(
+        !output
+            .turn::<true>(
+                driver,
+                &mut cx,
+                now,
+                || true,
+                |_, _, _| {
+                    attempts += 1;
+                    enobufs()
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(attempts, 2);
+    let due = output
+        .retry
+        .expect("2 + 2 cross-turn ENOBUFS drops must arm retry");
+
+    // Drain the 1 remaining packet at the retry deadline.
+    let mut sent = 0;
+    driver.begin_local_turn(&cx, due);
+    output
+        .turn::<true>(
+            driver,
+            &mut cx,
+            due,
+            || true,
+            |_, _, _| {
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, 1);
+    assert!(output.retry.is_none());
+
+    // (b) 2 drops + 1 successful packet + 2 drops must NOT arm retry because the
+    // intervening packet resets the streak.
+    enqueue(&sender, client, driver, &cx, due, 2).await;
+    output
+        .turn::<true>(driver, &mut cx, due, || true, |_, _, _| enobufs())
+        .unwrap();
+    assert!(output.retry.is_none());
+
+    enqueue(&sender, client, driver, &cx, due, 1).await;
+    output
+        .turn::<true>(driver, &mut cx, due, || true, |_, _, _| Ok(()))
+        .unwrap();
+    assert!(output.retry.is_none());
+
+    enqueue(&sender, client, driver, &cx, due, 2).await;
+    output
+        .turn::<true>(driver, &mut cx, due, || true, |_, _, _| enobufs())
+        .unwrap();
+    assert!(
+        output.retry.is_none(),
+        "intervening accepted packet must reset the ENOBUFS streak"
+    );
+
+    drop((wake, sender));
     f.finish().await;
 }

@@ -110,6 +110,7 @@ struct HostPump {
     rx: ReceiveBuffer,
     first_group: usize,
     pressure_retry: Option<Instant>,
+    pressure_streak: u8,
     _memory: honk_netstack::MemoryReservation,
     host_scope: ScopeId,
 }
@@ -134,6 +135,7 @@ impl HostPump {
         let result = (|| -> anyhow::Result<bool> {
             if !active {
                 self.pressure_retry = None;
+                self.pressure_streak = 0;
                 return Ok(false);
             }
             let io = &self.io;
@@ -204,7 +206,7 @@ impl HostPump {
                     &self.io,
                     drivers,
                     &mut self.first_group,
-                    Some(&mut self.pressure_retry),
+                    Some((&mut self.pressure_retry, &mut self.pressure_streak)),
                     cx,
                     latest,
                     open,
@@ -465,7 +467,7 @@ async fn run_owned(
                 let host = host.insert(HostPump {
                     io, drivers: std::mem::take(&mut drivers),
                     plain_scope, endpoints: endpoints.clone(), admission: admission.clone(),
-                    rx: ReceiveBuffer::new(RX_BYTES, false), first_group: 0, pressure_retry: None, _memory: memory,
+                    rx: ReceiveBuffer::new(RX_BYTES, false), first_group: 0, pressure_retry: None, pressure_streak: 0, _memory: memory,
                     host_scope: host_scope.context("Host read without prepared Host scope")?,
                 });
                 for driver in &mut host.drivers { driver.prepare_tun_output()?; }

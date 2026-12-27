@@ -339,12 +339,13 @@ async fn local_tun_enobufs_backs_off_without_spin_and_excludes_tx_packets() {
         "EAGAIN consumed a lease"
     );
     let mut retry = None;
+    let mut streak = 0;
     let mut calls = 0;
     assert!(
         !write_output_turn::<true>(
             std::slice::from_mut(&mut driver),
             &mut 0,
-            Some(&mut retry),
+            Some((&mut retry, &mut streak)),
             now,
             || true,
             |_, _, _| {

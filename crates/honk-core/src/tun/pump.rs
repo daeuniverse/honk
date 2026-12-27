@@ -88,7 +88,7 @@ pub(super) fn poll_outputs<T: AsRawFd>(
     io: &AsyncFd<T>,
     drivers: &mut [PacketDriver],
     first_group: &mut usize,
-    pressure_retry: Option<&mut Option<Instant>>,
+    pressure_retry: Option<(&mut Option<Instant>, &mut u8)>,
     cx: &mut Context<'_>,
     now: Instant,
     open: impl Fn() -> bool,

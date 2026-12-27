@@ -388,11 +388,12 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
         let now = Instant::now();
         let mut first_group = 0;
         let mut pressure_retry = None;
+        let mut pressure_streak = 0;
         f.drivers[0].begin_turn(now);
         let more = write_output_turn::<false>(
             &mut f.drivers,
             &mut first_group,
-            Some(&mut pressure_retry),
+            Some((&mut pressure_retry, &mut pressure_streak)),
             now,
             || true,
             |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
