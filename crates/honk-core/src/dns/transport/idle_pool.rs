@@ -44,6 +44,7 @@ where
         IdlePoolState::Closed => anyhow::bail!("DNS transport pool is closed"),
     }
     let taken = idle.lock().pop();
+    let reused = taken.is_some();
     let mut stream = match taken {
         Some(s) => {
             super::lifecycle::attached();
@@ -64,7 +65,13 @@ where
         reporter,
         routed.then_some(stream.next_id),
     )
-    .await?;
+    .await
+    .inspect_err(|_| {
+        // The upstream may have closed the others with it, and the retry pops one.
+        if reused {
+            idle.lock().clear();
+        }
+    })?;
     if routed {
         let Some(next_id) = stream.next_id.checked_add(1) else {
             return Ok(resp);
@@ -367,6 +374,38 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_dials_after_the_upstream_closed_the_idle_streams() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let pool = TcpPool::new(DialContext {
+            endpoint: DnsEndpoint::parse(&address.to_string(), DnsProtocol::Tcp, None).unwrap(),
+            query_timeout: Duration::from_secs(2),
+            dial_timeout: Duration::from_secs(2),
+            socket_budget: DnsSocketBudget::new(8),
+            proxy: None,
+        });
+        for _ in 0..2 {
+            let (io, peer) = tokio::io::duplex(64);
+            drop(peer);
+            pool.idle.lock().push(IdleStream {
+                io: Box::new(io),
+                next_id: 0,
+            });
+        }
+        let server = tokio::spawn(serve(Arc::clone(&listener)));
+        let query = build_dns_query("example.com", 1);
+        let exchange =
+            |retry| pool.exchange_routed((&query, Default::default()), None, None, Some(retry));
+        let error = exchange(false).await.unwrap_err();
+        assert!(error.is::<super::super::ProtocolRetry>());
+        let response = exchange(true).await.unwrap();
+        assert!(super::super::is_valid_response(&query, &response));
+        assert_eq!(pool.idle.lock().len(), 1);
+        pool.idle.lock().clear();
+        server.await.unwrap();
     }
 
     #[tokio::test]
