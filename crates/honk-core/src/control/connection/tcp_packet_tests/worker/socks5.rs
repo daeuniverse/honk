@@ -165,9 +165,14 @@ impl Fixture {
                     unreplied: Duration::from_secs(10),
                     replied: Duration::from_secs(30),
                 };
-                let (endpoints, mut owner, mut drivers) =
-                    PacketEndpoints::start_bare(&mut Some(plane), pair, (4, idle), Arc::from([]))
-                        .await?;
+                let (endpoints, mut owner, mut drivers) = PacketEndpoints::start_bare(
+                    &mut Some(plane),
+                    &mut None,
+                    pair,
+                    (4, idle),
+                    Arc::from([]),
+                )
+                .await?;
                 let poller = drivers[0].bind_bare(&budget);
                 let mut cfg = honk_netstack::Config::new([61; 32]);
                 cfg.local_v4 = Some("10.0.0.2".parse()?);

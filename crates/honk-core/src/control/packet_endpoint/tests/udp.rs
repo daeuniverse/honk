@@ -2491,6 +2491,7 @@ pub(in crate::control) mod unreachable {
             };
             let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                 &mut Some(plane),
+                &mut None,
                 (scope.clone(), owner),
                 (8, idle),
                 Arc::from([]),

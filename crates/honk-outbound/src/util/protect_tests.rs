@@ -329,3 +329,69 @@ async fn ipv6_gate_precedes_physical_socket_creation_for_all_purposes() {
     set_protect_policy(ProtectPolicy::Inactive);
     marked_udp_socket("[::]:0".parse().unwrap()).await.unwrap();
 }
+
+#[tokio::test]
+async fn protect_lease_withdraws_on_drop_and_ignores_stale_generation() {
+    use socket2::{Domain, Type};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if crate::bootstrap::run_global_test_in_child(
+        "util::protect_tests::protect_lease_withdraws_on_drop_and_ignores_stale_generation",
+    ) {
+        return;
+    }
+    struct Counter(Arc<AtomicUsize>);
+    impl SocketProtector for Counter {
+        fn protect(&self, _: RawFd) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let (epoch1, lease1) =
+        ProtectPolicy::Active(Arc::new(Counter(first_calls.clone()))).install_lease(None, true);
+    let (_, admission) = open_outbound_socket(None, Domain::IPV4, Type::DGRAM, None)
+        .await
+        .unwrap();
+    assert!(admission.uses_protector());
+    assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+    assert!(socket_protection_refused(
+        &open_outbound_socket(None, Domain::IPV6, Type::DGRAM, None)
+            .await
+            .unwrap_err()
+    ));
+    drop(lease1);
+    assert_ne!(current_network_epoch(), epoch1);
+    let (_, after_drop) = open_outbound_socket(None, Domain::IPV4, Type::DGRAM, None)
+        .await
+        .unwrap();
+    assert!(!after_drop.uses_protector());
+    assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+    let (_, v6_after_drop) = open_outbound_socket(None, Domain::IPV6, Type::DGRAM, None)
+        .await
+        .unwrap();
+    assert!(!v6_after_drop.uses_protector());
+
+    let stale_calls = Arc::new(AtomicUsize::new(0));
+    let active_calls = Arc::new(AtomicUsize::new(0));
+    let (_, stale) =
+        ProtectPolicy::Active(Arc::new(Counter(stale_calls.clone()))).install_lease(None, true);
+    let (epoch_active, active) =
+        ProtectPolicy::Active(Arc::new(Counter(active_calls.clone()))).install_lease(None, false);
+    drop(stale);
+    assert_eq!(current_network_epoch(), epoch_active);
+    let (_, v4_active) = open_outbound_socket(None, Domain::IPV4, Type::DGRAM, None)
+        .await
+        .unwrap();
+    let (_, v6_active) = open_outbound_socket(None, Domain::IPV6, Type::DGRAM, None)
+        .await
+        .unwrap();
+    assert!(v4_active.uses_protector() && v6_active.uses_protector());
+    assert_eq!(stale_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(active_calls.load(Ordering::Relaxed), 2);
+    active.withdraw();
+    assert_ne!(current_network_epoch(), epoch_active);
+    let (_, final_admission) = open_outbound_socket(None, Domain::IPV4, Type::DGRAM, None)
+        .await
+        .unwrap();
+    assert!(!final_admission.uses_protector());
+}

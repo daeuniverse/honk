@@ -574,6 +574,7 @@ pub(in crate::control) mod bare {
         };
         let (ep, mut owner, drivers) = PacketEndpoints::start_bare(
             &mut Some(plane),
+            &mut None,
             (scope.clone(), owner),
             (opts.max_udp_endpoints, idle),
             Arc::from([]),
@@ -790,6 +791,7 @@ pub(in crate::control) mod bare {
             };
             let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                 &mut Some(plane),
+                &mut None,
                 (scope.clone(), owner),
                 (1, idle),
                 Arc::from([]),
@@ -2372,6 +2374,7 @@ pub(in crate::control) mod bare {
                 .await;
                 let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                     &mut Some(plane),
+                    &mut None,
                     (scope.clone(), owner),
                     (256, idle),
                     Arc::from([]),

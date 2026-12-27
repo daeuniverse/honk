@@ -12,7 +12,9 @@ pub use network::{
     open_outbound_socket, socket_protection_refused, socket_protection_terminal,
 };
 #[cfg(feature = "socket-protect")]
-pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+pub use network::{
+    ProtectLease, ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy,
+};
 pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 
 use std::io;

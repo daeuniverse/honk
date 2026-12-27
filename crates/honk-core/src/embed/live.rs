@@ -15,10 +15,7 @@ use crate::{
     subscription::{SubscriptionSettings, SubscriptionStore, SubscriptionSupervisor},
 };
 use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources};
-use honk_outbound::{
-    bootstrap,
-    util::{ProtectPolicy, set_protect_policy},
-};
+use honk_outbound::{bootstrap, util::ProtectPolicy};
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Instant, SystemTime},
@@ -272,7 +269,9 @@ impl Live {
             return Err(EmbedStartError::budget(self.limit));
         }
         let preceding = std::mem::replace(&mut self.fallback, cfg.fallback_dns);
-        ProtectPolicy::Active(cfg.protector).install(cfg.network_resolver, cfg.disable_ipv6);
+        let (_, lease) = ProtectPolicy::Active(cfg.protector)
+            .install_lease(cfg.network_resolver, cfg.disable_ipv6);
+        let mut protect = Some(lease);
         bootstrap::set_fallback_resolvers(self.fallback.clone());
         let virtual_dns_ips: Arc<[std::net::IpAddr]> = cfg
             .virtual_dns_ips
@@ -296,6 +295,7 @@ impl Live {
             );
             let start = Tunnel::start(
                 &mut plane,
+                &mut protect,
                 (cfg.tun_fd, cfg.mtu),
                 cfg.disable_ipv6
                     .then(|| Arc::clone(&self.suppress_client_aaaa)),
@@ -319,16 +319,18 @@ impl Live {
         }
         .await;
         if start.is_err() {
+            // Withdraw protection before publishing terminal state if ownership never
+            // transferred to the packet supervisor.
+            drop(protect.take());
+            self.gate.store(false, std::sync::atomic::Ordering::Release);
+            self.fallback = preceding;
+            bootstrap::set_fallback_resolvers(self.fallback.clone());
             if self.is_standby() {
                 events.state.send_replace(super::TunnelState::Idle);
                 events.set_state_tag(super::STATE_STANDBY);
             } else {
                 events.set_state_tag(super::STATE_FAILED);
             }
-            self.gate.store(false, std::sync::atomic::Ordering::Release);
-            self.fallback = preceding;
-            bootstrap::set_fallback_resolvers(self.fallback.clone());
-            set_protect_policy(ProtectPolicy::Inactive);
             if self.capture.is_some() {
                 let _ = self.commands.flush().await;
             }
@@ -344,8 +346,6 @@ impl Live {
         };
         self.coordinator.cancel_geodata_downloads().await;
         let (plane, worker, cleanup) = tunnel.stop().await.inspect_err(|_| {
-            // A panicked supervisor may have missed its normal policy reset.
-            set_protect_policy(ProtectPolicy::Inactive);
             self.tracker.app_routes.clear();
         })?;
         self.tracker.app_routes.clear();

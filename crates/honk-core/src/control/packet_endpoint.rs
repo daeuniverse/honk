@@ -422,7 +422,17 @@ async fn run_driven_scope(
     owner.run().await;
 }
 
-type BareUdpConfig = (ReplyIdle, Arc<[std::net::IpAddr]>);
+#[cfg(all(test, feature = "embedded", packet_datapath))]
+pub(crate) static PANIC_SUPERVISOR_TEARDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+type BareUdpConfig<'a> = (
+    ReplyIdle,
+    Arc<[std::net::IpAddr]>,
+    &'a mut Option<honk_outbound::util::ProtectLease>,
+);
+#[cfg(not(all(feature = "embedded", packet_datapath)))]
+type BareUdpConfig<'a> = (ReplyIdle, std::marker::PhantomData<&'a ()>);
 
 impl PacketEndpoints {
     /// Claim-retirement ownership, including source-wide controller DNS work.
@@ -611,6 +621,7 @@ impl PacketEndpoints {
     #[cfg(all(feature = "embedded", packet_datapath))]
     pub(crate) async fn start_bare(
         plane: &mut Option<ControlPlane>,
+        protect: &mut Option<honk_outbound::util::ProtectLease>,
         scope: (PacketScope, PacketOwner),
         (capacity, idle): (usize, ReplyIdle),
         virtual_dns_ips: Arc<[std::net::IpAddr]>,
@@ -619,7 +630,7 @@ impl PacketEndpoints {
         Self::start(
             plane,
             vec![scope],
-            (capacity, Some((idle, virtual_dns_ips))),
+            (capacity, Some((idle, virtual_dns_ips, protect))),
             true,
             None,
             id,
@@ -630,7 +641,7 @@ impl PacketEndpoints {
     async fn start<P: Into<PacketRealmPlan>>(
         plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
-        udp: (usize, Option<BareUdpConfig>),
+        udp: (usize, Option<BareUdpConfig<'_>>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -700,15 +711,18 @@ impl PacketEndpoints {
         owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
-        (udp_capacity, bare): (usize, Option<BareUdpConfig>),
+        (udp_capacity, bare): (usize, Option<BareUdpConfig<'_>>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
-        let (bare_idle, _virtual_dns_ips) = match bare {
-            Some((idle, ips)) => (Some(idle), ips),
-            None => (None, Arc::from([])),
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let (bare_idle, virtual_dns_ips, bare_protect) = match bare {
+            Some((idle, ips, protect)) => (Some(idle), ips, Some(protect)),
+            None => (None, Arc::from([]), None),
         };
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        let bare_idle = bare.map(|(idle, _)| idle);
         let plane = owner_plane.as_ref().expect("packet control plane");
         let scopes = &*pending_scopes;
         anyhow::ensure!(
@@ -849,7 +863,7 @@ impl PacketEndpoints {
             },
             reversible,
             #[cfg(all(feature = "embedded", packet_datapath))]
-            virtual_dns_ips: _virtual_dns_ips,
+            virtual_dns_ips,
             capture_ready: AtomicBool::new(false),
             changed: Notify::new(),
             closed: crate::connection_tracker::CloseSignal::new(),
@@ -913,17 +927,25 @@ impl PacketEndpoints {
                     driver.udp_live_cap = shared.udp_pool.live_cap.clone();
                 }
             }
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            let protect_lease = bare_protect.and_then(Option::take);
             let completed = Arc::clone(&shared.closed);
             let commands_closed = Arc::clone(&shared.commands_closed);
             Ok(async move {
                 let _completion =
                     crate::connection_tracker::CloseCompletion(Arc::clone(&completed));
                 let _commands = crate::connection_tracker::CloseCompletion(commands_closed);
+                // Declared strictly after `_completion` so unwind withdraws socket
+                // protection before `CloseCompletion::drop` wakes `wait_closed_blocking()`.
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                let protect = protect_lease;
                 #[cfg(packet_datapath)]
                 let ((plane, result), ()) =
                     tokio::join!(runtime.run(), run_direct_completions(direct_rx));
                 #[cfg(not(packet_datapath))]
                 let (plane, result) = runtime.run().await;
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                drop(protect);
                 completed.finish(result.is_ok());
                 (plane, result)
             })
@@ -2328,6 +2350,10 @@ impl EndpointRuntime {
         if let Err(error) = maintenance.abort_and_join().await {
             failure.get_or_insert(error);
         }
+        #[cfg(all(test, feature = "embedded", packet_datapath))]
+        if PANIC_SUPERVISOR_TEARDOWN.swap(false, Ordering::AcqRel) {
+            panic!("injected packet supervisor teardown panic");
+        }
         #[cfg(all(feature = "embedded", packet_datapath))]
         if let Some(session) = self.plane.embedded.as_mut() {
             if authorizations.is_some() {
@@ -2339,7 +2365,6 @@ impl EndpointRuntime {
             if !shutdown.graceful {
                 failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
             }
-            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
             return (self.plane, failure.map_or(Ok(()), Err));
         }
         let result = maintenance::shutdown(&mut self.plane, failure, Some(shutdown)).await;

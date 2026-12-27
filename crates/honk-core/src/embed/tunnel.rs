@@ -122,6 +122,7 @@ impl Tunnel {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
+        protect: &mut Option<honk_outbound::util::ProtectLease>,
         (fd, mtu): (std::os::fd::OwnedFd, u16),
         suppress_client_aaaa: Option<Arc<AtomicBool>>,
         udp: (usize, crate::control::udp_endpoint::ReplyIdle),
@@ -134,7 +135,9 @@ impl Tunnel {
         let (scope, owner) =
             PacketScope::bare_tun(mtu, &budget).map_err(|_| EmbedStartError::budget(limit))?;
         let (endpoints, mut owner, drivers) =
-            match PacketEndpoints::start_bare(plane, (scope, owner), udp, virtual_dns_ips).await {
+            match PacketEndpoints::start_bare(plane, protect, (scope, owner), udp, virtual_dns_ips)
+                .await
+            {
                 Ok(parts) => parts,
                 Err(error) => {
                     return Err(if budget.used() == 0 {
