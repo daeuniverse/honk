@@ -59,15 +59,18 @@ stop_watchdog() {
 }
 trap stop_watchdog EXIT
 
-# CI runs the gates in two guests at once; every gate belongs to exactly one part, and a new
+# CI runs the gates in three guests at once; every gate belongs to exactly one part, and a new
 # one lands in "other" without being listed anywhere. A local run takes all of them.
 part=${HONK_CI_VM_PART:-all}
 in_part() {
   local owner=other
-  case $1 in xdp-daemon-smoke|tun-daemon-smoke) owner=daemon-smoke ;; esac
+  case $1 in
+    xdp-daemon-smoke) owner=daemon-smoke ;;
+    tun-daemon-smoke|host-smoke) owner=tun-host ;;
+  esac
   [[ $part == all || $part == "$owner" ]]
 }
-# Tell the unrun report which ignored tests a gate of the other part selects.
+# Tell the unrun report which ignored tests a gate of another part selects.
 note_other_part() {
   local log bin
   case $1 in
@@ -77,7 +80,7 @@ note_other_part() {
   esac
   printf '%s\t%s\n' "$bin" "$log" >> "$log_owners"
   { "$bin" "$@" --ignored --list --format terse || true; } |
-    sed -n 's/^\(.*\): test$/test \1 ... runs in the other part/p' >> "$log"
+    sed -n 's/^\(.*\): test$/test \1 ... runs in another part/p' >> "$log"
 }
 
 # Run one gate to completion whatever it prints or returns, and record it. The body runs
@@ -344,4 +347,4 @@ tun_daemon_smoke() {
 gate tun-daemon-smoke tun_daemon_smoke
 gate host-smoke host_smoke
 # xdp-daemon-smoke picks its ignored tests itself, so only its part can tell what no gate ran.
-if test "$part" = other; then finish; else finish report; fi
+case $part in all|daemon-smoke) finish report ;; *) finish ;; esac

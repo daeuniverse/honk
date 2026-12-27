@@ -723,7 +723,12 @@ jobs:
   ebpf-build:
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.ebpf || inputs.full)) || (github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.ebpf == 'true' || needs.changes.outputs.ebpf_label == 'true' || needs.changes.outputs.full == 'true'))) }}
-    name: Real VM test build
+    name: Real VM test build (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The honk-core unit tests alone compile longer than everything else together.
+        part: [core-tests, rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -744,10 +749,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: rust-cache
         with:
-          # One build serves both kernels, so one cache does too.
+          # One cache serves both parts; "rest" also builds every dependency of "core-tests".
           shared-key: ebpf
           cache-on-failure: true
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          save-if: ${{ matrix.part == 'rest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
           workspaces: |
             . -> target
             crates/honk-ebpf -> target
@@ -823,25 +828,27 @@ jobs:
           tool: nextest
       - name: Build real-kernel test binaries
         timeout-minutes: 45
-        run: .github/ci/build-kernel-test-bins.sh
+        run: .github/ci/build-kernel-test-bins.sh "${{ matrix.part }}"
       - name: Pack real-kernel test binaries
         run: |
           set -euo pipefail
           # Absolute paths in the manifest stay valid: every job checks out to the same directory.
+          mv target/kernel-test-bins.env "target/kernel-test-bins.${{ matrix.part }}.env"
           {
-            cut -d= -f2- target/kernel-test-bins.env | xargs realpath --relative-to=.
-            echo target/kernel-test-bins.env
+            cut -d= -f2- "target/kernel-test-bins.${{ matrix.part }}.env" | xargs realpath --relative-to=.
+            echo "target/kernel-test-bins.${{ matrix.part }}.env"
             echo target/honk-ebpf-routing-test/bpfel-unknown-none/release/honk-ebpf
-          } | tar --zstd -cf "$RUNNER_TEMP/kernel-tests.tar.zst" -T -
+          } | tar --zstd -cf "$RUNNER_TEMP/kernel-tests-${{ matrix.part }}.tar.zst" -T -
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kernel-tests
-          path: ${{ runner.temp }}/kernel-tests.tar.zst
+          name: kernel-tests-${{ matrix.part }}
+          path: ${{ runner.temp }}/kernel-tests-${{ matrix.part }}.tar.zst
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
       # Same package, features and profile as the build above, so this reuses its test binary.
       - name: Run eBPF-feature unit tests
+        if: matrix.part == 'core-tests'
         env:
           CARGO_PROFILE_DEV_OPT_LEVEL: 2
           CARGO_PROFILE_DEV_DEBUG: 0
@@ -863,14 +870,14 @@ jobs:
         # The floor kernel always; the recent one in full runs.
         kernel: ${{ fromJSON(((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full) || (github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.full == 'true')))) && '["floor","recent"]' || '["floor"]') }}
         # ebpf-vm-tests.sh assigns every gate to exactly one part.
-        part: [other, daemon-smoke]
+        part: [other, daemon-smoke, tun-host]
     # These tests attach TC/cgroup programs and therefore cannot run in a job container.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       KERNEL: ${{ matrix.kernel }}
       PART: ${{ matrix.part }}
-      LANE: ${{ matrix.kernel == 'floor' && 'ebpf' || 'ebpf-recent' }}${{ matrix.part == 'daemon-smoke' && '-daemon-smoke' || '' }}
+      LANE: ${{ matrix.kernel == 'floor' && 'ebpf' || 'ebpf-recent' }}${{ matrix.part != 'other' && format('-{0}', matrix.part) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read Rust toolchains
@@ -952,10 +959,14 @@ jobs:
           key: kernel-${{ matrix.kernel }}-${{ steps.pins.outputs.kernel }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: kernel-tests
+          pattern: kernel-tests-*
+          merge-multiple: true
           path: ${{ runner.temp }}
       - name: Unpack real-kernel test binaries
-        run: tar --zstd -xf "$RUNNER_TEMP/kernel-tests.tar.zst"
+        run: |
+          set -euo pipefail
+          for part in core-tests rest; do tar --zstd -xf "$RUNNER_TEMP/kernel-tests-$part.tar.zst"; done
+          cat target/kernel-test-bins.{core-tests,rest}.env > target/kernel-test-bins.env
       - name: Run the real-kernel gates of this part
         timeout-minutes: 120
         env:

@@ -9,7 +9,7 @@ host_selection=${2:-all}
 [[ $# -le 2 && ( $lane == floor || $lane == recent ) ]]
 case $host_selection in all|host-ct-reply|host-pname|rawip-host-egress|tunnel-host-egress) ;; *) exit 2 ;; esac
 part=${HONK_CI_VM_PART:-all}
-case $part in all|daemon-smoke|other) ;; *) exit 2 ;; esac
+case $part in all|daemon-smoke|tun-host|other) ;; *) exit 2 ;; esac
 prefix="KERNEL_${lane^^}"
 declare -n base="${prefix}_BASE" image="${prefix}_IMAGE" modules="${prefix}_MODULES"
 declare -n image_sha256="${prefix}_IMAGE_SHA256" modules_sha256="${prefix}_MODULES_SHA256"

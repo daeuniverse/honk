@@ -66,6 +66,8 @@ REPORT_JOBS = {
     **{lane: job for lane, job in SELECTION_JOBS.items() if lane != "review-bot"},
     "ebpf-daemon-smoke": "eBPF real VM tests (floor, daemon-smoke)",
     "ebpf-recent-daemon-smoke": "eBPF real VM tests (recent, daemon-smoke)",
+    "ebpf-tun-host": "eBPF real VM tests (floor, tun-host)",
+    "ebpf-recent-tun-host": "eBPF real VM tests (recent, tun-host)",
     "review": "mechanical PR review",
     "reload": "compare-main",
 }
