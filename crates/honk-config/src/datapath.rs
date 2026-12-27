@@ -85,8 +85,9 @@ pub struct PollCalibration {
 impl PollCalibration {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
         if self.schema == 0 || self.counting_revision == 0 {
-            return Err(crate::ConfigError::Parse(
-                "datapath.xdp.busy_poll.calibration: revisions must be positive".into(),
+            return Err(crate::ConfigError::Setting(
+                "datapath.xdp.busy_poll.calibration",
+                "revisions must be positive",
             ));
         }
         for digest in [
@@ -100,9 +101,9 @@ impl PollCalibration {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             {
-                return Err(crate::ConfigError::Parse(
-                    "datapath.xdp.busy_poll.calibration: digests require 64 lowercase hex characters"
-                        .into(),
+                return Err(crate::ConfigError::Setting(
+                    "datapath.xdp.busy_poll.calibration",
+                    "digests require 64 lowercase hex characters",
                 ));
             }
         }
@@ -133,7 +134,7 @@ pub struct BusyPollConfig {
 impl BusyPollConfig {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
         let invalid =
-            || crate::ConfigError::Parse("datapath.xdp.busy_poll: invalid polling bounds".into());
+            || crate::ConfigError::Setting("datapath.xdp.busy_poll", "invalid polling bounds");
         if self.pps_enter == 0
             || self.pps_exit >= self.pps_enter
             || !(1..=60_000_000).contains(&self.observation_window_us)
@@ -276,8 +277,8 @@ pub(crate) fn default_tun_queues() -> u8 {
     1
 }
 
-fn invalid_tun(message: &str) -> crate::ConfigError {
-    crate::ConfigError::Parse(format!("datapath.tun: {message}"))
+fn invalid_tun(message: &'static str) -> crate::ConfigError {
+    crate::ConfigError::Setting("datapath.tun", message)
 }
 
 pub(crate) fn parse_tun_address4(value: &str) -> Result<Ipv4Addr, crate::ConfigError> {
@@ -364,9 +365,7 @@ impl TunConfig {
             return Err(invalid_tun("mtu must be between 1280 and 65535"));
         }
         if !(1..=MAX_TUN_QUEUES).contains(&self.queues) {
-            return Err(invalid_tun(&format!(
-                "queues must be between 1 and {MAX_TUN_QUEUES}"
-            )));
+            return Err(invalid_tun("queues must be between 1 and 8"));
         }
         if self.host_facts && self.queues != 1 {
             return Err(invalid_tun("host_facts requires queues: 1"));
@@ -752,7 +751,7 @@ impl DatapathConfig {
 
 impl XdpConfig {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
-        let invalid = |message: &str| crate::ConfigError::Parse(format!("datapath.xdp: {message}"));
+        let invalid = |message| crate::ConfigError::Setting("datapath.xdp", message);
         let optional = self.lan.iter().filter(|l| l.optional).count();
         let candidates = self.lan.len() - optional + self.wan.len();
         if self.lan.is_empty() && self.wan.is_empty() && self.host.is_empty() {
