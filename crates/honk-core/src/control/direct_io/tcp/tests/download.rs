@@ -7,7 +7,7 @@ fn socket_receive_prefix_reaches_client_before_eof_or_reset() {
     for reset in [false, true] {
         let (mut client, client_id, mut server, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = new_reactor(1, &budget);
+        let mut reactor = bound_reactor(1, &budget);
         let (attach, mut observer, mut peer, counters) = attach(&budget);
         let socket = attach.socket.as_raw_fd();
         peer.write_all(RESPONSE).unwrap();
@@ -26,6 +26,7 @@ fn socket_receive_prefix_reaches_client_before_eof_or_reset() {
             transfer(&mut client, &mut server, now);
         }
         assert!(reactor.attach(id, attach, now).is_ok());
+        dispatch(&mut reactor);
         let mut closed = None;
         reactor
             .service_with_finish(&mut server, now, |stack, id| {
@@ -104,7 +105,7 @@ async fn bulk_download_uses_partial_credit_before_ack() {
     let len = server.poll_transmit(now, &mut packet).unwrap();
     assert_eq!(client.receive(now, &packet[..len]), Rx::Consumed);
 
-    let mut reactor = new_reactor(1, &budget);
+    let mut reactor = bound_reactor(1, &budget);
     let (attach, _, mut peer, counters) = attach(&budget);
     peer.write_all(&[0xa5; CHUNK + 1]).unwrap();
     wait_for_fd(attach.socket.as_raw_fd(), libc::POLLIN);
@@ -112,7 +113,7 @@ async fn bulk_download_uses_partial_credit_before_ack() {
     tokio::time::timeout(
         Duration::from_secs(2),
         poll_fn(|cx| {
-            while reactor.poll_ready(cx).unwrap() {
+            while ready(&mut reactor, cx) {
                 reactor.service(&mut server, now).unwrap();
                 if counters.download.load(Ordering::Relaxed) == CHUNK as u64 + 1 {
                     return Poll::Ready(());

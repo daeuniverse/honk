@@ -1,10 +1,10 @@
 #[cfg(target_os = "linux")]
-use super::physical::{DirectFallback, RemoteAccounting, WorkerRemote};
+use super::physical::DirectFallback;
+use super::physical::{RemoteAccounting, WorkerRemote, wait_for_worker_close};
 use super::*;
 use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome, DirectSnapshot};
-#[cfg(target_os = "linux")]
+use crate::control::netstack::FlowRetirement;
 use crate::control::netstack::local::LocalFlow;
-use crate::control::netstack::{DirectRelayLease, FlowRetirement};
 use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::group::ScoreOutcome;
@@ -21,7 +21,6 @@ pub(super) struct WorkerTcp<'a> {
     pub(super) completion_credit: Option<MemoryReservation>,
     completions: &'a mpsc::UnboundedSender<DirectCompletion>,
     admission: Option<Admission>,
-    #[cfg(target_os = "linux")]
     remote: Option<RemoteAccounting>,
     pub(super) handed_off: bool,
 }
@@ -40,17 +39,17 @@ impl<'a> WorkerTcp<'a> {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn remote<'b>(
         &'b mut self,
         copy_credit: MemoryReservation,
         meter: Option<&'b crate::observe::meter::CoreFlowMeter>,
-        direct_fallback: Option<DirectFallback<'b>>,
+        #[cfg(target_os = "linux")] direct_fallback: Option<DirectFallback<'b>>,
     ) -> WorkerRemote<'b> {
         WorkerRemote {
             accounting: &mut self.remote,
             copy_credit,
             meter,
+            #[cfg(target_os = "linux")]
             direct_fallback,
         }
     }
@@ -60,11 +59,7 @@ impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_worker_packet_connection(
         &self,
         stream: FlowIo,
-        (completion_credit, copy_credit, sniff_credit): (
-            Option<MemoryReservation>,
-            MemoryReservation,
-            Option<MemoryReservation>,
-        ),
+        (completion_credit, copy_credit): (Option<MemoryReservation>, MemoryReservation),
         cancel: AbortRegistration,
         completions: mpsc::UnboundedSender<DirectCompletion>,
         admission: Admission,
@@ -76,7 +71,6 @@ impl ControlPlaneHandle {
             completion_credit,
             completions: &completions,
             admission: Some(admission),
-            #[cfg(target_os = "linux")]
             remote: None,
             handed_off: false,
         };
@@ -88,7 +82,7 @@ impl ControlPlaneHandle {
                 result = self.serve_tcp_input(
                     IngressStream::Packet(stream),
                     (client, destination),
-                    TcpOwner::Worker(&mut worker, copy_credit, sniff_credit),
+                    TcpOwner::Worker(&mut worker, copy_credit),
                 ) => Some(result),
             }
         })
@@ -102,7 +96,6 @@ impl ControlPlaneHandle {
                 retirement.abort();
             }
             let retired = retirement.wait().await;
-            #[cfg(target_os = "linux")]
             if let Some(accounting) = &mut worker.remote {
                 accounting.publish();
             }
@@ -122,12 +115,7 @@ impl ControlPlaneHandle {
     reason = "the unsubmitted original flow and socket must be returned without allocating"
 )]
 pub(super) enum ReactorHandoff {
-    HandedOff(
-        TcpFlow,
-        DirectObserver,
-        MemoryReservation,
-        Option<DirectRelayLease>,
-    ),
+    HandedOff(TcpFlow, DirectObserver, MemoryReservation),
     Relay(TcpFlow, ProxyStream),
     Closed(TcpFlow),
 }
@@ -140,14 +128,14 @@ impl TcpFlow {
         progress: &relay::RelayProgress,
         observe_live: bool,
         close: Option<&Arc<CloseSignal>>,
-        refused: impl FnOnce(bool),
+        refused: impl FnOnce(),
     ) -> io::Result<ReactorHandoff> {
         if !selected || !socket.is_unowned_tcp() {
             return Ok(ReactorHandoff::Relay(self, socket));
         }
         let flow = self.packet_stream().expect("reactor-owned packet ingress");
         let fallback = |flow: TcpFlow, socket| {
-            refused(flow.is_local());
+            refused();
             Ok(ReactorHandoff::Relay(flow, socket))
         };
         if close.is_some_and(|signal| signal.cancelled().now_or_never().is_some()) {
@@ -160,38 +148,20 @@ impl TcpFlow {
         let Some(socket_credit) = DirectAttach::credit(|n| flow.try_reserve_memory(n)) else {
             return fallback(self, socket);
         };
-        let lease = if !flow.is_local() {
-            let Some(fence) = flow.tun_direct_fence() else {
-                return fallback(self, socket);
-            };
-            let Some(lease) = fence.try_join_lease() else {
-                return Ok(ReactorHandoff::Closed(self));
-            };
-            Some(lease)
-        } else {
-            None
-        };
         let socket = match socket.into_tcp_stream() {
             Ok(socket) => socket.into_std()?,
             Err(socket) => return fallback(self, socket),
         };
-        #[cfg(target_os = "linux")]
-        if let Some(local) = flow.local() {
-            let (attach, observer) =
-                DirectAttach::new(socket, progress, socket_credit, observe_live);
-            if let Err(error) = local.submit_direct(attach) {
-                match error.kind() {
-                    io::ErrorKind::WouldBlock => (),
-                    io::ErrorKind::ConnectionAborted => return Ok(ReactorHandoff::Closed(self)),
-                    _ => return Err(error),
-                }
+        let local = flow.local().expect("worker packet flow");
+        let (attach, observer) = DirectAttach::new(socket, progress, socket_credit, observe_live);
+        if let Err(error) = local.submit_direct(attach) {
+            match error.kind() {
+                io::ErrorKind::WouldBlock => (),
+                io::ErrorKind::ConnectionAborted => return Ok(ReactorHandoff::Closed(self)),
+                _ => return Err(error),
             }
-            return Ok(ReactorHandoff::HandedOff(self, observer, job_credit, None));
         }
-        let (attach, observer) =
-            DirectAttach::new_with_ack(socket, progress, socket_credit, observe_live, true);
-        flow.submit_tun_direct(attach);
-        Ok(ReactorHandoff::HandedOff(self, observer, job_credit, lease))
+        Ok(ReactorHandoff::HandedOff(self, observer, job_credit))
     }
 }
 
@@ -206,7 +176,7 @@ fn reserve_job<F: Future<Output = ()>>(
 pub(super) struct WorkerDirect {
     pub(super) runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
-    pub(super) tun_lease: Option<DirectRelayLease>,
+
     pub(super) flow: TcpFlow,
     pub(super) observer: DirectObserver,
     pub(super) close: Option<Arc<CloseSignal>>,
@@ -242,27 +212,10 @@ impl WorkerDirect {
     }
 
     async fn complete(mut self, retirement: &FlowRetirement) {
-        #[cfg(target_os = "linux")]
-        let captured_local = self.flow.local().cloned();
-        #[cfg(target_os = "linux")]
-        let local = captured_local.as_ref();
+        let local = self.flow.local().expect("worker packet flow").clone();
         let close = self.close.take();
-        #[cfg(feature = "embedded")]
-        let policy = self
-            .flow
-            .packet_stream()
-            .and_then(|s| s.bare.as_ref())
-            .and_then(|b| b.app.lock().0.as_ref().map(|app| app.decision.stop.clone()));
-        #[cfg(not(feature = "embedded"))]
-        let policy = None;
-        let lease = self.tun_lease.take();
-        let mut cancelled = std::pin::pin!(async {
-            tokio::select! {
-                ()=wait_for_close(close.as_ref())=>(),
-                ()=wait_for_close(policy.as_ref())=>(),
-                ()=async { if let Some(l)=&lease {l.wait_closed().await} else {std::future::pending().await} }=>(),
-            }
-        });
+        let policy = self.flow.policy_stop();
+        let mut cancelled = std::pin::pin!(wait_for_worker_close(close.as_ref(), policy.as_ref()));
         let mut closing = false;
         let mut observed = DirectSnapshot::default();
         let completion = loop {
@@ -270,9 +223,7 @@ impl WorkerDirect {
                 biased;
                 () = &mut cancelled, if !closing => {
                     closing = true;
-                    #[cfg(target_os="linux")]
-                    if let Some(local)=local { local.cancel_direct();continue; }
-                    retirement.cancel_tun_direct();
+                    local.cancel_direct();
                     continue;
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
@@ -288,19 +239,17 @@ impl WorkerDirect {
                         self.stats.record_direct_attach_fallback(false);
                         break RelayCompletion::Closed;
                     }
-                    #[cfg(target_os = "linux")]
-                    if let Some(local) = local {
-                        break match self.fallback(local, socket, close.as_ref()) {
-                            Ok(copy) => copy.await,
-                            Err(e) => RelayCompletion::LocalError(e),
-                        };
-                    }
-                    break match self.tun_fallback(socket) {
-                        Ok(copy) => {
-                            tokio::select! { biased; ()=&mut cancelled=>RelayCompletion::Closed, result=copy=>result }
-                        }
-                        Err(e) => RelayCompletion::LocalError(e),
+                    let error = match self.fallback(&local, socket, close.as_ref()) {
+                        // The remote relay must abort and publish the final accepted bytes on close.
+                        Ok(copy) => break copy.await,
+                        Err(error) => error,
                     };
+                    if error.kind() == io::ErrorKind::OutOfMemory
+                        && !self.runtime_generation.is_shutdown()
+                    {
+                        local.record_budget_abort();
+                    }
+                    break RelayCompletion::LocalError(error);
                 }
                 Some(DirectOutcome::Fallback(_)) => {
                     break RelayCompletion::LocalError(io::Error::other(
@@ -397,52 +346,13 @@ impl WorkerDirect {
         }
     }
 
-    fn tun_fallback(
-        &mut self,
-        socket: std::net::TcpStream,
-    ) -> io::Result<impl Future<Output = RelayCompletion> + Send + '_> {
-        fn frame_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
-            size_of::<F>()
-        }
-        let stream = self.flow.packet_stream().expect("packet direct flow");
-        let copy_bytes = if stream.bare.is_some() {
-            crate::relay::COPY_BUFFER_BASE
-        } else {
-            crate::relay::COPY_BUFFER_MEMORY
-        };
-        let Some(metadata) = stream
-            .try_reserve_memory(copy_bytes + frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
-        else {
-            if !self.runtime_generation.is_shutdown() {
-                stream.record_budget_abort();
-            }
-            return Err(io::ErrorKind::OutOfMemory.into());
-        };
-        let copy = Box::pin(self.copy_tun(TcpStream::from_std(socket)?));
-        Ok(async move {
-            let _metadata = metadata;
-            copy.await
-        })
-    }
-
-    async fn copy_tun(&mut self, socket: TcpStream) -> RelayCompletion {
-        #[cfg(target_os = "linux")]
-        self.stats.record_direct_attach_fallback(true);
-        let progress = self.copy_progress();
-        let (client, destination) = self.endpoints;
-        let proxy = ProxyStream::new(Box::new(socket), destination, None);
-        let relay = self.flow.relay_io(proxy, client, destination, progress);
-        let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
-        RelayCompletion::Relayed(relay.await)
-    }
-
-    #[cfg(target_os = "linux")]
     fn fallback<'a>(
         &'a mut self,
         local: &LocalFlow,
         socket: std::net::TcpStream,
         close: Option<&'a Arc<CloseSignal>>,
     ) -> io::Result<impl Future<Output = RelayCompletion> + Send + 'a> {
+        #[cfg(target_os = "linux")]
         let direct_fallback = DirectFallback::new(&self.stats);
         let copy_credit = local
             .reserve(crate::control::netstack::remote::LOOKAHEAD_MEMORY)
@@ -461,6 +371,7 @@ impl WorkerDirect {
                 accounting: &mut accounting,
                 copy_credit,
                 meter,
+                #[cfg(target_os = "linux")]
                 direct_fallback: Some(direct_fallback),
             };
             let relay =
@@ -547,23 +458,196 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    #[test]
-    fn boxed_tun_fallback_does_not_embed_the_copy_future() {
-        fn boxed_bytes<'a, F: Future>(
-            _: fn(&'a mut WorkerDirect, std::net::TcpStream) -> io::Result<F>,
-        ) -> usize {
-            size_of::<F>()
+    fn direct_job(flow: FlowIo, observer: DirectObserver) -> WorkerDirect {
+        let endpoints = (flow.peer_addr(), flow.local_addr());
+        WorkerDirect {
+            runtime_generation: Arc::new(
+                honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
+            ),
+            refill: None,
+            flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
+            observer,
+            close: None,
+            meter: None,
+            bare_health: None,
+            observation: ConnectionObservation::begin_in(
+                None,
+                crate::observe::vocab::Network::Tcp,
+                endpoints.0,
+                endpoints.1,
+                None,
+            ),
+            relay_observer: None,
+            stats: Arc::new(StatsManager::new()),
+            outbound: ("direct".into(), OutboundKind::Builtin),
+            endpoints,
         }
-        fn inline_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
-            size_of::<F>()
-        }
-        let boxed = boxed_bytes(WorkerDirect::tun_fallback);
-        let inline = inline_bytes(WorkerDirect::copy_tun);
-        assert!(
-            boxed <= 128 && boxed < inline,
-            "TUN fallback {boxed} bytes vs inline copy {inline}"
+    }
+
+    fn score_meter() -> crate::observe::meter::CoreFlowMeter {
+        use honk_config::node::{Group, GroupPolicy};
+        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+
+        let node = honk_config::config::Config::builtin_direct_node();
+        let group = Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Group::default()
+        };
+        let gm = GroupManager::new(&[group], std::slice::from_ref(&node));
+        let ctx = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Tcp,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
         );
-        println!("TUN_FALLBACK_FRAME boxed={boxed} inline={inline}");
+        crate::observe::meter::CoreFlowMeter::admit(
+            &(gm.score_route_for_node(node.id, ctx)
+                .expect("score feedback")),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn worker_fallback_close_publishes_last_accepted_reply() {
+        use crate::control::netstack::PhysicalPacket;
+        use honk_netstack::wire::{self, tcp};
+        use std::sync::atomic::Ordering::Relaxed;
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, mut owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
+            let scope = realm.owner(0).unwrap().clone();
+            let owner = owners.pop().unwrap();
+            let mut driver = owner.hand_off();
+            driver.make_local(1).unwrap();
+            scope.open_admission_if(|| true).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = listener.local_addr().unwrap();
+            let flow = accept_local_syn(&mut driver, dst);
+            let client = flow.peer_addr();
+            let mut cx = Context::from_waker(Waker::noop());
+            driver.service(&mut cx, Instant::now());
+            let syn_ack = driver.take_output(&mut cx).unwrap();
+            let packet = syn_ack.packet();
+            let ip = wire::parse_ip(packet).unwrap();
+            let (syn, _) = tcp::parse(&packet[ip.payload]).unwrap();
+            syn_ack.release();
+            let mut packet = [0; 128];
+            let n = tcp::emit_packet(
+                &mut packet,
+                client.ip(),
+                dst.ip(),
+                &tcp::Header {
+                    src_port: client.port(),
+                    dst_port: dst.port(),
+                    seq: 101,
+                    ack: syn.seq.wrapping_add(1),
+                    flags: tcp::ACK,
+                    window: 4096,
+                    urgent: 0,
+                    options: Default::default(),
+                },
+                [b"q", &[]],
+            )
+            .unwrap();
+            let now = Instant::now();
+            driver
+                .receive_realm_timed(
+                    &PhysicalPacket::parse(&packet[..n]),
+                    now,
+                    now,
+                    &mut None,
+                    false,
+                    |_, _| Some(crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7)),
+                )
+                .unwrap();
+            driver.service(&mut cx, now);
+            assert!(flow.local().unwrap().is_established());
+            let dialed = TcpStream::connect(dst).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let progress = relay::RelayProgress {
+                upload: Arc::default(),
+                download: Arc::default(),
+                outbound: None,
+                first_response: None,
+                on_transfer: None,
+            };
+            let (attach, observer) = DirectAttach::new(
+                dialed.into_std().unwrap(),
+                &progress,
+                flow.local().unwrap().reserve_direct().unwrap(),
+                true,
+            );
+            attach.reject();
+            let meter = score_meter();
+            meter.setup_succeeded();
+            let close = CloseSignal::new();
+            let mut job = direct_job(flow, observer);
+            job.close = Some(close.clone());
+            job.meter = Some(meter.clone());
+            job.flow
+                .hold_packet_completion(
+                    &mut Some(CloseCompletion(close.clone())),
+                    &mut None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let retirement = job.flow.packet_stream().unwrap().retirement();
+            {
+                let mut completion = std::pin::pin!(job.complete(&retirement));
+                let mut replied = false;
+                // Run the owner separately: the last accepted reply and close must
+                // both be ready before the next poll of the fallback copy.
+                while progress.download.load(Relaxed) == 0 {
+                    assert!(futures::poll!(&mut completion).is_pending());
+                    if !replied && progress.upload.load(Relaxed) == 1 {
+                        assert_eq!(peer.read_u8().await.unwrap(), b'q');
+                        peer.write_all(b"r").await.unwrap();
+                        replied = true;
+                    }
+                    tokio::task::yield_now().await;
+                    driver.service(&mut cx, Instant::now());
+                    while let Some(out) = driver.take_output(&mut cx) {
+                        out.release();
+                    }
+                }
+                assert!(!meter.confirmed_reply());
+                assert!(close.claim());
+                assert!(futures::poll!(&mut completion).is_pending());
+                let mut reclaim = std::pin::pin!(owner.reclaim());
+                let mut reset = false;
+                while futures::poll!(&mut completion).is_pending() {
+                    driver.service(&mut cx, Instant::now());
+                    while let Some(out) = driver.take_output(&mut cx) {
+                        let ip = wire::parse_ip(out.packet()).unwrap();
+                        let (h, _) = tcp::parse(&out.packet()[ip.payload]).unwrap();
+                        assert_eq!(h.flags & tcp::FIN, 0, "close sent FIN instead of reset");
+                        reset |= h.flags & tcp::RST != 0;
+                        out.release();
+                    }
+                    assert!(futures::poll!(&mut reclaim).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(reset);
+                assert_eq!(progress.download.load(Relaxed), 1);
+                assert!(
+                    meter.confirmed_reply(),
+                    "cancelled before publishing accepted download"
+                );
+            }
+            retirement.transfer();
+            scope.shutdown(true);
+            driver.service_closing(&mut cx, Instant::now());
+            assert!(owner.reclaim().await);
+            owner.run().await;
+            drop((driver, scope, realm));
+            assert_eq!(budget.used(), 0);
+        })
+        .await
+        .expect("fallback retirement waited for the client");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -581,7 +665,6 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let destination = listener.local_addr().unwrap();
                 let flow = accept_local_syn(&mut driver, destination);
-                let endpoints = (flow.peer_addr(), destination);
                 let local = flow.local().unwrap().clone();
                 let dialed = TcpStream::connect(destination).await.unwrap();
                 let (mut peer, _) = listener.accept().await.unwrap();
@@ -604,25 +687,7 @@ mod tests {
                 let Some(DirectOutcome::Fallback(socket)) = outcome else {
                     panic!("Direct refusal must return the original socket");
                 };
-                let mut job = WorkerDirect {
-                    runtime_generation: Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
-                    refill: None,
-                    tun_lease: None,
-                    flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
-                    observer,
-                    close: None,
-                    meter: None,
-                    bare_health: None,
-                    observation: ConnectionObservation::begin_in(
-                        None,
-                        crate::observe::vocab::Network::Tcp,
-                        endpoints.0,
-                        endpoints.1, None),
-                    relay_observer: None,
-                    stats: Arc::new(StatsManager::new()),
-                    outbound: ("direct".into(), OutboundKind::Builtin),
-                    endpoints,
-                };
+                let mut job = direct_job(flow, observer);
 
                 // The original socket and observer are already live. The boxed fallback
                 // future and Tokio socket get their separate grant after the copy grant.
@@ -674,9 +739,6 @@ mod tests {
     async fn direct_and_selector_without_recording_keep_meter_none_and_zero_progress_wakeups() {
         use crate::control::netstack::RemoteCounters;
         use crate::observe::meter::CoreFlowMeter;
-        use honk_config::node::{Group, GroupPolicy};
-        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
-
         let unrecorded_meter = CoreFlowMeter::assemble(None, None);
         assert!(unrecorded_meter.is_none());
 
@@ -733,24 +795,7 @@ mod tests {
         owner.run().await;
         drop((driver, scope, realm));
 
-        let node = honk_config::config::Config::builtin_direct_node();
-        let group = Group {
-            name: "score".into(),
-            policy: GroupPolicy::Score,
-            nodes: vec![node.id],
-            ..Group::default()
-        };
-        let gm = GroupManager::new(&[group], std::slice::from_ref(&node));
-        let ctx = ScoreSelectionContext::aggregate(
-            SelectionNetwork::Tcp,
-            ProbeDomain::Tcp,
-            IpVersion::V4,
-        );
-        let reporter = crate::observe::meter::CoreFlowMeter::admit(
-            &(gm.score_route_for_node(node.id, ctx)
-                .expect("score feedback")),
-        )
-        .unwrap();
+        let reporter = score_meter();
         let score_only = CoreFlowMeter::assemble(Some(reporter.clone()), None);
         assert!(score_only.is_some());
         assert!(RemoteCounters::for_relay(&progress, score_only.as_ref()).observe_live);

@@ -1,7 +1,9 @@
 //! Single-issuer SQ/CQ mappings. Pointers never leave the owning thread.
 
-use super::ledger::Cqe;
-use crate::udp::BufferCharge;
+mod ledger;
+
+use crate::BufferCharge;
+pub(crate) use ledger::{CANCEL, Cqe, Operation};
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
 use std::{
@@ -14,23 +16,22 @@ use std::{
     },
 };
 
-pub(super) type Sqe = u::io_uring_sqe;
+pub(crate) type Sqe = u::io_uring_sqe;
 
-pub(super) const GROUP: u16 = 1;
 const _: () = assert!(size_of::<Sqe>() == 64 && size_of::<u::io_uring_cqe>() == 16);
 
-pub(super) fn page(n: usize) -> usize {
+pub(crate) fn page(n: usize) -> usize {
     // SAFETY: this constant sysconf selector takes no pointer. Linux supplies a positive page size.
     n.next_multiple_of(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
 }
 
-pub(super) struct Map {
+pub(crate) struct Map {
     base: NonNull<u8>,
     len: usize,
 }
 
 impl Map {
-    pub(super) fn new(fd: RawFd, len: usize, offset: u32) -> io::Result<Self> {
+    pub(crate) fn new(fd: RawFd, len: usize, offset: u32) -> io::Result<Self> {
         let flags = if fd < 0 {
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
         } else {
@@ -56,7 +57,7 @@ impl Map {
         Ok(Self { base, len })
     }
 
-    pub(super) fn at<T>(&self, off: usize) -> *mut T {
+    pub(crate) fn at<T>(&self, off: usize) -> *mut T {
         assert!(
             off.checked_add(size_of::<T>())
                 .is_some_and(|end| end <= self.len)
@@ -75,7 +76,7 @@ impl Drop for Map {
     }
 }
 
-fn entry(op: u::io_uring_op, fd: RawFd, id: u64) -> Sqe {
+pub(crate) fn entry(op: u::io_uring_op, fd: RawFd, id: u64) -> Sqe {
     // SAFETY: zero is the empty Linux SQE; fill the fields selected by its opcode.
     let mut e: Sqe = unsafe { std::mem::zeroed() };
     e.opcode = op as u8;
@@ -84,31 +85,13 @@ fn entry(op: u::io_uring_op, fd: RawFd, id: u64) -> Sqe {
     e
 }
 
-pub(super) fn rx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
-    let mut e = entry(u::io_uring_op::IORING_OP_RECVMSG, fd, id);
-    e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
-    e.len = 1;
-    e.flags = 1 << u::io_uring_sqe_flags_bit::IOSQE_BUFFER_SELECT_BIT as u8;
-    e.ioprio = u::IORING_RECV_MULTISHOT as u16;
-    e.__bindgen_anon_4.buf_group = GROUP;
-    e
-}
-
-pub(super) fn tx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
-    let mut e = entry(u::io_uring_op::IORING_OP_SENDMSG, fd, id);
-    e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
-    e.len = 1;
-    e.__bindgen_anon_3.msg_flags = libc::MSG_NOSIGNAL as u32;
-    e
-}
-
-pub(super) fn cancel(target: u64, id: u64) -> Sqe {
+pub(crate) fn cancel(target: u64, id: u64) -> Sqe {
     let mut e = entry(u::io_uring_op::IORING_OP_ASYNC_CANCEL, -1, id);
     e.__bindgen_anon_2.addr = target;
     e
 }
 
-pub(super) struct Kernel {
+pub(crate) struct Kernel {
     entries: Map,
     cq: Option<Map>,
     sq: Map,
@@ -117,7 +100,7 @@ pub(super) struct Kernel {
     #[cfg(test)]
     pub successful_enters: usize,
     #[cfg(test)]
-    pub(super) enter_errors: std::collections::VecDeque<rustix::io::Errno>,
+    pub(crate) enter_errors: std::collections::VecDeque<rustix::io::Errno>,
     pub fd: OwnedFd,
     _memory: BufferCharge,
 }
@@ -129,7 +112,7 @@ impl Kernel {
         let upper = entries + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1);
         let mut credit = reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
         let mut p = r::io_uring_params::default();
-        // External epoll needs normal task work to publish RX completions and wake the ring FD.
+        // External epoll needs normal task work to publish completions and wake the ring FD.
         p.flags = r::IoringSetupFlags::SINGLE_ISSUER;
         // SAFETY: params is initialized and writable; owned fd and actual offsets are used only on success.
         let fd = unsafe { r::io_uring_setup(n, &mut p) }?;

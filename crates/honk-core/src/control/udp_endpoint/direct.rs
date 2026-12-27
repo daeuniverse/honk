@@ -7,14 +7,13 @@ mod ring;
 pub(super) use ring::Native;
 
 use super::*;
-use crate::control::direct_io::epoll::{BudgetedEpollFd, WATCH_BYTES};
 use crate::control::netstack::{DirectRelayFence, DirectRelayLease, PacketScope};
 use driver::{DirectUdpFlow, DriverLaunch};
 use futures::future::Abortable;
 use futures::task::AtomicWaker;
-use honk_io::udp::{
-    BackendKind, BatchGrant, Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN, OwnerKind,
-};
+use honk_io::epoll::{EpollFd, WATCH_BYTES};
+use honk_io::udp::{BatchGrant, Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
+use honk_io::{BackendKind, BufferCharge, OwnerKind};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::direct::DirectUdpCandidate;
 use std::borrow::BorrowMut;
@@ -84,12 +83,12 @@ struct Table {
     free: Vec<usize>,
     ready: VecDeque<usize>,
     closed: bool,
-    buffer_credit: Option<Arc<MemoryCharge>>,
+    buffer_credit: Option<Arc<BufferCharge>>,
     buffers: Option<Buffers>,
 }
 
 pub(crate) struct Queue {
-    epoll: Arc<BudgetedEpollFd>,
+    epoll: Arc<EpollFd>,
     backend: BackendKind,
     #[cfg(all(test, target_os = "linux"))]
     probe_errno: Option<i32>,
@@ -100,7 +99,7 @@ pub(crate) struct Queue {
     wake: AtomicWaker,
     table: Mutex<Table>,
     occupied: AtomicUsize,
-    _memory: MemoryCharge,
+    _memory: BufferCharge,
 }
 
 /// Driver totals count prefixes accepted by the socket, not pending SQEs or remote deliveries.
@@ -145,6 +144,7 @@ pub(super) struct Drive<'a> {
     pub buffers: &'a mut Buffers,
     #[cfg(target_os = "linux")]
     pub native: Option<&'a mut Native>,
+    pub tun_reply: Option<crate::control::netstack::TunReplyCtx<'a>>,
 }
 
 pub(crate) struct DirectUdpReactor {
@@ -198,7 +198,7 @@ impl Wake for Signal {
 struct Watch {
     queue: Arc<Queue>,
     signal: Arc<Signal>,
-    _memory: MemoryCharge,
+    _memory: BufferCharge,
 }
 
 impl Drop for Watch {
@@ -474,40 +474,71 @@ impl PacketScope {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UdpRingBudget {
+    #[cfg(target_os = "linux")]
+    pub(crate) budget_denied: bool,
+    pub(crate) allow_uring: bool,
+    pub(crate) max_buffers: usize,
+}
+
 impl DirectUdpReactor {
+    fn table_bytes(n: usize) -> usize {
+        // Sharing the pool credit must not relax the original queue admission boundary.
+        let saved_handle_bytes =
+            size_of::<Option<MemoryReservation>>() - size_of::<Option<Arc<MemoryReservation>>>();
+        n * (size_of::<Slot>() + 2 * size_of::<usize>())
+            + size_of::<Queue>()
+            + 2 * size_of::<usize>()
+            + saved_handle_bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ring_bytes(slots: usize, buffers: usize) -> usize {
+        let n = slots.min(256);
+        Self::table_bytes(n) + ring::ring_bytes(n, buffers)
+    }
+
     pub(crate) fn new(
         scope: &PacketScope,
-        epoll: Arc<BudgetedEpollFd>,
+        epoll: Arc<EpollFd>,
         tag: u64,
-        owner: OwnerKind,
+        ring: UdpRingBudget,
         slots: usize,
         fence: Arc<DirectRelayFence>,
         live_cap: Option<&Arc<MemoryBudget>>,
     ) -> Option<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (ring.allow_uring, ring.max_buffers);
+        let owner = OwnerKind::NativeThread;
         let budget = scope.budget();
         let n = slots.min(256);
-        // Sharing the pool credit must not relax the original queue admission boundary.
-        let saved_handle_bytes =
-            size_of::<Option<MemoryReservation>>() - size_of::<Option<Arc<MemoryReservation>>>();
-        let bytes = n
-            .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
-            .checked_add(size_of::<Queue>() + 2 * size_of::<usize>() + saved_handle_bytes)?;
-        let memory = reserve_with_cap(&budget, live_cap, bytes)?;
+        let memory = reserve_with_cap(&budget, live_cap, Self::table_bytes(n))?;
         #[cfg(all(test, target_os = "linux"))]
         let mut probe_errno = None;
         #[cfg(target_os = "linux")]
-        let native = BackendKind::open_native(owner, || {
-            let result = ring::Owner::open(&budget, live_cap, &epoll, tag, n);
-            #[cfg(test)]
-            if let Err(error) = &result {
-                probe_errno = error.raw_os_error();
-            }
-            result
-        })
-        .unwrap_or_else(|error| {
-            tracing::warn!(?owner,%error,"UDP I/O backend request unavailable; using epoll");
+        let open_owner = if ring.allow_uring {
+            owner
+        } else {
+            OwnerKind::MigratableTask
+        };
+        #[cfg(target_os = "linux")]
+        let native = if ring.budget_denied {
             None
-        });
+        } else {
+            BackendKind::open_native(open_owner, || {
+                let result = ring::Owner::open(&budget, live_cap, &epoll, tag, n, ring.max_buffers);
+                #[cfg(test)]
+                if let Err(error) = &result {
+                    probe_errno = error.raw_os_error();
+                }
+                result
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(?owner,%error,"UDP I/O backend request unavailable; using epoll");
+                None
+            })
+        };
         #[cfg(target_os = "linux")]
         let backend = if native.is_some() {
             BackendKind::IoUring
@@ -560,6 +591,10 @@ impl DirectUdpReactor {
         self.queue.occupied.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn backend(&self) -> BackendKind {
+        self.queue.backend
+    }
+
     pub(crate) fn socket_ready(&self, token: u64, events: u32) {
         #[cfg(target_os = "linux")]
         if token == self.queue.tag | ring::TOKEN
@@ -601,18 +636,19 @@ impl DirectUdpReactor {
         self.deadline
     }
 
-    pub(crate) fn service(
+    pub(in crate::control) fn service(
         &mut self,
         cx: &mut Context<'_>,
         now: Instant,
         counts: &mut DirectUdpCounters,
+        tun_reply: Option<crate::control::netstack::TunReplyCtx<'_>>,
     ) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(n) = &self.native {
             return n.0.with(|r| {
                 r.prepare(now, counts);
-                r.harvest(&self.queue);
-                let more = self.service_ready(cx, now, counts, Some(r));
+                r.harvest(&self.queue, tun_reply.is_some());
+                let more = self.service_ready(cx, now, counts, Some(r), tun_reply);
                 r.flush(self.buffers.as_mut(), now, &mut self.deadline, counts) || more
             });
         }
@@ -622,6 +658,7 @@ impl DirectUdpReactor {
             counts,
             #[cfg(target_os = "linux")]
             None,
+            tun_reply,
         )
     }
 
@@ -631,6 +668,7 @@ impl DirectUdpReactor {
         now: Instant,
         counts: &mut DirectUdpCounters,
         #[cfg(target_os = "linux")] mut native: Option<&mut Native>,
+        mut tun_reply: Option<crate::control::netstack::TunReplyCtx<'_>>,
     ) -> bool {
         let q = &self.queue;
         let mut table = q.table.lock();
@@ -659,7 +697,14 @@ impl DirectUdpReactor {
         }
         // Leave a FIFO suffix for longer GSO runs only on busy turns. Splitting a
         // light burst would repeat the whole worker turn, including the RX kick.
-        let min_senders = table.ready.len().div_ceil(8).max(2);
+        let (min_senders, tail) = (table.ready.len().div_ceil(8).max(2), TURN / 4);
+        // Keep room for a full mixed RX/TX prefix on the next TUN ring turn.
+        #[cfg(target_os = "linux")]
+        let (min_senders, tail) = if native.is_some() && tun_reply.is_some() {
+            (1, TURN / 2 - 1)
+        } else {
+            (min_senders, tail)
+        };
         let mut senders = 0;
         let count = table.ready.len().min(TURN);
         if count == 0 {
@@ -678,7 +723,7 @@ impl DirectUdpReactor {
             if turn.packets == 0 {
                 break;
             }
-            let defer = turn.packets <= TURN / 4 && senders >= min_senders;
+            let defer = turn.packets <= tail && senders >= min_senders;
             // Settlement would discard replies that borrowed the resident reserve.
             #[cfg(target_os = "linux")]
             let defer = defer && native.as_deref().is_none_or(|r| r.rx_excess(buffers) == 0);
@@ -701,6 +746,9 @@ impl DirectUdpReactor {
                 buffers,
                 #[cfg(target_os = "linux")]
                 native: native.as_deref_mut(),
+                tun_reply: tun_reply
+                    .as_mut()
+                    .map(crate::control::netstack::TunReplyCtx::reborrow),
             };
             let running = state.service(&mut drive, &mut turn);
             senders += usize::from(drive.sent_established);
@@ -748,6 +796,7 @@ impl DirectUdpReactor {
 
 impl Drop for DirectUdpReactor {
     fn drop(&mut self) {
+        self.queue.fence.close();
         let q = &self.queue;
         q.table.lock().closed = true;
         #[cfg(target_os = "linux")]

@@ -48,6 +48,7 @@ impl From<(PacketScope, PacketOwner)> for PacketRealmPlan {
 }
 
 impl PacketRealm {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn install_admission_fence(
         &self,
         admission: Arc<std::sync::atomic::AtomicBool>,
@@ -115,6 +116,7 @@ impl PacketRealm {
     pub(crate) fn owners(&self) -> &[PacketScope] {
         &self.0.owners
     }
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn owner(&self, worker: usize) -> Option<&PacketScope> {
         self.0.owners.get(worker)
     }
@@ -230,6 +232,7 @@ pub(super) struct RealmResources {
     pub(super) icmp: Mutex<(honk_netstack::IcmpState, Instant)>,
     pub(super) udp_pending: Arc<MemoryBudget>,
     pub(super) local_eligible: bool,
+    #[cfg(target_os = "linux")]
     single_member: bool,
     _memory: MemoryReservation,
 }
@@ -251,7 +254,7 @@ impl RealmResources {
         directory_slots: usize,
         stripes: usize,
         local_eligible: bool,
-        single_member: bool,
+        _single_member: bool,
     ) -> io::Result<Arc<Self>> {
         let limits = honk_netstack::IcmpLimits::default();
         let bytes = honk_netstack::IcmpState::overhead_bound(limits)
@@ -273,7 +276,8 @@ impl RealmResources {
             icmp: Mutex::new((honk_netstack::IcmpState::new(limits), now)),
             udp_pending: MemoryBudget::new(512 * 1024),
             local_eligible,
-            single_member,
+            #[cfg(target_os = "linux")]
+            single_member: _single_member,
             _memory: memory,
         }))
     }
@@ -386,10 +390,14 @@ pub(crate) fn capture_tun_realm(
     cc: CongestionControl,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketRealm, Vec<PacketOwner>)> {
+    // Keep the stack half available. At 64 MiB × 8 queues the native thread
+    // stacks displace eight jumbo TX buffers per queue, not any TCP slots.
+    let stacks = queues.saturating_mul(crate::tun::worker::TUN_WORKER_STACK);
+    let bulk = (budget.limit() / 2).saturating_sub(stacks) / usize::from(u16::MAX);
     let (scopes, owners) = capture_partition(
         mtu,
         1,
-        128.max(queues.saturating_mul(64)),
+        128.max(queues.saturating_mul(64).min(bulk)),
         queues,
         u16::MAX as usize,
         caps,
@@ -622,5 +630,190 @@ fn tun_chunk_promotion_preserves_shard_admission() {
             drop((realm, owners));
             assert_eq!(budget.used(), 0);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::control::packet_endpoint::PacketEndpoints;
+    use crate::control::tests::support::{
+        UdpDecisionLog,
+        tun::{nonblocking_pair, run_backend_child, test_tun_config},
+    };
+    use crate::tun::worker::{TUN_WORKER_STACK, TunWorkers};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn tun_mq_eight_queues_admits_on_64mib_capture_budget() {
+        const TEST: &str =
+            "control::netstack::realm::tests::tun_mq_eight_queues_admits_on_64mib_capture_budget";
+        const CHILD: &str = "HONK_TEST_TUN_QUEUE_BUDGET";
+        const BACKEND: &str = "HONK_UDP_IO_BACKEND";
+        if std::env::var_os(CHILD).is_none() {
+            for backend in [None, Some("auto"), Some("epoll"), Some("io_uring")] {
+                let output = run_backend_child(TEST, CHILD, "1", backend.map(AsRef::as_ref));
+                assert!(
+                    output.contains("8 queues refunded"),
+                    "{backend:?}: {output}"
+                );
+            }
+            return;
+        }
+        assert_eq!(TUN_WORKER_STACK, 512 << 10);
+        let backend = std::env::var(BACKEND).ok();
+        let warnings = UdpDecisionLog::default();
+        tracing::subscriber::set_global_default(warnings.warnings()).unwrap();
+        let explicit = backend.as_deref() == Some("io_uring");
+        for mib in [48, 63, 64, 128] {
+            let queues = match (mib, explicit) {
+                (48, true) => 2..=4,
+                (_, true) => 2..=8,
+                (64, false) if backend.is_none() => 1..=8,
+                (64 | 128, false) => 8..=8,
+                _ => continue,
+            };
+            for q in queues {
+                let expected = match (explicit, mib, q) {
+                    (false, _, _) | (true, 63 | 64, 7 | 8) => None,
+                    (true, 48, _) => Some(8),
+                    (true, _, 2) => Some(32),
+                    (true, _, 3 | 4) => Some(16),
+                    _ => Some(8),
+                };
+                let start = warnings.text().len();
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    check(mib, q, backend.as_deref(), expected),
+                )
+                .await
+                .expect("queue startup/teardown stalled");
+                let text = warnings.text();
+                let log = &text[start..];
+                let denied = explicit && expected.is_none();
+                assert_eq!(
+                    log.matches("exceeds capture memory budget").count(),
+                    usize::from(denied),
+                    "{log}"
+                );
+                assert!(
+                    !log.contains("unsupported")
+                        && !log.contains("UDP I/O backend request unavailable"),
+                    "{log}"
+                );
+                if denied {
+                    println!("{log}");
+                }
+            }
+        }
+        println!("8 queues refunded");
+    }
+
+    async fn check(mib: usize, queues: usize, backend: Option<&str>, buffers: Option<usize>) {
+        let limit = mib << 20;
+        let budget = MemoryBudget::new(limit);
+        let plane = crate::control::tests::support::control_plane(test_tun_config());
+        let capacity = plane.packet_udp_capacity(limit, limit);
+        let admission = Arc::new(AtomicBool::new(false));
+        let (devices, peers): (Vec<_>, Vec<_>) = (0..queues).map(|_| nonblocking_pair()).unzip();
+        let mut workers = TunWorkers::new(devices, admission.clone(), &budget).unwrap();
+        let (realm, owners) =
+            capture_tun_realm(1500, queues, TxCaps::ALL, CongestionControl::Cubic, &budget)
+                .unwrap();
+        realm.install_admission_fence(admission.clone()).unwrap();
+        let mut slots = 0;
+        let mut floors = 0;
+        for scope in realm.owners() {
+            let n = scope.0.device.configured_slots;
+            slots += n;
+            let mut inner = scope.0.protocol().unwrap();
+            floors += n * inner.stack.as_ref().unwrap().passive_floor_bytes();
+            if mib == 64 && queues == 8 {
+                let mut grants = Vec::new();
+                while let Ok(lease) = inner.ledger.reserve_tx(TxClass::Bulk) {
+                    grants.push(lease);
+                }
+                assert_eq!(grants.len(), 56);
+                for lease in grants {
+                    inner.ledger.cancel_tx(lease).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            slots,
+            match mib {
+                48 => 512,
+                63 => 672,
+                64 => 682,
+                _ => 1024,
+            }
+        );
+        let (ep, mut owner, drivers) = PacketEndpoints::start_driven(
+            plane,
+            vec![(realm.clone(), owners)],
+            capacity,
+            None,
+            realm.scope(),
+        )
+        .await
+        .unwrap();
+        // Leave enough shared UDP credit for eight slabs per queue, but not sixteen.
+        let _held = (mib == 48).then(|| {
+            let cap = drivers[0].udp_live_cap.as_ref().unwrap();
+            let kib = match queues {
+                2 => 1792,
+                3 => 1408,
+                4 => 1280,
+                _ => unreachable!(),
+            };
+            cap.reserve(cap.limit() - cap.used() - queues * (kib << 10))
+                .unwrap()
+        });
+        workers.start(drivers, &ep, true).await.unwrap();
+        poll_fn(|cx| owner.poll_ready(cx)).await.unwrap();
+        let uring = buffers.is_some();
+        for scope in realm.owners() {
+            assert_eq!(
+                scope.tun_reply_cache_cap(),
+                (limit / 32 / queues).min(2 << 20)
+            );
+            assert_eq!(
+                scope.bound_native_udp_buffers(),
+                Some(buffers.ok_or(None)),
+                "{mib} MiB queue {}",
+                scope.worker()
+            );
+        }
+        let reserve = budget
+            .reserve(floors)
+            .expect("all TCP floors still available after setup");
+        println!(
+            "backend={backend:?} {mib} MiB capacity={capacity} slots={slots} floor={floors} remaining={} {queues}/{queues} {}",
+            limit - budget.used(),
+            buffers.map_or_else(|| "epoll".into(), |b| format!("io_uring B={b}"))
+        );
+        drop(reserve);
+        admission.store(true, Ordering::Release);
+        ep.capture_ready().unwrap();
+        let stats = crate::stats::StatsManager::new();
+        workers.activate(&stats).unwrap();
+        let sample = serde_json::json!(stats.tun_json());
+        let rows = sample["queues"].as_array().unwrap();
+        assert_eq!(rows.len(), queues);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["queue_id"], i);
+            assert_eq!(
+                row["udp_io_backend"],
+                if uring { "io_uring" } else { "epoll" }
+            );
+            assert!(row["direct_udp"].is_object() && row["epoll"].is_object());
+        }
+        workers.drain();
+        ep.close();
+        owner.run().await.unwrap();
+        workers.join().await.unwrap();
+        assert!(stats.tun_json().is_none());
+        drop((ep, realm, peers));
+        assert_eq!(budget.used(), 0);
     }
 }

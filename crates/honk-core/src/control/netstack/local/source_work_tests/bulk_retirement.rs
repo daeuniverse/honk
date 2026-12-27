@@ -72,6 +72,7 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
     let owner = owners.pop().unwrap();
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
+    let poll = bind_poller(&mut driver);
     let mut reclaim = Box::pin(owner.reclaim());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(reclaim.as_mut().poll(&mut cx).is_pending());
@@ -123,7 +124,7 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
         pin!(flows[0].write_all(TCP_PAYLOAD)).poll(&mut cx),
         Poll::Ready(Ok(()))
     ));
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     driver.service(&mut cx, now);
     let mut output = [None];
     assert!(matches!(
@@ -186,7 +187,7 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
     let mut last_reset = None;
     let turns = FLOW_COUNT.div_ceil(BATCH) + FLOW_COUNT.div_ceil(CAPTURE_CONTROL_FRAMES);
     for _ in 0..turns {
-        driver.poll_local_io(&mut cx, now).unwrap();
+        driver.poll_local_io_sync(&mut cx, now).unwrap();
         driver.service(&mut cx, now);
         let resets = export(&mut driver, &mut cx, TxClass::Control);
         driver.finish_turn(&mut cx, now);
@@ -228,7 +229,7 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
         }
     }
     assert_eq!(reset_count, FLOW_COUNT, "missing RSTs");
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     driver.service(&mut cx, now);
     assert!(
         export(&mut driver, &mut cx, TxClass::Control)
@@ -298,7 +299,7 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
     peer_ack(&mut driver, &authority, peer, destination, server_next, now);
     driver.finish_turn(&mut cx, now);
     cancellations[index].retirement.abort();
-    driver.poll_local_io(&mut cx, now).unwrap();
+    driver.poll_local_io_sync(&mut cx, now).unwrap();
     driver.service(&mut cx, now);
     assert!(
         export(&mut driver, &mut cx, TxClass::Control)
@@ -343,5 +344,6 @@ async fn bulk_external_cancellation_waits_for_original_outputs() {
         );
     }
     drop((cancellations, sender, driver, scope, realm, authority));
+    drop(poll);
     assert_eq!(budget.used(), 0);
 }

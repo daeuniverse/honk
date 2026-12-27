@@ -5,9 +5,9 @@ const WORK_CLOSED: usize = 1 << (usize::BITS - 1);
 
 pub(super) struct Auxiliary {
     pub(super) root: Arc<MemoryBudget>,
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     prepared_mtu: u32,
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     congestion_control: CongestionControl,
     // Even stamps admit work. Closing sets the low bit; reopening always uses a new pair.
     stamp: AtomicU64,
@@ -122,16 +122,16 @@ impl PacketScope {
         Ok(Some(work))
     }
 
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn auxiliary_budget(&self) -> Option<&Arc<MemoryBudget>> {
         self.is_auxiliary().then_some(&self.0.budget)
     }
 }
 
-#[cfg(packet_datapath)]
+#[cfg(target_os = "linux")]
 const BASE_GRANT: usize = 4 << 20;
 
-#[cfg(packet_datapath)]
+#[cfg(target_os = "linux")]
 pub(super) fn config(
     mtu: u32,
     cc: CongestionControl,
@@ -157,7 +157,7 @@ pub(super) fn config(
     Ok(cfg)
 }
 
-#[cfg(packet_datapath)]
+#[cfg(target_os = "linux")]
 pub(crate) fn auxiliary_scope(
     mtu: u32,
     cc: CongestionControl,
@@ -214,7 +214,10 @@ impl PacketDriver {
         let inner = self.scope.0.inner.lock();
         inner.finished && inner.rights != Rights::Driven
     }
+}
 
+#[cfg(target_os = "linux")]
+impl PacketDriver {
     /// Terminal protocol return can precede the final application completion or waiter drop.
     pub(crate) async fn wait_auxiliary_work(&mut self) -> io::Result<()> {
         let shared = &self.scope.0;
@@ -365,7 +368,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(packet_datapath)]
+#[cfg(target_os = "linux")]
 impl Inner {
     pub(super) fn binding_drained(&self) -> bool {
         self.protocol.slot_index.is_empty()

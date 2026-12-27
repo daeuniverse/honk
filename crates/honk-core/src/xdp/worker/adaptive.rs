@@ -145,8 +145,8 @@ impl WorkerRuntime {
         now: Instant,
         retry: bool,
         drain: Option<Instant>,
-    ) -> epoll::Deadline {
-        epoll::earliest(
+    ) -> honk_io::epoll::Deadline {
+        honk_io::epoll::earliest(
             self.realms
                 .iter()
                 .filter_map(|realm| realm.driver.deadline())

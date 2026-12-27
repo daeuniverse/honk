@@ -17,8 +17,6 @@ use super::udp_endpoint::{
 use super::{ControlPlane, TcpAdmissionGuard};
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub use crate::tun::admission::validate_embedded_tun_config;
-#[cfg(packet_datapath)]
-pub use crate::tun::pump::TunPump;
 use futures::FutureExt;
 use honk_datapath::ScopeId;
 use honk_ebpf_common::host::HostSourceFacts;
@@ -246,7 +244,7 @@ struct Shared {
     realms: Arc<[PacketRealm]>,
     budget: Arc<MemoryBudget>,
     udp_pool: Arc<UdpEndpointPool>,
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     sniffer_pool: Arc<super::packet_sniffer::PacketSnifferPool>,
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
@@ -532,6 +530,7 @@ impl PacketEndpoints {
         }) || self.shared.udp_pool.retains_source(scope, address)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn prepare_dns_bind(
         config: &honk_config::Config,
     ) -> io::Result<Option<PreparedDnsBind>> {
@@ -836,7 +835,7 @@ impl PacketEndpoints {
             realms,
             budget,
             udp_pool: Arc::clone(&udp_pool),
-            #[cfg(packet_datapath)]
+            #[cfg(target_os = "linux")]
             sniffer_pool: Arc::clone(&plane.sniffer_pool),
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
@@ -1048,6 +1047,31 @@ impl PacketEndpoints {
                 )
             },
         )
+    }
+
+    #[cfg(packet_datapath)]
+    pub(crate) fn receive_local_tun_on(
+        &self,
+        driver: &mut PacketDriver,
+        packet: &[u8],
+        meta: honk_netstack::RxMeta,
+        ingress: Instant,
+    ) -> io::Result<PacketReceive> {
+        self.shared.udp_pool.reap_tasks();
+        let (rx, received, mut completion) =
+            driver.receive_tun_local(packet, meta, ingress, ingress)?;
+        let result = self.dispatch_received::<true>(
+            driver.owner_scope(),
+            packet,
+            rx,
+            received,
+            &mut completion,
+            None,
+            None,
+            None,
+        );
+        self.accept_local_ready(driver)?;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1535,7 +1559,7 @@ impl PacketEndpoints {
     }
 
     fn accept_ready(&self, scope: &PacketScope, auxiliary: Option<&AuxiliaryWork>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if scope.is_local() {
             return;
         }
@@ -1578,7 +1602,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn accept_local_ready(&self, driver: &mut PacketDriver) -> io::Result<()> {
         if self.shared.is_closing() {
             return Ok(());
@@ -1587,7 +1611,9 @@ impl PacketEndpoints {
             return Ok(());
         };
         if !driver.has_pending_accept_local() {
-            clear_saturation(saturated);
+            if !self.shared.bare || self.shared.tcp_slots.available_permits() != 0 {
+                clear_saturation(saturated);
+            }
             return Ok(());
         }
         for _ in 0..INGRESS_CAPACITY {
@@ -1596,11 +1622,27 @@ impl PacketEndpoints {
                 || driver.has_pending_accept_local(),
                 None,
             ) else {
+                if self.shared.bare
+                    && let Some((_, mut flow)) = driver.poll_accept_local()?
+                {
+                    flow.drop_syn(
+                        self.shared.admission_open()
+                            && !self.sender.is_closed()
+                            && !self.shared.tcp_slots.is_closed(),
+                    );
+                    if driver.has_pending_accept_local() {
+                        continue;
+                    }
+                }
                 break;
             };
-            let Some((_, flow)) = driver.poll_accept_local()? else {
+            let Some((_, mut flow)) = driver.poll_accept_local()? else {
                 break;
             };
+            if self.shared.bare && flow.fund_bare(&self.shared.shutdown).is_none() {
+                flow.drop_syn(self.shared.admission_open());
+                continue;
+            }
             permit.send(Work::Tcp(flow, slot, None));
         }
         Ok(())
@@ -1620,6 +1662,11 @@ impl PacketEndpoints {
         Ok(())
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn wait_closed_blocking(&self) {
+        // The existing terminal watch is sticky. It needs no Tokio runtime or second publication.
+        futures::executor::block_on(self.shared.closed.completed());
+    }
     pub(crate) fn is_closing(&self) -> bool {
         self.shared.is_closing()
     }
@@ -1670,6 +1717,7 @@ impl PacketEndpointOwner {
             .map_err(|_| anyhow::anyhow!("packet startup failed"))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_joined(&self) -> bool {
         self.task.is_none()
     }
@@ -1717,6 +1765,7 @@ impl PacketEndpointOwner {
         }))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn fail_control(&self) -> anyhow::Result<()> {
         self.shared.fatal_control.store(true, Ordering::Release);
         self.shared.close();
@@ -1890,10 +1939,6 @@ impl EndpointRuntime {
                         failure = Some(anyhow::anyhow!(
                             "TUN requires its plain scope and configured Host scope"
                         ));
-                    }
-                    #[cfg(packet_datapath)]
-                    if failure.is_none() && self.driven && !host_facts {
-                        buffered_tun_scope = Some(self.standalone_dns_scope);
                     }
                 }
                 #[cfg(packet_datapath)]
@@ -2111,10 +2156,10 @@ impl EndpointRuntime {
                         }
                         self.plane.udp_pool.reap_tasks();
                         #[cfg(packet_datapath)]
-                        let (flow, permit) = if flow.is_local() || (auxiliary.is_none() && flow.tun_direct_fence().is_some()) {
-                            let Some(pair) = self.dispatch_worker_connection(&handle, flow, permit) else { continue };
-                            pair
-                        } else { (flow, permit) };
+                        if flow.is_local() {
+                            self.dispatch_worker_connection(&handle, flow, permit);
+                            continue;
+                        }
                         let mut auxiliary = auxiliary;
                         let bare = flow.bare.is_some();
                         let owner = flow.direct_relay_runtime()
@@ -2175,7 +2220,7 @@ impl EndpointRuntime {
                                             async move {
                                                 let bare_buffers = if bare {
                                                     let Some(pair) = flow.prepare_bare(&mut admission) else { return };
-                                                    Some(pair)
+                                                    Some((pair.0, pair.1.expect("shared sniff credit")))
                                                 } else { None };
                                                 if let Err(error) = handle.serve_packet_connection(flow, None, bare_buffers).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
@@ -2308,8 +2353,7 @@ impl EndpointRuntime {
         handle: &ControlPlaneHandle,
         flow: FlowIo,
         permit: OwnedSemaphorePermit,
-    ) -> Option<(FlowIo, OwnedSemaphorePermit)> {
-        let plain = !flow.is_local();
+    ) {
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
@@ -2320,19 +2364,11 @@ impl EndpointRuntime {
                     io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
                 })?;
                 // Reserve the ordinary copy path before transferring the dialed socket.
-                let copy = stream.reserve_memory(if plain {
-                    crate::relay::COPY_BUFFER_MEMORY
-                } else {
-                    crate::control::netstack::remote::LOOKAHEAD_MEMORY
-                })?;
+                let copy =
+                    stream.reserve_memory(crate::control::netstack::remote::LOOKAHEAD_MEMORY)?;
                 #[cfg(all(test, target_os = "linux"))]
                 worker_copy_tests::observe(&copy);
                 Some((completion, copy))
-            };
-            let sniff = if plain && credits.is_some() {
-                crate::sniffing::SNIFF_MEMORY
-            } else {
-                0
             };
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {
@@ -2341,19 +2377,19 @@ impl EndpointRuntime {
                     let mut admission = TcpAdmissionGuard::new(permit, &self.plane);
                     let handle = handle.clone();
                     async move {
-                        let (completion, copy, sniff) = match credits {
-                            Some((completion, copy)) => (Some(completion), copy, None),
+                        let credits = match credits {
+                            Some((completion, copy)) => (Some(completion), copy),
                             None => {
-                                let Some((copy, sniff)) = flow.prepare_bare(&mut admission) else {
+                                let Some((copy, None)) = flow.prepare_bare(&mut admission) else {
                                     return;
                                 };
-                                (None, copy, Some(sniff))
+                                (None, copy)
                             }
                         };
                         if let Err(error) = handle
                             .serve_worker_packet_connection(
                                 flow,
-                                (completion, copy, sniff),
+                                credits,
                                 registration,
                                 completions,
                                 admission,
@@ -2364,25 +2400,23 @@ impl EndpointRuntime {
                         }
                     }
                 },
-                sniff,
+                0,
             )
         })();
         if let Err(error) = result {
-            if plain && error.kind() == io::ErrorKind::OutOfMemory {
-                return pending;
-            }
             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() {
                 self.shared.stats.record_tcp_capacity_rejection();
             }
             let flow = &mut pending.as_mut().unwrap().0;
             if flow.bare.is_some() {
-                flow.drop_syn(false);
+                flow.drop_syn(
+                    error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open(),
+                );
             } else {
                 flow.abort();
             }
             tracing::debug!(%error,"packet TCP task admission refused");
         }
-        None
     }
 
     async fn dispatch_datagram(&self, handle: &ControlPlaneHandle, datagram: Datagram) {
@@ -2474,7 +2508,7 @@ impl EndpointRuntime {
                         network,
                         original,
                         honk_netstack::UdpRefuse::PortUnreachable,
-                        || !shared.is_closing() && !shared.shutdown.requested(),
+                        &shared.shutdown,
                     );
                 }
                 return;

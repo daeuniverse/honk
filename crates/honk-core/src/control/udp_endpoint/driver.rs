@@ -969,24 +969,25 @@ impl UdpEndpoint {
         let (Some(pool), Some(memory)) = (direct.pool.upgrade(), direct.memory.upgrade()) else {
             return;
         };
-        source.owner().udp_refuse(
-            ip.scope,
-            ip.binding,
-            ip.network,
-            &ip.original,
-            honk_netstack::UdpRefuse::HostUnreachable,
-            || {
-                !self.retired()
-                    && !pool.terminal.load(Ordering::Acquire)
-                    && !packet.expired_at(queue_now(), QUEUED_PACKET_MAX_AGE)
-                    && !ip.shutdown.requested()
-                    && direct.published.routing_live(&direct.policy)
-                    && direct.mode.as_ref().is_none_or(|(live, pinned)| {
-                        live.try_read().is_some_and(|m| m.revision() == *pinned)
-                    })
-                    && memory.app.get().is_some_and(|app| app.current())
-            },
-        );
+        if !self.retired()
+            && !pool.terminal.load(Ordering::Acquire)
+            && !packet.expired_at(queue_now(), QUEUED_PACKET_MAX_AGE)
+            && !ip.shutdown.requested()
+            && direct.published.routing_live(&direct.policy)
+            && direct.mode.as_ref().is_none_or(|(live, pinned)| {
+                live.try_read().is_some_and(|m| m.revision() == *pinned)
+            })
+            && memory.app.get().is_some_and(|app| app.current())
+        {
+            source.owner().udp_refuse(
+                ip.scope,
+                ip.binding,
+                ip.network,
+                &ip.original,
+                honk_netstack::UdpRefuse::HostUnreachable,
+                &ip.shutdown,
+            );
+        }
     }
 }
 

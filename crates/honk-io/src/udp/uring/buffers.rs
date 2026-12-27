@@ -1,8 +1,6 @@
-use super::{
-    kernel::{GROUP, Kernel, Map, page},
-    ledger::Cqe,
-};
+use super::GROUP;
 use crate::udp::{Buffer, BufferCharge, UdpRxMeta, sys};
+use crate::uring::{Cqe, Kernel, Map, page};
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
 use std::{

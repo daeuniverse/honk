@@ -1,12 +1,16 @@
 use super::*;
-use crate::control::{
-    ShutdownIntent, TASK_BOOKKEEPING,
-    direct_io::epoll::{WATCH_BYTES, register_readable},
-};
+use crate::control::{ShutdownIntent, TASK_BOOKKEEPING};
 use futures::FutureExt as _;
+use honk_io::epoll::{FD_BYTES, WATCH_BYTES};
 use honk_xsk::{TopologyDrain, rtnl::drain_sync};
 use std::{mem::ManuallyDrop, panic::AssertUnwindSafe};
 use tokio::task::JoinHandle;
+
+pub(super) fn register_readable(fd: OwnedFd) -> io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: the owned duplicate has a stable fd until this registration ends.
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(|error| error.into_parts().1)
+}
 
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
@@ -37,7 +41,7 @@ pub(super) fn capture_task_bytes(
         + size_of::<AsyncFd<OwnedFd>>()
         + size_of::<GatewayMaintenance>()
         + WATCH_BYTES
-        + epoll::FD_BYTES;
+        + FD_BYTES;
     let bytes = [
         (
             aux,

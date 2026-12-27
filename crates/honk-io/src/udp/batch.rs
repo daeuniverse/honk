@@ -1,5 +1,5 @@
 use super::{BackendKind, UdpRxMeta, UdpTxMeta, sys};
-use honk_netstack::MemoryReservation;
+use crate::BufferCharge;
 use socket2::SockAddr;
 use std::io;
 use std::net::SocketAddr;
@@ -10,9 +10,6 @@ use std::time::Instant;
 
 pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
 pub const MAX_RECEIVE: usize = 16;
-
-/// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
-pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);
 
 /// Reserve before registration, allocate only after registration succeeds. The owner and
 /// every outstanding receive cell keep this one reservation until their storage is gone.

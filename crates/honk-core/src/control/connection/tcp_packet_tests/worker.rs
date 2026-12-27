@@ -6,6 +6,7 @@ use crate::control::packet_endpoint::{PacketEndpointOwner, PacketEndpoints};
 use crate::test_support::{Socks5Relay, socks5_chain, socks5_relay};
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
 use honk_datapath::{ScopeId, buffer::TxClass};
+use honk_io::epoll::Poller;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -26,6 +27,7 @@ struct WorkerWire {
     endpoints: PacketEndpoints,
     driver: PacketDriver,
     peers: Option<Arc<PeerAuthority>>,
+    poller: Option<Poller>,
     client: Stack,
     hold_bulk: bool,
     held: Option<OutputLease>,
@@ -54,9 +56,9 @@ impl WorkerWire {
             PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
                 .await?;
         let mut driver = drivers.pop().unwrap();
+        let poller = Some(Poller::new(&budget, 0)?);
         let peers = if plain {
-            PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)?
-                .expect("TUN Direct funded");
+            drop(driver.make_local_tun(1)?);
             None
         } else {
             driver.make_local(1)?;
@@ -66,12 +68,14 @@ impl WorkerWire {
                 &budget,
             )?)
         };
+        driver.bind_worker_epoll(poller.as_ref().unwrap().fd.clone(), 0, None)?;
         let mut client_config = honk_netstack::Config::new([61; 32]);
         client_config.local_v4 = Some("10.0.0.2".parse()?);
         let mut wire = Self {
             endpoints,
             driver,
             peers,
+            poller,
             client: Stack::new(client_config, Instant::now()),
             hold_bulk: false,
             held: None,
@@ -83,11 +87,7 @@ impl WorkerWire {
     }
 
     fn attached(&self, source: SocketAddr, destination: SocketAddr) -> bool {
-        if self.peers.is_some() {
-            self.driver.local_direct_attached(source, destination)
-        } else {
-            self.driver.tun_direct_attached()
-        }
+        self.driver.local_direct_attached(source, destination)
     }
 
     fn pump(&mut self) -> anyhow::Result<()> {
@@ -98,13 +98,17 @@ impl WorkerWire {
         let mut probes = 0;
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         if self.endpoints.is_closing() {
-            self.driver.close_tun_direct();
             self.driver.service_closing(&mut cx, now);
             return Ok(0);
         }
         let scope = self.driver.scope();
-        if self.peers.is_some() {
-            self.driver.poll_local_io(&mut cx, now)?;
+        if let Some(poll) = &self.poller {
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
+            let n = poll.poll_nonblocking(&mut events)?;
+            for event in &events[..n] {
+                self.driver.direct_socket_ready(event.u64, event.events);
+            }
+            self.driver.poll_local_io_sync(&mut cx, now)?;
         }
         self.client.handle_timeout(now);
         let mut packet = [0; 2048];
@@ -119,10 +123,14 @@ impl WorkerWire {
                     |source, pending| peers.retain(scope, source, LAN_PATH, now, pending),
                 )?;
             } else {
-                self.endpoints.receive(scope, &packet[..len], now)?;
+                self.endpoints.receive_local_tun_on(
+                    &mut self.driver,
+                    &packet[..len],
+                    honk_netstack::RxMeta::VERIFY,
+                    now,
+                )?;
             }
         }
-        self.driver.service_tun_direct(&mut cx, now)?;
         self.driver.service(&mut cx, now);
         for class in [TxClass::Control, TxClass::Bulk] {
             let mut batch = [None];
@@ -428,7 +436,7 @@ async fn plain_tun_refusal_relays_once_with_one_first_reply() -> anyhow::Result<
 }
 
 async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> anyhow::Result<()> {
-    let direct_attached = matches!(route, WorkerRoute::Direct) && prefix.is_empty();
+    let direct_attached = matches!(route, WorkerRoute::Direct);
     let exits = match route {
         WorkerRoute::Chain(front, land) => Some((front, land)),
         _ => None,
@@ -501,7 +509,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         .map_err(|error| anyhow::anyhow!("packet client connect: {error:?}"))?;
     if matches!(route, WorkerRoute::DirectRefused) {
         if plain {
-            wire.driver.refuse_tun_direct_for_test();
+            wire.driver.close_local_direct();
         } else {
             while !wire.driver.has_submitted_direct() {
                 wire.pump()?;

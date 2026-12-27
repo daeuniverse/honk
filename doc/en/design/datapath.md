@@ -110,9 +110,10 @@ are unchanged. The ingress path accepts or copies borrowed UDP into funded stora
 before the next read. The source callback checks the live reverse consumer for this scope and
 attachment; it never writes the FD, blocks or re-enters the scope mutex.
 
-In multi-queue mode one coordinator manages one Tokio task and one PacketDriver per queue.
+Each plain TUN queue runs one `PacketDriver` on its own native thread.
+At 64 MiB with eight queues, each queue funds 56 jumbo TX buffers instead of 64. Thread stacks and these buffers together fit in half the capture budget without cutting TCP slots.
 The canonical owner processes a non-fragment packet directly from the RX buffer.
-Other queues hand off owned records through bounded FIFO inboxes funded before startup.
+Other queues hand off owned records through prepaid FIFO inboxes (32 per queue, 64 shared cells). The first record in an empty inbox wakes the target thread through its `WakeFd`.
 Queue 0 owns IP reassembly and forwards completed packets to their canonical owners with
 `RxMeta::VERIFY` and the completion ingress timestamp. Ordinary packets preserve their RX
 metadata and ingress time. A full inbox counts a capacity drop. Each owner writes replies
@@ -136,12 +137,14 @@ In multi-queue mode each worker services its own driver within bounded turns.
 | Full vnet+IP record length | The kernel accepted the record. Release a staged lease on the next pull or at turn exit. This is neither remote delivery nor TCP ACK. |
 | EAGAIN/EWOULDBLOCK | Retain the same lease, metadata, bytes, scope and original FlowId at its class head; register writable and retry that record. |
 | EINTR | Retain the same lease, metadata and bytes; retry/yield within the finite syscall budget. |
-| ENOBUFS/ENOMEM | Consume locally as a write-pressure drop (`TunOutput::Dropped`, counted in `x-honk.tun_write_pressure_drops`, excluded from `tx_packets`); after `ENOBUFS_STREAK_LIMIT = 4` consecutive drops, bare TUN arms 1 ms output-only `pressure_retry` backoff (leaving RX live) while multi-queue TUN yields cooperatively. |
+| ENOBUFS/ENOMEM | Consume locally as a write-pressure drop (`TunOutput::Dropped`, counted in `x-honk.tun_write_pressure_drops`, excluded from `tx_packets`); after `ENOBUFS_STREAK_LIMIT = 4` consecutive drops, plain TUN (1–8 queues) and bare TUN arm a 1 ms output-only `pressure_retry` backoff. RX stays live. |
 | Zero or short write | Fatal packet-boundary violation; never write a suffix or replay the whole packet. Preserve the reported partial outcome and dispose local ownership explicitly. |
 | Other error | Fatal owner I/O failure; no backend fallback or replay through another executor. An ambiguous submission stays ambiguous. |
 
-With one queue and `host_facts: false`, active turns read TUN nonblocking and poll the inner Direct I/O epoll directly.
-The owner clears stale TUN readiness only on `EAGAIN`; before sleeping it clears the outer edge, drains the inner epoll and rearms the outer waker if the drain was empty.
+With `host_facts: false`, each `honk-tun-q{i}` thread has a 512 KiB stack and owns its protocol stack, queue FD I/O and Direct sockets. Its `honk_io::epoll::Poller` watches the device, Direct sockets, any opt-in `io_uring` ring and wake FD. After `EAGAIN` the owner arms `EPOLLOUT` and retries the same record once before parking. Tokio supervises topology, startup and shutdown. Capture closes before the supervisor joins the worker and waits for all Direct leases, keeping the FD open throughout.
+
+Plain TUN defaults to epoll for Direct UDP. With `HONK_UDP_IO_BACKEND=io_uring`, the coordinator funds all queues’ TCP floors first. It halves the receive buffer count for all queues together until the rings fit. If eight buffers per queue still exceed the capture budget or the UDP limit, it warns once and selects epoll for all queues. On Linux and Android, `honk-tun-pump` owns the embedded bare TUN queue, its stack and its Direct sockets. One epoll instance watches the device, sockets and wake descriptor. Bare TUN never opens an `io_uring` ring or starts a separate Tokio runtime. HostFacts keeps its two scopes and authenticated reader.
+
 Idle waits register readable, writable
 only for blocked pending output, topology/driver/close/supervisor wakers and the
 earliest real driver deadline, then recheck. No flow/deadline/pending work means
@@ -158,7 +161,7 @@ outside locks while driver service and `owner.poll_join_plane` continue until
 TCP/UDP initializers, sources/receivers, retirement, DNS and original scope owners
 actually join. `shutdown_wait_connections` supplies no natural-completion grace.
 
-After the supervisor returns, join all queue workers and close all queue FDs.
+After the supervisor returns, join all queue threads and wait for all Direct leases before closing any queue FD. This prevents Linux from renumbering queues if a worker fails.
 Drain the single-reader source owner while its required resources remain live,
 if enabled. Confirm owned-link disappearance and remove only receipt-backed objects still
 proven to belong to this instance. Once business cleanup succeeds, remove P+4
