@@ -235,7 +235,7 @@ fn decode(output: &OutputLease) -> (tcp::Header, Vec<u8>) {
     decode_packet(output.packet())
 }
 
-fn decode_packet(packet: &[u8]) -> (tcp::Header, Vec<u8>) {
+pub(super) fn decode_packet(packet: &[u8]) -> (tcp::Header, Vec<u8>) {
     let ip = wire::parse_ip(packet).unwrap();
     assert_eq!(ip.proto, wire::PROTO_TCP);
     let tcp = &packet[ip.payload];

@@ -895,21 +895,17 @@ mod tests {
     mod writers;
 
     #[test]
-    fn gro_cap_defaults_off_and_saturates_without_wrapping() {
+    fn gro_cap_and_unfunded_floor_pool_limits() {
         let mut cfg = Config::new([0; 32]);
+        assert_eq!(cfg.gro_cap(), None);
+        cfg.tcp_gro_flight_cap = Some((u32::MAX as usize).saturating_add(1));
+        assert_eq!(cfg.gro_cap(), None);
         cfg.mode = Mode::Transparent {
             exclude: Default::default(),
         };
-        assert_eq!(cfg.gro_cap(), None);
-        cfg.tcp_gro_flight_cap = Some((u32::MAX as usize).saturating_add(1));
         assert_eq!(cfg.gro_cap(), Some(u32::MAX));
-        cfg.mode = Mode::Endpoint;
+        cfg.tcp_gro_flight_cap = None;
         assert_eq!(cfg.gro_cap(), None);
-    }
-
-    #[test]
-    fn unfunded_floor_leaves_no_shared_credit() {
-        let mut cfg = Config::new([0; 32]);
         cfg.memory_limit = ring::floor(cfg.chunk()) - 1;
         assert_eq!(cfg.pool(1, Instant::now()).shared_free(), 0);
     }

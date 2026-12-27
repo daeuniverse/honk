@@ -1024,24 +1024,23 @@ mod tests {
 
     #[test]
     fn gro_shares_survive_a_boundary_and_expire_after_idle() {
-        let now = Instant::now();
-        let cap = 1 << 20;
+        let (now, cap) = (Instant::now(), 1 << 20);
         let mut gro = GroWindows {
             cap: Some(cap),
-            ..GroWindows::default()
+            ..Default::default()
         };
         gro.advance(now, now);
         let first = gro.join(60000);
         gro.advance(now, now + rtt::MIN_RTO);
-        assert_eq!(gro.share(), cap / 2, "boundary lost an active reader");
+        assert_eq!(gro.share(), cap / 2);
         gro.advance(now, now);
-        assert!(gro.round > first, "delayed ingress rolled the round back");
+        assert!(gro.round > first);
         let second = gro.join(cap / 2);
         gro.leave(first, 60000);
-        assert_eq!(gro.share(), cap / 2, "prior reader still counted");
+        assert_eq!(gro.share(), cap / 2);
         gro.advance(now, now + Duration::from_secs(4 * 3600));
         gro.leave(second, cap / 2);
-        assert_eq!(gro.share(), cap, "stale grant survived a long gap");
+        assert_eq!(gro.share(), cap);
     }
 
     #[test]

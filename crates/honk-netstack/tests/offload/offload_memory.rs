@@ -314,13 +314,16 @@ mod gro {
     use super::*;
     use honk_netstack::wire::tcp::{FIN, Options, RST};
     use honk_netstack::{Csum, GsoKind, GsoRx, ReceiveOptions, ReceiveOutcome, RxMeta};
-    use std::collections::VecDeque;
-    use std::time::Duration;
+    use std::{collections::VecDeque, time::Duration};
 
     const MAX: u32 = 3 << 20;
     const CHUNK: u32 = 16 << 10;
     const FULL: u32 = 60 << 10;
     const START: u32 = u32::MAX - 300_000;
+    const GSO: GsoRx = GsoRx {
+        kind: GsoKind::Tcp,
+        size: 1448,
+    };
 
     struct Peer {
         id: FlowId,
@@ -328,384 +331,250 @@ mod gro {
         ack: u32,
         echo: u32,
         shift: u8,
-        received: u32,
-        sent: u32,
+        rx: u32,
         right: u32,
         high: u32,
     }
 
-    fn uploads(count: usize, now: Instant) -> (Stack, Vec<Peer>) {
-        let mut cfg = transparent();
-        cfg.mtu = 1500;
-        cfg.tcp_chunk = Some(CHUNK as usize);
-        cfg.tcp_rcv_buf_max = MAX as usize;
-        cfg.tcp_gro_flight_cap = Some(6 << 20);
-        let mut stack = Stack::new(cfg, now);
-        let peers = (0..count).map(|i| Peer::open(&mut stack, i, now)).collect();
-        (stack, peers)
+    struct Rig {
+        s: Stack,
+        p: Vec<Peer>,
+        now: Instant,
     }
 
-    impl Peer {
-        fn open(s: &mut Stack, i: usize, now: Instant) -> Self {
-            let src = client_n(i);
-            let (id, ack, echo, shift) = established(s, src, START - 1, now);
-            Self {
-                id,
-                src,
-                ack,
-                echo,
-                shift,
-                received: 0,
-                sent: 0,
-                right: 65535,
-                high: 65535,
-            }
-        }
-
-        fn width(&self) -> u32 {
-            self.right - self.received
-        }
-
-        fn packet(&self, flags: u8, data: &[u8]) -> Vec<u8> {
-            build(
-                self.src,
-                addr(DST),
-                START.wrapping_add(self.received),
-                self.ack,
-                flags,
-                Options {
-                    timestamps: (flags != RST).then_some((5002, self.echo)),
-                    ..Default::default()
-                },
-                data,
-            )
-        }
-
-        fn send(&mut self, s: &mut Stack, now: Instant, n: u32, gso: bool) {
-            let meta = RxMeta {
-                csum: Csum::Valid,
-                gso: gso.then_some(GsoRx {
-                    kind: GsoKind::Tcp,
-                    size: 1448,
-                }),
-            };
-            assert!(self.received + n <= self.right);
-            let packet = self.packet(ACK, &vec![9; n as usize]);
-            let (_, report) =
-                s.receive_reported(&packet, ReceiveOptions::new(now, meta), |_, _| true);
-            assert_eq!(report.outcome, ReceiveOutcome::TcpAccepted(self.id));
-            self.received += n;
-            #[cfg(feature = "fuzz-checks")]
-            s.check();
-        }
-
-        fn deliver(&mut self, s: &mut Stack, now: Instant, n: u32) {
-            self.send(s, now, n, n > 1448);
-            if self.src.port().is_multiple_of(2) {
-                s.tcp_consume_rx(self.id, n as usize).unwrap();
+    impl Rig {
+        fn new(cap: Option<usize>, max: u32, n: usize, acc: bool) -> Self {
+            let (now, mut cfg) = (Instant::now(), transparent());
+            (cfg.mtu, cfg.tcp_chunk) = (1500, Some(CHUNK as usize));
+            (cfg.tcp_rcv_buf_max, cfg.tcp_gro_flight_cap) = (max as usize, cap);
+            let mut s = if acc {
+                cfg.shared_budget = Some(honk_netstack::MemoryBudget::new(64 << 20));
+                Stack::new_accounted(cfg, now, 1).unwrap()
             } else {
-                assert_eq!(
-                    s.tcp_read(self.id, &mut vec![0; n as usize]),
-                    Ok(n as usize)
-                );
-            }
-        }
-    }
-
-    fn acks(s: &mut Stack, now: Instant, peers: &mut [Peer]) {
-        for (_, p) in drain(s, now, TCP_TSO) {
-            let peer = peers.iter_mut().find(|f| f.src == p.dst).unwrap();
-            let stats = s.tcp_stats(peer.id).unwrap();
-            assert_eq!(p.h.ack, START.wrapping_add(peer.received));
-            let window = u32::from(p.h.window) << peer.shift;
-            assert!(stats.receive_window as usize <= stats.receive_committed);
-            let high = peer.received + stats.receive_window;
-            assert!(high >= peer.high, "withdrew credit");
-            peer.high = high;
-            assert!(
-                window <= stats.receive_window && stats.receive_window - window < 1 << peer.shift
-            );
-            peer.right = peer.received + window;
-        }
-        #[cfg(feature = "fuzz-checks")]
-        s.check();
-    }
-
-    // Greedy senders refill a common FIFO to their actual wire edges. No cwnd,
-    // loss response or scheduler fairness is needed to keep the FIFO bounded.
-    fn simulate(count: usize, phases: &[(u32, u32)]) {
-        let mut now = Instant::now();
-        let (mut s, mut peers) = uploads(count, now);
-        now += ms(1);
-        let mut fifo = VecDeque::new();
-        for &(even, odd) in phases {
-            let mut peak = 0;
-            let mut start = Vec::new();
-            for turn in 0..224 {
-                now += Duration::from_micros(300);
-                for (i, peer) in peers.iter_mut().enumerate() {
-                    let size = if i % 2 == 0 { even } else { odd };
-                    while peer.sent + size <= peer.right {
-                        peer.sent += size;
-                        fifo.push_back((i, size));
+                Stack::new(cfg, now)
+            };
+            let p = (0..n)
+                .map(|i| {
+                    let src = client_n(i);
+                    let (id, ack, echo, shift) = established(&mut s, src, START - 1, now);
+                    Peer {
+                        id,
+                        src,
+                        ack,
+                        echo,
+                        shift,
+                        rx: 0,
+                        right: 65535,
+                        high: 65535,
                     }
-                }
-                peak = peak.max(fifo.len());
-                assert!(peak < 500, "FIFO exhausted: {peak} slots on turn {turn}");
-                assert!(!fifo.is_empty(), "senders stalled");
-                let mut bytes = 0;
-                for _ in 0..32 {
-                    let Some((i, n)) = fifo.pop_front() else {
-                        break;
-                    };
-                    peers[i].deliver(&mut s, now, n);
-                    bytes += n;
-                    if bytes >= 1 << 20 {
-                        break;
-                    }
-                }
-                acks(&mut s, now, &mut peers);
-                if turn == 63 {
-                    start = peers.iter().map(|p| p.received).collect();
-                }
-            }
-            let delivered: Vec<_> = peers
-                .iter()
-                .zip(start)
-                .map(|(p, n)| u128::from(p.received - n))
+                })
                 .collect();
-            let sum = delivered.iter().sum::<u128>();
-            let squares = delivered.iter().map(|x| x * x).sum::<u128>();
-            eprintln!(
-                "{count} uploads, {even}/{odd} B, peak {peak} slots, delivered {delivered:?}"
-            );
-            assert!(sum > 0 && 50 * sum * sum >= 49 * count as u128 * squares);
-        }
-    }
-
-    #[test]
-    fn full_aggregates_share_one_fifo() {
-        simulate(16, &[(FULL, FULL)]);
-    }
-
-    #[test]
-    fn sudden_short_aggregates_and_recovery_fit_before_feedback() {
-        simulate(
-            8,
-            &[(FULL, FULL), (8192, FULL), (18000, 39000), (FULL, FULL)],
-        );
-    }
-
-    fn grow(
-        s: &mut Stack,
-        peers: &mut [Peer],
-        now: &mut Instant,
-        active: std::ops::Range<usize>,
-        turns: usize,
-    ) {
-        for _ in 0..turns {
-            *now += Duration::from_micros(64);
-            for peer in &mut peers[active.clone()] {
-                peer.deliver(s, *now, FULL.min(peer.width()));
+            Self {
+                s,
+                p,
+                now: now + ms(1),
             }
-            acks(s, *now, peers);
         }
-    }
 
-    #[test]
-    fn single_reader_obeys_optional_cap_on_both_pools() {
-        for accounted in [false, true] {
-            for (cap, expected) in [
-                (None, 8 << 20),
-                (Some(6 << 20), 6 << 20),
-                (Some(0), CHUNK),
-                (Some((u32::MAX as usize).saturating_add(1)), 8 << 20),
-            ] {
-                let mut cfg = transparent();
-                cfg.mtu = 1500;
-                cfg.tcp_chunk = Some(CHUNK as usize);
-                cfg.tcp_rcv_buf_max = 8 << 20;
-                cfg.tcp_gro_flight_cap = cap;
-                let mut now = Instant::now();
-                let mut s = if accounted {
-                    cfg.shared_budget = Some(honk_netstack::MemoryBudget::new(64 << 20));
-                    Stack::new_accounted(cfg, now, 1).unwrap()
-                } else {
-                    Stack::new(cfg, now)
-                };
-                let mut peers = [Peer::open(&mut s, 0, now)];
-                now += ms(1);
-                // One batch exceeds half the 8 MiB target, then a read advances DRS.
-                for turn in 0..=72 {
-                    if turn == 72 {
-                        now += ms(110);
-                    }
-                    let peer = &mut peers[0];
-                    peer.deliver(&mut s, now, FULL.min(peer.width()));
-                    acks(&mut s, now, &mut peers);
+        fn check(&self) {
+            #[cfg(feature = "fuzz-checks")]
+            self.s.check();
+        }
+
+        fn w(&self, i: usize) -> u32 {
+            self.p[i].right - self.p[i].rx
+        }
+
+        fn pkt(&self, i: usize, flags: u8, data: &[u8]) -> Vec<u8> {
+            let p = &self.p[i];
+            let o = Options {
+                timestamps: (flags != RST).then_some((5002, p.echo)),
+                ..Default::default()
+            };
+            let seq = START.wrapping_add(p.rx);
+            build(p.src, addr(DST), seq, p.ack, flags, o, data)
+        }
+
+        fn recv(&mut self, i: usize, n: u32, gso: bool, read: bool) {
+            assert!(self.p[i].rx + n <= self.p[i].right);
+            let m = RxMeta {
+                csum: Csum::Valid,
+                gso: gso.then_some(GSO),
+            };
+            let pkt = self.pkt(i, ACK, &vec![9; n as usize]);
+            let ro = ReceiveOptions::new(self.now, m);
+            let (_, r) = self.s.receive_reported(&pkt, ro, |_, _| true);
+            assert_eq!(r.outcome, ReceiveOutcome::TcpAccepted(self.p[i].id));
+            self.p[i].rx += n;
+            self.check();
+            let (id, len) = (self.p[i].id, n as usize);
+            if read && self.p[i].src.port().is_multiple_of(2) {
+                self.s.tcp_consume_rx(id, len).unwrap();
+            } else if read {
+                assert_eq!(self.s.tcp_read(id, &mut vec![0; len]), Ok(len));
+            }
+        }
+
+        fn acks(&mut self) {
+            for (_, p) in drain(&mut self.s, self.now, TCP_TSO) {
+                let f = self.p.iter_mut().find(|f| f.src == p.dst).unwrap();
+                let st = self.s.tcp_stats(f.id).unwrap();
+                let (w, hi) = (u32::from(p.h.window) << f.shift, f.rx + st.receive_window);
+                assert_eq!(p.h.ack, START.wrapping_add(f.rx));
+                assert!(st.receive_window as usize <= st.receive_committed && hi >= f.high);
+                assert!(w <= st.receive_window && st.receive_window - w < 1 << f.shift);
+                (f.high, f.right) = (hi, f.rx + w);
+            }
+            self.check();
+        }
+
+        fn step(&mut self, i: usize, n: u32) -> u32 {
+            self.recv(i, n, n > 1448, true);
+            self.acks();
+            self.w(i)
+        }
+
+        fn grow(&mut self, active: std::ops::Range<usize>, turns: usize) {
+            for _ in 0..turns {
+                self.now += Duration::from_micros(64);
+                for i in active.clone() {
+                    let n = FULL.min(self.w(i));
+                    self.recv(i, n, n > 1448, true);
                 }
-                assert_eq!(
-                    peers[0].width(),
-                    expected,
-                    "cap={cap:?}, accounted={accounted}"
-                );
+                self.acks();
             }
         }
     }
 
-    fn saturated_pair() -> (Stack, Vec<Peer>, Instant) {
-        let mut now = Instant::now();
-        let (mut s, mut peers) = uploads(5, now);
-        now += ms(1);
-        grow(&mut s, &mut peers, &mut now, 0..2, 120);
-        assert!(peers[..2].iter().all(|p| p.width() == MAX));
-        (s, peers, now)
+    #[test]
+    fn fifo_cap_and_fairness_hold_across_full_and_mixed_aggregates() {
+        let p8: &[(u32, u32)] = &[(FULL, FULL), (8192, FULL), (18000, 39000), (FULL, FULL)];
+        for &(count, phases) in &[(16, &[(FULL, FULL)][..]), (8, p8)] {
+            let mut r = Rig::new(Some(6 << 20), MAX, count, false);
+            let (mut sent, mut fifo) = (vec![0u32; count], VecDeque::new());
+            for &(even, odd) in phases {
+                let (mut peak, mut start) = (0, Vec::new());
+                for turn in 0..224 {
+                    r.now += Duration::from_micros(300);
+                    for (i, p) in r.p.iter().enumerate() {
+                        let sz = if i % 2 == 0 { even } else { odd };
+                        while sent[i] + sz <= p.right {
+                            sent[i] += sz;
+                            fifo.push_back((i, sz));
+                        }
+                    }
+                    peak = peak.max(fifo.len());
+                    assert!(peak < 500 && !fifo.is_empty(), "peak={peak} turn={turn}");
+                    let (mut k, mut bytes) = (0, 0);
+                    while k < 32
+                        && bytes < 1 << 20
+                        && let Some((i, n)) = fifo.pop_front()
+                    {
+                        r.recv(i, n, n > 1448, true);
+                        (k, bytes) = (k + 1, bytes + n);
+                    }
+                    r.acks();
+                    if turn == 63 {
+                        start = r.p.iter().map(|p| p.rx).collect();
+                    }
+                }
+                let (mut sum, mut sq) = (0u128, 0u128);
+                for (p, n) in r.p.iter().zip(start) {
+                    let d = u128::from(p.rx - n);
+                    (sum, sq) = (sum + d, sq + d * d);
+                }
+                assert!(sum > 0 && 50 * sum * sum >= 49 * count as u128 * sq);
+            }
+        }
     }
 
     #[test]
-    fn outstanding_grants_drain_without_losing_the_floor_or_single_flow_bdp() {
-        let (mut s, mut peers, mut now) = saturated_pair();
-        // A scalar-only receiver is independent of the coalesced flight.
-        peers[4].deliver(&mut s, now, 1448);
-        acks(&mut s, now, &mut peers);
-        assert_eq!(peers[4].width(), 65535 & !63, "limited a scalar flow");
-        for p in &mut peers[2..4] {
-            p.deliver(&mut s, now, FULL);
+    fn optional_cap_shares_floor_renewal_and_fin_idle_release() {
+        let caps = [
+            (None, 8 << 20),
+            (Some(6 << 20), 6 << 20),
+            (Some(0), CHUNK),
+            (Some((u32::MAX as usize).saturating_add(1)), 8 << 20),
+        ];
+        for acc in [false, true] {
+            for (cap, exp) in caps {
+                let mut r = Rig::new(cap, 8 << 20, 1, acc);
+                for _ in 0..72 {
+                    r.step(0, FULL.min(r.w(0)));
+                }
+                r.now += ms(110);
+                assert_eq!(r.step(0, FULL.min(r.w(0))), exp, "cap={cap:?} acc={acc}");
+            }
         }
-        acks(&mut s, now, &mut peers);
-        assert!(peers[2].width() >= CHUNK, "lost the progress floor");
-        assert!(peers[2].width() <= CHUNK, "reissued outstanding credit");
-        // A shrinking share freezes the edge; only wire rounding loses a byte.
-        let old = peers[0].high;
-        peers[0].deliver(&mut s, now, FULL - 1);
-        acks(&mut s, now, &mut peers);
-        assert_eq!(peers[0].high, old);
-        assert_eq!(peers[0].right, old - 1);
-        // Idle grants must stop pinning a new reader to the floor.
-        now += ms(900);
-        grow(&mut s, &mut peers, &mut now, 2..3, 140);
-        assert_eq!(
-            peers[2].width(),
-            MAX,
-            "dormant connections pinned receive credit"
+        let mut r = Rig::new(Some(6 << 20), MAX, 5, false);
+        r.grow(0..2, 120);
+        assert_eq!((r.w(0), r.w(1)), (MAX, MAX));
+        r.recv(4, 1448, false, true);
+        r.recv(3, 1448, true, true);
+        r.acks();
+        assert_eq!((r.w(4), r.w(3)), (65535 & !63, 65535 & !63));
+        r.recv(2, FULL, true, true);
+        assert_eq!((r.step(3, FULL), r.w(2)), (CHUNK, CHUNK));
+        let old = r.p[0].high;
+        r.step(0, FULL - 1);
+        assert_eq!((r.p[0].high, r.p[0].right), (old, old - 1));
+        r.now += ms(900);
+        r.grow(2..3, 140);
+        assert_eq!((r.step(0, FULL), r.w(2)), (MAX, MAX));
+        r.s.receive(r.now, &r.pkt(0, ACK | FIN, &[]));
+        assert_eq!(r.s.tcp_state(r.p[0].id), Some(TcpState::CloseWait));
+        drain(&mut r.s, r.now, TCP_TSO);
+        assert_eq!(r.step(1, FULL), MAX);
+        let aborted = r.p[2].id;
+        r.s.tcp_abort(aborted);
+        assert!(r.s.tcp_retained(aborted));
+        r.check();
+        r.recv(3, CHUNK, true, true);
+        assert!(r.s.tcp_stats(r.p[3].id).unwrap().receive_committed > CHUNK as usize);
+        let tx = drain(&mut r.s, r.now, TCP_TSO);
+        assert!(
+            tx.iter()
+                .any(|(_, p)| p.dst == r.p[2].src && p.h.flags & RST != 0)
         );
-        peers[0].deliver(&mut s, now, FULL);
-        acks(&mut s, now, &mut peers);
-        assert_eq!(peers[0].width(), MAX);
-        let p = &peers[0];
-        s.receive(now, &p.packet(ACK | FIN, &[]));
-        assert_eq!(s.tcp_state(p.id), Some(TcpState::CloseWait));
-        drain(&mut s, now, TCP_TSO);
-        peers[1].deliver(&mut s, now, FULL);
-        acks(&mut s, now, &mut peers);
-        assert_eq!(peers[1].width(), MAX, "FIN retained credit");
-        s.tcp_abort(peers[2].id);
-        drain(&mut s, now, TCP_TSO);
-        peers[3].deliver(&mut s, now, CHUNK);
-        acks(&mut s, now, &mut peers);
-        assert!(peers[3].width() > CHUNK, "aborted peer retained credit");
-    }
-
-    #[test]
-    fn scalar_reads_renew_a_share_across_intervals() {
-        let mut now = Instant::now();
-        let (mut s, mut peers) = uploads(3, now);
-        now += ms(1);
-        for peer in &mut peers[1..] {
-            peer.deliver(&mut s, now, FULL);
-        }
-        acks(&mut s, now, &mut peers);
-        grow(&mut s, &mut peers, &mut now, 0..1, 120);
-        // Two small windows leave room for MAX, but each reader has an equal vote.
-        assert_eq!(peers[0].width(), 2 << 20, "missing fair share");
+        assert!(!r.s.tcp_retained(aborted));
+        r.check();
+        let mut r = Rig::new(Some(6 << 20), MAX, 3, false);
+        r.recv(1, FULL, true, true);
+        r.step(2, FULL);
+        r.grow(0..1, 120);
+        assert_eq!(r.w(0), 2 << 20);
         for _ in 0..3 {
-            now += ms(200);
-            for peer in &mut peers[1..] {
-                peer.deliver(&mut s, now, 1448);
-            }
-            peers[0].deliver(&mut s, now, FULL);
-            acks(&mut s, now, &mut peers);
-            assert_eq!(peers[0].width(), 2 << 20, "lost a scalar reader's vote");
+            r.now += ms(200);
+            r.recv(1, 1448, false, true);
+            r.recv(2, 1448, false, true);
+            assert_eq!(r.step(0, FULL), 2 << 20);
         }
     }
 
     #[test]
-    fn a_single_segment_with_gso_metadata_stays_scalar() {
-        let (mut s, mut peers, now) = saturated_pair();
-        peers[2].send(&mut s, now, 1448, true);
-        s.tcp_consume_rx(peers[2].id, 1448).unwrap();
-        acks(&mut s, now, &mut peers);
-        assert_eq!(peers[2].width(), 65535 & !63, "single segment enrolled");
-    }
-
-    #[test]
-    fn reset_returns_credit_before_buffered_reads_and_drain_cannot_regrow() {
-        let (mut s, mut peers, now) = saturated_pair();
-        let p = &mut peers[0];
-        p.send(&mut s, now, FULL, true);
-        let id = p.id;
-        assert_eq!(s.receive(now, &p.packet(RST, &[])), Rx::Consumed);
-        assert_eq!(s.tcp_state(id), Some(TcpState::Closed));
-        #[cfg(feature = "fuzz-checks")]
-        s.check();
-        peers[2].deliver(&mut s, now, FULL);
-        acks(&mut s, now, &mut peers);
-        assert!(peers[2].width() > CHUNK, "reset retained credit");
-        drain_reset(&mut s, id, MAX);
-    }
-
-    #[test]
-    fn reset_without_gro_cap_cannot_reopen_the_window() {
-        let now = Instant::now();
-        let mut cfg = transparent();
-        cfg.tcp_chunk = Some(CHUNK as usize);
-        let mut s = Stack::new(cfg, now);
-        let mut peer = Peer::open(&mut s, 0, now);
-        let now = now + ms(1);
-        peer.send(&mut s, now, FULL, true);
-        assert_eq!(s.receive(now, &peer.packet(RST, &[])), Rx::Consumed);
-        assert_eq!(s.tcp_state(peer.id), Some(TcpState::Closed));
-        drain_reset(&mut s, peer.id, 65535);
-    }
-
-    fn drain_reset(s: &mut Stack, id: FlowId, initial: u32) {
-        s.take_tx_wakeup();
-        let mut buf = vec![0; FULL as usize];
-        assert_eq!(s.tcp_read(id, &mut buf), Ok(FULL as usize));
-        assert!(buf.iter().all(|&b| b == 9));
-        assert_eq!(s.tcp_read(id, &mut buf), Err(StreamError::Reset));
-        let remaining = (initial - FULL).next_multiple_of(CHUNK);
-        assert_eq!(
-            s.tcp_stats(id).unwrap().receive_committed,
-            remaining as usize,
-            "closed drain grew the window"
-        );
-        assert!(
-            !s.take_tx_wakeup(),
-            "closed drain scheduled a window update"
-        );
-        #[cfg(feature = "fuzz-checks")]
-        s.check();
-    }
-
-    #[test]
-    fn abort_returns_credit_before_the_reset_is_transmitted() {
-        let (mut s, mut peers, now) = saturated_pair();
-        let id = peers[0].id;
-        s.tcp_abort(id);
-        assert!(s.tcp_retained(id));
-        #[cfg(feature = "fuzz-checks")]
-        s.check();
-        peers[2].deliver(&mut s, now, FULL);
-        let credit = s.tcp_stats(peers[2].id).unwrap().receive_committed;
-        assert!(credit > CHUNK as usize, "pending reset retained credit");
-        assert!(
-            drain(&mut s, now, TCP_TSO)
-                .iter()
-                .any(|(_, p)| p.dst == peers[0].src && p.h.flags & RST != 0)
-        );
-        assert!(!s.tcp_retained(id));
-        #[cfg(feature = "fuzz-checks")]
-        s.check();
+    fn closed_rst_releases_credit_without_regrowing_window() {
+        for (cap, init) in [(Some(6 << 20), MAX), (None, 65535)] {
+            let mut r = Rig::new(cap, MAX, if cap.is_some() { 3 } else { 1 }, false);
+            if cap.is_some() {
+                r.grow(0..2, 120);
+            }
+            let id = r.p[0].id;
+            r.recv(0, FULL, true, false);
+            assert_eq!(r.s.receive(r.now, &r.pkt(0, RST, &[])), Rx::Consumed);
+            assert_eq!(r.s.tcp_state(id), Some(TcpState::Closed));
+            r.check();
+            if cap.is_some() {
+                assert!(r.step(2, FULL) > CHUNK);
+            }
+            r.s.take_tx_wakeup();
+            let mut buf = vec![0; FULL as usize];
+            assert_eq!(r.s.tcp_read(id, &mut buf), Ok(FULL as usize));
+            assert!(buf.iter().all(|&b| b == 9));
+            assert_eq!(r.s.tcp_read(id, &mut buf), Err(StreamError::Reset));
+            let rem = (init - FULL).next_multiple_of(CHUNK) as usize;
+            assert_eq!(r.s.tcp_stats(id).unwrap().receive_committed, rem);
+            assert!(!r.s.take_tx_wakeup());
+            r.check();
+        }
     }
 }

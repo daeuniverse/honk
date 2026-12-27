@@ -634,93 +634,66 @@ fn tun_chunk_promotion_preserves_shard_admission() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn gro_window(scope: &PacketScope, readers: u16) -> u32 {
-    use super::tests::segment_with_options;
-    use honk_netstack::wire::{self, tcp};
-    use honk_netstack::{Csum, GsoKind, GsoRx};
-    use std::time::Duration;
-
-    let mut inner = scope.0.protocol().unwrap();
-    let stack = inner.stack.as_mut().unwrap();
-    stack.set_accepting(true);
-    let mut now = Instant::now();
-    let meta = RxMeta {
+#[test]
+fn tun_and_xdp_gro_window_caps() {
+    use super::tests::{decode_packet, segment_with_options as seg};
+    use honk_netstack::{Csum, GsoKind, GsoRx, wire::tcp};
+    const GSO: RxMeta = RxMeta {
         csum: Csum::Valid,
         gso: Some(GsoRx {
             kind: GsoKind::Tcp,
             size: 1460,
         }),
     };
-    let pull = |stack: &mut Stack, at| {
-        let mut buf = [0; 1500];
-        let n = stack.poll_transmit(at, &mut buf).unwrap();
-        let ip = wire::parse_ip(&buf[..n]).unwrap();
-        tcp::parse(&buf[ip.payload]).unwrap().0
-    };
-    let data = vec![0; 60 << 10];
-    let mut window = 0;
-    for i in 0..readers {
-        let client = SocketAddr::from(([192, 0, 2, 1], 40000 + i));
-        let opts = tcp::Options {
-            wscale: Some(7),
-            ..Default::default()
-        };
-        let syn = segment_with_options(client, 0, 0, tcp::SYN, &[], opts);
-        let (rx, _) = stack.receive_reported(
-            &syn,
-            ReceiveOptions::new(now, RxMeta::VERIFY).with_realm(now, &mut |_| true),
-            |_, _| true,
-        );
-        assert_eq!(rx, Rx::Consumed);
-        let id = stack.poll_accept().unwrap().id;
-        stack.tcp_accept(id, AcceptOpts::default()).unwrap();
-        let synack = pull(stack, now);
-        let ack = synack.seq.wrapping_add(1);
-        let mut seq = 1;
-        // Keep earlier readers active, then read over 4 MiB on the last one
-        // before advancing past the initial receive RTT to trigger autotuning.
-        let last_turn = if i + 1 == readers { 72 } else { 0 };
-        for turn in 0..=last_turn {
-            if turn == 72 {
-                now += Duration::from_millis(110);
+    let gro_win = |scope: &PacketScope, readers: u16| {
+        let mut inner = scope.0.protocol().unwrap();
+        let st = inner.stack.as_mut().unwrap();
+        st.set_accepting(true);
+        let (mut now, data, mut win, mut buf) = (Instant::now(), vec![0; 60 << 10], 0, [0; 1500]);
+        for i in 0..readers {
+            let c = SocketAddr::from(([192, 0, 2, 1], 40000 + i));
+            let opt = tcp::Options {
+                wscale: Some(7),
+                ..Default::default()
+            };
+            let mut ok = |_| true;
+            let ro = ReceiveOptions::new(now, RxMeta::VERIFY).with_realm(now, &mut ok);
+            let syn = seg(c, 0, 0, tcp::SYN, &[], opt);
+            assert_eq!(st.receive_reported(&syn, ro, |_, _| true).0, Rx::Consumed);
+            let id = st.poll_accept().unwrap().id;
+            st.tcp_accept(id, AcceptOpts::default()).unwrap();
+            let n = st.poll_transmit(now, &mut buf).unwrap();
+            let sa = decode_packet(&buf[..n]).0;
+            let (ack, mut seq) = (sa.seq.wrapping_add(1), 1);
+            for turn in 0..=if i + 1 == readers { 72 } else { 0 } {
+                if turn == 72 {
+                    now += std::time::Duration::from_millis(110);
+                }
+                let p = seg(c, seq, ack, tcp::ACK, &data, Default::default());
+                st.receive_reported(&p, ReceiveOptions::new(now, GSO), |_, _| true);
+                st.tcp_consume_rx(id, data.len()).unwrap();
+                seq += data.len() as u32;
+                let n = st.poll_transmit(now, &mut buf).unwrap();
+                let r = decode_packet(&buf[..n]).0;
+                assert_eq!(r.ack, seq);
+                win = u32::from(r.window) << sa.options.wscale.unwrap();
             }
-            let packet =
-                segment_with_options(client, seq, ack, tcp::ACK, &data, Default::default());
-            stack.receive_reported(&packet, ReceiveOptions::new(now, meta), |_, _| true);
-            stack.tcp_consume_rx(id, data.len()).unwrap();
-            seq += data.len() as u32;
-            let reply = pull(stack, now);
-            assert_eq!(reply.ack, seq);
-            window = u32::from(reply.window) << synack.options.wscale.unwrap();
         }
+        win
+    };
+    let (b, cc) = (MemoryBudget::new(3 << 30), CongestionControl::Cubic);
+    for q in [1, 2] {
+        let (r, _o) = capture_tun_realm(1500, q, TxCaps::ALL, cc, &b).unwrap();
+        assert!(r.owners().iter().all(|s| gro_win(s, 1) == 6 << 20));
     }
-    window
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn tun_queues_limit_gro_window_growth() {
-    let budget = MemoryBudget::new(1 << 30);
-    for queues in [1, 2] {
-        let (realm, _owners) =
-            capture_tun_realm(1500, queues, TxCaps::ALL, CongestionControl::Cubic, &budget)
-                .unwrap();
-        for scope in realm.owners() {
-            assert_eq!(gro_window(scope, 1), 6 << 20, "{queues} TUN queues");
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn only_private_tun_shares_gro_credit_on_xdp() {
-    let budget = MemoryBudget::new(3 << 30);
-    let cfg = auxiliary::config(1500, CongestionControl::Cubic, &budget).unwrap();
-    assert_eq!(cfg.tcp_gro_flight_cap, Some(6 << 20));
-    // The private pool cannot fund a full 6 MiB after floors. Two active
-    // readers make the 3 MiB fair share observable below the memory limit.
-    let (scope, _owner) = auxiliary_scope(1500, CongestionControl::Cubic, &budget).unwrap();
-    assert_eq!(gro_window(&scope, 2), 3 << 20, "private TUN share");
-    let (realm, _owners) = capture_realm(1500, 1, 16, 1, 1, &budget).unwrap();
-    assert_eq!(gro_window(&realm.owners()[0], 1), 8 << 20, "physical XDP");
+    assert_eq!(
+        auxiliary::config(1500, cc, &b).unwrap().tcp_gro_flight_cap,
+        Some(6 << 20)
+    );
+    let (aux, _ao) = auxiliary_scope(1500, cc, &b).unwrap();
+    let (xdp, _xo) = capture_realm(1500, 1, 16, 1, 1, &b).unwrap();
+    assert_eq!(
+        (gro_win(&aux, 2), gro_win(&xdp.owners()[0], 1)),
+        (3 << 20, 8 << 20)
+    );
 }
