@@ -28,7 +28,6 @@ fn retire_udp_incarnation(
 fn attach_wan(backend: &mut RealEbpfBackend, interface: &str) {
     load_classifier(backend, "wan_egress_l2");
     let interface = std::ffi::CString::new(interface).unwrap();
-    aya::programs::tc::qdisc_add_clsact(&interface).unwrap();
     let program: &mut SchedClassifier = backend
         .bpf_mut()
         .unwrap()
@@ -36,7 +35,15 @@ fn attach_wan(backend: &mut RealEbpfBackend, interface: &str) {
         .unwrap()
         .try_into()
         .unwrap();
-    program.attach(&interface, TcAttachType::Egress).unwrap();
+    program
+        .attach(
+            &interface,
+            TcAttach::Tcx {
+                attach_type: TcAttachType::Egress,
+                order: LinkOrder::default(),
+            },
+        )
+        .unwrap();
 }
 
 // The main table blackholes these destinations. Only the rule-mark table

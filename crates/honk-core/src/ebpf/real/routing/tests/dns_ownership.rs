@@ -5,7 +5,9 @@ use crate::ebpf::{EbpfBackend, PolicyBackend};
 use crate::routing::Router;
 use aya::Pod;
 use aya::maps::{Array, HashMap};
-use aya::programs::{ProgramError, SchedClassifier, TcAttachType, TestRun, TestRunOptions};
+use aya::programs::{
+    LinkOrder, ProgramError, SchedClassifier, TcAttach, TcAttachType, TestRun, TestRunOptions,
+};
 use aya_ebpf_bindings::bindings::__sk_buff;
 use honk_config::routing::RoutingCondition;
 use honk_config::types::DialMode;

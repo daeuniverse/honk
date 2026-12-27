@@ -935,7 +935,6 @@ fn ndp_redirect_l3_on_real_tun() {
         let mut incoming = tun("honk-in", "fd43::1/64");
         std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
         let mut fixture = Fixture::load();
-        aya::programs::tc::qdisc_add_clsact(c"honk-out").unwrap();
         let program: &mut SchedClassifier = fixture
             .bpf
             .program_mut("lan_egress_l3")
@@ -943,7 +942,13 @@ fn ndp_redirect_l3_on_real_tun() {
             .try_into()
             .unwrap();
         let link = program
-            .attach(c"honk-out", aya::programs::TcAttachType::Egress)
+            .attach(
+                c"honk-out",
+                aya::programs::TcAttach::Tcx {
+                    attach_type: aya::programs::TcAttachType::Egress,
+                    order: aya::programs::LinkOrder::default(),
+                },
+            )
             .unwrap();
         let socket = socket2::Socket::new(
             socket2::Domain::IPV6,
@@ -1003,7 +1008,13 @@ fn ndp_redirect_l3_on_real_tun() {
             .try_into()
             .unwrap();
         let link = program
-            .attach(c"honk-out", aya::programs::TcAttachType::Egress)
+            .attach(
+                c"honk-out",
+                aya::programs::TcAttach::Tcx {
+                    attach_type: aya::programs::TcAttachType::Egress,
+                    order: aya::programs::LinkOrder::default(),
+                },
+            )
             .unwrap();
         message[0] = 137;
         match socket.send_to(&message, &SocketAddr::new(destination.into(), 0).into()) {

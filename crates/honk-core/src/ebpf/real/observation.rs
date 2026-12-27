@@ -74,8 +74,8 @@ impl RealEbpfBackend {
         // so those required hooks stay unchecked and `hooks` stays unknown.
         let owned = self.bindings.owned();
         if owned.is_empty()
-            && self.cgroup_sock_links.is_empty()
-            && self.cgroup_sock_addr_links.is_empty()
+            && self.cgroup_links.is_empty()
+            && self.tcp_proof_link.is_none()
             && self.dae0_ingress_link.is_none()
             && self.dae0peer_ingress_link.is_none()
             && self.sk_lookup_link.is_none()
@@ -111,10 +111,11 @@ impl RealEbpfBackend {
             result.record_error(DatapathObservationError::Limit);
         }
         // Every hook the real datapath owns is required: the configured TCX
-        // hooks, the cgroup hooks when cgroup v2 is present, and dae0_ingress,
-        // dae0peer_ingress and tproxy_sk_lookup, which startup always attaches.
+        // hooks, the cgroup hooks (identity capture and TCP child proof), and
+        // dae0_ingress, dae0peer_ingress and tproxy_sk_lookup, which startup
+        // always attaches.
         let required =
-            owned.len() + self.cgroup_sock_links.len() + self.cgroup_sock_addr_links.len() + 3;
+            owned.len() + self.cgroup_links.len() + usize::from(self.tcp_proof_link.is_some()) + 3;
         result.verify_required_hooks(required);
         result.checked_at = std::time::SystemTime::now();
         result

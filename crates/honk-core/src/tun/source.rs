@@ -259,6 +259,7 @@ impl Source {
         self.reader.close_after_release();
         self.receipt.retire_pins(&self.pins)?;
         self.object.links.clear();
+        self.object.cgroup_links.clear();
         self.receipt.finish()?;
         self.state = State::Finished;
         // Deferred kernel release is not a synchronous allocation refund.
