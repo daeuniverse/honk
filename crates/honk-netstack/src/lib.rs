@@ -6,8 +6,8 @@
 //! stack-owned rings, so a driver may recycle any buffer as soon as a call returns.
 //!
 //! TCP supports active open (including simultaneous open), SACK/DSACK, timestamps,
-//! scaled/autotuned receive windows, CUBIC with HyStart++ and PRR (default) or opt-in
-//! BBRv3 (see [`Config::congestion_control`]), RACK-TLP loss detection,
+//! scaled/autotuned receive windows, BBRv3 (default, see [`Config::congestion_control`])
+//! or opt-in CUBIC with HyStart++ and PRR, RACK-TLP loss detection,
 //! spurious-loss undo (DSACK, Eifel, F-RTO), pacing, delayed ACKs, RTO and zero-window
 //! probes. In [`Mode::Endpoint`] (the default) there is no listen API, IP reassembly or ICMP
 //! emission; ECN and urgent data are never supported. See "Transparent termination" below.

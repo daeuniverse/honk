@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    Config, ConnectError, DropReason, FlowId, Ready, Rx, Stack, StreamError, TcpState, UdpError,
+    Config, CongestionControl, ConnectError, DropReason, FlowId, Ready, Rx, Stack, StreamError,
+    TcpState, UdpError,
 };
 
 use super::packet::{checksum, pattern};
@@ -360,8 +361,10 @@ fn cumulative_ack_releases_buffer_and_rearms_writable_after_would_block() {
 
 #[test]
 fn newreno_third_duplicate_ack_retransmits_first_loss() {
+    let mut cfg = config();
+    cfg.congestion_control = CongestionControl::Cubic;
     let mut now = Instant::now();
-    let mut stack = Stack::new(config(), now);
+    let mut stack = Stack::new(cfg, now);
     let peer = open(&mut stack, &mut now, remote(false), false, false);
     let bytes = pattern(10 * usize::from(MSS));
     assert_eq!(stack.tcp_write(peer.id, &bytes), Ok(bytes.len()));
@@ -384,8 +387,10 @@ fn newreno_third_duplicate_ack_retransmits_first_loss() {
 
 #[test]
 fn newreno_partial_ack_retransmits_next_hole_and_full_ack_exits_once() {
+    let mut cfg = config();
+    cfg.congestion_control = CongestionControl::Cubic;
     let mut now = Instant::now();
-    let mut stack = Stack::new(config(), now);
+    let mut stack = Stack::new(cfg, now);
     let peer = open(&mut stack, &mut now, remote(false), false, false);
     let bytes = pattern(5000);
     assert_eq!(stack.tcp_write(peer.id, &bytes), Ok(bytes.len()));

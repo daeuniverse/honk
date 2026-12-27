@@ -878,8 +878,7 @@ impl<'a> WireOptions<'a> {
                 wire.wg_keepalive = config.persistent_keepalive;
                 wire.wg_reserved = config.reserved;
                 wire.wg_allowed_ips = Some(&config.allowed_ips);
-                wire.wg_tcp_congestion_control = (config.tcp_congestion_control
-                    != TcpCongestionControl::Cubic)
+                wire.wg_tcp_congestion_control = (!config.tcp_congestion_control.is_default())
                     .then_some(config.tcp_congestion_control);
                 wire.network = config.network.as_deref();
             }

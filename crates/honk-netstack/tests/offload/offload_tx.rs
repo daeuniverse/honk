@@ -7,7 +7,8 @@ use crate::offload_common::*;
 use honk_netstack::wire::tcp::{self, ACK, FIN, PSH};
 use honk_netstack::wire::{self, PROTO_TCP, PROTO_UDP};
 use honk_netstack::{
-    Config, GsoKind, Rx, Stack, StreamError, TcpState, Transmit, TxCaps, TxCsum, UdpError,
+    Config, CongestionControl, GsoKind, Rx, Stack, StreamError, TcpState, Transmit, TxCaps, TxCsum,
+    UdpError,
 };
 
 struct Bulk {
@@ -118,14 +119,14 @@ fn pump(c: &mut Conn, total: usize, rtt: Duration) -> Bulk {
             );
             let segs = check_packet(&t, &p);
             b.packets += 1;
-            if let Some(srtt) = stats.srtt {
-                // Two milliseconds at no more than twice cwnd/srtt, and never below two segments.
-                let rate = u128::from(stats.cwnd) * 2 * 1_000_000_000 / srtt.as_nanos().max(1);
-                let burst = (rate * 2_000_000 / 1_000_000_000) as usize;
+            if let Some(rate) = stats.pacing_rate {
+                // Two milliseconds at the current pacing rate, and never below two segments.
+                let burst = (u128::from(rate) * 2_000_000 / 1_000_000_000) as usize;
                 assert!(
                     p.payload.len() <= burst.max(2 * 1368),
-                    "{} bytes at srtt {srtt:?} cwnd {}",
+                    "{} bytes at pacing_rate {rate} srtt {:?} cwnd {}",
                     p.payload.len(),
+                    stats.srtt,
                     stats.cwnd
                 );
                 b.max_payload = b.max_payload.max(p.payload.len());
@@ -383,22 +384,30 @@ fn caps_off_is_byte_identical_to_poll_transmit() {
 
 #[test]
 fn the_first_flight_is_the_same_bytes_with_and_without_tso() {
-    let flight = |caps: TxCaps| {
-        let mut c = Conn::new(transparent());
-        c.caps = caps;
-        c.stack.tcp_write(c.id, &pattern(200_000, 1)).unwrap();
-        let out = c.drain();
-        let bytes: usize = out.iter().map(|(_, p)| p.payload.len()).sum();
-        (bytes, out.len())
-    };
-    let (plain, plain_packets) = flight(TxCaps::NONE);
-    let (tso, tso_packets) = flight(TCP_TSO);
-    assert_eq!(
-        plain, tso,
-        "TSO changes packaging, not what the windows allow"
-    );
-    // At the handshake RTT of 5 ms the first bucket holds 8 MSS, in two 1 ms runs.
-    assert_eq!((plain, plain_packets, tso_packets), (8 * 1368, 8, 2));
+    for (cc, expected) in [
+        // At the 5 ms handshake RTT, BBR Startup paces 2.77 * IW / 5 ms -> full 10-MSS IW in two 1 ms runs.
+        (CongestionControl::Bbr, (10 * 1368, 10, 2)),
+        // CUBIC paces 2.0 * IW / 5 ms -> 8 MSS in two 1 ms runs.
+        (CongestionControl::Cubic, (8 * 1368, 8, 2)),
+    ] {
+        let flight = |caps: TxCaps| {
+            let mut cfg = transparent();
+            cfg.congestion_control = cc;
+            let mut c = Conn::new(cfg);
+            c.caps = caps;
+            c.stack.tcp_write(c.id, &pattern(200_000, 1)).unwrap();
+            let out = c.drain();
+            let bytes: usize = out.iter().map(|(_, p)| p.payload.len()).sum();
+            (bytes, out.len())
+        };
+        let (plain, plain_packets) = flight(TxCaps::NONE);
+        let (tso, tso_packets) = flight(TCP_TSO);
+        assert_eq!(
+            plain, tso,
+            "TSO changes packaging, not what the windows allow ({cc:?})"
+        );
+        assert_eq!((plain, plain_packets, tso_packets), expected, "{cc:?}");
+    }
 }
 
 #[test]

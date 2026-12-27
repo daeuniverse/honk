@@ -76,7 +76,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒数；`0` 表示关闭 |
 | `wg_reserved` | byte[3]? | null | WARP 客户端标识；driver 将其保留在报文头第 1–3 字节；全零等同于省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/来源前缀；派生身份前掩码主机位、排序并去重；显式空列表会拒绝 |
-| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道内 TCP 拥塞控制：`cubic`（默认，序列化时省略）或 `bbr`（BBRv3，不含 ECN）。仅 WireGuard 支持；其他协议会告警并剥离。不参与节点身份派生；热重载修改该字段会替换活动隧道且不计为节点失败。 |
+| `wg_tcp_congestion_control` | string? | `bbr`（省略） | 隧道内 TCP 拥塞控制：`bbr`（默认，不含 ECN 的 BBRv3，序列化时省略）或 `cubic`。仅 WireGuard 支持；其他协议会告警并剥离。不参与节点身份派生；热重载修改该字段会替换活动隧道且不计为节点失败。 |
 | `mark` | u32? | `null` | 结构化模型中的出站 `SO_MARK`；不是 dae 分享链接查询参数。 |
 | `tags` | string[] | `[]` | 分类元数据；不是 dae 分享链接查询参数。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 导入与运行时归属元数据。 |
@@ -879,7 +879,7 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 | `reserved` | `wg_reserved` | `client_id`、`client-id`；三个逗号分隔的十进制字节，或解码后恰好三个字节的 base64 |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗号分隔 IP/CIDR，省略时默认两个全路由前缀 |
 | `udp` | `network` | `1`/`true` 允许，`0`/`false` 关闭；若同时给出数据包 `network` 则必须一致 |
-| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不区分大小写的 `cubic`（默认，编码分享链接时省略）或 `bbr` |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不区分大小写的 `bbr`（默认，编码分享链接时省略）或 `cubic` |
 
 WireGuard query 别名忽略 ASCII 大小写。缺少本地地址时不会编造地址。URI `peers` payload 与 AmneziaWG 线协议混淆参数不受支持，不会静默降级。端点使用既有 Node host/port 字段。Mihomo `peers` 与 sing-box endpoint 映射见[订阅参考](./subscription.md)。
 

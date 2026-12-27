@@ -76,7 +76,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `wg_keepalive` | u16? | null | Persistent keepalive seconds; `0` disables it |
 | `wg_reserved` | byte[3]? | null | WARP client identifier; the driver preserves it in header bytes 1–3; all-zero means absent |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | Single-peer destination/source prefixes; mask host bits, sort and deduplicate before identity; an explicit empty list rejects |
-| `wg_tcp_congestion_control` | string? | `cubic` (omitted) | Inner TCP congestion control: `cubic` (default, omitted from serialized output) or `bbr` (BBRv3, excluding ECN). WireGuard-only; stripped with a warning on other protocols. Excluded from node identity; changing it replaces the live WireGuard tunnel on hot reload without counting as a node failure. |
+| `wg_tcp_congestion_control` | string? | `bbr` (omitted) | Inner TCP congestion control: `bbr` (default, BBRv3 excluding ECN, omitted from serialized output) or `cubic`. WireGuard-only; stripped with a warning on other protocols. Excluded from node identity; changing it replaces the live WireGuard tunnel on hot reload without counting as a node failure. |
 | `mark` | u32? | `null` | Structured-model outbound `SO_MARK`; not a dae share-link query. |
 | `tags` | string[] | `[]` | Classification metadata; not a dae share-link query. |
 | `subscription_id` / `group_id` | UUID? | `null` | Import and runtime ownership metadata. |
@@ -893,7 +893,7 @@ Both `wireguard://` and `wg://` accept the v2rayN-style private key in userinfo 
 | `reserved` | `wg_reserved` | `client_id`, `client-id`; exactly three comma-separated decimal bytes or base64-decoded bytes |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`, `allowed-ips`; comma-separated IPs/CIDRs, omission defaults to both full routes |
 | `udp` | `network` | `1`/`true` permits, `0`/`false` disables; an explicit packet `network` must agree |
-| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`; case-insensitive `cubic` (default, omitted when encoding share links) or `bbr` |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`; case-insensitive `bbr` (default, omitted when encoding share links) or `cubic` |
 
 WireGuard query aliases are ASCII case-insensitive. No local address is invented when missing. `peers` URI payloads and AmneziaWG wire-obfuscation parameters are unsupported rather than silently downgraded. Endpoint hosts use the existing Node host/port fields. See the [subscription reference](./subscription.md) for Mihomo `peers` and sing-box endpoint mappings.
 

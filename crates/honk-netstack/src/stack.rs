@@ -34,9 +34,9 @@ pub use transmit_iov::IovTransmit;
 /// Sender-side TCP congestion control, for both active and passive opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CongestionControl {
-    #[default]
     Cubic,
     /// BBRv3 (draft-ietf-ccwg-bbr-07). Adds one fixed-size allocation per TCP flow.
+    #[default]
     Bbr,
 }
 
@@ -81,7 +81,7 @@ pub struct Config {
 impl Config {
     pub fn new(secret: [u8; 32]) -> Config {
         Config {
-            congestion_control: CongestionControl::Cubic,
+            congestion_control: CongestionControl::default(),
             mtu: 1420,
             local_v4: None,
             local_v6: None,

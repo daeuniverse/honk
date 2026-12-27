@@ -1051,7 +1051,7 @@ fn xdp_and_tc_tcp_congestion_control_contract() {
     assert_eq!(omitted.xdp().unwrap().tcp_congestion_control, None);
     assert_eq!(
         omitted.xdp().unwrap().effective_tcp_congestion_control(),
-        Cubic
+        Bbr
     );
     assert!(
         serde_json::to_value(&omitted).unwrap()["xdp"]
@@ -1080,8 +1080,8 @@ fn xdp_and_tc_tcp_congestion_control_contract() {
             toml::from_str(&toml::to_string(&dae).unwrap()).unwrap(),
         ] {
             assert_eq!(dec, dae);
-            assert_eq!(omitted.same_device_setup(&dec), exp == Cubic);
-            assert_eq!(dec.same_device_setup(&omitted), exp == Cubic);
+            assert_eq!(omitted.same_device_setup(&dec), exp == Bbr);
+            assert_eq!(dec.same_device_setup(&omitted), exp == Bbr);
         }
     }
 
@@ -1089,7 +1089,7 @@ fn xdp_and_tc_tcp_congestion_control_contract() {
         xdp("lan: eth0\ntcp_congestion_control: cubic"),
         xdp("lan: eth0\ntcp_congestion_control: bbr"),
     );
-    assert!(omitted.same_device_setup(&cubic) && cubic.same_device_setup(&omitted));
+    assert!(omitted.same_device_setup(&bbr) && bbr.same_device_setup(&omitted));
     assert!(!cubic.same_device_setup(&bbr) && !bbr.same_device_setup(&cubic));
 
     for bad in ["reno", "bbrv3", "CUBIC", "BBR", ""] {

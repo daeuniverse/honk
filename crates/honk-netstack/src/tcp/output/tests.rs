@@ -73,6 +73,10 @@ impl Packet {
 
 impl Rig {
     fn new() -> Self {
+        Self::new_with(crate::CongestionControl::default())
+    }
+
+    fn new_with(cc: crate::CongestionControl) -> Self {
         let now = Instant::now();
         let tuple = FourTuple {
             local: "192.0.2.1:40000".parse().unwrap(),
@@ -80,6 +84,7 @@ impl Rig {
         };
         let mut cfg = Config::new([1; 32]);
         cfg.tcp_chunk = Some(TRANSPARENT_CHUNK);
+        cfg.congestion_control = cc;
         let t = Tcb::new(tuple, &cfg, now, now, 100, 200);
         let budget = MemoryBudget::new(1024 * 1024);
         let mut pool = Pool::new(64)
@@ -96,7 +101,11 @@ impl Rig {
     }
 
     fn established() -> Self {
-        let mut rig = Self::new();
+        Self::established_with(crate::CongestionControl::default())
+    }
+
+    fn established_with(cc: crate::CongestionControl) -> Self {
+        let mut rig = Self::new_with(cc);
         let t = &mut rig.t;
         t.state = TcpState::Established;
         t.syn_due = false;
@@ -263,7 +272,7 @@ impl Rig {
 
 #[test]
 fn new_data_retries_with_the_same_pacing_and_idle_restart() {
-    let mut rig = Rig::established();
+    let mut rig = Rig::established_with(crate::CongestionControl::Cubic);
     let data = [23; 1001];
     rig.write(&data);
     rig.t.rtt.sample(Duration::from_millis(10));
@@ -560,7 +569,11 @@ fn standalone_fin_retries_with_its_sequence_slot_held() {
 fn pacing_maintenance_arms_one_wakeup_and_quiesces_until_it_fires() {
     let mut rig = Rig::established();
     rig.t.peer_mss = 512;
-    rig.t.rtt.sample(Duration::from_millis(300));
+    let rtt = Duration::from_millis(300);
+    rig.t.rtt.sample(rtt);
+    if let Cc::Bbr(b) = &mut rig.t.cc {
+        b.established(0, Some(rtt), false);
+    }
     let data = [16; 1000];
     rig.write(&data);
     rig.send_contiguous();

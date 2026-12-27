@@ -76,7 +76,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒數；`0` 關閉 |
 | `wg_reserved` | byte[3]? | null | WARP 用戶端識別碼；驅動程式將它保留在封包標頭第 1–3 位元組；全零視同省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/來源前綴；派生身分前遮罩主機位元、排序並去重；明確空清單會遭拒 |
-| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道內 TCP 壅塞控制：`cubic`（預設，序列化時省略）或 `bbr`（BBRv3，不含 ECN）。僅 WireGuard 支援；其他協定會發出警告並剝離。不參與節點身分派生；熱重新載入變更此欄位會取代使用中隧道，不計為節點失敗。 |
+| `wg_tcp_congestion_control` | string? | `bbr`（省略） | 隧道內 TCP 壅塞控制：`bbr`（預設，不含 ECN 的 BBRv3，序列化時省略）或 `cubic`。僅 WireGuard 支援；其他協定會發出警告並剝離。不參與節點身分派生；熱重新載入變更此欄位會取代使用中隧道，不計為節點失敗。 |
 | `mark` | u32? | `null` | 結構化模型中的出站 `SO_MARK`；不是 dae 分享連結查詢參數。 |
 | `tags` | string[] | `[]` | 分類後設資料；不是 dae 分享連結查詢參數。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 匯入與執行時歸屬後設資料。 |
@@ -878,7 +878,7 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 | `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
 | `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
-| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不分大小寫的 `cubic`（預設，編碼分享連結時省略）或 `bbr` |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不分大小寫的 `bbr`（預設，編碼分享連結時省略）或 `cubic` |
 
 WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
 

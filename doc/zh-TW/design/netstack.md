@@ -100,6 +100,6 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 堆疊只計入目前與前一個 200 ms 時段。連線加入後，即使只從一般封包讀取少量資料，也會延續分配資格。依序收到對端 FIN 或進入 `Closed` 時立即歸還額度，不必等到送出 RST。關閉後讀完緩衝區的資料不會重新擴充視窗。Endpoint 連線不參與分配。`tests/offload/offload_memory.rs` [驗證](../../en/design/netstack.md#validation)有無共用上限、封包長度突變、單一區段、一般封包讀取與連線重設時的額度。
 
-傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 CUBIC（RFC 9438 + HyStart++），可選用 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN）。`Cc::Bbr(Box<Bbr>)` 僅在啟用 BBR 時為每條 TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），維持預設 CUBIC 的 `Tcb` 大小與閒置 RSS 零回退。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
+傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN），可選用 CUBIC（RFC 9438 + HyStart++）。`Cc::Bbr(Box<Bbr>)` 為每條 BBR TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），而選用 CUBIC 則維持內聯且零額外堆積配置。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
 
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。

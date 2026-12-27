@@ -215,12 +215,12 @@ impl Peer {
 fn boxed_only_once_and_funded_per_admissible_flow() {
     assert!(size_of::<Cc>() == 88 && size_of::<Tcb>() <= 1016 && size_of::<Bbr>() <= 256);
     let mut cfg = Config::new([1; 32]);
-    assert_eq!(cfg.congestion_control, CongestionControl::Cubic);
+    assert_eq!(cfg.congestion_control, CongestionControl::Bbr);
     (cfg.shared_budget, cfg.max_flows) = (Some(MemoryBudget::new(32 << 20)), 5);
     let now = Instant::now();
-    let cubic = Stack::new_accounted(cfg.clone(), now, 12).unwrap();
-    cfg.congestion_control = CongestionControl::Bbr;
-    let bbr = Stack::new_accounted(cfg, now, 12).unwrap();
+    let bbr = Stack::new_accounted(cfg.clone(), now, 12).unwrap();
+    cfg.congestion_control = CongestionControl::Cubic;
+    let cubic = Stack::new_accounted(cfg, now, 12).unwrap();
     let d = bbr.overhead_reserved() - cubic.overhead_reserved();
     assert_eq!(d, 5 * size_of::<Bbr>());
     let mut cc = Cc::new(CongestionControl::Bbr, 1460, 1);
