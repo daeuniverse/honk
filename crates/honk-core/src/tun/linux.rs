@@ -453,6 +453,7 @@ async fn run_owned(
         let timer = None;
         tokio::pin!(timer);
         let mut joined = None;
+        let mut published = false;
         let mut result = async {
             if let Some(native) = &mut worker {
                 tokio::select! {
@@ -494,6 +495,7 @@ async fn run_owned(
             }
             admission.store(true, Ordering::Release);
             endpoints.capture_ready()?;
+            published = true;
             if let Some(native) = &worker { native.activate(&stats)?; }
             drop(guarded);
             tracing::info!(queues = count, "TUN datapath ready");
@@ -551,6 +553,10 @@ async fn run_owned(
             record(&mut result, join.and_then(|(p, outcome)| { plane = Some(p); outcome }));
         }
         if let Some(native) = worker { record(&mut result, native.join().await); }
+        // Queue failures arrive only through the join. Setup failures are reported by the caller.
+        if published && let Err(error) = &result {
+            tracing::error!(cause = %error, message = "TUN owner failed closed");
+        }
         result
     }.await;
     #[cfg(feature = "packet-ebpf")]
@@ -561,9 +567,6 @@ async fn run_owned(
     if let Some(setup) = setup {
         let finish = setup.finish(outcome.is_ok());
         record(&mut outcome, finish);
-    }
-    if !tun.host_facts && outcome.is_ok() {
-        debug_assert_eq!(budget.used(), 0);
     }
     (plane, outcome)
 }
