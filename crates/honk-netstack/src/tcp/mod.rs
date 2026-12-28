@@ -611,6 +611,7 @@ impl Tcb {
 
     fn read_progress(&mut self, pool: &mut Pool, n: usize, now: Instant, old_window: u16) {
         let n = n as u32;
+        let prev_target = self.rcv_target;
         self.drs_copied = self.drs_copied.saturating_add(n);
         if now.saturating_duration_since(self.drs_time) >= self.rcv_rtt {
             self.rcv_target = self
@@ -624,6 +625,7 @@ impl Tcb {
             self.drs_copied = 0;
             self.drs_time = now;
         }
+        let drs_grew = self.rcv_target > prev_target;
         if self.available() == 0 && self.ooo.is_empty() {
             self.rx.compact(pool, self.committed_right);
         } else {
@@ -640,9 +642,16 @@ impl Tcb {
                 self.gro_round = pool.gro.join(self.rx_credit());
             }
             let right = self.wire_right(false);
+            let delta = right.wrapping_sub(self.last_adv_right);
+            let remaining = if seq::gt(self.last_adv_right, self.rcv_nxt) {
+                self.last_adv_right.wrapping_sub(self.rcv_nxt)
+            } else {
+                0
+            };
             if (old_window == 0 && self.wire_window(false) != 0)
                 || (seq::gt(right, self.last_adv_right)
-                    && right.wrapping_sub(self.last_adv_right) >= 2 * u32::from(self.local_mss))
+                    && delta >= 2 * u32::from(self.local_mss)
+                    && (drs_grew || delta >= remaining || remaining <= self.rcv_target / 2))
             {
                 self.ack_due |= WINDOW_UPDATE;
             }
