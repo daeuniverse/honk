@@ -681,7 +681,13 @@ impl Stack {
             slot.scheduled = None;
             let mut refreshed_tw = false;
             match slot.flow.as_mut() {
-                Some(Flow::Tcp(t)) => t.timer(now),
+                Some(Flow::Tcp(t)) => {
+                    t.timer(now);
+                    if t.sent.is_empty() {
+                        t.sent_retain = false;
+                        t.sent.shrink_idle(self.pool.at(now));
+                    }
+                }
                 Some(Flow::TimeWait(t)) if t.expiry <= now && !t.ack_due => {
                     self.table.remove(index);
                     self.purge_stale();

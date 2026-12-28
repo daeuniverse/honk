@@ -1410,11 +1410,14 @@ impl PacketDriver {
         let more = owner.dispatch(&self.scope, now);
         let now = owner.clock.max(now);
         let socket = if owner.inner.stack.is_some() {
-            let mut turn = owner.direct.begin_service().inspect_err(|_| {
-                if standalone {
-                    owner.turn = LocalTurn::Idle;
-                }
-            })?;
+            let mut turn = owner
+                .direct
+                .begin_service_with_caps(shared.cpu_tx_caps)
+                .inspect_err(|_| {
+                    if standalone {
+                        owner.turn = LocalTurn::Idle;
+                    }
+                })?;
             while let Some((id, publish)) = owner.direct.next_finished(
                 owner.inner.stack.as_mut().expect("live local stack"),
                 now,
@@ -1457,6 +1460,7 @@ impl PacketDriver {
                 }
                 publish();
             }
+            owner.direct.finish_service(&turn);
             let reply = (!owner.physical).then_some(TunReplyCtx {
                 inner: &mut owner.inner,
                 scope: &self.scope,

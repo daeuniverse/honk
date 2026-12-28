@@ -22,6 +22,15 @@ use std::time::{Duration, Instant};
 
 pub(crate) const TOKEN_DIRECT_BIT: u64 = 1 << 63;
 const BATCH: usize = 64;
+const TUN_TARGET_INFLIGHT: usize = 1 << 20;
+const TUN_WAVE_BYTES: usize = 500_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct DirectService {
+    pub(super) caps: honk_netstack::TxCaps,
+    pub(super) target_total: usize,
+    pub(super) competing: usize,
+}
 const READ_INTEREST: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
 const POISONED_WATCH_GENERATION: u32 = 0x00ff_ffff;
 const DRAIN: usize = 0;
@@ -55,9 +64,10 @@ impl Slot {
         index: usize,
         stack: &mut Stack,
         now: Instant,
+        service: DirectService,
     ) -> anyhow::Result<bool> {
         let pump = self.pump.as_mut().expect("active Direct socket");
-        let more = pump.drive(stack, now, self.epoll_et)?;
+        let more = pump.drive(stack, now, self.epoll_et, service)?;
         let arm_write = pump.wants_write_epoll() && !self.epoll_out_armed;
         // Level triggering rechecks ordinary short reads. Use edge triggering for
         // terminal and credit-blocked sockets, or when adding writable interest.
@@ -140,6 +150,11 @@ pub(crate) struct ServiceTurn {
     ready: usize,
     timers: usize,
     pub(crate) worked: bool,
+    active_bulk: usize,
+    download_budget: usize,
+    downloaded: usize,
+    budget_hit: bool,
+    service: DirectService,
 }
 
 pub(crate) struct DirectReactor {
@@ -154,6 +169,7 @@ pub(crate) struct DirectReactor {
     first: [Option<usize>; 2],
     last: [Option<usize>; 2],
     pub(in crate::control) standalone_tun: bool,
+    last_bulk_active: usize,
     closed: bool,
     _credit: MemoryReservation,
     watch_credit: Option<MemoryReservation>,
@@ -188,6 +204,7 @@ impl DirectReactor {
             first: [None; 2],
             last: [None; 2],
             standalone_tun: false,
+            last_bulk_active: 0,
             closed: false,
             _credit: credit,
             watch_credit: Some(watch_credit),
@@ -528,14 +545,46 @@ impl DirectReactor {
         Ok(turn.worked)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_service(&mut self) -> io::Result<ServiceTurn> {
+        self.begin_service_with_caps(honk_netstack::TxCaps::NONE)
+    }
+
+    pub(crate) fn begin_service_with_caps(
+        &mut self,
+        caps: honk_netstack::TxCaps,
+    ) -> io::Result<ServiceTurn> {
         self.epoll.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-        let ready = self.ready.len().min(BATCH);
+        let ready_len = self.ready.len();
+        let ready = ready_len.min(BATCH);
+        let competing = ready_len.max(self.last_bulk_active);
+        let tso = self.standalone_tun && competing >= 2 && (caps.tso4 || caps.tso6);
         Ok(ServiceTurn {
             ready,
             timers: BATCH,
             worked: ready != 0,
+            active_bulk: 0,
+            download_budget: if tso { TUN_WAVE_BYTES } else { usize::MAX },
+            downloaded: 0,
+            budget_hit: false,
+            service: DirectService {
+                caps: if tso {
+                    caps
+                } else {
+                    honk_netstack::TxCaps::NONE
+                },
+                target_total: TUN_TARGET_INFLIGHT,
+                competing,
+            },
         })
+    }
+
+    pub(crate) fn finish_service(&mut self, turn: &ServiceTurn) {
+        self.last_bulk_active = if turn.budget_hit {
+            self.ready.len()
+        } else {
+            turn.active_bulk
+        };
     }
 
     /// The caller closes and reaps the original flow before waking its completion task.
@@ -583,6 +632,7 @@ impl DirectReactor {
                 index,
                 stack,
                 now,
+                turn.service,
             );
             let pump = slot.pump.as_ref().expect("active Direct socket");
             let outcome = match result {
@@ -596,6 +646,17 @@ impl DirectReactor {
                         pump.progress.snapshot.upload,
                         pump.progress.snapshot.download,
                     );
+                    let downloaded = after.1.saturating_sub(before.1) as usize;
+                    if downloaded != 0 || (more && pump.is_bulk_download()) {
+                        turn.active_bulk += 1;
+                    }
+                    if downloaded != 0 {
+                        turn.downloaded = turn.downloaded.saturating_add(downloaded);
+                        if turn.downloaded >= turn.download_budget {
+                            turn.ready = 0;
+                            turn.budget_hit = true;
+                        }
+                    }
                     let progressed = before != after;
                     let renew =
                         pump.draining() && (progressed || slot.timers[DRAIN].deadline.is_none());

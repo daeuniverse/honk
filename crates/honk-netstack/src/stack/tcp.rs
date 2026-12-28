@@ -186,6 +186,68 @@ impl Stack {
         self.tcp_reserve_tx_parts::<1>(id, limit, fill)
     }
 
+    /// Reserves TX space for a bulk Direct socket with TSO alignment and unsent-backlog
+    /// pacing when the peer window and cwnd can accept new data immediately.
+    /// Returns `Ok(None)` when the flow already holds enough unsent bytes for this turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tcp_reserve_tx_direct(
+        &mut self,
+        id: FlowId,
+        left: &mut usize,
+        now: Instant,
+        caps: TxCaps,
+        target_total: usize,
+        competing: usize,
+        fill: impl FnOnce(&mut [IoSliceMut<'_>]) -> io::Result<usize>,
+    ) -> Result<Option<io::Result<usize>>, StreamError> {
+        let active = competing.max(self.ready.len()).max(1);
+        self.tcp_write_with(
+            id,
+            |t, pool| {
+                let unit = t.tso_payload_unit(caps);
+                if unit != 0 && *left >= unit {
+                    t.sent_retain = true;
+                    let per_flow = (target_total / active).min(*left);
+                    let target = if per_flow >= unit {
+                        (per_flow / unit) * unit
+                    } else {
+                        unit.min(*left)
+                    };
+                    if t.can_send_tso_now(now, unit) {
+                        let flight = t.snd_nxt.wrapping_sub(t.snd_una) as usize;
+                        let unsent = t.tx.len().saturating_sub(flight);
+                        if unsent >= target
+                            || (unsent >= unit && target.saturating_sub(unsent) < unit)
+                        {
+                            return Ok(None);
+                        }
+                        let want = target.saturating_sub(unsent).min(*left);
+                        *left = if want >= unit {
+                            (want / unit) * unit
+                        } else {
+                            want
+                        };
+                    } else {
+                        *left = (*left / unit) * unit;
+                    }
+                }
+                t.with_tx_spare::<{ ring::STREAM_PARTS }>(pool, *left, fill)
+                    .map(Some)
+            },
+            |v| matches!(v, Some(Ok(n)) if *n != 0),
+        )
+    }
+
+    /// Releases retained send descriptors when a Direct flow drains its upstream input.
+    pub fn tcp_shrink_idle_sent(&mut self, id: FlowId, now: Instant) {
+        if let Some(Flow::Tcp(t)) = self.table.get_mut(id)
+            && t.sent.is_empty()
+        {
+            t.sent_retain = false;
+            t.sent.shrink_idle(self.pool.at(now));
+        }
+    }
+
     fn tcp_reserve_tx_parts<const PARTS: usize>(
         &mut self,
         id: FlowId,

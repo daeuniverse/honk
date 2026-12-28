@@ -406,8 +406,18 @@ impl Tcb {
             let data_acked = (acked as usize).min(self.tx.len());
             self.tx.consume(pool, data_acked);
             self.sent.ack(h.ack, &mut info);
-            self.sent.shrink_idle(pool);
             self.snd_una = h.ack;
+        }
+        if self.sent.is_empty() {
+            let retain = self.sent_retain
+                && !self.fin_requested
+                && self.snd_wnd > 0
+                && self.sent.has_bulk_capacity()
+                && pool.shared_free() > 0;
+            if !retain {
+                self.sent_retain = false;
+                self.sent.shrink_idle(pool);
+            }
         }
         let dsack = if self.sack {
             self.apply_sack(h, &mut info)

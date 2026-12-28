@@ -489,6 +489,7 @@ pub(crate) const BATCH: usize = 32;
 pub(super) const VNET_BYTES: usize = 10;
 pub(super) const TUN_IOVECS: usize = 20;
 pub(super) const TURN_BYTES: usize = 1 << 20;
+const VNET_BULK_TURN_BYTES: usize = 512_000;
 pub(super) const TURN_TIME: Duration = Duration::from_millis(1);
 pub(super) const ENOBUFS_STREAK_LIMIT: u8 = 4;
 pub(super) const PRESSURE_RETRY_DELAY: Duration = Duration::from_millis(1);
@@ -668,6 +669,11 @@ pub(crate) fn write_output_turn<const VNET: bool>(
         let group = (first + offset) % groups;
         let mut driver = drivers[group / 2].tun_writer();
         let class = [TxClass::Control, TxClass::Bulk][group % 2];
+        let byte_limit = if VNET && class == TxClass::Bulk {
+            VNET_BULK_TURN_BYTES
+        } else {
+            TURN_BYTES
+        };
         for _ in 0..BATCH {
             if !open()
                 || turn_limit_at(
@@ -680,6 +686,10 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 )
             {
                 return Ok(true);
+            }
+            if bytes >= byte_limit {
+                more = true;
+                continue 'groups;
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
             attempts += 1;

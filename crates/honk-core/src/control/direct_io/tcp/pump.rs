@@ -94,6 +94,10 @@ impl Pump {
         self.upload_done && self.download_done
     }
 
+    pub(super) fn is_bulk_download(&self) -> bool {
+        self.download_bulk && !self.download_done
+    }
+
     pub(super) fn draining(&self) -> bool {
         self.upload_done || self.download_done
     }
@@ -127,9 +131,10 @@ impl Pump {
         stack: &mut Stack,
         now: Instant,
         edge_read: bool,
+        service: DirectService,
     ) -> anyhow::Result<bool> {
         let upload = self.upload(stack, now)?;
-        let download = self.download(stack, now, edge_read)?;
+        let download = self.download(stack, now, edge_read, service)?;
         // A Stack error can arrive after upload's FIN while download waits on the socket.
         if self.upload_done
             && !self.download_done
@@ -200,6 +205,7 @@ impl Pump {
         stack: &mut Stack,
         now: Instant,
         edge_read: bool,
+        service: DirectService,
     ) -> anyhow::Result<bool> {
         self.download_blocked = false;
         if self.download_done || !self.sock_read {
@@ -211,8 +217,9 @@ impl Pump {
         // Linux epoll(7): a short stream read exhausts ordinary input. An
         // urgent mark, FIN or error may instead leave a suffix or EOF to read.
         let level_read = !edge_read && !self.sock_read_tail;
+        let tso_direct = service.caps.tso4 || service.caps.tso6;
         let mut left = DIRECTION_BYTES;
-        for _ in 0..CALLS {
+        for attempt in 0..CALLS {
             let mut offered = 0;
             let fill = |spare: &mut [IoSliceMut<'_>]| {
                 if level_read {
@@ -224,7 +231,21 @@ impl Pump {
             };
             // Each successful read commits its own prefix before another syscall can see EOF
             // or an error. Small responses only need a single chunk loan.
-            let loan = if self.download_bulk {
+            let loan = if self.download_bulk && attempt == 0 && tso_direct {
+                match stack.tcp_reserve_tx_direct(
+                    self.id,
+                    &mut left,
+                    now,
+                    service.caps,
+                    service.target_total,
+                    service.competing,
+                    fill,
+                ) {
+                    Ok(Some(result)) => Ok(result),
+                    Ok(None) => return Ok(true),
+                    Err(error) => Err(error),
+                }
+            } else if self.download_bulk {
                 stack.tcp_reserve_tx(self.id, left, fill)
             } else {
                 stack.tcp_reserve_tx_chunk(self.id, left.min(SMALL_READ), fill)
@@ -236,6 +257,7 @@ impl Pump {
                     if !self.upload_done && snapshot.upload > 0 && snapshot.download == 0 {
                         snapshot.last_download = Some(now);
                     }
+                    stack.tcp_shrink_idle_sent(self.id, now);
                     return self.shutdown_download(stack);
                 }
                 Ok(Ok(n)) => {
@@ -252,6 +274,7 @@ impl Pump {
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.sock_read = false;
+                    stack.tcp_shrink_idle_sent(self.id, now);
                     return Ok(false);
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => (),
@@ -332,7 +355,17 @@ mod tests {
             peer.shutdown(Shutdown::Write).unwrap();
             wait_for_fd(pump.socket.as_raw_fd(), libc::POLLIN);
             pump.sock_read = true;
-            pump.download(&mut stack, now, true).unwrap();
+            pump.download(
+                &mut stack,
+                now,
+                true,
+                DirectService {
+                    caps: honk_netstack::TxCaps::NONE,
+                    target_total: 0,
+                    competing: 1,
+                },
+            )
+            .unwrap();
             pump.upload_done = true;
             assert_eq!(pump.progress.snapshot.last_download.is_some(), expect);
             assert_eq!(pump.stats(now).proxy_to_client, 0);
