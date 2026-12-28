@@ -953,3 +953,106 @@ fn bbr_keeps_cwnd_limited_in_fast_recovery_but_not_loss_or_cubic() {
     assert_eq!(p.t.recovery.state(), State::Open);
     assert_eq!(p.t.limited_left, 0);
 }
+
+#[test]
+fn ambient_random_loss_avoids_shortterm_collapse_and_probe_false_abort() {
+    let mut b = Bbr::steady();
+    b.mode = Mode::Cruise;
+    b.probe_at = 60 * SECOND;
+    b.max_bw = [2_000_000, 2_000_000];
+    b.cwnd = 250_000;
+    b.pacing_rate = b.rate(100);
+    b.bounds = Bounds::UNBOUNDED;
+    b.loss_round = 100_000;
+
+    let mut del = 100_000u64;
+    let mut t = 500u64;
+    // Feed 12 uncongested Cruise rounds with ~2% random loss (4 MSS lost out of 200 MSS).
+    for _ in 0..12 {
+        b.loss(t, del, 200_000, 4 * MSS);
+        t += 100;
+        let mut a = ack(t, del, 196_000, 196_000);
+        a.sample.tx_in_flight = 200_000;
+        b.on_ack(&a);
+        del += 196_000;
+        assert_eq!(b.bounds.bw_shortterm, u64::MAX);
+        assert_eq!(b.bounds.inflight_shortterm, u32::MAX);
+    }
+    assert!(
+        (15_000..=25_000).contains(&b.ambient_loss_ppm),
+        "ambient_loss_ppm={}",
+        b.ambient_loss_ppm
+    );
+
+    // Enter ProbeBW_UP: a 2.5% random loss (>2% stock threshold, within ambient+2%+2sigma)
+    // must not falsely abort Up or clamp inflight_longterm.
+    b.start_refill(del);
+    t += 100;
+    b.step(t, del, 196_000, 196_000);
+    del += 196_000;
+    assert_eq!(b.mode, Mode::Up);
+    b.loss(t + 10, del, 200_000, 5 * MSS);
+    assert_eq!(b.mode, Mode::Up);
+    assert!(!b.too_high);
+    assert_eq!(b.bounds.inflight_longterm, u32::MAX);
+
+    // Real congestion burst (15% loss in Up) must still abort Up and bound inflight_longterm.
+    b.loss(t + 20, del, 200_000, 30 * MSS);
+    assert_eq!(b.mode, Mode::Down);
+    assert!(b.too_high);
+    assert!(b.bounds.inflight_longterm < 200_000);
+    b.verify();
+}
+
+#[test]
+fn congested_loss_and_bandwidth_drop_engage_shortterm_and_clean_rounds_decay_ambient() {
+    // 1. Standing queue (RTT inflated > 1.125x min_rtt) must never learn ambient loss
+    //    and must immediately apply short-term bounds.
+    let mut b = Bbr::steady();
+    b.mode = Mode::Cruise;
+    b.probe_at = 60 * SECOND;
+    b.max_bw = [2_000_000, 2_000_000];
+    b.cwnd = 250_000;
+    b.pacing_rate = b.rate(100);
+    b.bounds = Bounds::UNBOUNDED;
+    b.loss_round = 100_000;
+    b.loss(500, 100_000, 200_000, 4 * MSS);
+    let mut a = ack(600, 100_000, 196_000, 196_000);
+    a.sample.rtt = Some(ms(150));
+    a.srtt = ms(150);
+    b.on_ack(&a);
+    assert_eq!(b.ambient_loss_ppm, 0);
+    assert!(b.bounds.bw_shortterm < u64::MAX);
+    assert!(b.bounds.inflight_shortterm < u32::MAX);
+
+    // 2. Real bandwidth drop without queue (unbuffered policer) still engages short-term bounds
+    //    even after ambient loss was previously learned, and clean rounds decay ambient back to 0.
+    let mut b = Bbr::steady();
+    b.mode = Mode::Cruise;
+    b.probe_at = 60 * SECOND;
+    b.max_bw = [2_000_000, 2_000_000];
+    b.cwnd = 250_000;
+    b.pacing_rate = b.rate(100);
+    b.ambient_loss_ppm = 20_000;
+    b.loss_round = 100_000;
+    b.loss(500, 100_000, 200_000, 4 * MSS);
+    let a = ack(600, 100_000, 100_000, 100_000); // 1 MB/s = 50% of max_bw
+    b.on_ack(&a);
+    assert!(b.bounds.bw_shortterm < u64::MAX);
+    assert!(b.bounds.inflight_shortterm < u32::MAX);
+
+    let before = b.ambient_loss_ppm;
+    let mut del = 200_000u64;
+    let mut t = 600u64;
+    for _ in 0..20 {
+        t += 100;
+        b.step(t, del, 100_000, 100_000);
+        del += 100_000;
+    }
+    assert!(
+        b.ambient_loss_ppm < before / 10,
+        "ambient_loss_ppm did not decay: before={before} after={}",
+        b.ambient_loss_ppm
+    );
+    b.verify();
+}

@@ -1,7 +1,10 @@
 //! Loss-round accounting and spurious recovery (§5.5.10–11). A loss may precede
 //! recovery entry, and RACK can declare it without an ACK.
 
-use super::{Bbr, Mode, State, percent};
+use super::{
+    BASE_LOSS_THRESH_PPM, Bbr, LOSS_SCALE, MAX_AMBIENT_LOSS_PPM, MAX_AMBIENT_SAMPLE_PPM, Mode,
+    SECOND, State, percent, rtt_ns,
+};
 use crate::tcp::cc::{CcAck, CcEvent};
 use crate::tcp::sent::{APP_LIMITED, Lost};
 
@@ -29,16 +32,43 @@ impl Bbr {
     fn note_loss(&mut self, delivered: u64) {
         if self.loss_events == 0 {
             self.loss_round = delivered;
+            self.round_lost = 0;
+            self.round_min_rtt = u64::MAX;
         }
         self.loss_events = self.loss_events.saturating_add(1);
     }
 
+    /// Maximum lost bytes in `flight` consistent with BBR's 2% queue-pressure budget or
+    /// the 3-sigma upper bound of the learned ambient non-congestive loss rate.
+    fn loss_threshold_bytes(&self, flight: u32) -> u32 {
+        let base = u128::from(flight / 50);
+        if self.ambient_loss_ppm == 0 {
+            return base as u32;
+        }
+        let scale = u128::from(LOSS_SCALE);
+        let p = u128::from(self.ambient_loss_ppm);
+        let expected = u128::from(flight) * p / scale;
+        let var_bytes =
+            u128::from(self.mss) * u128::from(flight) * p * (scale - p) / (scale * scale);
+        let sigma = var_bytes.isqrt();
+        let mut thresh = base.max(expected.saturating_add(3 * sigma));
+        let queued = self.min_rtt != u64::MAX
+            && self.round_min_rtt != u64::MAX
+            && self.round_min_rtt > self.min_rtt.saturating_add(self.min_rtt / 8);
+        if !queued && self.ambient_loss_ppm >= BASE_LOSS_THRESH_PPM / 2 && flight >= self.min_pipe()
+        {
+            thresh = thresh.max(u128::from(self.mss));
+        }
+        thresh.min(u128::from(u32::MAX)) as u32
+    }
+
     pub(super) fn inflight_too_high(&self, lost: u32, flight: u32) -> bool {
-        lost > flight / 50 || (lost != 0 && !self.sack)
+        (lost != 0 && !self.sack) || lost > self.loss_threshold_bytes(flight)
     }
 
     pub(in crate::tcp) fn lost_packet(&mut self, now: u64, delivered: u64, loss: Lost<'_>) {
         self.note_loss(delivered);
+        self.round_lost = self.round_lost.saturating_add(loss.size);
         let tx = loss.packet.tx_in_flight;
         if !self.check_probe_loss || !self.inflight_too_high(loss.lost, tx) {
             return;
@@ -46,10 +76,20 @@ impl Bbr {
         self.too_high = true;
         self.check_probe_loss = false;
         if loss.packet.flags & APP_LIMITED == 0 {
-            // Solve (lost_prev + prefix) / (flight_prev + prefix) = 1/50.
+            // Solve (lost_prev + prefix) / (flight_prev + prefix) = thresh.
             let flight = tx.saturating_sub(loss.size);
             let lost = loss.lost.saturating_sub(loss.size);
-            let prefix = flight.saturating_sub(lost.saturating_mul(50)) / 49;
+            let prefix = if self.ambient_loss_ppm == 0 {
+                flight.saturating_sub(lost.saturating_mul(50)) / 49
+            } else {
+                let scale = u128::from(LOSS_SCALE);
+                let thresh_ppm = u128::from(BASE_LOSS_THRESH_PPM)
+                    .saturating_add(u128::from(self.ambient_loss_ppm))
+                    .min(scale - 1);
+                let num =
+                    (u128::from(flight) * thresh_ppm).saturating_sub(u128::from(lost) * scale);
+                (num / (scale - thresh_ppm)).min(u128::from(u32::MAX)) as u32
+            };
             self.bounds.inflight_longterm =
                 (flight + prefix.min(loss.size)).max(percent(self.target(), 70));
         }
@@ -70,7 +110,13 @@ impl Bbr {
             && self.inflight_too_high(ack.sample.lost, ack.sample.tx_in_flight)
     }
 
-    pub(super) fn congestion_signals(&mut self, ack: &CcAck, rate: u64) -> bool {
+    pub(super) fn congestion_signals(
+        &mut self,
+        ack: &CcAck,
+        rate: u64,
+        rtt: Option<u64>,
+        min_rtt: u64,
+    ) -> bool {
         let rs = &ack.sample;
         self.bw_latest = self.bw_latest.max(rate);
         self.inflight_latest = self
@@ -79,8 +125,65 @@ impl Bbr {
         if rs.prior_delivered < self.loss_round {
             return false;
         }
+        let round_delivered = ack.path.delivered.saturating_sub(self.loss_round);
         self.loss_round = ack.path.delivered;
-        if self.loss_events != 0 && !matches!(self.mode, Mode::Startup | Mode::Refill | Mode::Up) {
+        let round_total = round_delivered
+            .max(u64::from(self.inflight_latest))
+            .saturating_add(u64::from(self.round_lost))
+            .min(u64::from(u32::MAX)) as u32;
+        let round_rtt = if self.round_min_rtt != u64::MAX {
+            self.round_min_rtt
+        } else {
+            rtt.unwrap_or_else(|| rtt_ns(ack.srtt))
+        };
+        let queue_limit = min_rtt.saturating_add(min_rtt / 8);
+        let queue_present = min_rtt != 0 && round_rtt > queue_limit;
+        let mut ambient_only = false;
+        if self.filled
+            && self.sack
+            && self.recovery != State::Loss
+            && matches!(self.mode, Mode::Cruise | Mode::Down)
+            && round_total >= self.min_pipe()
+        {
+            if self.loss_events == 0 {
+                if !queue_present {
+                    self.ambient_loss_ppm = self.ambient_loss_ppm * 3 / 4;
+                }
+            } else {
+                let cwnd_rate = if min_rtt != 0 {
+                    (u128::from(self.cwnd) * u128::from(SECOND) / u128::from(min_rtt))
+                        .min(u128::from(u64::MAX)) as u64
+                } else {
+                    u64::MAX
+                };
+                let expected_rate = self.rate(100).min(cwnd_rate);
+                let rate_consistent = self.bw_latest > 0
+                    && expected_rate > 0
+                    && u128::from(self.bw_latest) * 100 >= u128::from(expected_rate) * 80;
+                if !queue_present {
+                    let sample_ppm = (u128::from(self.round_lost) * u128::from(LOSS_SCALE)
+                        / u128::from(round_total))
+                    .min(u128::from(LOSS_SCALE)) as u32;
+                    if sample_ppm <= MAX_AMBIENT_SAMPLE_PPM && rate_consistent {
+                        let clamped = sample_ppm.min(MAX_AMBIENT_LOSS_PPM);
+                        self.ambient_loss_ppm = (self.ambient_loss_ppm * 3 + clamped) / 4;
+                        if !self.inflight_too_high(self.round_lost, round_total) {
+                            ambient_only = true;
+                        }
+                    }
+                } else if self.mode == Mode::Down
+                    && self.ambient_loss_ppm > 0
+                    && rate_consistent
+                    && !self.inflight_too_high(self.round_lost, round_total)
+                {
+                    ambient_only = true;
+                }
+            }
+        }
+        if self.loss_events != 0
+            && !ambient_only
+            && !matches!(self.mode, Mode::Startup | Mode::Refill | Mode::Up)
+        {
             let bw = if self.bounds.bw_shortterm == u64::MAX {
                 self.max_bw()
             } else {
@@ -101,6 +204,7 @@ impl Bbr {
         if path.state == State::Open {
             // A tail probe repaired the loss without a scoreboard mark or recovery episode.
             self.note_loss(path.delivered);
+            self.round_lost = self.round_lost.saturating_add(self.mss);
             return;
         }
         if newly_lost == 0 {
@@ -126,6 +230,8 @@ impl Bbr {
         // Only Recovery::finish ends the episode.
         self.cwnd = self.cwnd.max(self.prior_cwnd);
         self.loss_events = 0;
+        self.round_lost = 0;
+        self.round_min_rtt = u64::MAX;
         self.reset_plateau(0);
         self.bounds.bw_shortterm = self.bounds.bw_shortterm.max(self.undo.bw_shortterm);
         self.bounds.inflight_shortterm = self
