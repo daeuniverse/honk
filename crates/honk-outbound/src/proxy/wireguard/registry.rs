@@ -97,6 +97,8 @@ impl TunnelConfig {
 pub(super) struct AllowedIps {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
+    all_v4: bool,
+    all_v6: bool,
 }
 
 impl AllowedIps {
@@ -104,22 +106,51 @@ impl AllowedIps {
         let mut allowed = Self::default();
         for network in IpNet::aggregate(&networks.to_vec()) {
             match network {
-                IpNet::V4(network) => allowed.v4.push(network),
-                IpNet::V6(network) => allowed.v6.push(network),
+                IpNet::V4(network) => {
+                    if network.prefix_len() == 0 {
+                        allowed.all_v4 = true;
+                    }
+                    allowed.v4.push(network);
+                }
+                IpNet::V6(network) => {
+                    if network.prefix_len() == 0 {
+                        allowed.all_v6 = true;
+                    }
+                    allowed.v6.push(network);
+                }
             }
         }
         allowed
     }
 
+    #[inline]
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
         match ip.to_canonical() {
             IpAddr::V4(ip) => {
-                let after = self.v4.partition_point(|network| network.network() <= ip);
-                after > 0 && self.v4[after - 1].contains(&ip)
+                if self.all_v4 {
+                    return true;
+                }
+                match self.v4.as_slice() {
+                    [] => false,
+                    [only] => only.contains(&ip),
+                    nets => {
+                        let after = nets.partition_point(|network| network.network() <= ip);
+                        after > 0 && nets[after - 1].contains(&ip)
+                    }
+                }
             }
             IpAddr::V6(ip) => {
-                let after = self.v6.partition_point(|network| network.network() <= ip);
-                after > 0 && self.v6[after - 1].contains(&ip)
+                if self.all_v6 {
+                    return true;
+                }
+                match self.v6.as_slice() {
+                    [] => false,
+                    [only] => only.contains(&ip),
+                    nets => {
+                        let after = nets.partition_point(|network| network.network() <= ip);
+                        after > 0 && nets[after - 1].contains(&ip)
+                    }
+                }
             }
         }
     }
@@ -128,8 +159,8 @@ impl AllowedIps {
 /// Share when the process never set one: the netstack's own default limit.
 pub(super) const DEFAULT_SHARE: usize = 256 << 20;
 /// What one live tunnel costs outside the budget, rounded up. Measured from the code: the receive
-/// scratch (64 KiB), the GRO batch (8 x 64 KiB), the send batch (64 x 1.47 KiB) and the segment
-/// table add up to about 0.7 MiB; a stack with no flows holds nothing else. 4 MiB leaves room for
+/// scratch (64 KiB), the GRO batch (16 x 64 KiB), the send batch (64 x 1.47 KiB, double-buffered)
+/// and the segment table add up to about 1.3 MiB; a stack with no flows holds nothing else. 4 MiB leaves room for
 /// the socket, the task and the tunnel state. The kernel receive queue (up to 64 MiB, see
 /// `socket.rs`) is a limit that only fills when packets arrive faster than the owner drains them,
 /// and what honest peers put in flight is bounded by the budget, so it is not counted here.

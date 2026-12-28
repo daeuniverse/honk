@@ -112,4 +112,10 @@ Linux 上的 `honk-io` 環狀佇列核心分別追蹤目標操作的完成事件
 
 傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN），可選用 CUBIC（RFC 9438 + HyStart++）。`Cc::Bbr(Box<Bbr>)` 為每條 BBR TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），而選用 CUBIC 則維持內聯且零額外堆積配置。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
 
+**[WireGuard 隧道](./outbound.md#wireguard-隧道)。** 擁有者每次持鎖期間，所有 `receive` 共用一個 `Instant`。接收區段、傳送端取出的封包、回覆和計時器產生的封包合計不超過 64 個。外層通訊端透過 `honk-io` 重複使用一組 16 個接收槽位（`recvmmsg`，可選用 GRO），將等長密文組成 GSO 批次傳送。每輪最多接收 4 批 `recvmmsg`，多次持鎖期間產生的 ACK 可以合併。
+
+擁有者交換兩個密文緩衝區（每個最多 256 KiB），解鎖後傳送。每個緩衝區中，應用程式的 UDP 最多使用 256 個槽位，為控制封包保留 2 個槽位和 2 × 148 位元組。工作階段更新後若仍有待送出的資料，還要從應用程式額度中保留 1 個槽位和 `MTU + 32` 位元組。位元組額度可能比槽位先用完。
+
+所有隧道的堆疊共用一份行程預算，限制的是堆疊承諾的記憶體，不是 RSS。每個 registry 另行限制活動隧道數（`share / 4 MiB`，介於 1 到 128 之間）。
+
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。
