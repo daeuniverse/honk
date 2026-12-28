@@ -138,13 +138,46 @@ impl Stack {
         caps: TxCaps,
         control_only: bool,
         frames: &mut [&mut [u8]],
+        emit: impl FnMut(usize, &[u8], Transmit, Option<crate::FragmentInfo>) -> bool,
+    ) -> (usize, BurstStop) {
+        self.poll_burst::<false>(now, caps, control_only, frames.len(), frames, emit)
+    }
+
+    /// Pull at most `max_packets` L3 packets at one service time using one reusable `scratch`
+    /// buffer. Each packet is committed before `emit`; returning false stops immediately.
+    /// Intended for drivers (like WireGuard) that encrypt or copy each packet inside `emit`.
+    pub fn poll_transmit_scratch(
+        &mut self,
+        now: Instant,
+        max_packets: usize,
+        scratch: &mut [u8],
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> (usize, BurstStop) {
+        self.poll_burst::<true>(
+            now,
+            TxCaps::NONE,
+            false,
+            max_packets,
+            &mut [scratch],
+            |_, bytes, _, _| emit(bytes),
+        )
+    }
+
+    // Scratch reuses slot zero for every logical packet and leaves fragment metadata alone.
+    fn poll_burst<const SCRATCH: bool>(
+        &mut self,
+        now: Instant,
+        caps: TxCaps,
+        control_only: bool,
+        max_packets: usize,
+        frames: &mut [&mut [u8]],
         mut emit: impl FnMut(usize, &[u8], Transmit, Option<crate::FragmentInfo>) -> bool,
     ) -> (usize, BurstStop) {
-        let limit = frames.len().min(MAX_TX_BURST);
+        let limit = max_packets.min(MAX_TX_BURST);
         if limit != 0 && control_only {
             self.prepare_control_queue();
         }
-        let caps = if self.transparent() {
+        let caps = if !SCRATCH && self.transparent() {
             caps
         } else {
             TxCaps::NONE
@@ -152,11 +185,13 @@ impl Stack {
         let result = 'pull: {
             let mut index = 0;
             while index < limit {
+                let start = if SCRATCH { 0 } else { index };
                 if !control_only
-                    && let Some((count, keep_going)) = self.new_tcp_burst::<false>(
+                    && let Some((count, keep_going)) = self.new_tcp_burst::<SCRATCH, false>(
                         now,
                         caps,
-                        &mut frames[index..limit],
+                        limit - index,
+                        &mut frames[start..],
                         |i, bytes, tx| emit(index + i, bytes, tx, None),
                     )
                 {
@@ -166,10 +201,15 @@ impl Stack {
                     }
                     continue;
                 }
-                let out = &mut frames[index];
+                let out = &mut frames[start];
                 match self.poll_transmit_filtered::<true>(now, out, caps, control_only, None) {
                     Ok(tx) => {
-                        if !emit(index, &out[..tx.len], tx, self.take_fragment_output()) {
+                        let fragment = if SCRATCH {
+                            None
+                        } else {
+                            self.take_fragment_output()
+                        };
+                        if !emit(index, &out[..tx.len], tx, fragment) {
                             break 'pull (index + 1, BurstStop::Limit);
                         }
                         index += 1;
@@ -229,23 +269,23 @@ impl Stack {
         if self.ready.front() != Some(&id) || !self.transparent() {
             return 0;
         }
-        let limit = frames.len().min(self.bulk_burst_limit());
         let count = self
-            .new_tcp_burst::<true>(now, caps, &mut frames[..limit], emit)
+            .new_tcp_burst::<false, true>(now, caps, frames.len(), frames, emit)
             .map_or(0, |(n, _)| n);
         #[cfg(feature = "fuzz-checks")]
         self.check();
         count
     }
 
-    fn new_tcp_burst<const PINNED: bool>(
+    fn new_tcp_burst<const SCRATCH: bool, const PINNED: bool>(
         &mut self,
         now: Instant,
         caps: TxCaps,
+        max_packets: usize,
         frames: &mut [&mut [u8]],
         mut emit: impl FnMut(usize, &[u8], Transmit) -> bool,
     ) -> Option<(usize, bool)> {
-        if frames.len() < 2
+        if max_packets < 2
             || !self.controls.is_empty()
             || !self.timewait_ready.is_empty()
             || self.udp_tx.pending()
@@ -254,7 +294,19 @@ impl Stack {
             return None;
         }
         let id = *self.ready.front()?;
-        let source = self.table.source(id.idx);
+        let source = if SCRATCH {
+            None
+        } else {
+            self.table.source(id.idx)
+        };
+        // Scratch and pinned runs rotate at a bounded burst boundary. Ordinary batches
+        // follow the scalar deficit boundary even with more frames available.
+        let cap = if SCRATCH || PINNED {
+            max_packets.min(self.bulk_burst_limit())
+        } else {
+            max_packets
+        };
+        let competing = self.ready.len() > 1;
         let slot = &mut self.table.slots[id.idx as usize];
         if slot.generation != id.generation || !slot.on_tx {
             return None;
@@ -263,8 +315,8 @@ impl Stack {
             return None;
         };
         let v6 = t.tuple.local.is_ipv6();
-        let partial = caps.csum(v6);
-        let mut plan = t.new_burst(now, &mut self.pool, frames.len(), frames[0].len(), partial)?;
+        let partial = !SCRATCH && caps.csum(v6);
+        let mut plan = t.new_burst(now, &mut self.pool, cap, frames[0].len(), partial)?;
         let csum = if partial {
             TxCsum::Partial {
                 start: wire::ip_header_len(v6) as u16,
@@ -274,7 +326,6 @@ impl Stack {
             TxCsum::Full
         };
         let quantum = u32::from(self.cfg.mtu);
-        let competing = self.ready.len() > 1;
         let deficit = slot.deficit;
         self.now = now;
         if let Some(shard) = &mut self.shard {
@@ -286,13 +337,14 @@ impl Stack {
             now,
             emitted: 0,
             deficit,
-            rotate: PINNED && competing,
+            rotate: (SCRATCH || PINNED) && competing,
         };
         let Some(Flow::Tcp(t)) = &mut run.stack.table.slots[id.idx as usize].flow else {
             unreachable!()
         };
         let mut keep_going = true;
-        for (index, out) in frames.iter_mut().enumerate() {
+        for index in 0..cap {
+            let out = &mut frames[if SCRATCH { 0 } else { index }];
             let Some(len) = t.burst_segment(now, &mut plan, out, index == 0) else {
                 break;
             };
@@ -306,7 +358,7 @@ impl Stack {
             tx.source = source;
             tx.csum = csum;
             keep_going = emit(index, &out[..len], tx);
-            if !keep_going || (!PINNED && competing && run.deficit < quantum) {
+            if !keep_going || (!run.rotate && competing && run.deficit < quantum) {
                 break;
             }
         }
