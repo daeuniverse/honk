@@ -11,6 +11,8 @@ use std::sync::{
 use std::task::{Wake, Waker};
 use std::{future::poll_fn, os::fd::OwnedFd, time::Duration};
 
+#[cfg(feature = "embedded")]
+mod bare_replies;
 mod vnet_scatter;
 
 fn pair() -> (OwnedFd, UnixStream) {

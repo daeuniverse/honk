@@ -37,3 +37,14 @@ impl PacketDriver {
         poll
     }
 }
+#[cfg(feature = "embedded")]
+impl PacketScope {
+    pub(crate) fn bare_fixture() -> (PacketScope, PacketOwner, PacketDriver, Poller) {
+        let budget = MemoryBudget::new(24 << 20);
+        let (scope, owner) = PacketScope::bare_tun(65535, &budget).unwrap();
+        let mut driver = owner.hand_off();
+        let poll = driver.bind_bare(&budget);
+        assert!(driver.local.as_ref().unwrap().inner.tun_payload.is_none());
+        (scope, owner, driver, poll)
+    }
+}
