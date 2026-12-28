@@ -484,8 +484,9 @@ impl FlowIo {
     pub fn abort(&mut self) {
         #[cfg(packet_datapath)]
         if let Some(local) = &self.physical {
-            local.abort();
-            self.close();
+            self.open = false;
+            local.abort_and_close();
+            drop(self.remote.take());
             return;
         }
         self.scope.0.with(|inner| {
@@ -575,8 +576,9 @@ impl Drop for FlowIo {
         if self.abort_on_drop {
             #[cfg(packet_datapath)]
             if let Some(local) = &self.physical {
-                local.abort();
-                self.close();
+                self.open = false;
+                local.abort_and_close();
+                drop(self.remote.take());
                 return;
             }
             abort_retirement(&self.scope, self.id, self.binding);
