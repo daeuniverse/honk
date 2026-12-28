@@ -238,6 +238,7 @@ impl LocalShared {
             self.has_udp_refuses.store(false, Ordering::Release);
         }
         self.close_replies();
+        self.wake.wake();
     }
     fn has_unarmed_work(&self) -> bool {
         #[cfg(feature = "embedded")]
@@ -485,6 +486,12 @@ impl LocalFlow {
     }
     pub(crate) fn abort(&self) {
         self.set(ABORT);
+    }
+    pub(crate) fn abort_and_close(&self) {
+        if self.0.flags.fetch_or(ABORT | CLOSE, Ordering::AcqRel) & (ABORT | CLOSE) != ABORT | CLOSE
+        {
+            self.0.wake_by_ref();
+        }
     }
     pub(crate) fn cancel_direct(&self) {
         // Exact retirement also resolves CloseSignal. Never reset a flow whose pump
@@ -1847,7 +1854,9 @@ impl LocalOwner {
         self.clock = self.clock.max(now);
         let now = self.clock;
 
-        let Some(index) = self.active_slot(id) else {
+        // Stack slot reuse can move a still-open flow into retiring_aliases after tcp_abort
+        // frees its stack slot before CLOSE is processed; keep servicing by exact FlowId.
+        let Some(index) = self.inner.slot_index(id) else {
             return;
         };
         let Some(binding) = self.bindings[index].as_mut() else {

@@ -870,3 +870,131 @@ mod refusals {
         owner.run().await;
     }
 }
+
+fn drain_outputs(driver: &mut PacketDriver, cx: &mut Context<'_>) -> usize {
+    let mut count = 0;
+    let mut out = [None];
+    for class in [TxClass::Control, TxClass::Bulk] {
+        while matches!(
+            driver.poll_outputs_class(cx, class, &mut out),
+            Poll::Ready(Some(1))
+        ) {
+            out[0].take().unwrap().release();
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn aliased_flow_retires_when_stack_slot_reused_before_close() {
+    let (scope, owner, mut driver) = physical();
+    let now = Instant::now();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let (syn1, mut flow1) = accept(&mut driver, now, 40001);
+    let mut retirement1 = flow1.retirement();
+    let retired1 = Arc::new(AtomicBool::new(false));
+    let flag1 = Arc::clone(&retired1);
+    retirement1
+        .on_retired(move || flag1.store(true, Ordering::Release))
+        .unwrap();
+
+    // Emit SYN-ACK so tcp_abort queues an RST and frees the stack slot once drained.
+    driver.service(&mut cx, now);
+    assert_eq!(drain_outputs(&mut driver, &mut cx), 1);
+
+    // Abort without closing yet, then drain the RST so honk-netstack frees idx 0.
+    retirement1.abort();
+    driver.service(&mut cx, now);
+    driver.service(&mut cx, now);
+    assert_eq!(drain_outputs(&mut driver, &mut cx), 1);
+    driver.service(&mut cx, now);
+
+    // Next connection reuses the same stack index, moving syn1.id into retiring_aliases.
+    let (syn2, mut flow2) = accept(&mut driver, now, 40002);
+    assert_eq!(syn2.id.index(), syn1.id.index());
+    assert_ne!(syn2.id, syn1.id);
+    {
+        let local = driver.local.as_ref().unwrap();
+        assert!(local.active_slot(syn1.id).is_none());
+        assert!(local.inner.slot_index(syn1.id).is_some());
+    }
+
+    // Closing the aliased flow must still service CLOSE, retire, and fire its callback.
+    let mut retire1 = Box::pin(flow1.retire());
+    assert!(futures::poll!(&mut retire1).is_pending());
+    driver.service(&mut cx, now);
+    scope.0.local.get().unwrap().deliver_callbacks();
+    assert!(
+        retired1.load(Ordering::Acquire),
+        "aliased flow callback did not run"
+    );
+    assert!(
+        futures::poll!(&mut retire1).is_ready(),
+        "aliased flow retirement stalled after stack slot reuse"
+    );
+    assert!(futures::poll!(Box::pin(retirement1.wait())).is_ready());
+
+    // Shutdown must wake a parked worker waker and finish cleanly.
+    let woke = Arc::new(AtomicBool::new(false));
+    let waker = {
+        struct FlagWaker(Arc<AtomicBool>);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        Waker::from(Arc::new(FlagWaker(Arc::clone(&woke))))
+    };
+    let mut wake_cx = Context::from_waker(&waker);
+    driver.service(&mut wake_cx, now);
+    woke.store(false, Ordering::Release);
+    scope.shutdown(true);
+    assert!(
+        woke.load(Ordering::Acquire),
+        "LocalShared::shutdown did not wake worker"
+    );
+
+    flow2.abort();
+    driver.service_closing(&mut wake_cx, now);
+    assert!(owner.reclaim().await);
+    owner.run().await;
+}
+
+#[tokio::test]
+async fn flow_abort_sets_abort_and_close_atomically() {
+    let (scope, owner, mut driver) = physical();
+    let now = Instant::now();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let (syn, mut flow) = accept(&mut driver, now, 40010);
+    driver.service(&mut cx, now);
+    assert_eq!(drain_outputs(&mut driver, &mut cx), 1);
+
+    let local = flow.local().expect("local flow").clone();
+    flow.abort();
+    assert_eq!(
+        local.0.flags.load(Ordering::Acquire) & (ABORT | CLOSE),
+        ABORT | CLOSE
+    );
+
+    driver.service(&mut cx, now);
+    driver.service(&mut cx, now);
+    assert_eq!(drain_outputs(&mut driver, &mut cx), 1);
+    driver.service(&mut cx, now);
+    scope.0.local.get().unwrap().deliver_callbacks();
+    assert!(
+        local.0.status.load(Ordering::Acquire) & RETIRED != 0,
+        "aborted flow {:?} did not retire cleanly",
+        syn.id
+    );
+
+    scope.shutdown(true);
+    driver.service_closing(&mut cx, now);
+    assert!(owner.reclaim().await);
+    owner.run().await;
+}
