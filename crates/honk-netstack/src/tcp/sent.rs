@@ -220,6 +220,14 @@ impl Sent {
         Room::Grew
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn has_bulk_capacity(&self) -> bool {
+        self.capacity_charged > FLOOR_SLOTS
+    }
+
     /// Nothing in flight: give the storage back, floor included. The floor is reserved at
     /// admission, so regrowing to it later cannot fail; it just must not stay resident per idle flow.
     pub fn shrink_idle(&mut self, pool: &mut super::ring::Pool) {

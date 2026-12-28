@@ -784,3 +784,47 @@ impl DirectReactor {
         Ok(self.has_pending_work())
     }
 }
+
+#[test]
+fn standalone_tun_tso_wave_budget_gates_competing_flows_only() {
+    let budget = Arc::new(MemoryBudget::new(4 << 20));
+    let mut reactor = bound_reactor(8, &budget);
+    let tso = honk_netstack::TxCaps {
+        tso4: true,
+        csum4: true,
+        ..honk_netstack::TxCaps::NONE
+    };
+
+    // Not standalone TUN: download_budget stays unlimited and caps are suppressed.
+    reactor.ready.push_back(0);
+    reactor.ready.push_back(1);
+    let non_tun = reactor.begin_service_with_caps(tso).unwrap();
+    assert_eq!(non_tun.download_budget, usize::MAX);
+    assert!(!non_tun.service.caps.tso4);
+
+    // Standalone TUN with TSO and 2 ready flows: wave budget activates.
+    reactor.standalone_tun = true;
+    let two_flows = reactor.begin_service_with_caps(tso).unwrap();
+    assert_eq!(two_flows.download_budget, TUN_WAVE_BYTES);
+    assert!(two_flows.service.caps.tso4);
+    assert_eq!(two_flows.service.competing, 2);
+
+    // Without TSO caps: wave budget stays unlimited.
+    let no_tso = reactor
+        .begin_service_with_caps(honk_netstack::TxCaps::NONE)
+        .unwrap();
+    assert_eq!(no_tso.download_budget, usize::MAX);
+
+    // Single ready flow after idle finish: pacing and wave budget both stay off.
+    reactor.ready.pop_back();
+    let mut one_flow = reactor.begin_service_with_caps(tso).unwrap();
+    assert_eq!(one_flow.download_budget, usize::MAX);
+    assert!(!one_flow.service.caps.tso4);
+    assert_eq!(one_flow.service.competing, 1);
+
+    // Budget-hit finish tracks live ready.len() without latching stale peaks.
+    one_flow.budget_hit = true;
+    reactor.finish_service(&one_flow);
+    assert_eq!(reactor.last_bulk_active, 1);
+    reactor.ready.clear();
+}

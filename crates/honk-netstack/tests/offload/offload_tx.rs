@@ -1010,3 +1010,376 @@ fn accounted_and_burst_checksums_match_independent_wire_completion() {
         }
     }
 }
+
+#[test]
+fn direct_tso_reserve_aligns_and_paces_competing_flows() {
+    let mut cfg = transparent();
+    cfg.tcp_chunk = Some(16 << 10);
+    cfg.tcp_snd_buf_max = 1 << 20;
+    cfg.tcp_rcv_buf_max = 1 << 20;
+    cfg.memory_limit = 8 << 20;
+    let mut flow = Conn::new(cfg);
+    flow.caps = TCP_TSO;
+    let warmed = pump(&mut flow, 2 << 20, ms(1));
+    assert!(warmed.tso_packets > 0);
+    let seg_mss = usize::from(warmed.first_tso.unwrap().0.gso.unwrap().size);
+    let unit = (usize::from(u16::MAX) - (20 + 20 + 12)) / seg_mss * seg_mss;
+    flow.now += ms(5);
+
+    // 8 competing flows against a 1 MiB target: per-flow target is 2 TSO units.
+    let mut left = 256 << 10;
+    let mut offered = 0usize;
+    let first = flow
+        .stack
+        .tcp_reserve_tx_direct(flow.id, &mut left, flow.now, TCP_TSO, 1 << 20, 8, |spare| {
+            offered = spare.iter().map(|s| s.len()).sum();
+            for s in spare.iter_mut() {
+                s.fill(0x55);
+            }
+            Ok(offered)
+        })
+        .unwrap();
+    let n = first.expect("expected first reserve").unwrap();
+    assert_eq!(n, 2 * unit, "8 competing flows must pace to 2 TSO units");
+    assert_eq!(n, offered);
+
+    // Repeating with the same unsent backlog must yield without another socket read.
+    let mut left2 = 256 << 10;
+    let mut called = false;
+    let second = flow
+        .stack
+        .tcp_reserve_tx_direct(flow.id, &mut left2, flow.now, TCP_TSO, 1 << 20, 8, |_| {
+            called = true;
+            Ok(0)
+        })
+        .unwrap();
+    assert!(second.is_none(), "expected Ok(None) when unsent >= target");
+    assert!(!called);
+
+    // Without TSO caps, left is not clamped to TSO units.
+    let mut left3 = 7_777;
+    let mut plain_offered = 0usize;
+    let plain = flow
+        .stack
+        .tcp_reserve_tx_direct(
+            flow.id,
+            &mut left3,
+            flow.now,
+            TxCaps::NONE,
+            1 << 20,
+            8,
+            |spare| {
+                plain_offered = spare.iter().map(|s| s.len()).sum();
+                Ok(plain_offered)
+            },
+        )
+        .unwrap();
+    assert_eq!(plain.unwrap().unwrap(), 7_777);
+    assert_eq!(plain_offered, 7_777);
+}
+
+#[test]
+fn retained_sent_descriptors_survive_bulk_ack_and_shrink_when_idle() {
+    let make_flow = || {
+        let mut cfg = transparent();
+        cfg.tcp_chunk = Some(16 << 10);
+        cfg.tcp_snd_buf_max = 1 << 20;
+        cfg.tcp_rcv_buf_max = 1 << 20;
+        cfg.memory_limit = 8 << 20;
+        let mut f = Conn::new(cfg);
+        f.caps = TCP_TSO;
+        let _ = pump(&mut f, 2 << 20, ms(1));
+        f.now += ms(5);
+        f
+    };
+
+    // Direct TSO bulk flow: retains descriptors across cumulative ACK emptying tx, then
+    // releases them on tcp_shrink_idle_sent.
+    let mut direct = make_flow();
+    let mut left = 256 << 10;
+    let n = direct
+        .stack
+        .tcp_reserve_tx_direct(
+            direct.id,
+            &mut left,
+            direct.now,
+            TCP_TSO,
+            1 << 20,
+            1,
+            |spare| {
+                let total: usize = spare.iter().map(|s| s.len()).sum();
+                for s in spare.iter_mut() {
+                    s.fill(0x22);
+                }
+                Ok(total)
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(n >= 64_000);
+    // Emit one TSO super-packet (>16 segments) without polling into idle, then ACK it.
+    let mut buf = vec![0u8; 66_000];
+    let mut ack_seq = direct.snd;
+    while let Some(tx) = direct
+        .stack
+        .poll_transmit_with(direct.now, &mut buf, TCP_TSO)
+    {
+        let pkt = decode(&buf[..tx.len]);
+        direct.echo(&pkt);
+        ack_seq = pkt.h.seq.wrapping_add(pkt.payload.len() as u32);
+    }
+    direct.now += ms(1);
+    direct.ack_to(ack_seq, &[]);
+    let after_ack = direct.stack.stats().memory_allocated;
+    direct.stack.tcp_shrink_idle_sent(direct.id, direct.now);
+    let after_shrink = direct.stack.stats().memory_allocated;
+    assert!(
+        after_shrink < after_ack,
+        "direct bulk flow should retain sent descriptors across ACK ({after_ack}) and shrink when idle ({after_shrink})"
+    );
+
+    // Non-Direct flow: must shrink descriptors immediately when ACK empties tx.
+    let mut plain = make_flow();
+    let payload = vec![0x33; 65_160];
+    let mut off = 0;
+    while off < payload.len() {
+        let wrote = plain.stack.tcp_write(plain.id, &payload[off..]).unwrap();
+        assert!(wrote > 0);
+        off += wrote;
+    }
+    let mut ack_seq2 = plain.snd;
+    while let Some(tx) = plain.stack.poll_transmit_with(plain.now, &mut buf, TCP_TSO) {
+        let pkt = decode(&buf[..tx.len]);
+        plain.echo(&pkt);
+        ack_seq2 = pkt.h.seq.wrapping_add(pkt.payload.len() as u32);
+    }
+    plain.now += ms(1);
+    plain.ack_to(ack_seq2, &[]);
+    let plain_after_ack = plain.stack.stats().memory_allocated;
+    plain.stack.tcp_shrink_idle_sent(plain.id, plain.now);
+    let plain_after_shrink = plain.stack.stats().memory_allocated;
+    assert_eq!(
+        plain_after_ack, plain_after_shrink,
+        "non-direct flow must already have shrunk idle sent descriptors on ACK"
+    );
+}
+
+#[test]
+fn fin_acked_in_fin_wait2_shrinks_expanded_sent_descriptors_and_returns_pool_credit() {
+    use honk_netstack::MemoryBudget;
+
+    for direct_mode in [false, true] {
+        let budget = MemoryBudget::new(8 << 20);
+        let mut cfg = transparent();
+        cfg.tcp_chunk = Some(16 << 10);
+        cfg.tcp_snd_buf_max = 1 << 20;
+        cfg.tcp_rcv_buf_max = 1 << 20;
+        cfg.memory_limit = 8 << 20;
+        cfg.shared_budget = Some(budget.clone());
+        let mut flow = Conn::new(cfg);
+        flow.caps = TCP_TSO;
+        let _ = pump(&mut flow, 2 << 20, ms(1));
+        flow.now += ms(5);
+        // Ensure any retained descriptors from pump are shrunk before recording idle baseline.
+        flow.stack.tcp_shrink_idle_sent(flow.id, flow.now);
+        let idle_alloc = flow.stack.stats().memory_allocated;
+        let idle_committed = flow.stack.stats().memory_committed;
+        let idle_budget = budget.used();
+
+        // Queue > 16 wire segments to expand `Sent` past its 16-slot floor into shared pool credit.
+        if direct_mode {
+            let mut left = 256 << 10;
+            let n = flow
+                .stack
+                .tcp_reserve_tx_direct(flow.id, &mut left, flow.now, TCP_TSO, 1 << 20, 1, |spare| {
+                    let total: usize = spare.iter().map(|s| s.len()).sum();
+                    for s in spare.iter_mut() {
+                        s.fill(0x44);
+                    }
+                    Ok(total)
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(n >= 64_000);
+        } else {
+            let payload = vec![0x55; 65_160];
+            let mut off = 0;
+            while off < payload.len() {
+                let wrote = flow.stack.tcp_write(flow.id, &payload[off..]).unwrap();
+                assert!(wrote > 0);
+                off += wrote;
+            }
+        }
+
+        // Emit data so `Sent` allocates expanded descriptors, then shutdown write while in flight.
+        let mut buf = vec![0u8; 66_000];
+        let mut ack_seq = flow.snd;
+        let mut emitted_segs = 0usize;
+        while let Some(tx) = flow.stack.poll_transmit_with(flow.now, &mut buf, TCP_TSO) {
+            let pkt = decode(&buf[..tx.len]);
+            emitted_segs += check_packet(&tx, &pkt);
+            flow.echo(&pkt);
+            ack_seq = pkt.h.seq.wrapping_add(pkt.payload.len() as u32);
+        }
+        assert!(
+            emitted_segs > 16,
+            "expected >16 wire segments to expand Sent, got {emitted_segs}"
+        );
+        assert!(
+            flow.stack.stats().memory_allocated > idle_alloc,
+            "expanded Sent descriptors must increase memory_allocated"
+        );
+        assert!(
+            flow.stack.stats().memory_committed > idle_committed,
+            "expanded Sent descriptors must charge shared pool credit"
+        );
+        assert!(budget.used() > idle_budget);
+
+        // Request half-close (`fin_requested = true`) while data is still in flight, then emit FIN.
+        flow.stack.tcp_shutdown(flow.id).unwrap();
+        let mut saw_fin = false;
+        while let Some(tx) = flow.stack.poll_transmit_with(flow.now, &mut buf, TCP_TSO) {
+            let pkt = decode(&buf[..tx.len]);
+            flow.echo(&pkt);
+            ack_seq = pkt.h.seq.wrapping_add(pkt.payload.len() as u32);
+            if pkt.h.flags & FIN != 0 {
+                ack_seq = ack_seq.wrapping_add(1);
+                saw_fin = true;
+            }
+        }
+        assert!(saw_fin, "shutdown must emit FIN");
+
+        // Cumulative ACK covers all data and FIN while keeping the peer's send half open (FIN_WAIT_2).
+        flow.now += ms(1);
+        flow.ack_to(ack_seq, &[]);
+
+        assert_eq!(
+            flow.stack.stats().flows,
+            1,
+            "flow must remain open in FIN_WAIT_2"
+        );
+        assert_eq!(
+            flow.stack.tcp_read(flow.id, &mut [0; 8]),
+            Err(StreamError::WouldBlock),
+            "read half must remain open (not EOF)"
+        );
+        assert_eq!(
+            flow.stack.stats().memory_allocated,
+            idle_alloc,
+            "direct={direct_mode}: Sent descriptors must shrink on FIN ACK in FIN_WAIT_2"
+        );
+        assert_eq!(
+            flow.stack.stats().memory_committed,
+            idle_committed,
+            "direct={direct_mode}: Sent bulk pool charge must return on FIN ACK in FIN_WAIT_2"
+        );
+        assert_eq!(
+            budget.used(),
+            idle_budget,
+            "direct={direct_mode}: shared MemoryBudget credit must return on FIN ACK in FIN_WAIT_2"
+        );
+    }
+}
+
+#[test]
+fn zero_window_ack_with_unsent_byte_shrinks_empty_sent_scoreboard() {
+    use honk_netstack::MemoryBudget;
+
+    for direct_mode in [false, true] {
+        let budget = MemoryBudget::new(8 << 20);
+        let mut cfg = transparent();
+        cfg.tcp_chunk = Some(16 << 10);
+        cfg.tcp_snd_buf_max = 1 << 20;
+        cfg.tcp_rcv_buf_max = 1 << 20;
+        cfg.memory_limit = 8 << 20;
+        cfg.shared_budget = Some(budget.clone());
+        let mut flow = Conn::new(cfg);
+        flow.caps = TCP_TSO;
+        let _ = pump(&mut flow, 2 << 20, ms(1));
+        flow.now += ms(5);
+        flow.stack.tcp_shrink_idle_sent(flow.id, flow.now);
+        let idle_alloc = flow.stack.stats().memory_allocated;
+        let idle_committed = flow.stack.stats().memory_committed;
+        let idle_budget = budget.used();
+
+        // Queue > 16 wire segments so `Sent` expands past its 16-slot floor into shared credit.
+        if direct_mode {
+            let mut left = 256 << 10;
+            let n = flow
+                .stack
+                .tcp_reserve_tx_direct(flow.id, &mut left, flow.now, TCP_TSO, 1 << 20, 1, |spare| {
+                    let total: usize = spare.iter().map(|s| s.len()).sum();
+                    for s in spare.iter_mut() {
+                        s.fill(0x44);
+                    }
+                    Ok(total)
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(n >= 64_000);
+        } else {
+            let payload = vec![0x55; 64_000];
+            let mut off = 0;
+            while off < payload.len() {
+                let wrote = flow.stack.tcp_write(flow.id, &payload[off..]).unwrap();
+                assert!(wrote > 0);
+                off += wrote;
+            }
+        }
+
+        let mut ack_seq = flow.snd;
+        let mut emitted_segs = 0usize;
+        for (tx, pkt) in flow.drain() {
+            emitted_segs += check_packet(&tx, &pkt);
+            flow.echo(&pkt);
+            ack_seq = pkt.h.seq.wrapping_add(pkt.payload.len() as u32);
+        }
+        assert!(
+            emitted_segs > 16,
+            "direct={direct_mode}: expected >16 wire segments, got {emitted_segs}"
+        );
+        assert!(flow.stack.stats().memory_committed > idle_committed);
+        assert!(budget.used() > idle_budget);
+
+        // Queue 1 unsent byte (fits in the reserved floor chunk) and cumulatively ACK with window=0.
+        assert_eq!(flow.stack.tcp_write(flow.id, &[0x99]).unwrap(), 1);
+        flow.window = 0;
+        flow.now += ms(1);
+        flow.ack_to(ack_seq, &[]);
+        let _ = flow.drain();
+
+        assert_eq!(
+            (flow.stack.stats().memory_committed, budget.used()),
+            (idle_committed, idle_budget),
+            "direct={direct_mode}: empty Sent must shrink on zero-window ACK despite 1 unsent byte"
+        );
+        assert_eq!(
+            flow.stack.stats().memory_allocated,
+            idle_alloc,
+            "direct={direct_mode}: expanded Sent descriptors must release immediately after ACK"
+        );
+
+        // Run 8 persist timer cycles while window stays 0; credit must remain at idle baseline.
+        for cycle in 0..8 {
+            let next = flow
+                .stack
+                .poll_timeout()
+                .expect("persist timer must remain armed with unsent byte and zero window");
+            flow.now = flow.now.max(next);
+            flow.stack.handle_timeout(flow.now);
+            for (_, pkt) in flow.drain() {
+                flow.echo(&pkt);
+                flow.ack_to(ack_seq, &[]);
+            }
+            assert_eq!(
+                (flow.stack.stats().memory_committed, budget.used()),
+                (idle_committed, idle_budget),
+                "direct={direct_mode} cycle={cycle}: Sent credit must stay at idle across persist"
+            );
+            assert_eq!(flow.stack.stats().memory_allocated, idle_alloc);
+        }
+    }
+}

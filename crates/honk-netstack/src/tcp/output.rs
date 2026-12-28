@@ -479,6 +479,10 @@ impl Tcb {
             selection.apply(self);
         }
         let Some(kind) = kind else {
+            if request.payload_allowed && self.sent.is_empty() {
+                self.sent_retain = false;
+                self.sent.shrink_idle(pool);
+            }
             if IOV {
                 return Ok(self.finish_idle(now, selection));
             }
