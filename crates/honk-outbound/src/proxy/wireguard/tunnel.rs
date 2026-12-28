@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -16,14 +16,14 @@ use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use honk_config::datapath::TcpCongestionControl;
-use honk_netstack::{CongestionControl, FlowId, MemoryBudget, Ready, Rx, Stack};
+use honk_netstack::{BurstStop, CongestionControl, FlowId, MemoryBudget, Ready, Rx, Stack};
 use parking_lot::Mutex;
 use rand::RngExt as _;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::registry::{AllowedIps, Registry, TunnelConfig};
-use super::socket::{OuterUdp, RxBatch};
+use super::socket::{FlushError, OuterUdp, PeerTarget, RxBatch, SendOutcome};
 use crate::SharedError;
 use crate::proxy::{NodeFailure, PacketRejection};
 
@@ -36,17 +36,61 @@ const HANDSHAKE_RESENDS: [Duration; 2] = [Duration::from_secs(1), Duration::from
 const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 /// boringtun's REJECT_AFTER_TIME: past this a session no longer carries data.
 const SESSION_LIFETIME: Duration = Duration::from_secs(180);
-/// Packets per lock hold, in both directions.
+/// Packets per `Inner` lock hold across receive and transmit; keeps application flows responsive.
 const BATCH: usize = 64;
-const MAX_OUT_PACKETS: usize = 256;
+const MAX_APP_OUT_PACKETS: usize = 256;
+/// Reserved `OutBuf` slots for control packets (a retained handshake reply plus a timer/initiation)
+/// so sustained application UDP sends cannot starve handshake progress or timers.
+const CONTROL_RESERVE_SLOTS: usize = 2;
+const MAX_OUT_PACKETS: usize = MAX_APP_OUT_PACKETS + CONTROL_RESERVE_SLOTS;
+const MAX_ABORTED_RANGES: usize = 128;
 /// A full-size batch at a jumbo MTU would pin megabytes per tunnel; a few packets suffice.
 const OUT_BUF_CAP: usize = 256 * 1024;
 /// Smallest destination boringtun accepts for a handshake message.
 const MIN_REGION: usize = 148;
+const CONTROL_RESERVE_BYTES: usize = CONTROL_RESERVE_SLOTS * MIN_REGION;
 const WG_OVERHEAD: usize = 32;
+/// WireGuard message type of a handshake response.
+const HANDSHAKE_RESPONSE: u8 = 2;
 /// WireGuard message type of a cookie reply.
 const COOKIE_REPLY: u8 = 3;
+/// WireGuard message type of an encrypted transport data packet.
+const DATA_PACKET: u8 = 4;
 const RX_ROUNDS: usize = 4;
+
+/// Fast non-cryptographic hasher for internal `FlowId` slab keys (never attacker-controlled).
+#[derive(Default)]
+pub(super) struct FlowHasher(u64);
+
+impl std::hash::Hasher for FlowHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h
+                .wrapping_mul(0x517cc1b727220a95)
+                .wrapping_add(u64::from(b));
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(super) type FlowMap = HashMap<FlowId, Slot, std::hash::BuildHasherDefault<FlowHasher>>;
 const UDP_QUEUE_CAP: usize = 256;
 
 /// The tunnel or runtime that carried the flow was closed by its owner: the runtime shut down, a
@@ -147,6 +191,7 @@ impl UdpQueue {
 pub(super) struct Slot {
     pub(super) rx: Option<Waker>,
     pub(super) tx: Option<Waker>,
+    pub(super) forced_waker: Option<Waker>,
     scope: u64,
     pub(super) forced: Option<Forced>,
     pub(super) udp: Option<UdpQueue>,
@@ -157,6 +202,7 @@ impl Slot {
         Self {
             rx: None,
             tx: None,
+            forced_waker: None,
             scope,
             forced: None,
             udp: udp.then(|| UdpQueue {
@@ -173,6 +219,67 @@ impl Slot {
         if tx && let Some(waker) = self.tx.take() {
             waker.wake();
         }
+        if let Some(waker) = self.forced_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn take_wakers(&mut self, rx: bool, tx: bool, out: &mut Vec<Waker>) {
+        if rx && let Some(waker) = self.rx.take() {
+            out.push(waker);
+        }
+        if tx && let Some(waker) = self.tx.take() {
+            out.push(waker);
+        }
+    }
+}
+
+struct AbortedRange {
+    from: u64,
+    to: u64,
+    error: FlushError,
+}
+
+#[derive(Default)]
+struct AbortedLog {
+    ranges: VecDeque<AbortedRange>,
+    /// Sequences at or below this watermark fell off the bounded history and fail closed.
+    evicted_through: u64,
+    evicted_error: Option<FlushError>,
+}
+
+impl AbortedLog {
+    fn record(&mut self, from: u64, to: u64, error: FlushError) {
+        if let Some(last) = self.ranges.back_mut()
+            && last.to.saturating_add(1) == from
+            && last.error == error
+        {
+            last.to = to;
+            return;
+        }
+        if self.ranges.len() == MAX_ABORTED_RANGES
+            && let Some(oldest) = self.ranges.pop_front()
+            && oldest.to >= self.evicted_through
+        {
+            self.evicted_through = oldest.to;
+            self.evicted_error = Some(oldest.error);
+        }
+        self.ranges.push_back(AbortedRange { from, to, error });
+    }
+
+    fn find(&self, seq: u64) -> Option<FlushError> {
+        if let Some(range) = self
+            .ranges
+            .iter()
+            .rev()
+            .find(|r| seq >= r.from && seq <= r.to)
+        {
+            return Some(range.error);
+        }
+        if seq != 0 && seq <= self.evicted_through {
+            return Some(self.evicted_error.unwrap_or(FlushError::OTHER));
+        }
+        None
     }
 }
 
@@ -181,6 +288,7 @@ pub(super) struct OutBuf {
     buf: Vec<u8>,
     lens: Vec<u32>,
     tail: usize,
+    first_seq: u64,
     last_seq: u64,
 }
 
@@ -191,12 +299,19 @@ impl OutBuf {
             buf: vec![0; (BATCH * packet).min(OUT_BUF_CAP.max(4 * packet))],
             lens: Vec::with_capacity(MAX_OUT_PACKETS),
             tail: 0,
+            first_seq: 0,
             last_seq: 0,
         }
     }
 
     fn has_room(&self, need: usize) -> bool {
         self.lens.len() < MAX_OUT_PACKETS && self.buf.len() - self.tail >= need
+    }
+
+    fn has_app_room(&self, need: usize, extra_slots: usize, extra_bytes: usize) -> bool {
+        self.lens.len() + extra_slots < MAX_APP_OUT_PACKETS
+            && self.buf.len().saturating_sub(self.tail)
+                >= need + CONTROL_RESERVE_BYTES + extra_bytes
     }
 
     fn is_empty(&self) -> bool {
@@ -206,15 +321,23 @@ impl OutBuf {
     fn clear(&mut self) {
         self.lens.clear();
         self.tail = 0;
+        self.first_seq = 0;
+        self.last_seq = 0;
     }
 
     /// Writes bytes 1..4 of the message: WARP-style reserved bytes ride in the header's zero padding.
-    fn commit(&mut self, n: usize, reserved: Option<[u8; 3]>) {
+    fn commit(&mut self, n: usize, seq: u64, reserved: Option<[u8; 3]>) {
         if let Some(reserved) = reserved
             && n >= 4
         {
             self.buf[self.tail + 1..self.tail + 4].copy_from_slice(&reserved);
         }
+        if self.lens.is_empty() {
+            self.first_seq = seq;
+        } else {
+            debug_assert_eq!(seq, self.last_seq + 1);
+        }
+        self.last_seq = seq;
         self.lens.push(n as u32);
         self.tail += n;
     }
@@ -234,7 +357,7 @@ fn congestion_control(cc: TcpCongestionControl) -> CongestionControl {
 pub(super) struct Inner {
     pub(super) stack: Stack,
     tunn: Tunn,
-    pub(super) flows: HashMap<FlowId, Slot>,
+    pub(super) flows: FlowMap,
     /// Warm claims per runtime scope.
     warm: HashMap<u64, usize>,
     /// Runtimes whose slot caches this tunnel.
@@ -269,6 +392,17 @@ pub(super) struct Inner {
     idle_timeout: Duration,
     /// A session older than this is no session: the next `ready` handshakes again.
     session_lifetime: Duration,
+    /// True once the owner has drained `pump()` and is about to park; prevents stale `Notify`
+    /// permits and coalesces concurrent flow wakeups into a single notification.
+    wake_armed: bool,
+    /// True once any flow has a sticky `Slot::forced` error; skips map lookups on the fast path.
+    has_forced: bool,
+    /// Queued ciphertexts inside `boringtun` deferred until the next lock hold / output buffer pass.
+    tunn_drain_pending: bool,
+    /// Immediate authenticated handshake reply retained when `out` had no room during RX.
+    pending_reply: Option<Vec<u8>>,
+    #[cfg(test)]
+    force_expired: bool,
 }
 
 pub(super) struct Shared {
@@ -280,6 +414,10 @@ pub(super) struct Shared {
     wake: Notify,
     pub(super) state: watch::Sender<State>,
     flushed: watch::Sender<u64>,
+    flushed_seq: AtomicU64,
+    aborted_high: AtomicU64,
+    aborted: Mutex<AbortedLog>,
+    flushed_waiters: AtomicUsize,
     dead: AtomicBool,
     pub(super) created: Instant,
     #[cfg(test)]
@@ -288,6 +426,8 @@ pub(super) struct Shared {
     /// starts or the session is established.
     timeout_episode: Mutex<Option<SharedError>>,
     resolve_due: AtomicBool,
+    #[cfg(test)]
+    wait_forced_drop_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A handle to a shared tunnel; cloning shares the same driver.
@@ -343,7 +483,7 @@ impl Shared {
         let inner = Inner {
             stack: Stack::new(stack_cfg, Instant::now()),
             tunn,
-            flows: HashMap::new(),
+            flows: FlowMap::default(),
             warm: HashMap::new(),
             users: HashSet::new(),
             out: OutBuf::new(mtu),
@@ -368,6 +508,12 @@ impl Shared {
             inner_rx: 0,
             idle_timeout: IDLE_TIMEOUT,
             session_lifetime: SESSION_LIFETIME,
+            wake_armed: false,
+            has_forced: false,
+            tunn_drain_pending: false,
+            pending_reply: None,
+            #[cfg(test)]
+            force_expired: false,
         };
         let shared = Arc::new(Self {
             epoch,
@@ -377,12 +523,18 @@ impl Shared {
             wake: Notify::new(),
             state: watch::Sender::new(State::Connecting),
             flushed: watch::Sender::new(0),
+            flushed_seq: AtomicU64::new(0),
+            aborted_high: AtomicU64::new(0),
+            aborted: Mutex::new(AbortedLog::default()),
+            flushed_waiters: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             created: Instant::now(),
             #[cfg(test)]
             memory_limit,
             timeout_episode: Mutex::new(None),
             resolve_due: AtomicBool::new(false),
+            #[cfg(test)]
+            wait_forced_drop_hook: Mutex::new(None),
         });
         // Not scoped to any runtime's task owner: the tunnel is shared across runtimes and is
         // owned by the registry, which joins it at shutdown. The owner holds the registry only
@@ -399,7 +551,7 @@ impl Shared {
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
         let mut guard = self.inner.lock();
         let result = f(&mut guard);
-        let wake = guard.stack.take_tx_wakeup();
+        let wake = guard.stack.take_tx_wakeup() && std::mem::replace(&mut guard.wake_armed, false);
         drop(guard);
         if wake {
             self.wake.notify_one();
@@ -409,6 +561,81 @@ impl Shared {
 
     pub(super) fn wake_owner(&self) {
         self.wake.notify_one();
+    }
+
+    fn notify_flushed(&self, seq: u64) {
+        self.flushed.send_if_modified(|flushed| {
+            let advance = *flushed < seq;
+            if advance {
+                *flushed = seq;
+            }
+            advance
+        });
+    }
+
+    fn record_flush(&self, first_seq: u64, last_seq: u64, outcome: SendOutcome) {
+        match outcome {
+            SendOutcome::Completed => {
+                self.flushed_seq.fetch_max(last_seq, Ordering::SeqCst);
+                if self.flushed_waiters.load(Ordering::SeqCst) > 0 {
+                    self.notify_flushed(last_seq);
+                }
+            }
+            SendOutcome::Partial { aborted } => {
+                let count = (last_seq - first_seq + 1) as usize;
+                let mut max_aborted_seq = 0u64;
+                {
+                    let mut log = self.aborted.lock();
+                    for &(start, end, error) in &aborted {
+                        debug_assert!(start < end && end <= count);
+                        let from = first_seq + start as u64;
+                        let to = first_seq + end as u64 - 1;
+                        log.record(from, to, error);
+                        max_aborted_seq = max_aborted_seq.max(to);
+                    }
+                }
+                if max_aborted_seq > 0 {
+                    self.aborted_high
+                        .fetch_max(max_aborted_seq, Ordering::SeqCst);
+                }
+                let mut last_offered: Option<usize> = None;
+                let mut cursor = count;
+                for &(start, end, _) in aborted.iter().rev() {
+                    if end < cursor {
+                        last_offered = Some(cursor - 1);
+                        break;
+                    }
+                    cursor = start;
+                }
+                if last_offered.is_none() && cursor > 0 {
+                    last_offered = Some(cursor - 1);
+                }
+                if let Some(idx) = last_offered {
+                    self.flushed_seq
+                        .fetch_max(first_seq + idx as u64, Ordering::SeqCst);
+                }
+                if self.flushed_waiters.load(Ordering::SeqCst) > 0 {
+                    self.notify_flushed(last_seq);
+                }
+            }
+        }
+    }
+
+    fn flush_status(&self, seq: u64, ordering: Ordering) -> Option<io::Result<()>> {
+        // Read `flushed_seq` before `aborted_high` (reverse of `record_flush`'s write order)
+        // so a later batch advancing `flushed_seq` past an aborted hole cannot hide the hole.
+        let flushed = self.flushed_seq.load(ordering);
+        let aborted_high = self.aborted_high.load(ordering);
+        if seq != 0
+            && aborted_high >= seq
+            && let Some(error) = self.aborted.lock().find(seq)
+        {
+            return Some(Err(error.to_io()));
+        }
+        if flushed >= seq {
+            return Some(Ok(()));
+        }
+        None
     }
 
     pub(super) fn fail(&self, how: Failure) {
@@ -424,6 +651,9 @@ impl Shared {
         let state = match how {
             Failure::Node(error) => {
                 tracing::warn!(node = %self.cfg.name, "WireGuard tunnel failed: {error}");
+                if !inner.flows.is_empty() {
+                    inner.has_forced = true;
+                }
                 for slot in inner.flows.values_mut() {
                     slot.forced.get_or_insert(Forced::Node(error.clone()));
                     slot.wake(true, true);
@@ -432,6 +662,9 @@ impl Shared {
             }
             Failure::Closed => {
                 tracing::debug!(node = %self.cfg.name, "WireGuard tunnel closed");
+                if !inner.flows.is_empty() {
+                    inner.has_forced = true;
+                }
                 for slot in inner.flows.values_mut() {
                     slot.forced.get_or_insert(Forced::Closed);
                     slot.wake(true, true);
@@ -445,6 +678,7 @@ impl Shared {
         };
         self.dead.store(true, Ordering::Release);
         self.state.send_replace(state);
+        self.flushed_seq.store(u64::MAX, Ordering::SeqCst);
         self.flushed.send_replace(u64::MAX);
         self.wake.notify_one();
     }
@@ -452,10 +686,15 @@ impl Shared {
     pub(super) fn close_scope(&self, scope: u64) {
         let mut guard = self.inner.lock();
         let mut touched = guard.users.remove(&scope);
+        let mut forced_any = false;
         for slot in guard.flows.values_mut().filter(|slot| slot.scope == scope) {
             slot.forced.get_or_insert(Forced::Closed);
             slot.wake(true, true);
             touched = true;
+            forced_any = true;
+        }
+        if forced_any {
+            guard.has_forced = true;
         }
         if touched {
             guard.retire_when_unused = true;
@@ -505,29 +744,6 @@ impl Shared {
         guard.candidate = 0;
         guard.candidates = candidates;
     }
-
-    fn rx_batch(&self, rx: &mut RxBatch, n: usize) -> bool {
-        let mut packets = rx.bufs[..n]
-            .iter_mut()
-            .flat_map(|buf| {
-                let peer = buf.peer();
-                buf.segments_mut()
-                    .filter(|s| !s.is_empty())
-                    .map(move |s| (peer, s))
-            })
-            .peekable();
-        while packets.peek().is_some() {
-            let now = Instant::now();
-            let mut guard = self.inner.lock();
-            if guard.dead {
-                return false;
-            }
-            for (peer, data) in packets.by_ref().take(BATCH) {
-                guard.rx_packet(now, data, peer);
-            }
-        }
-        true
-    }
 }
 
 impl Inner {
@@ -548,11 +764,21 @@ impl Inner {
             && self.flows.values().all(|slot| slot.forced.is_some())
     }
 
-    fn fresh_session(&self) -> bool {
+    pub(super) fn fresh_session(&self) -> bool {
         self.tunn
             .stats()
             .0
             .is_some_and(|age| age < self.session_lifetime)
+    }
+
+    pub(super) fn mark_session_connecting(&mut self, shared: &Shared) {
+        if self.established {
+            self.established = false;
+            self.first_handshake = false;
+            self.handshake_at = None;
+            shared.state.send_replace(State::Connecting);
+        }
+        self.want_handshake = true;
     }
 
     fn rotate_endpoint(&mut self) {
@@ -572,20 +798,25 @@ impl Inner {
         {
             let n = packet.len();
             self.out_seq += 1;
-            self.out.commit(n, self.reserved);
+            self.out.commit(n, self.out_seq, self.reserved);
+            self.tx_since_rx = true;
         }
     }
 
+    #[inline]
     pub(super) fn forced(&self, id: FlowId) -> Option<io::Error> {
+        if !self.has_forced {
+            return None;
+        }
         self.flows
             .get(&id)
             .and_then(|slot| slot.forced.as_ref())
             .map(Forced::io)
     }
 
-    /// Encrypts `ip_scratch[..n]` into the outbound batch; returns the batch sequence a confirmed
-    /// sender waits on.
-    fn seal(&mut self, n: usize) -> io::Result<u64> {
+    /// Encrypts `ip_scratch[..n]` into the outbound batch; returns the ciphertext sequence only
+    /// when a WireGuard transport data packet (`DATA_PACKET`) was actually emitted into `out`.
+    fn seal(&mut self, n: usize) -> io::Result<Option<u64>> {
         self.tx_since_rx = true;
         seal(
             &mut self.tunn,
@@ -597,11 +828,22 @@ impl Inner {
     }
 
     /// Serializes one datagram from the association and queues it for the owner.
-    pub(super) fn udp_send(&mut self, id: FlowId, dst: SocketAddr, data: &[u8]) -> io::Result<u64> {
+    pub(super) fn udp_send(
+        &mut self,
+        id: FlowId,
+        dst: SocketAddr,
+        data: &[u8],
+    ) -> io::Result<Option<u64>> {
         if let Some(error) = self.forced(id) {
             return Err(error);
         }
-        if !self.out.has_room(region_need(self.mtu)) {
+        let need = region_need(self.mtu);
+        let (extra_slots, extra_bytes) = if self.tunn_drain_pending {
+            (1, need)
+        } else {
+            (0, 0)
+        };
+        if !self.out.has_app_room(need, extra_slots, extra_bytes) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let n = self
@@ -615,7 +857,14 @@ impl Inner {
         self.seal(n)
     }
 
-    fn rx_packet(&mut self, now: Instant, data: &mut [u8], src: SocketAddr) {
+    fn rx_packet(
+        &mut self,
+        now: Instant,
+        data: &mut [u8],
+        src: SocketAddr,
+        budget_left: &mut usize,
+        wakers: &mut Vec<Waker>,
+    ) {
         let Inner {
             tunn,
             stack,
@@ -625,9 +874,12 @@ impl Inner {
             flows,
             allowed,
             reserved,
+            mtu,
             tx_since_rx,
             inner_rx,
             endpoint,
+            tunn_drain_pending,
+            pending_reply,
             ..
         } = self;
         let src = SocketAddr::new(src.ip().to_canonical(), src.port());
@@ -637,10 +889,10 @@ impl Inner {
         }
         // Datagrams that fail to authenticate are dropped silently, like the kernel does: the
         // source address is spoofable, so a flood of junk must not be able to end the tunnel.
-        let is_cookie_reply = data.first() == Some(&COOKIE_REPLY);
+        let first_byte = data.first().copied();
         let authentic = match tunn.decapsulate(Some(src.ip()), data, rx_scratch) {
             TunnResult::Err(_) => return,
-            TunnResult::Done => !is_cookie_reply,
+            TunnResult::Done => first_byte != Some(COOKIE_REPLY),
             TunnResult::WriteToNetwork(reply) => {
                 // Under load boringtun answers an unauthenticated, merely mac1-valid handshake
                 // with a cookie reply. That proves nothing about the sender, and our output only
@@ -648,11 +900,33 @@ impl Inner {
                 if reply.first() == Some(&COOKIE_REPLY) {
                     return;
                 }
-                push_raw(out, out_seq, *reserved, reply);
-                while let TunnResult::WriteToNetwork(queued) =
-                    tunn.decapsulate(None, &[], rx_scratch)
-                {
-                    push_raw(out, out_seq, *reserved, queued);
+                debug_assert!(*budget_left >= 1);
+                let had_budget = *budget_left > 0;
+                *budget_left = budget_left.saturating_sub(1);
+                if had_budget && push_raw(out, out_seq, *reserved, reply) {
+                    if reply.first() == Some(&HANDSHAKE_RESPONSE)
+                        && pending_reply.as_deref().and_then(|r| r.first())
+                            == Some(&HANDSHAKE_RESPONSE)
+                    {
+                        *pending_reply = None;
+                    }
+                } else if pending_reply.is_none() || reply.first() == Some(&HANDSHAKE_RESPONSE) {
+                    *pending_reply = Some(reply.to_vec());
+                }
+                let need = region_need(*mtu);
+                loop {
+                    if *budget_left == 0 || !out.has_room(need) {
+                        *tunn_drain_pending = true;
+                        break;
+                    }
+                    match tunn.decapsulate(None, &[], rx_scratch) {
+                        TunnResult::WriteToNetwork(queued) => {
+                            let pushed = push_raw(out, out_seq, *reserved, queued);
+                            debug_assert!(pushed);
+                            *budget_left -= 1;
+                        }
+                        _ => break,
+                    }
                 }
                 true
             }
@@ -665,6 +939,7 @@ impl Inner {
                     now,
                     packet,
                     IpAddr::V4(source),
+                    wakers,
                 );
                 true
             }
@@ -677,6 +952,7 @@ impl Inner {
                     now,
                     packet,
                     IpAddr::V6(source),
+                    wakers,
                 );
                 true
             }
@@ -688,35 +964,89 @@ impl Inner {
     }
 
     /// One owner pass: timers, transmit pulls, readiness. Returns whether work remains.
-    fn pump(&mut self, shared: &Shared, now: Instant, next_tick: &mut Instant) -> Pump {
+    fn pump(
+        &mut self,
+        shared: &Shared,
+        now: Instant,
+        next_tick: &mut Instant,
+        tx_budget: usize,
+        wakers: &mut Vec<Waker>,
+    ) -> Pump {
         let mut pump = Pump::default();
+        let out_before = self.out.lens.len();
+        if let Some(reply) = self.pending_reply.as_deref() {
+            if self.out.lens.len() - out_before < tx_budget && self.out.has_room(reply.len()) {
+                let pushed = push_raw(&mut self.out, &mut self.out_seq, self.reserved, reply);
+                debug_assert!(pushed);
+                self.pending_reply = None;
+            } else {
+                pump.more = true;
+            }
+        }
         self.stack.handle_timeout(now);
-        if now >= *next_tick {
+        if now >= *next_tick && self.tick(shared, now, out_before, tx_budget, &mut pump) {
             *next_tick = now + TICK;
-            self.tick(shared, now, &mut pump);
         }
         // A request inside the running attempt does not restart it: the schedule above and
         // boringtun's timers own the retries.
-        if std::mem::take(&mut self.want_handshake)
+        if self.want_handshake
             && !self.established
             && self
                 .handshake_at
                 .is_none_or(|at| now.duration_since(at) >= REKEY_TIMEOUT)
         {
-            self.handshake_at = Some(now);
-            self.resends = 0;
-            shared.timeout_episode.lock().take();
-            self.initiate(false);
+            if self.out.lens.len() - out_before < tx_budget && self.out.has_room(MIN_REGION) {
+                self.want_handshake = false;
+                self.handshake_at = Some(now);
+                self.resends = 0;
+                shared.timeout_episode.lock().take();
+                self.initiate(false);
+            } else {
+                pump.more = true;
+            }
+        } else {
+            self.want_handshake = false;
         }
-        let mut sent = 0;
-        while sent < BATCH && self.out.has_room(region_need(self.mtu)) {
-            let Some(n) = self.stack.poll_transmit(now, &mut self.ip_scratch) else {
+        let mut sent = self.out.lens.len() - out_before;
+        let need = region_need(self.mtu);
+        let mut room = self.out.has_room(need);
+        while self.tunn_drain_pending && sent < tx_budget && room {
+            match self.tunn.decapsulate(None, &[], &mut self.rx_scratch) {
+                TunnResult::WriteToNetwork(queued) => {
+                    let pushed = push_raw(&mut self.out, &mut self.out_seq, self.reserved, queued);
+                    debug_assert!(pushed);
+                    sent += 1;
+                    room = self.out.has_room(need);
+                }
+                _ => {
+                    self.tunn_drain_pending = false;
+                    break;
+                }
+            }
+        }
+        while sent < tx_budget && room {
+            let remaining = tx_budget - sent;
+            let (n, stop) =
+                self.stack
+                    .poll_transmit_scratch(now, remaining, &mut self.ip_scratch, |pkt| {
+                        self.tx_since_rx = true;
+                        let _ = seal(
+                            &mut self.tunn,
+                            &mut self.out,
+                            &mut self.out_seq,
+                            self.reserved,
+                            pkt,
+                        );
+                        room = self.out.has_room(need);
+                        room
+                    });
+            sent += n;
+            if n == 0 || !matches!(stop, BurstStop::Limit) {
                 break;
-            };
-            let _ = self.seal(n);
-            sent += 1;
+            }
         }
-        pump.more = sent == BATCH || !self.out.has_room(region_need(self.mtu));
+        pump.more |=
+            self.pending_reply.is_some() || self.tunn_drain_pending || sent >= tx_budget || !room;
         while let Some((id, ready)) = self.stack.poll_event() {
             if let Some(slot) = self.flows.get_mut(&id) {
                 let wake_rx = ready.contains(Ready::READABLE)
@@ -725,7 +1055,7 @@ impl Inner {
                 let wake_tx = ready.contains(Ready::WRITABLE)
                     || ready.contains(Ready::CONNECTED)
                     || ready.contains(Ready::ERROR);
-                slot.wake(wake_rx, wake_tx);
+                slot.take_wakers(wake_rx, wake_tx, wakers);
             }
         }
         if !self.established && self.fresh_session() {
@@ -737,7 +1067,16 @@ impl Inner {
         pump
     }
 
-    fn tick(&mut self, shared: &Shared, now: Instant, pump: &mut Pump) {
+    /// Runs session-age, initiation-resend, and boringtun timer work within `tx_budget`.
+    /// Returns `false` if output budget or buffer room deferred work to the next pass.
+    fn tick(
+        &mut self,
+        shared: &Shared,
+        now: Instant,
+        out_before: usize,
+        tx_budget: usize,
+        pump: &mut Pump,
+    ) -> bool {
         // Sessions age out silently (180 s without traffic); the next `ready` must handshake again.
         if self.established && !self.fresh_session() {
             self.established = false;
@@ -754,24 +1093,37 @@ impl Inner {
             && let Some(&wait) = HANDSHAKE_RESENDS.get(usize::from(self.resends))
             && now.duration_since(at) >= wait
         {
+            if self.out.lens.len() - out_before >= tx_budget || !self.out.has_room(MIN_REGION) {
+                pump.more = true;
+                return false;
+            }
             self.resends += 1;
             self.handshake_at = Some(now);
             self.rotate_endpoint();
             self.initiate(true);
         }
-        if !self.out.has_room(MIN_REGION) {
-            return;
+        if self.out.lens.len() - out_before >= tx_budget || !self.out.has_room(MIN_REGION) {
+            pump.more = true;
+            return false;
         }
         let rotate = !self.established;
         let region = &mut self.out.buf[self.out.tail..];
-        match self.tunn.update_timers(region) {
+        #[cfg(test)]
+        let timer_result = if std::mem::take(&mut self.force_expired) {
+            TunnResult::Err(WireGuardError::ConnectionExpired)
+        } else {
+            self.tunn.update_timers(region)
+        };
+        #[cfg(not(test))]
+        let timer_result = self.tunn.update_timers(region);
+        match timer_result {
             TunnResult::WriteToNetwork(packet) => {
                 let n = packet.len();
                 self.out_seq += 1;
                 if rotate {
                     self.rotate_endpoint();
                 }
-                self.out.commit(n, self.reserved);
+                self.out.commit(n, self.out_seq, self.reserved);
             }
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
                 // An idle tunnel's session lapses after nine minutes without anything wrong; only a
@@ -787,6 +1139,7 @@ impl Inner {
             }
             _ => {}
         }
+        true
     }
 }
 
@@ -802,38 +1155,42 @@ fn seal(
     seq: &mut u64,
     reserved: Option<[u8; 3]>,
     src: &[u8],
-) -> io::Result<u64> {
+) -> io::Result<Option<u64>> {
     let region = &mut out.buf[out.tail..];
     match tunn.encapsulate(src, region) {
         TunnResult::WriteToNetwork(packet) => {
             let n = packet.len();
+            let is_data = packet.first() == Some(&DATA_PACKET);
             *seq += 1;
-            out.commit(n, reserved);
-            Ok(*seq)
+            out.commit(n, *seq, reserved);
+            Ok(is_data.then_some(*seq))
         }
         // Handshake in progress: boringtun queued the packet and already scheduled the initiation.
-        TunnResult::Done => Ok(*seq),
+        TunnResult::Done => Ok(None),
         _ => Err(io::Error::other("WireGuard could not encrypt the packet")),
     }
 }
 
-fn push_raw(out: &mut OutBuf, seq: &mut u64, reserved: Option<[u8; 3]>, bytes: &[u8]) {
+fn push_raw(out: &mut OutBuf, seq: &mut u64, reserved: Option<[u8; 3]>, bytes: &[u8]) -> bool {
     if !out.has_room(bytes.len()) {
-        return;
+        return false;
     }
     out.buf[out.tail..out.tail + bytes.len()].copy_from_slice(bytes);
     *seq += 1;
-    out.commit(bytes.len(), reserved);
+    out.commit(bytes.len(), *seq, reserved);
+    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     stack: &mut Stack,
-    flows: &mut HashMap<FlowId, Slot>,
+    flows: &mut FlowMap,
     allowed: &AllowedIps,
     inner_rx: &mut u64,
     now: Instant,
     packet: &[u8],
     source: IpAddr,
+    wakers: &mut Vec<Waker>,
 ) {
     // Cryptokey routing: the peer may only source addresses it is allowed to own.
     if !allowed.contains(source) {
@@ -845,7 +1202,7 @@ fn deliver(
         && let Some(queue) = slot.udp.as_mut()
         && queue.push(src, &packet[payload])
     {
-        slot.wake(true, false);
+        slot.take_wakers(true, false, wakers);
     }
 }
 
@@ -871,93 +1228,261 @@ fn transient(error: &io::Error) -> bool {
     )
 }
 
+fn drain_rx_locked<'a>(
+    shared: &'a Shared,
+    mut guard: parking_lot::MutexGuard<'a, Inner>,
+    now: &mut Instant,
+    rx: &mut RxBatch,
+    count: usize,
+    wakers: &mut Vec<Waker>,
+) -> Option<(parking_lot::MutexGuard<'a, Inner>, usize)> {
+    let mut processed = 0usize;
+    for i in 0..count {
+        if let Some((peer, data)) = rx.single_segment_mut(i) {
+            if !data.is_empty() {
+                // Reserve room for this RX segment plus one immediate handshake reply.
+                if processed + 2 > BATCH {
+                    drop(guard);
+                    wake_all(wakers);
+                    *now = Instant::now();
+                    guard = shared.inner.lock();
+                    if guard.dead {
+                        return None;
+                    }
+                    processed = 0;
+                }
+                let mut budget_left = BATCH - processed - 1;
+                guard.rx_packet(*now, data, peer, &mut budget_left, wakers);
+                processed = BATCH - budget_left;
+            }
+        } else {
+            let (peer, segs) = rx.buffer_segments_mut(i);
+            for data in segs {
+                if data.is_empty() {
+                    continue;
+                }
+                // Reserve room for this RX segment plus one immediate handshake reply.
+                if processed + 2 > BATCH {
+                    drop(guard);
+                    wake_all(wakers);
+                    *now = Instant::now();
+                    guard = shared.inner.lock();
+                    if guard.dead {
+                        return None;
+                    }
+                    processed = 0;
+                }
+                let mut budget_left = BATCH - processed - 1;
+                guard.rx_packet(*now, data, peer, &mut budget_left, wakers);
+                processed = BATCH - budget_left;
+            }
+        }
+    }
+    Some((guard, processed))
+}
+
+fn wake_all(wakers: &mut Vec<Waker>) {
+    for waker in wakers.drain(..) {
+        waker.wake();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_step(
+    shared: &Shared,
+    rx: &mut RxBatch,
+    pending_rx: usize,
+    rx_busy: bool,
+    next_tick: &mut Instant,
+    idle_since: &mut Option<Instant>,
+    spare: &mut OutBuf,
+    wakers: &mut Vec<Waker>,
+) -> Option<(Instant, bool, Instant, SocketAddr)> {
+    let step = 'locked: {
+        let mut now = Instant::now();
+        let guard = shared.inner.lock();
+        if guard.dead {
+            break 'locked None;
+        }
+        let Some((mut guard, rx_in_hold)) =
+            drain_rx_locked(shared, guard, &mut now, rx, pending_rx, wakers)
+        else {
+            break 'locked None;
+        };
+        let tx_budget = BATCH.saturating_sub(rx_in_hold);
+        guard.wake_armed = false;
+        let pump = guard.pump(shared, now, next_tick, tx_budget, wakers);
+        if let Some(message) = pump.fatal {
+            shared.fail_locked(&mut guard, Failure::Node(node_failure(message)));
+            break 'locked None;
+        }
+        let mut deadline = *next_tick;
+        if let Some(next) = guard.stack.poll_timeout() {
+            deadline = deadline.min(next);
+        }
+        if guard.flows.is_empty() && guard.warm.is_empty() {
+            let expires = *idle_since.get_or_insert(now) + guard.idle_timeout;
+            if now >= expires {
+                shared.fail_locked(&mut guard, Failure::Idle);
+                break 'locked None;
+            }
+            deadline = deadline.min(expires);
+        } else {
+            *idle_since = None;
+        }
+        let more =
+            pump.more || rx_busy || guard.pending_reply.is_some() || guard.tunn_drain_pending;
+        if !more {
+            let _ = guard.stack.take_tx_wakeup();
+            guard.wake_armed = true;
+        }
+        debug_assert!(guard.out.is_empty() || guard.out.last_seq == guard.out_seq);
+        std::mem::swap(&mut guard.out, spare);
+        Some((now, more, deadline, guard.endpoint))
+    };
+    wake_all(wakers);
+    step
+}
+
 async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Registry>) {
     let finalize = Finalize(Arc::clone(&shared), registry);
     let mut rx = RxBatch::new(&io, mtu);
     let mut spare = OutBuf::new(mtu);
+    let mut wakers: Vec<Waker> = Vec::with_capacity(16);
+    let initial_endpoint = shared.inner.lock().endpoint;
+    let mut peer_target = PeerTarget::new(initial_endpoint, io.is_v6());
     let mut next_tick = Instant::now() + TICK;
     let mut idle_since: Option<Instant> = None;
+    let mut armed_deadline = next_tick;
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(armed_deadline));
+    tokio::pin!(sleep);
+    let notified = shared.wake.notified();
+    tokio::pin!(notified);
+    let mut rx_count = 0usize;
     loop {
         let mut rx_busy = false;
+        // Drain up to RX_ROUNDS batches when the socket stays full; when a batch returns strictly
+        // fewer than `rx.len()` messages (the common case), the kernel receive queue is already
+        // empty so we fuse that final batch directly into the `pump()` lock hold below.
         for round in 0..RX_ROUNDS {
-            match io.try_recv(&mut rx) {
-                Ok(n) => {
-                    if !shared.rx_batch(&mut rx, n) {
+            let n = if rx_count > 0 {
+                std::mem::take(&mut rx_count)
+            } else {
+                match io.try_recv(&mut rx) {
+                    Ok(n) => n,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if transient(&error) => continue,
+                    Err(error) => {
+                        shared.fail(Failure::Node(node_failure(&format!(
+                            "WireGuard outer socket receive failed: {error}"
+                        ))));
                         return;
                     }
-                    rx_busy = round + 1 == RX_ROUNDS;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if transient(&error) => {}
-                Err(error) => {
-                    shared.fail(Failure::Node(node_failure(&format!(
-                        "WireGuard outer socket receive failed: {error}"
-                    ))));
+            };
+            let full = n == rx.len();
+            if full && round + 1 < RX_ROUNDS {
+                let mut flush_now = false;
+                let keep_going = {
+                    let mut now = Instant::now();
+                    let guard = shared.inner.lock();
+                    if guard.dead {
+                        false
+                    } else if let Some((guard, _)) =
+                        drain_rx_locked(&shared, guard, &mut now, &mut rx, n, &mut wakers)
+                    {
+                        flush_now = guard.pending_reply.is_some()
+                            || guard.tunn_drain_pending
+                            || !guard.out.has_room(region_need(guard.mtu));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                wake_all(&mut wakers);
+                if !keep_going {
                     return;
                 }
+                if flush_now {
+                    rx_busy = true;
+                    break;
+                }
+                continue;
             }
+            rx_busy = full && round + 1 == RX_ROUNDS;
+            rx_count = n;
+            break;
         }
-        let now = Instant::now();
-        let (more, deadline, endpoint) = {
-            let mut guard = shared.inner.lock();
-            if guard.dead {
-                return;
-            }
-            let pump = guard.pump(&shared, now, &mut next_tick);
-            if let Some(message) = pump.fatal {
-                shared.fail_locked(&mut guard, Failure::Node(node_failure(message)));
-                return;
-            }
-            let mut deadline = next_tick;
-            if let Some(next) = guard.stack.poll_timeout() {
-                deadline = deadline.min(next);
-            }
-            if guard.flows.is_empty() && guard.warm.is_empty() {
-                let expires = *idle_since.get_or_insert(now) + guard.idle_timeout;
-                if now >= expires {
-                    shared.fail_locked(&mut guard, Failure::Idle);
-                    return;
-                }
-                deadline = deadline.min(expires);
-            } else {
-                idle_since = None;
-            }
-            guard.out.last_seq = guard.out_seq;
-            std::mem::swap(&mut guard.out, &mut spare);
-            (pump.more || rx_busy, deadline, guard.endpoint)
+
+        let pending_rx = std::mem::take(&mut rx_count);
+        let Some((now, more, deadline, endpoint)) = drive_step(
+            &shared,
+            &mut rx,
+            pending_rx,
+            rx_busy,
+            &mut next_tick,
+            &mut idle_since,
+            &mut spare,
+            &mut wakers,
+        ) else {
+            return;
         };
         if !spare.is_empty() {
-            io.send_all(endpoint, &spare.buf[..spare.tail], &spare.lens, |fact| {
-                if let Some(registry) = finalize.1.upgrade() {
-                    registry.socket_errors.report(fact);
-                }
-            })
-            .await;
-            let seq = spare.last_seq;
-            shared.flushed.send_if_modified(|flushed| {
-                let advance = *flushed < seq;
-                if advance {
-                    *flushed = seq;
-                }
-                advance
-            });
+            peer_target.update(endpoint, io.is_v6());
+            let outcome = io
+                .send_all_target(
+                    &peer_target,
+                    &spare.buf[..spare.tail],
+                    &spare.lens,
+                    |fact| {
+                        if let Some(registry) = finalize.1.upgrade() {
+                            registry.socket_errors.report(fact);
+                        }
+                    },
+                )
+                .await;
+            shared.record_flush(spare.first_seq, spare.last_seq, outcome);
             spare.clear();
         }
         if more {
             tokio::task::yield_now().await;
             continue;
         }
+        if deadline < armed_deadline || now >= armed_deadline {
+            armed_deadline = deadline;
+            sleep
+                .as_mut()
+                .reset(tokio::time::Instant::from_std(armed_deadline));
+        }
         tokio::select! {
+            biased;
             result = io.readable() => {
-                if let Err(error) = result {
-                    shared.fail(Failure::Node(node_failure(&format!(
-                        "WireGuard outer socket failed: {error}"
-                    ))));
-                    return;
+                match result {
+                    Ok(mut guard) => {
+                        match io.recv_with_guard(&mut guard, &mut rx) {
+                            Ok(n) => rx_count = n,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(error) if transient(&error) => {}
+                            Err(error) => {
+                                shared.fail(Failure::Node(node_failure(&format!(
+                                    "WireGuard outer socket receive failed: {error}"
+                                ))));
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        shared.fail(Failure::Node(node_failure(&format!(
+                            "WireGuard outer socket failed: {error}"
+                        ))));
+                        return;
+                    }
                 }
             }
-            () = shared.wake.notified() => {}
-            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+            () = &mut notified => {
+                notified.set(shared.wake.notified());
+            }
+            () = &mut sleep => {}
         }
     }
 }
@@ -1078,10 +1603,95 @@ impl Tunnel {
         }
     }
 
-    /// Waits until the owner has handed ciphertext sequence `seq` to the socket.
-    pub(super) async fn flushed(&self, seq: u64) {
+    /// Waits until the owner has handed ciphertext sequence `seq` to the socket, returning an
+    /// error if the batch containing `seq` was abandoned before offering it.
+    pub(super) async fn flushed(&self, seq: u64) -> io::Result<()> {
+        if let Some(result) = self.0.flush_status(seq, Ordering::Acquire) {
+            return result;
+        }
+        struct Waiter<'a>(&'a AtomicUsize);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let mut flushed = self.0.flushed.subscribe();
-        let _ = flushed.wait_for(|done| *done >= seq).await;
+        let _waiter = Waiter(&self.0.flushed_waiters);
+        self.0.flushed_waiters.fetch_add(1, Ordering::SeqCst);
+        if let Some(result) = self.0.flush_status(seq, Ordering::SeqCst) {
+            return result;
+        }
+        flushed.wait_for(|done| *done >= seq).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::ConnectionAborted, "WireGuard tunnel closed")
+        })?;
+        self.0
+            .flush_status(seq, Ordering::SeqCst)
+            .unwrap_or_else(|| Err(io::Error::other("WireGuard outer send status unavailable")))
+    }
+
+    /// Resolves as soon as flow `id` receives a forced error (such as `close_scope` on a shared
+    /// tunnel whose other scopes remain open) or disappears from `Inner::flows`.
+    pub(super) async fn wait_forced(&self, id: FlowId) -> io::Error {
+        struct WaitForced<'a> {
+            shared: &'a Shared,
+            id: FlowId,
+            waker: Option<Waker>,
+        }
+
+        impl Drop for WaitForced<'_> {
+            fn drop(&mut self) {
+                if let Some(waker) = self.waker.take() {
+                    #[cfg(test)]
+                    if let Some(hook) = self.shared.wait_forced_drop_hook.lock().take() {
+                        hook();
+                    }
+                    let mut guard = self.shared.inner.lock();
+                    if let Some(slot) = guard.flows.get_mut(&self.id)
+                        && slot
+                            .forced_waker
+                            .as_ref()
+                            .is_some_and(|cur| cur.will_wake(&waker))
+                    {
+                        slot.forced_waker = None;
+                    }
+                }
+            }
+        }
+
+        impl std::future::Future for WaitForced<'_> {
+            type Output = io::Error;
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let mut guard = self.shared.inner.lock();
+                if let Some(error) = guard.forced(self.id) {
+                    self.waker = None;
+                    return std::task::Poll::Ready(error);
+                }
+                let Some(slot) = guard.flows.get_mut(&self.id) else {
+                    self.waker = None;
+                    return std::task::Poll::Ready(io::ErrorKind::NotConnected.into());
+                };
+                match &mut slot.forced_waker {
+                    Some(waker) => waker.clone_from(cx.waker()),
+                    None => slot.forced_waker = Some(cx.waker().clone()),
+                }
+                match &mut self.waker {
+                    Some(waker) => waker.clone_from(cx.waker()),
+                    None => self.waker = Some(cx.waker().clone()),
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        WaitForced {
+            shared: &self.0,
+            id,
+            waker: None,
+        }
+        .await
     }
 }
 
@@ -1103,5 +1713,1348 @@ impl Tunnel {
 
     pub(super) fn memory_limit(&self) -> usize {
         self.0.memory_limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::proxy::wireguard::stream::FlowIo;
+    use crate::proxy::wireguard::udp::WgUdpTransport;
+    use crate::proxy::{PacketSend, PacketTransport, SendUdpFuture};
+    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};
+    use base64::Engine as _;
+    use honk_config::node::{WireGuardConfig, WireGuardKey};
+    use honk_netstack::wire::tcp::{self as tcp_wire, ACK, SYN};
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake};
+    use tokio::io::AsyncWrite;
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn build_syn_ack(syn: &[u8]) -> Vec<u8> {
+        let ip_len = usize::from(syn[0] & 0x0f) * 4;
+        let src_ip = Ipv4Addr::new(syn[12], syn[13], syn[14], syn[15]);
+        let dst_ip = Ipv4Addr::new(syn[16], syn[17], syn[18], syn[19]);
+        let tcp = &syn[ip_len..];
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let syn_seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+
+        let hdr = tcp_wire::Header {
+            src_port: dst_port,
+            dst_port: src_port,
+            seq: 1,
+            ack: syn_seq.wrapping_add(1),
+            flags: SYN | ACK,
+            window: u16::MAX,
+            urgent: 0,
+            options: tcp_wire::Options::default(),
+        };
+        let mut pkt = vec![0u8; 64];
+        let n = tcp_wire::emit_packet(
+            &mut pkt,
+            IpAddr::V4(dst_ip),
+            IpAddr::V4(src_ip),
+            &hdr,
+            [&[], &[]],
+        )
+        .expect("emit SYN-ACK");
+        pkt.truncate(n);
+        pkt
+    }
+
+    fn tunn_pair(keepalive: Option<u16>) -> (Tunn, Tunn) {
+        let client_priv = StaticSecret::from([11u8; 32]);
+        let client_pub = PublicKey::from(&client_priv);
+        let server_priv = StaticSecret::from([22u8; 32]);
+        let server_pub = PublicKey::from(&server_priv);
+
+        (
+            Tunn::new(client_priv, server_pub, None, keepalive, 1, None),
+            Tunn::new(server_priv, client_pub, None, None, 2, None),
+        )
+    }
+
+    fn establish(client: &mut Tunn, server: &mut Tunn) {
+        let mut buf_a = [0u8; 256];
+        let mut buf_b = [0u8; 256];
+        let init_len = match client.format_handshake_initiation(&mut buf_a, false) {
+            TunnResult::WriteToNetwork(p) => p.len(),
+            other => panic!("expected initiation, got {other:?}"),
+        };
+        let resp_len = match server.decapsulate(None, &buf_a[..init_len], &mut buf_b) {
+            TunnResult::WriteToNetwork(p) => p.len(),
+            other => panic!("expected response, got {other:?}"),
+        };
+        let ka_len = match client.decapsulate(None, &buf_b[..resp_len], &mut buf_a) {
+            TunnResult::WriteToNetwork(p) => p.len(),
+            other => panic!("expected keepalive, got {other:?}"),
+        };
+        assert!(matches!(
+            server.decapsulate(None, &buf_a[..ka_len], &mut buf_b),
+            TunnResult::Done
+        ));
+    }
+
+    // No spawned owner: the test chooses each receive, lock hold and flush boundary.
+    struct Link {
+        shared: Arc<Shared>,
+        io: OuterUdp,
+        peer: Tunn,
+    }
+
+    impl Link {
+        async fn new(budget: &Arc<MemoryBudget>, keepalive: Option<u16>) -> Self {
+            let (tunn, peer) = tunn_pair(keepalive);
+            let priv_bytes = [11u8; 32];
+            let pub_bytes = PublicKey::from(&StaticSecret::from([22u8; 32])).to_bytes();
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let wg = WireGuardConfig {
+                private_key: Some(b64.encode(priv_bytes).parse::<WireGuardKey>().unwrap()),
+                public_key: Some(b64.encode(pub_bytes).parse::<WireGuardKey>().unwrap()),
+                preshared_key: None,
+                local_v4: Some("10.0.0.2".parse().unwrap()),
+                local_v6: None,
+                mtu: 1420,
+                reserved: None,
+                persistent_keepalive: keepalive,
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                network: None,
+                tcp_congestion_control: TcpCongestionControl::Bbr,
+            };
+            let io = OuterUdp::bind(&["127.0.0.1:51820".parse().unwrap()], 0)
+                .await
+                .unwrap();
+            let endpoint = io.local_addr().unwrap();
+            let cfg = TunnelConfig {
+                host: endpoint.ip().to_string(),
+                port: endpoint.port(),
+                wg,
+                name: "wg-test".to_string(),
+            };
+            let mut stack_cfg = honk_netstack::Config::new([9u8; 32]);
+            stack_cfg.mtu = cfg.wg.mtu;
+            stack_cfg.local_v4 = cfg.wg.local_v4;
+            stack_cfg.memory_limit = budget.limit();
+            stack_cfg.shared_budget = Some(Arc::clone(budget));
+            let now = Instant::now();
+            let stack = Stack::new(stack_cfg, now);
+            let allowed = Arc::new(AllowedIps::new(&cfg.wg.allowed_ips));
+            let inner = Inner {
+                stack,
+                tunn,
+                flows: FlowMap::default(),
+                warm: HashMap::new(),
+                users: HashSet::new(),
+                out: OutBuf::new(cfg.wg.mtu),
+                ip_scratch: vec![0; usize::from(cfg.wg.mtu)],
+                rx_scratch: vec![0; usize::from(u16::MAX) + WG_OVERHEAD],
+                allowed: Arc::clone(&allowed),
+                reserved: None,
+                endpoint,
+                candidates: vec![endpoint],
+                candidate: 0,
+                dual: io.is_v6(),
+                mtu: usize::from(cfg.wg.mtu),
+                out_seq: 0,
+                want_handshake: false,
+                handshake_at: None,
+                resends: 0,
+                established: false,
+                dead: false,
+                first_handshake: true,
+                retire_when_unused: false,
+                tx_since_rx: false,
+                inner_rx: 0,
+                idle_timeout: IDLE_TIMEOUT,
+                session_lifetime: SESSION_LIFETIME,
+                wake_armed: false,
+                has_forced: false,
+                tunn_drain_pending: false,
+                pending_reply: None,
+                force_expired: false,
+            };
+            let shared = Arc::new(Shared {
+                epoch: crate::util::current_network_epoch(),
+                cfg,
+                inner: Mutex::new(inner),
+                allowed,
+                wake: Notify::new(),
+                state: watch::Sender::new(State::Connecting),
+                flushed: watch::Sender::new(0),
+                flushed_seq: AtomicU64::new(0),
+                aborted_high: AtomicU64::new(0),
+                aborted: Mutex::new(AbortedLog::default()),
+                flushed_waiters: AtomicUsize::new(0),
+                dead: AtomicBool::new(false),
+                created: now,
+                memory_limit: budget.limit(),
+                timeout_episode: Mutex::new(None),
+                resolve_due: AtomicBool::new(false),
+                wait_forced_drop_hook: Mutex::new(None),
+            });
+
+            Self { shared, io, peer }
+        }
+
+        async fn connecting() -> Self {
+            Self::new(&MemoryBudget::new(1 << 20), None).await
+        }
+
+        async fn established_with(bytes: usize, keepalive: Option<u16>) -> Self {
+            let mut link = Self::new(&MemoryBudget::new(bytes), keepalive).await;
+            {
+                let mut inner = link.shared.inner.lock();
+                establish(&mut inner.tunn, &mut link.peer);
+                inner.established = true;
+                inner.first_handshake = false;
+            }
+            link.shared.state.send_replace(State::Established);
+            link
+        }
+
+        async fn established() -> Self {
+            Self::established_with(1 << 20, None).await
+        }
+
+        fn tunnel(&self) -> Tunnel {
+            Tunnel(Arc::clone(&self.shared))
+        }
+
+        fn udp(&self, observer: Option<FlowObserver>) -> WgUdpTransport {
+            self.tunnel()
+                .bind_udp(1, "10.0.0.1:53".parse().unwrap(), observer)
+                .ok()
+                .expect("tunnel alive")
+                .expect("udp bind")
+        }
+
+        fn loopback(&self) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.io.local_addr().unwrap().port()))
+        }
+
+        fn initiation(&mut self) -> Vec<u8> {
+            let mut buf = [0; 256];
+            match self.peer.format_handshake_initiation(&mut buf, true) {
+                TunnResult::WriteToNetwork(p) => p.to_vec(),
+                other => panic!("expected peer initiation, got {other:?}"),
+            }
+        }
+
+        fn response(&mut self, init: &[u8]) -> Vec<u8> {
+            let mut buf = [0; 256];
+            match self.peer.decapsulate(None, init, &mut buf) {
+                TunnResult::WriteToNetwork(p) => p.to_vec(),
+                other => panic!("expected handshake response, got {other:?}"),
+            }
+        }
+
+        fn respond_to_queued(&mut self) -> Vec<u8> {
+            let init = {
+                let mut inner = self.shared.inner.lock();
+                let init = take_initiation(&inner.out);
+                inner.out.clear();
+                init
+            };
+            self.response(&init)
+        }
+
+        fn authenticate_reply(&mut self, reply: &[u8]) {
+            assert_eq!(reply.len(), 92);
+            assert_eq!(reply[0], HANDSHAKE_RESPONSE);
+            assert!(matches!(
+                self.peer.decapsulate(None, reply, &mut [0; 256]),
+                TunnResult::WriteToNetwork(_)
+            ));
+        }
+    }
+
+    fn take_initiation(out: &OutBuf) -> Vec<u8> {
+        assert_eq!(out.lens.len(), 1, "only handshake initiation emitted");
+        assert_eq!(out.buf[0], 1, "expected Type-1 initiation");
+        out.buf[..out.lens[0] as usize].to_vec()
+    }
+
+    fn packets(out: &OutBuf) -> impl Iterator<Item = &[u8]> {
+        let mut bytes = &out.buf[..out.tail];
+        out.lens
+            .iter()
+            .map(move |&len| bytes.split_off(..len as usize).unwrap())
+    }
+
+    struct Owner {
+        rx: RxBatch,
+        spare: OutBuf,
+        wakers: Vec<Waker>,
+        next_tick: Instant,
+        idle_since: Option<Instant>,
+    }
+
+    impl Owner {
+        fn new(link: &Link) -> Self {
+            Self {
+                rx: RxBatch::new(&link.io, 1420),
+                spare: OutBuf::new(1420),
+                wakers: Vec::new(),
+                next_tick: Instant::now() + TICK,
+                idle_since: None,
+            }
+        }
+
+        fn step(
+            &mut self,
+            link: &Link,
+            count: usize,
+        ) -> Option<(Instant, bool, Instant, SocketAddr)> {
+            drive_step(
+                &link.shared,
+                &mut self.rx,
+                count,
+                false,
+                &mut self.next_tick,
+                &mut self.idle_since,
+                &mut self.spare,
+                &mut self.wakers,
+            )
+        }
+
+        fn drive(&mut self, link: &Link, count: usize) -> (Instant, bool, Instant, SocketAddr) {
+            self.step(link, count).expect("tunnel alive")
+        }
+
+        fn overdue(&mut self, link: &Link, age: Duration) {
+            self.next_tick = Instant::now() - age;
+            let (now, _, _, _) = self.drive(link, 0);
+            assert!(
+                self.next_tick > now,
+                "overdue tick must advance under refill"
+            );
+        }
+
+        async fn receive(&mut self, link: &Link, packet: &[u8]) -> SocketAddr {
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.send_to(packet, link.loopback()).unwrap();
+            let mut guard = tokio::time::timeout(Duration::from_secs(1), link.io.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            let count = link.io.recv_with_guard(&mut guard, &mut self.rx).unwrap();
+            assert_eq!(count, 1);
+            sender.local_addr().unwrap()
+        }
+
+        fn complete(&mut self, link: &Link) {
+            link.shared.record_flush(
+                self.spare.first_seq,
+                self.spare.last_seq,
+                SendOutcome::Completed,
+            );
+            self.spare.clear();
+        }
+    }
+
+    fn open_tcp(inner: &mut Inner, now: Instant, port: u16) -> FlowId {
+        let stack = &mut inner.stack;
+        let target = SocketAddr::from(([10, 0, 0, 1], port));
+        let id = stack.tcp_connect(now, target).unwrap();
+        let mut syn_buf = [0; 2048];
+        let syn_len = stack.poll_transmit(now, &mut syn_buf).expect("SYN packet");
+        let syn_ack = build_syn_ack(&syn_buf[..syn_len]);
+        let _ = stack.receive(now, &syn_ack);
+        while stack.poll_event().is_some() {}
+        while stack.poll_transmit(now, &mut syn_buf).is_some() {}
+        inner.flows.insert(id, Slot::new(1, false));
+        id
+    }
+
+    fn backlog_tcp(link: &Link, first_port: u16, byte: u8) {
+        let mut inner = link.shared.inner.lock();
+        let now = Instant::now();
+        // Open all 20 flows before queueing data so SYN handling can't consume the backlog.
+        let ids: [FlowId; 20] =
+            std::array::from_fn(|i| open_tcp(&mut inner, now, first_port + i as u16));
+        let payload = [byte; 16 * 1024];
+        for id in ids {
+            let mut off = 0;
+            while off < payload.len() {
+                let n = inner.stack.tcp_write(id, &payload[off..]).unwrap();
+                assert!(n > 0);
+                off += n;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_expiry_in_same_turn_as_write_credit_recovery_wakes_tx_waker() {
+        let budget = MemoryBudget::new(1 << 20);
+        let link = Link::new(&budget, None).await;
+        let shared = &link.shared;
+        // Model an active but expired session without establishing a new one.
+        let id = {
+            let mut inner = shared.inner.lock();
+            inner.established = true;
+            inner.first_handshake = false;
+            inner.tx_since_rx = true;
+            open_tcp(&mut inner, shared.created, 443)
+        };
+        shared.state.send_replace(State::Established);
+        let mut flow = FlowIo::from_parts(link.tunnel(), id);
+        let wake_counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Fill the flow's initial floor chunk, then exhaust the remaining shared budget so the
+        // next poll_write parks solely on `slot.tx`.
+        let chunk = vec![0x5a_u8; 16 * 1024];
+        assert!(matches!(
+            Pin::new(&mut flow).poll_write(&mut cx, &chunk),
+            Poll::Ready(Ok(n)) if n > 0
+        ));
+        let held = budget
+            .reserve(budget.limit().saturating_sub(budget.used()))
+            .expect("reserve remaining shared budget");
+        loop {
+            match Pin::new(&mut flow).poll_write(&mut cx, &chunk) {
+                Poll::Ready(Ok(n)) if n > 0 => continue,
+                Poll::Pending => break,
+                other => panic!("expected Pending on exhausted budget, got {other:?}"),
+            }
+        }
+        {
+            let guard = shared.inner.lock();
+            let slot = guard.flows.get(&id).unwrap();
+            assert!(slot.tx.is_some(), "tx waker must be registered");
+            assert!(slot.rx.is_none(), "only tx waker should be registered");
+        }
+        assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
+
+        // Return shared budget credit and arm fatal ConnectionExpired for the same drive_step turn.
+        drop(held);
+        shared.inner.lock().force_expired = true;
+
+        let mut owner = Owner::new(&link);
+        owner.next_tick = Instant::now() - Duration::from_secs(1);
+        let res = owner.step(&link, 0);
+        assert!(
+            res.is_none(),
+            "ConnectionExpired with active flow must be fatal"
+        );
+        assert!(
+            owner.wakers.is_empty(),
+            "all collected wakers must be drained"
+        );
+        assert_eq!(
+            wake_counter.0.load(Ordering::SeqCst),
+            1,
+            "taken tx waker must be woken on fatal exit"
+        );
+
+        let err = match Pin::new(&mut flow).poll_write(&mut cx, &[1]) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected fatal error on re-poll, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            err.to_string().contains("WireGuard session expired"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn observed_udp(link: &Link) -> (WgUdpTransport, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let observer = FlowObserver::new(
+            FlowContext {
+                flow_id: uuid::Uuid::new_v4(),
+                generation: 1,
+                attempt_id: None,
+                lookup_id: None,
+                dns_purpose: "proxy_server",
+            },
+            Arc::new(move |_, event| {
+                if matches!(
+                    event,
+                    FlowEvent::Milestone {
+                        milestone: Milestone::TargetRequestSent
+                    }
+                ) {
+                    hits_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        (link.udp(Some(observer)), hits)
+    }
+
+    fn confirmed<'a>(
+        udp: &'a WgUdpTransport,
+        data: &'a [u8],
+        admitted: Option<&'a AtomicBool>,
+    ) -> Pin<Box<SendUdpFuture<'a>>> {
+        Box::pin(udp.start_send(PacketSend {
+            data,
+            destination: None,
+            current: None,
+            confirmed: true,
+            admitted,
+        }))
+    }
+
+    fn assert_pending(mut send: Pin<&mut SendUdpFuture<'_>>) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+    }
+
+    fn assert_unadmitted(admitted: &AtomicBool, hits: &AtomicUsize) {
+        assert!(!admitted.load(Ordering::Acquire));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    // Fill one complete sendmmsg prefix. Polling the confirmed 68-byte payload queues
+    // a 128-byte ciphertext (#33) and registers a waiter before the buffer handoff.
+    fn park_after_prefix<'a>(
+        link: &Link,
+        udp: &'a WgUdpTransport,
+        admitted: &'a AtomicBool,
+    ) -> (Pin<Box<SendUdpFuture<'a>>>, OutBuf) {
+        {
+            let mut inner = link.shared.inner.lock();
+            let dummy = [0x42u8; 96];
+            for _ in 0..32 {
+                let tail = inner.out.tail;
+                inner.out.buf[tail..tail + 96].copy_from_slice(&dummy);
+                inner.out_seq += 1;
+                let seq = inner.out_seq;
+                inner.out.commit(96, seq, None);
+            }
+        }
+
+        let mut send = confirmed(udp, &[0xab; 68], Some(admitted));
+        assert_pending(send.as_mut());
+        let mut spare = OutBuf::new(1420);
+        std::mem::swap(&mut link.shared.inner.lock().out, &mut spare);
+        assert_eq!(spare.lens.len(), 33);
+        assert_eq!(&spare.lens[..32], &[96u32; 32]);
+        assert_eq!(spare.lens[32], 128);
+        assert_eq!((spare.first_seq, spare.last_seq), (1, 33));
+        (send, spare)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_flush_fails_confirmed_udp_without_setting_admitted_or_milestone() {
+        // Subcases A & B: exact 32 x 96B + 1 x 128B reproducer with EMFILE and TimedOut,
+        // plus Subcase C: partial prefix Ok(10) then WouldBlock + EMFILE.
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Emfile,
+            Timeout,
+            PartialPrefixEmfile,
+            OrdinaryEmsgsizeThenOk,
+        }
+        for mode in [
+            Mode::Emfile,
+            Mode::Timeout,
+            Mode::PartialPrefixEmfile,
+            Mode::OrdinaryEmsgsizeThenOk,
+        ] {
+            let link = Link::established().await;
+            let shared = &link.shared;
+            let tunnel = link.tunnel();
+            let (udp, milestones) = observed_udp(&link);
+            let admitted = AtomicBool::new(false);
+            let (send_fut, spare) = park_after_prefix(&link, &udp, &admitted);
+
+            let mut saw_128 = false;
+            let mut step = 0usize;
+            let outcome = link
+                .io
+                .send_batches(
+                    &spare.buf[..spare.tail],
+                    &spare.lens,
+                    |batch| {
+                        if batch.iter().any(|s| s.len() == 128) {
+                            saw_128 = true;
+                        }
+                        step += 1;
+                        match mode {
+                            Mode::Emfile | Mode::Timeout => {
+                                Err(io::Error::from(io::ErrorKind::WouldBlock))
+                            }
+                            Mode::PartialPrefixEmfile => {
+                                if step == 1 {
+                                    Ok(10)
+                                } else {
+                                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                                }
+                            }
+                            Mode::OrdinaryEmsgsizeThenOk => {
+                                if step == 1 {
+                                    Err(io::Error::from_raw_os_error(libc::EMSGSIZE))
+                                } else {
+                                    Ok(batch.len())
+                                }
+                            }
+                        }
+                    },
+                    || async {
+                        match mode {
+                            Mode::Emfile | Mode::PartialPrefixEmfile => {
+                                Err(io::Error::from_raw_os_error(libc::EMFILE))
+                            }
+                            Mode::Timeout => {
+                                std::future::pending::<()>().await;
+                                Ok(())
+                            }
+                            Mode::OrdinaryEmsgsizeThenOk => Ok(()),
+                        }
+                    },
+                )
+                .await;
+            shared.record_flush(spare.first_seq, spare.last_seq, outcome);
+
+            let res = send_fut.await;
+            match mode {
+                Mode::Emfile => {
+                    assert!(!saw_128, "#33 must never be offered on EMFILE abandonment");
+                    assert_eq!(shared.flushed_seq.load(Ordering::SeqCst), 0);
+                    let err = res.expect_err("confirmed send #33 must fail on EMFILE");
+                    assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+                    assert_unadmitted(&admitted, &milestones);
+                    // Even after a later batch (seq 34) completes, seq 33 must stay failed.
+                    shared.record_flush(34, 34, SendOutcome::Completed);
+                    assert_eq!(
+                        tunnel.flushed(33).await.unwrap_err().raw_os_error(),
+                        Some(libc::EMFILE)
+                    );
+                    assert!(tunnel.flushed(34).await.is_ok());
+                }
+                Mode::Timeout => {
+                    assert!(
+                        !saw_128,
+                        "#33 must never be offered on TimedOut abandonment"
+                    );
+                    assert_eq!(shared.flushed_seq.load(Ordering::SeqCst), 0);
+                    let err = res.expect_err("confirmed send #33 must fail on TimedOut");
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                    assert_unadmitted(&admitted, &milestones);
+                }
+                Mode::PartialPrefixEmfile => {
+                    assert!(!saw_128, "#33 must never be offered after partial prefix");
+                    assert_eq!(shared.flushed_seq.load(Ordering::SeqCst), 10);
+                    assert!(tunnel.flushed(10).await.is_ok());
+                    let err = res.expect_err("confirmed send #33 must fail after prefix");
+                    assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+                    assert_unadmitted(&admitted, &milestones);
+                }
+                Mode::OrdinaryEmsgsizeThenOk => {
+                    assert!(saw_128, "#33 must be offered after ordinary EMSGSIZE");
+                    assert_eq!(shared.flushed_seq.load(Ordering::SeqCst), 33);
+                    res.expect("confirmed send #33 must succeed when suffix is offered");
+                    assert!(admitted.load(Ordering::Acquire));
+                    assert_eq!(milestones.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+
+        // Subcase E: tunnel shutdown wakes waiting confirmed send promptly with RuntimeClosed.
+        let link = Link::established().await;
+        let (udp, milestones) = observed_udp(&link);
+        let admitted = AtomicBool::new(false);
+        let mut send_fut = confirmed(&udp, &[0x55; 68], Some(&admitted));
+        assert_pending(send_fut.as_mut());
+        link.shared.fail(Failure::Closed);
+        let err = send_fut
+            .await
+            .expect_err("shutdown must fail waiting confirmed send");
+        assert!(
+            err.to_string().contains("WireGuard runtime closed"),
+            "unexpected shutdown error: {err}"
+        );
+        assert_unadmitted(&admitted, &milestones);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_log_eviction_fails_closed_for_delayed_and_unsubscribed_waiters() {
+        let link = Link::established().await;
+        let shared = &link.shared;
+        let tunnel = link.tunnel();
+        let (udp, hits) = observed_udp(&link);
+        let admitted = AtomicBool::new(false);
+        let (send_fut, spare) = park_after_prefix(&link, &udp, &admitted);
+
+        // Inject WouldBlock + EMFILE so 1..=33 are abandoned.
+        let outcome = link
+            .io
+            .send_batches(
+                &spare.buf[..spare.tail],
+                &spare.lens,
+                |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                || async { Err(io::Error::from_raw_os_error(libc::EMFILE)) },
+            )
+            .await;
+        shared.record_flush(spare.first_seq, spare.last_seq, outcome);
+
+        // Before polling `send_fut` again, drive 128 disjoint (Completed, EMFILE) pairs so the
+        // initial (1..=33) range is evicted from `AbortedLog::ranges`.
+        let emfile = FlushError::from_io(&io::Error::from_raw_os_error(libc::EMFILE));
+        for n in 1..=(MAX_ABORTED_RANGES as u64) {
+            let ok_seq = 32 + 2 * n;
+            let fail_seq = 33 + 2 * n;
+            shared.record_flush(ok_seq, ok_seq, SendOutcome::Completed);
+            shared.record_flush(
+                fail_seq,
+                fail_seq,
+                SendOutcome::Partial {
+                    aborted: vec![(0, 1, emfile)],
+                },
+            );
+        }
+
+        // Delayed live waiter for seq 33 must STILL fail closed (never grant admission).
+        let err = send_fut
+            .await
+            .expect_err("evicted abandonment must fail closed for delayed waiter");
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        assert_unadmitted(&admitted, &hits);
+
+        // Fresh unsubscribed lookup for seq 33 must ALSO fail closed.
+        let fresh_err = tunnel
+            .flushed(33)
+            .await
+            .expect_err("evicted abandonment must fail closed for unsubscribed waiter");
+        assert_eq!(fresh_err.raw_os_error(), Some(libc::EMFILE));
+    }
+
+    #[tokio::test]
+    async fn drive_step_enforces_64_packet_lock_hold_bound_for_tx_and_fused_rx_tx() {
+        let link = Link::established_with(16 << 20, None).await;
+        backlog_tcp(&link, 4000, 0x7a);
+        let mut owner = Owner::new(&link);
+        let (_, more, _, _) = owner.drive(&link, 0);
+        assert_eq!(owner.spare.lens.len(), BATCH, "TX-only lock hold");
+        assert!(more, "more work remains after hitting BATCH");
+        owner.spare.clear();
+
+        // Charge actual socket input against the same budget as TCP output.
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..16 {
+            sender.send_to(&[0; 32], link.loopback()).unwrap();
+        }
+        let rx_count = loop {
+            let mut guard = tokio::time::timeout(Duration::from_secs(1), link.io.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            match link.io.recv_with_guard(&mut guard, &mut owner.rx) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("unexpected recv error: {e}"),
+            }
+        };
+        assert!(rx_count > 0 && rx_count <= 16);
+        let (_, more, _, _) = owner.drive(&link, rx_count);
+        assert!(rx_count + owner.spare.lens.len() <= BATCH);
+        assert_eq!(owner.spare.lens.len(), BATCH - rx_count);
+        assert!(more, "more TX work remains after hitting remaining budget");
+    }
+
+    #[tokio::test]
+    async fn drive_step_bounds_timer_keepalive_plus_active_flows_to_64_packets() {
+        let link = Link::established_with(16 << 20, Some(1)).await;
+        backlog_tcp(&link, 9100, 0x7b);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let mut owner = Owner::new(&link);
+        owner.next_tick = Instant::now() - Duration::from_secs(1);
+        let (_, more, _, _) = owner.drive(&link, 0);
+        assert_eq!(owner.spare.lens.len(), BATCH, "keepalive + stack pulls");
+        assert_eq!(owner.spare.buf[0], DATA_PACKET);
+        assert_eq!(owner.spare.lens[0], 32, "first output must be keepalive");
+        assert!(more, "remaining TCP segments must set more=true");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_udp_send_without_fresh_session_never_borrows_initiation_seq() {
+        let mut link = Link::connecting().await;
+        let (udp, hits) = observed_udp(&link);
+        let admitted = AtomicBool::new(false);
+        let mut send = confirmed(&udp, &[0xcd; 68], Some(&admitted));
+        assert_pending(send.as_mut());
+        assert_unadmitted(&admitted, &hits);
+
+        // Neither the initiation (#1) nor the keepalive (#2) can confirm the send.
+        let mut owner = Owner::new(&link);
+        owner.drive(&link, 0);
+        let init = take_initiation(&owner.spare);
+        owner.complete(&link);
+        assert_pending(send.as_mut());
+        assert_unadmitted(&admitted, &hits);
+
+        let response = link.response(&init);
+        owner.receive(&link, &response).await;
+        owner.drive(&link, 1);
+        assert_eq!(owner.spare.lens.len(), 1, "only keepalive before sealing");
+        owner.complete(&link);
+        assert_pending(send.as_mut());
+        assert_unadmitted(&admitted, &hits);
+
+        // The real Type-4 packet is sealed but not yet flushed.
+        owner.drive(&link, 0);
+        assert_eq!(owner.spare.lens.len(), 1);
+        assert_eq!(owner.spare.buf[0], DATA_PACKET);
+        assert_eq!((owner.spare.first_seq, owner.spare.last_seq), (3, 3));
+        assert_pending(send.as_mut());
+        assert_unadmitted(&admitted, &hits);
+
+        owner.complete(&link);
+        send.await
+            .expect("confirmed send after Type-4 ciphertext flush");
+        assert!(admitted.load(Ordering::Acquire));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_pre_send_renewal_does_not_turn_idle_expiry_into_node_failure() {
+        let link = Link::connecting().await;
+        let shared = &link.shared;
+        let tunnel = link.tunnel();
+        tunnel.attach(1);
+        tunnel.attach(2);
+        let udp = link.udp(None);
+        {
+            let mut send = confirmed(&udp, &[0xab; 64], None);
+            assert_pending(send.as_mut());
+            // Cancel before anything is sealed or sent.
+        }
+
+        {
+            let mut inner = shared.inner.lock();
+            assert_eq!(inner.out_seq, 0, "cancelled pre-send wait emitted nothing");
+            assert!(
+                !inner.tx_since_rx,
+                "unsent handshake request must not mark tx_since_rx"
+            );
+            assert!(inner.want_handshake);
+            inner.force_expired = true;
+        }
+
+        let mut owner = Owner::new(&link);
+        owner.next_tick = Instant::now() - Duration::from_secs(1);
+        let step = owner.step(&link, 0);
+        assert!(step.is_some(), "idle expiry must not stop the tunnel");
+        assert!(!shared.is_dead());
+        assert!(!matches!(*shared.state.borrow(), State::Failed(_)));
+        assert_eq!(owner.spare.lens.len(), 1, "fresh initiation must be queued");
+        assert_eq!(
+            owner.spare.buf[0], 1,
+            "expected Type-1 handshake initiation"
+        );
+        assert!(
+            shared.inner.lock().tx_since_rx,
+            "actually sent initiation marks an active unanswered attempt"
+        );
+        owner.spare.clear();
+
+        // Control: once an active attempt/traffic actually went out (`tx_since_rx == true`),
+        // a subsequent ConnectionExpired with an active flow must still fail the tunnel.
+        shared.inner.lock().force_expired = true;
+        owner.next_tick = Instant::now() - Duration::from_secs(1);
+        let fatal_step = owner.step(&link, 0);
+        assert!(
+            fatal_step.is_none(),
+            "expiry after an actually sent attempt must fail the tunnel"
+        );
+        assert!(shared.is_dead());
+        assert!(matches!(*shared.state.borrow(), State::Failed(_)));
+        assert!(owner.spare.is_empty());
+    }
+
+    fn assert_runtime_closed(result: Poll<io::Result<()>>) {
+        let err = match result {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected RuntimeClosed error, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<RuntimeClosed>())
+                .is_some(),
+            "expected RuntimeClosed source, got {err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_scope_wakes_confirmed_udp_sender_in_renewal_and_flush_waits() {
+        fn check_close(link: Link, sealed: u64) {
+            let shared = &link.shared;
+            let tunnel = link.tunnel();
+            tunnel.attach(1);
+            tunnel.attach(2);
+            let udp = link.udp(None);
+            let wake_counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wake_counter));
+            let mut cx = Context::from_waker(&waker);
+            let admitted = AtomicBool::new(false);
+            let mut send = confirmed(&udp, &[0x55; 48], Some(&admitted));
+
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(shared.inner.lock().out_seq, sealed);
+            assert_eq!(
+                shared.flushed_waiters.load(Ordering::SeqCst),
+                sealed as usize
+            );
+            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
+            assert!(!admitted.load(Ordering::Acquire));
+            shared.close_scope(1);
+            assert!(wake_counter.0.load(Ordering::SeqCst) >= 1);
+            assert!(!shared.is_dead(), "scope 2 must keep shared tunnel alive");
+            assert_runtime_closed(send.as_mut().poll(&mut cx));
+            assert!(!admitted.load(Ordering::Acquire));
+            assert!(!shared.is_dead());
+            assert_eq!(shared.flushed_waiters.load(Ordering::SeqCst), 0);
+        }
+
+        check_close(Link::connecting().await, 0); // waiting for renewal
+        check_close(Link::established().await, 1); // sealed, waiting for flush
+    }
+
+    #[tokio::test]
+    async fn renewal_select_and_concurrent_fail_closed_do_not_deadlock() {
+        use std::sync::Barrier;
+
+        let link = Link::connecting().await;
+        let shared = &link.shared;
+        link.tunnel().attach(1);
+        let udp = link.udp(None);
+
+        let wake_counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let admitted = Arc::new(AtomicBool::new(false));
+        let admitted_poller = Arc::clone(&admitted);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+
+        let poller = std::thread::spawn(move || {
+            let payload = [0x66u8; 48];
+            let mut cx = Context::from_waker(&waker);
+            let mut send_fut = confirmed(&udp, &payload, Some(&admitted_poller));
+            // Park the confirmed sender inside the renewal `tokio::select!`.
+            assert!(matches!(send_fut.as_mut().poll(&mut cx), Poll::Pending));
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let res = send_fut.as_mut().poll(&mut cx);
+            let _ = poll_tx.send(res);
+        });
+
+        parked_rx.recv().unwrap();
+
+        // Synchronize the losing `WaitForced::drop` against a concurrent `fail_locked(Closed)`
+        // that holds `Inner` while taking the `state` watch write lock.
+        let entered_drop = Arc::new(Barrier::new(2));
+        let writer_holds_inner = Arc::new(Barrier::new(2));
+        {
+            let entered = Arc::clone(&entered_drop);
+            let holds = Arc::clone(&writer_holds_inner);
+            *shared.wait_forced_drop_hook.lock() = Some(Box::new(move || {
+                entered.wait();
+                holds.wait();
+            }));
+        }
+
+        // Make `state.wait_for(...)` win while the flow is not yet forced.
+        shared.state.send_replace(State::Established);
+
+        let writer_shared = Arc::clone(shared);
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            entered_drop.wait();
+            let mut guard = writer_shared.inner.lock();
+            writer_holds_inner.wait();
+            writer_shared.fail_locked(&mut guard, Failure::Closed);
+            drop(guard);
+            let _ = writer_done_tx.send(());
+        });
+
+        go_tx.send(()).unwrap();
+
+        writer_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("fail_locked deadlocked against watch::Ref held across WaitForced::drop");
+        let poll_result = poll_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("send_confirmed poll deadlocked against fail_locked");
+        writer.join().unwrap();
+        poller.join().unwrap();
+
+        assert_runtime_closed(poll_result);
+        assert!(!admitted.load(Ordering::Acquire));
+    }
+
+    fn queue_ipv4(link: &Link, count: u8) {
+        let mut packet = [0u8; 96];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&96u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        let mut inner = link.shared.inner.lock();
+        for tag in 0..count {
+            packet[28] = tag;
+            inner.ip_scratch[..packet.len()].copy_from_slice(&packet);
+            let seq = inner.seal(packet.len()).expect("seal before renewal");
+            assert_eq!(seq, None, "queued packet #{tag} must not return a data seq");
+        }
+    }
+
+    async fn renew_queued(link: &mut Link) -> Owner {
+        let response = link.respond_to_queued();
+        let mut owner = Owner::new(link);
+        owner.receive(link, &response).await;
+        let (_, more, _, _) = owner.drive(link, 1);
+        let sent = owner.spare.lens.len();
+        assert!(sent <= BATCH);
+        assert_eq!(sent, BATCH - 1, "1 RX + 1 keepalive + 62 queued");
+        assert!(more, "deferred queued packets must set more=true");
+        assert!(link.shared.inner.lock().tunn_drain_pending);
+        owner
+    }
+
+    fn decrypt(peer: &mut Tunn, out: &mut OutBuf, mut inspect: impl FnMut(&[u8])) {
+        let mut buf = [0; 2048];
+        for packet in packets(out) {
+            match peer.decapsulate(None, packet, &mut buf) {
+                TunnResult::Done => {} // keepalive
+                TunnResult::WriteToTunnelV4(plain, _) => inspect(plain),
+                other => panic!("unexpected peer result: {other:?}"),
+            }
+        }
+        out.clear();
+    }
+
+    #[tokio::test]
+    async fn session_renewal_queued_drain_respects_64_packet_lock_bound_without_drops() {
+        let mut link = Link::connecting().await;
+        queue_ipv4(&link, 65);
+        let mut owner = renew_queued(&mut link).await;
+        let mut tags = Vec::new();
+        let mut collect = |plain: &[u8]| {
+            assert_eq!(plain.len(), 96);
+            tags.push(plain[28]);
+        };
+        decrypt(&mut link.peer, &mut owner.spare, &mut collect);
+
+        let (_, more, _, _) = owner.drive(&link, 0);
+        assert_eq!(owner.spare.lens.len(), 3);
+        assert!(!more);
+        assert!(!link.shared.inner.lock().tunn_drain_pending);
+        decrypt(&mut link.peer, &mut owner.spare, collect);
+        assert_eq!(tags, (0..65u8).collect::<Vec<_>>());
+    }
+
+    // Saturate both the application and control portions of the buffer. A new
+    // authenticated reply now has to survive the buffer swap.
+    async fn fill_output(link: &Link, payload: &[u8]) -> WgUdpTransport {
+        let udp = link.udp(None);
+        for _ in 0..MAX_APP_OUT_PACKETS {
+            udp.send_packet(payload).await.unwrap();
+        }
+        let err = udp
+            .send_packet(payload)
+            .await
+            .expect_err("257th app UDP send");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let mut inner = link.shared.inner.lock();
+        let Inner {
+            out,
+            out_seq,
+            reserved,
+            ..
+        } = &mut *inner;
+        assert_eq!(out.lens.len(), MAX_APP_OUT_PACKETS);
+        assert!(out.has_room(MIN_REGION), "control reserve");
+        for _ in 0..CONTROL_RESERVE_SLOTS {
+            assert!(push_raw(out, out_seq, *reserved, &[0; 32]));
+        }
+        assert_eq!(out.lens.len(), MAX_OUT_PACKETS);
+        assert!(!out.has_room(1));
+        udp
+    }
+
+    async fn defer_peer_reply(link: &mut Link, payload: &[u8]) -> (Owner, WgUdpTransport) {
+        let udp = fill_output(link, payload).await;
+        let init = link.initiation();
+        let mut owner = Owner::new(link);
+        let sender = owner.receive(link, &init).await;
+        let (_, more, _, endpoint) = owner.drive(link, 1);
+        assert_eq!(
+            endpoint, sender,
+            "authenticated initiation must roam endpoint"
+        );
+        assert_eq!(owner.spare.lens.len(), MAX_OUT_PACKETS);
+        let responses = packets(&owner.spare)
+            .filter(|p| p.len() == 92 && p[0] == HANDSHAKE_RESPONSE)
+            .count();
+        assert_eq!(responses, 0);
+        assert!(more, "retained handshake reply must set more=true");
+        assert!(link.shared.inner.lock().pending_reply.is_some());
+        owner.spare.clear();
+        (owner, udp)
+    }
+
+    fn assert_drained(link: &Link) {
+        let inner = link.shared.inner.lock();
+        assert!(inner.pending_reply.is_none());
+        assert!(!inner.tunn_drain_pending);
+    }
+
+    #[tokio::test]
+    async fn authenticated_handshake_reply_is_preserved_when_out_buf_is_full() {
+        let mut link = Link::established().await;
+        let (mut owner, _udp) = defer_peer_reply(&mut link, &[7; 20]).await;
+        let (_, more, _, _) = owner.drive(&link, 0);
+        assert_eq!(
+            owner.spare.lens.len(),
+            1,
+            "retained Type-2 response must flush"
+        );
+        assert!(!more);
+        assert_drained(&link);
+        link.authenticate_reply(packets(&owner.spare).next().unwrap());
+    }
+
+    async fn refill(udp: &WgUdpTransport, payload: &[u8], expected: usize) {
+        for _ in 0..expected {
+            udp.send_packet(payload).await.unwrap();
+        }
+        assert_eq!(
+            udp.send_packet(payload).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_reply_and_tick_advance_under_sustained_app_udp_refill() {
+        let mut link = Link::established().await;
+        let payload = [0x33; 20];
+        let (mut owner, udp) = defer_peer_reply(&mut link, &payload).await;
+        for round in 1..=8 {
+            // The first refill reserves an extra slot for the queued-drain probe.
+            let expected = if round == 1 {
+                MAX_APP_OUT_PACKETS - 1
+            } else {
+                MAX_APP_OUT_PACKETS
+            };
+            refill(&udp, &payload, expected).await;
+            owner.overdue(&link, Duration::from_secs(1));
+            if round == 1 {
+                assert_eq!(owner.spare.lens.len(), expected + 1);
+                assert_drained(&link);
+                link.authenticate_reply(packets(&owner.spare).nth(expected).unwrap());
+            } else {
+                assert_eq!(owner.spare.lens.len(), MAX_APP_OUT_PACKETS);
+            }
+            owner.spare.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_reply_takes_priority_over_due_keepalive_and_both_fit_in_reserved_slots() {
+        let mut link = Link::established_with(1 << 20, Some(1)).await;
+        let payload = [0x44; 20];
+        let (mut owner, udp) = defer_peer_reply(&mut link, &payload).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let expected = MAX_APP_OUT_PACKETS - 1;
+        refill(&udp, &payload, expected).await;
+        owner.overdue(&link, Duration::from_secs(1));
+        assert_eq!(owner.spare.lens.len(), expected + CONTROL_RESERVE_SLOTS);
+        assert_drained(&link);
+
+        // The retained Type-2 must precede the due persistent keepalive.
+        let mut control = packets(&owner.spare).skip(expected);
+        let reply = control.next().unwrap();
+        let keepalive = control.next().unwrap();
+        assert_eq!(keepalive.len(), 32);
+        assert_eq!(keepalive[0], DATA_PACKET);
+        link.authenticate_reply(reply);
+    }
+
+    #[tokio::test]
+    async fn deferred_renewal_drain_progresses_under_sustained_full_mtu_udp_refill() {
+        async fn run_case(queued_payload_len: usize, expected_drain_rounds: usize) {
+            let mut link = Link::connecting().await;
+            let udp = link.udp(None);
+            assert_eq!(udp.max_payload_size(), 1392);
+            let mut queued = vec![0x5a; queued_payload_len];
+            queued[1] = 0xaa;
+            for tag in 0..65u8 {
+                queued[0] = tag;
+                udp.send_packet(&queued).await.unwrap();
+            }
+
+            let mut owner = renew_queued(&mut link).await;
+            let mut tags = Vec::new();
+            let mut full_refill_seen = 0;
+            let mut collect = |peer: &mut Tunn, out: &mut OutBuf| {
+                let before = tags.len();
+                decrypt(peer, out, |plain| {
+                    if plain.len() == 28 + queued_payload_len && plain[29] == 0xaa {
+                        tags.push(plain[28]);
+                    } else {
+                        assert_eq!(plain.len(), 1420);
+                        assert_eq!(plain[28], 0xee);
+                        assert_eq!(plain[29], 0x55);
+                        full_refill_seen += 1;
+                    }
+                });
+                tags.len() - before
+            };
+            assert_eq!(collect(&mut link.peer, &mut owner.spare), 62);
+
+            let mut payload = [0xee; 1392];
+            payload[1] = 0x55;
+            let mut deferred_delivered = 0;
+            let mut drain_finished_round = None;
+            for round in 1..=8 {
+                let pending_before = link.shared.inner.lock().tunn_drain_pending;
+                refill(&udp, &payload, if pending_before { 63 } else { 64 }).await;
+                owner.overdue(&link, TICK);
+                let drained = collect(&mut link.peer, &mut owner.spare);
+                deferred_delivered += drained;
+                let pending_after = link.shared.inner.lock().tunn_drain_pending;
+                if pending_before && !pending_after {
+                    drain_finished_round = Some(round);
+                }
+            }
+            assert_eq!(deferred_delivered, 3, "no quiet turn needed");
+            assert_eq!(drain_finished_round, Some(expected_drain_rounds));
+            assert!(!link.shared.inner.lock().tunn_drain_pending);
+            assert_eq!(tags, (0..65u8).collect::<Vec<_>>());
+            assert!(full_refill_seen >= 8 * 63);
+        }
+
+        // Three short packets fit immediately. Full-sized ones need three rounds
+        // plus a fourth to observe the empty queue and release the reservation.
+        run_case(68, 1).await;
+        run_case(1392, 4).await;
+    }
+
+    // Receive each real handshake independently. Present one known segmented
+    // prefix and those plain packets to production drain_rx_locked as one batch.
+    async fn drain_after_fillers<const N: usize>(
+        link: &Link,
+        fillers: usize,
+        handshakes: [Vec<u8>; N],
+    ) -> usize {
+        let mut owner = Owner::new(link);
+        let mut plain = Vec::with_capacity(N);
+        for mut packet in handshakes {
+            let peer = owner.receive(link, &packet).await;
+            let (src, data) = owner.rx.single_segment_mut(0).expect("plain handshake");
+            assert_eq!(src, peer);
+            packet.copy_from_slice(data);
+            plain.push((src, packet));
+        }
+        let count = 1 + N;
+        let mut rx = owner.rx;
+        rx.stage(fillers, plain);
+        let segments: usize = (0..count)
+            .map(|i| {
+                if rx.single_segment_mut(i).is_some() {
+                    1
+                } else {
+                    rx.buffer_segments_mut(i).1.count()
+                }
+            })
+            .sum();
+        assert_eq!(segments, fillers + N);
+
+        // A relock refreshes the timestamp; an unsplit hold must retain it.
+        let before = Instant::now() - Duration::from_secs(1);
+        let mut now = before;
+        let shared = &link.shared;
+        let (guard, units) = drain_rx_locked(
+            shared,
+            shared.inner.lock(),
+            &mut now,
+            &mut rx,
+            count,
+            &mut owner.wakers,
+        )
+        .expect("tunnel alive");
+        drop(guard);
+        wake_all(&mut owner.wakers);
+        assert_eq!(
+            now > before,
+            matches!(fillers, 63 | 61),
+            "only the split cases relock"
+        );
+        units
+    }
+
+    #[tokio::test]
+    async fn drain_rx_locked_relocks_before_64th_segment_so_reply_never_exceeds_64_in_one_hold() {
+        for fillers in [63, 62] {
+            let mut link = Link::connecting().await;
+            queue_ipv4(&link, 1);
+            let response = link.respond_to_queued();
+            let units = drain_after_fillers(&link, fillers, [response]).await;
+            let inner = link.shared.inner.lock();
+            assert!(units <= BATCH);
+            assert_eq!(inner.out.lens.first(), Some(&32), "keepalive first");
+            if fillers == 63 {
+                assert_eq!(
+                    units, 3,
+                    "relock before #64: response + keepalive + queued data"
+                );
+                assert_eq!(inner.out.lens.len(), 2);
+                assert!(!inner.tunn_drain_pending);
+            } else {
+                assert_eq!(units, BATCH, "62 fillers + response + keepalive");
+                assert_eq!(inner.out.lens.len(), 1);
+                assert!(inner.tunn_drain_pending, "queued data must defer");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_reply_charges_budget_and_relocks_before_exceeding_64() {
+        for fillers in [61, 60] {
+            let mut link = Link::established().await;
+            let _udp = fill_output(&link, &[9; 20]).await;
+            let first = link.initiation();
+            let second = link.initiation();
+            let index: [u8; 4] = second[4..8].try_into().unwrap();
+            assert_ne!(first[4..8], index);
+            let units = drain_after_fillers(&link, fillers, [first, second]).await;
+            if fillers == 61 {
+                assert_eq!(
+                    units, 2,
+                    "relock after 61 fillers + first initiation + deferred reply"
+                );
+            } else {
+                assert_eq!(
+                    units, BATCH,
+                    "60 fillers + 2 initiations + 2 deferred replies"
+                );
+            }
+            let inner = link.shared.inner.lock();
+            assert_eq!(inner.out.lens.len(), MAX_OUT_PACKETS);
+            let reply = inner.pending_reply.as_ref().expect("retained reply");
+            assert_eq!(reply.len(), 92);
+            assert_eq!(reply[0], HANDSHAKE_RESPONSE);
+            assert_eq!(reply[8..12], index);
+        }
     }
 }

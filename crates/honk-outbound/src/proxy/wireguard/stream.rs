@@ -19,6 +19,13 @@ pub(crate) struct FlowIo {
     id: FlowId,
 }
 
+#[cfg(test)]
+impl FlowIo {
+    pub(super) fn from_parts(tunnel: Tunnel, id: FlowId) -> Self {
+        Self { tunnel, id }
+    }
+}
+
 impl fmt::Debug for FlowIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WireGuardTcpStream").finish_non_exhaustive()
@@ -71,7 +78,10 @@ impl AsyncRead for FlowIo {
                 }
                 Err(StreamError::WouldBlock) => {
                     if let Some(slot) = inner.flows.get_mut(&id) {
-                        slot.rx = Some(cx.waker().clone());
+                        match &mut slot.rx {
+                            Some(w) => w.clone_from(cx.waker()),
+                            None => slot.rx = Some(cx.waker().clone()),
+                        }
                     }
                     Poll::Pending
                 }
@@ -96,7 +106,10 @@ impl AsyncWrite for FlowIo {
                 Ok(n) => Poll::Ready(Ok(n)),
                 Err(StreamError::WouldBlock) => {
                     if let Some(slot) = inner.flows.get_mut(&id) {
-                        slot.tx = Some(cx.waker().clone());
+                        match &mut slot.tx {
+                            Some(w) => w.clone_from(cx.waker()),
+                            None => slot.tx = Some(cx.waker().clone()),
+                        }
                     }
                     Poll::Pending
                 }
@@ -180,7 +193,10 @@ impl Tunnel {
                     match inner.stack.tcp_state(id) {
                         Some(TcpState::SynSent | TcpState::SynReceived) => {
                             if let Some(slot) = inner.flows.get_mut(&id) {
-                                slot.tx = Some(cx.waker().clone());
+                                match &mut slot.tx {
+                                    Some(w) => w.clone_from(cx.waker()),
+                                    None => slot.tx = Some(cx.waker().clone()),
+                                }
                             }
                             Poll::Pending
                         }

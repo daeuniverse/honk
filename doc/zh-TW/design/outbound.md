@@ -1046,11 +1046,13 @@ UDP 為 `WgUdpTransport`）直接加鎖呼叫 `tcp_read`/`tcp_write`/`udp_send`�
   初始的 8 MiB：200 個並行 16 MiB 下載曾使其溢位（丟棄 1.4–2.4 % 的資料報，每次都是針對隨機某條流的丟包訊號，丟 SYN 則停頓一秒），
   64 MiB 時僅丟 0–0.6 %。上限同時約束未認證垃圾封包能佔用的核心記憶體（`FORCE` 無視 `rmem_max`）與 owner 飽和時的常駐延遲
   （128 MiB 佇列滿時在 5 Gbit/s 下約 150 ms；請求 256 MiB 雖不丟包，但排隊 200 ms 以上）。生效大小以 debug 等級記錄。
-- 每個接收批次只取一次 `Instant`，該批次所有 `Stack::receive` 共用它。逐個資料報執行 `decapsulate`（遇到 `WriteToNetwork` 就迴圈），
-  內層來源位址必須落在 peer 的 allowed IPs 內，隨後進入堆疊。`Rx::Datagram` 酬載被複製到關聯自己的有界佇列（256 個資料報，滿則丟棄，緩衝重複使用）。
-  兩個方向每次持鎖最多處理 64 個封包。
-- 批次之後 owner 排空 `poll_event` 以喚醒流的 waker，拉取 `poll_transmit`（每輪最多 64 個），加密到同一塊連續輸出緩衝後傳送；
-  睡眠到堆疊的 `poll_timeout()` 與下一次 250 ms boringtun 計時器 tick 中較早者。
+- owner 每次持鎖期間，所有 `Stack::receive` 共用一個 `Instant`，接收、傳送、回覆和計時器產生的封包合計不超過 64 個。
+  處理每個接收區段前要為即時回覆保留額度，不足時先釋放鎖再重新取得。即使延後傳送回覆也要計數。
+- 逐一對資料報呼叫 `decapsulate`，內層來源位址必須落在 peer 的 allowed IPs 內才能進入堆疊。
+  每個關聯的佇列最多保留 256 個 `Rx::Datagram` 酬載，滿時丟棄，緩衝區重複使用。
+- owner 先處理暫存的回覆，再處理計時器和 boringtun 佇列中的輸出，將剩餘額度交給 `poll_transmit_scratch`。
+  在鎖內清空 `poll_event` 並交換輸出緩衝區，解鎖後喚醒流並傳送。沒有待處理的工作時，等待輸入、通知或最早的期限
+  （`poll_timeout()`、250 ms 的 boringtun 計時器或閒置逾時）。
 - WARP reserved 位元組在加密之後寫入每個外送資料報的標頭第 1..3 位元組，並在每個入站資料報 `decapsulate` 之前清零；Noise MAC 從不看到它們。
 - 來自新來源位址且通過認證的資料報會更新外層端點（漫遊）。握手 cookie reply（負載過高時對僅 mac1 有效的訊息回覆）既不回應，也不算認證。
 - 工作階段建立之前，owner 在第一次傳送後 1 秒、再過 2 秒重送 initiation，之後交給 boringtun（`REKEY_TIMEOUT` 5 秒，總共 90 秒）。
@@ -1097,17 +1099,24 @@ owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是�
 
 ### 限制
 
-每流限制沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝；閒置流每方向最多持有一個惰性配置的 chunk。堆疊的 `max_flows`（4096，TCP 與 UDP 共享）
-還受行程預算裡能放下的每流 floor（各約 33 KiB）數限制。外層輸出緩衝每輪最多承載 256 個資料報，並限制在 256 KiB，大 MTU 不會讓每條隧道固定佔用數 MB。
+TCP 沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝區；閒置流每個方向最多保留一個延遲配置的 chunk。
+每條隧道的 TCP 和 UDP 共用 4096 個槽位（`max_flows`）。每條 TCP 流還要從行程預算中預留約 33 KiB 的 floor。
 
-記憶體在行程級有界。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
+每個 `OutBuf` 的 258 個槽位中，應用程式的 UDP 最多使用 256 個。另留 2 個槽位和 2 × 148 位元組給控制封包：一個暫存的回覆和一個計時器封包或交握起始封包。
+接受下一個資料報還需 `MTU + 32` 位元組。若要繼續清空 boringtun 的佇列（如工作階段更新後），再保留 1 個槽位（應用程式最多用 255 個）和
+`MTU + 32` 位元組。槽位或位元組不足都會傳回 `WouldBlock`。
+
+行程預算限制的是堆疊承諾的記憶體，不是 RSS。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
 記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_netstack::MemoryBudget`，所有隧道的堆疊都使用它
 （`Config::shared_budget`），每個堆疊自己的 `memory_limit` 也等於份額：流無論位於哪條隧道，都無鎖地向預算計費，因此一條繁忙的隧道可以用滿它，
 許多閒置隧道只佔各自的 floor，各堆疊的承諾之和永遠不會超過份額。預算內被接納的流保有自己的 floor，預算耗盡時仍能推進；
 此後的新流會以本機 `Capacity` 拒絕。
 
-隧道的固定開銷不計入預算，所以 registry 另把活動隧道數限制為 `share / 4 MiB`，並夾在 1 到 128 之間。該開銷按程式碼計算：接收 scratch（64 KiB）、
-GRO 批次（8 x 64 KiB）、輸出批次（64 x 約 1.5 KiB）與分段表合計約 0.7 MiB，沒有流的堆疊不再持有其他記憶體，4 MiB 為 socket、任務與隧道狀態留出餘量。
+每條隧道在預算外重複使用一組 16 個 `recvmmsg` 接收槽位，啟用 GRO 時每個槽位 65,535 位元組，否則為 `clamp(MTU + 64, 2048, 65535)` 位元組。
+解封裝和傳送端的明文暫存區分別為 65,567 位元組和一個內層 MTU。只有密文輸出採用雙緩衝。
+每個 `OutBuf` 有 `min(64 × (MTU + 48), 256 KiB)` 位元組和一張含 258 個 `u32` 的長度表。啟用 GRO 且使用預設 MTU 1420 時，這些緩衝區合計約 1.25 MiB。
+
+每個 registry 的活動隧道上限為 `share / 4 MiB`，限制在 1 到 128 之間。4 MiB 是為通訊端、任務和隧道狀態保留餘裕的估計值，不是每條隧道的固定配額。
 即 64 MiB 最小份額下 16 條，256 MiB 下 64 條，512 MiB 起 128 條（設上限是因為每條隧道在控制面描述符分區之外佔用一個描述符）。
 核心接收佇列不計入：它是上限而不是分配，誠實 peer 的在途資料又受預算約束。來自網路的垃圾封包可以把它填滿，每條隧道最多 128 MiB 核心記憶體
 （64 MiB 的請求被核心按兩倍執行），這是不丟棄合法突發流量的代價。到達隧道上限時，registry 會回收最舊的未使用隧道（沒有還能承載資料的流、沒有 warm 持有者、
