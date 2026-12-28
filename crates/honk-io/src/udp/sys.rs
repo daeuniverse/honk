@@ -4,7 +4,7 @@ use super::{Buffer, MAX_RECEIVE, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use socket2::{SockAddr, SockAddrStorage, SockRef};
 use std::{
     io,
-    mem::size_of_val,
+    mem::{MaybeUninit, size_of_val},
     net::IpAddr,
     num::NonZeroU16,
     os::fd::{AsFd, AsRawFd},
@@ -110,42 +110,68 @@ fn destination(msg: &mut libc::msghdr, target: &SockAddr, control: &[u8]) {
     }
 }
 
+pub(super) fn send_one(
+    socket: &(impl AsFd + ?Sized),
+    target: &SockAddr,
+    payload: &[u8],
+) -> io::Result<usize> {
+    // SAFETY: payload and target outlive this synchronous nonblocking sendto call.
+    let n = syscall(|| unsafe {
+        libc::sendto(
+            socket.as_fd().as_raw_fd(),
+            payload.as_ptr().cast(),
+            payload.len(),
+            libc::MSG_DONTWAIT,
+            target.as_ptr().cast(),
+            target.len(),
+        )
+    })?;
+    if n != payload.len() {
+        return Err(io::Error::other("short UDP message in submitted prefix"));
+    }
+    Ok(1)
+}
+
 fn mmsg(
     socket: &(impl AsFd + ?Sized),
     target: &SockAddr,
     payloads: &[&[u8]],
     control: &[u8],
 ) -> io::Result<usize> {
-    // SAFETY: zero is an empty mmsghdr. Only the initialized prefix is passed to Linux.
-    let mut msgs: [libc::mmsghdr; MAX_SEND] = unsafe { std::mem::zeroed() };
-    let mut iov = [libc::iovec {
-        iov_base: ptr::null_mut(),
-        iov_len: 0,
-    }; MAX_SEND];
-    for ((m, v), p) in msgs.iter_mut().zip(&mut iov).zip(payloads) {
-        *v = vector(p);
+    if payloads.len() == 1 && control.is_empty() {
+        return send_one(socket, target, payloads[0]);
+    }
+    let count = payloads.len();
+    // SAFETY: `MaybeUninit` arrays require no initialization; only `0..count` is initialized and passed.
+    let mut msgs: [MaybeUninit<libc::mmsghdr>; MAX_SEND] =
+        [const { MaybeUninit::uninit() }; MAX_SEND];
+    let mut iov: [MaybeUninit<libc::iovec>; MAX_SEND] = [const { MaybeUninit::uninit() }; MAX_SEND];
+    for i in 0..count {
+        let v = iov[i].write(vector(payloads[i]));
+        // SAFETY: zero is a valid empty `mmsghdr`.
+        let m = msgs[i].write(unsafe { std::mem::zeroed() });
         m.msg_hdr.msg_iov = v;
         m.msg_hdr.msg_iovlen = 1;
         destination(&mut m.msg_hdr, target, control);
     }
-    // SAFETY: the peer, ancillary data, payloads and descriptors outlive this synchronous send.
+    // SAFETY: `0..count` of `msgs` and `iov` are initialized; all referenced data outlives this call.
     let n = syscall(|| unsafe {
         libc::sendmmsg(
             socket.as_fd().as_raw_fd(),
-            msgs.as_mut_ptr(),
-            payloads.len() as _,
+            msgs.as_mut_ptr().cast(),
+            count as _,
             libc::MSG_DONTWAIT as _,
         ) as isize
     })?;
     if n == 0 {
         return Err(io::ErrorKind::WriteZero.into());
     }
-    if msgs[..n]
-        .iter()
-        .zip(payloads)
-        .any(|(m, b)| m.msg_len as usize != b.len())
-    {
-        return Err(io::Error::other("short UDP message in submitted prefix"));
+    for (m, b) in msgs[..n].iter().zip(payloads) {
+        // SAFETY: `n <= count`, so `msgs[..n]` was initialized before the syscall.
+        let m = unsafe { m.assume_init_ref() };
+        if m.msg_len as usize != b.len() {
+            return Err(io::Error::other("short UDP message in submitted prefix"));
+        }
     }
     Ok(n)
 }
@@ -156,18 +182,16 @@ fn segmented(
     payloads: &[&[u8]],
     control: &[u8],
 ) -> io::Result<usize> {
-    let mut iov = [libc::iovec {
-        iov_base: ptr::null_mut(),
-        iov_len: 0,
-    }; MAX_SEND];
-    for (v, p) in iov.iter_mut().zip(payloads) {
-        *v = vector(p)
+    let count = payloads.len();
+    let mut iov: [MaybeUninit<libc::iovec>; MAX_SEND] = [const { MaybeUninit::uninit() }; MAX_SEND];
+    for (slot, p) in iov[..count].iter_mut().zip(payloads) {
+        slot.write(vector(p));
     }
     // SAFETY: zero is an empty msghdr. All pointers refer to initialized, live storage for this call.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     destination(&mut msg, target, control);
-    msg.msg_iov = iov.as_mut_ptr();
-    msg.msg_iovlen = payloads.len() as _;
+    msg.msg_iov = iov.as_mut_ptr().cast();
+    msg.msg_iovlen = count as _;
     // SAFETY: sendmsg borrows these immutable datagrams; the producer never retains a pointer.
     syscall(|| unsafe { libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
 }
@@ -196,9 +220,10 @@ fn gso_sent(sent: io::Result<usize>, bytes: usize, gso: &mut bool) -> io::Result
 }
 
 pub(in crate::udp) fn gso_payload_cap(target: &SockAddr) -> usize {
-    if target
-        .as_socket()
-        .is_some_and(|a| a.ip().to_canonical().is_ipv4())
+    if i32::from(target.family()) == libc::AF_INET
+        || target
+            .as_socket()
+            .is_some_and(|a| a.ip().to_canonical().is_ipv4())
     {
         65_507
     } else {
@@ -258,6 +283,22 @@ pub(super) fn send_plain(
     )
 }
 
+fn segmented_one(
+    socket: &(impl AsFd + ?Sized),
+    target: &SockAddr,
+    payload: &[u8],
+    control: &[u8],
+) -> io::Result<usize> {
+    let mut iov = vector(payload);
+    // SAFETY: zero is an empty msghdr. All pointers refer to initialized, live storage for this call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    destination(&mut msg, target, control);
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    // SAFETY: sendmsg borrows this immutable slab; the kernel never retains pointers past return.
+    syscall(|| unsafe { libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
+}
+
 pub(super) fn send_segmented(
     socket: &(impl AsFd + ?Sized),
     peer: &SockAddr,
@@ -266,7 +307,7 @@ pub(super) fn send_segmented(
     gso: &mut bool,
 ) -> io::Result<usize> {
     send_segmented_with(socket, peer, slab, segment_size, gso, |control| {
-        segmented(socket, peer, &[slab], control)
+        segmented_one(socket, peer, slab, control)
     })
 }
 
@@ -287,7 +328,10 @@ pub(super) fn send_segmented_with(
     if count > honk_netstack::MAX_USO_TX {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    if *gso && count > 1 {
+    if count == 1 {
+        return send_one(socket, peer, slab);
+    }
+    if *gso {
         let mut control = Control::<32>::default();
         let mut end = 0;
         control::segment(&mut control, &mut end, segment_size);
@@ -295,11 +339,13 @@ pub(super) fn send_segmented_with(
             return Ok(count);
         }
     }
-    let mut slices = [&[][..]; MAX_SEND];
-    let prefix = &mut slices[..count.min(MAX_SEND)];
-    for (slot, part) in prefix.iter_mut().zip(slab.chunks(seg)) {
-        *slot = part;
+    let batch = count.min(MAX_SEND);
+    let mut slices: [MaybeUninit<&[u8]>; MAX_SEND] = [const { MaybeUninit::uninit() }; MAX_SEND];
+    for (slot, part) in slices[..batch].iter_mut().zip(slab.chunks(seg)) {
+        slot.write(part);
     }
+    // SAFETY: `slices[..batch]` was initialized above.
+    let prefix = unsafe { std::slice::from_raw_parts(slices.as_ptr().cast::<&[u8]>(), batch) };
     mmsg(socket, peer, prefix, &[])
 }
 
@@ -369,8 +415,28 @@ pub(super) fn receive<const N: usize>(
     if n == 0 {
         return Err(io::Error::other("empty nonblocking recvmmsg result"));
     }
-    for (i, (b, mut address)) in buffers[..n].iter_mut().zip(addresses).enumerate() {
+    decode_received::<N>(
+        &mut buffers[..n],
+        &msgs[..n],
+        &mut addresses[..n],
+        &extra[..n],
+        meta,
+    );
+    Ok(n)
+}
+
+#[inline]
+fn decode_received<const N: usize>(
+    buffers: &mut [Buffer],
+    msgs: &[libc::mmsghdr],
+    addresses: &mut [SockAddrStorage],
+    extra: &[Control<N>],
+    meta: &mut [UdpRxMeta],
+) {
+    for i in 0..buffers.len() {
+        let b = &mut buffers[i];
         let m = &msgs[i];
+        let address = &mut addresses[i];
         let flags = m.msg_hdr.msg_flags;
         let reported = m.msg_len as usize;
         b.len = reported.min(b.data.len()) as u32;
@@ -391,26 +457,55 @@ pub(super) fn receive<const N: usize>(
             let len = m.msg_hdr.msg_controllen as usize;
             #[cfg(not(target_env = "musl"))]
             let len = m.msg_hdr.msg_controllen;
-            let detail = if N == 0 { None } else { Some(&mut meta[i]) };
-            match bytes
-                .get(..len)
-                .ok_or("malformed_udp_cmsg")
-                .and_then(|bytes| control::decode(bytes, detail))
-            {
-                Ok(stride) => b.stride = stride,
-                Err(e) => b.invalid = Some(e),
+            if len != 0 {
+                let detail = if N == 0 { None } else { Some(&mut meta[i]) };
+                match bytes
+                    .get(..len)
+                    .ok_or("malformed_udp_cmsg")
+                    .and_then(|bytes| control::decode(bytes, detail))
+                {
+                    Ok(stride) => b.stride = stride,
+                    Err(e) => b.invalid = Some(e),
+                }
             }
         }
         // SAFETY: storage is aligned and initialized; validate family and exact length before decoding it.
         let family = unsafe { address.view_as::<libc::sockaddr_storage>().ss_family } as i32;
-        let size = match family {
-            libc::AF_INET => size_of::<libc::sockaddr_in>(),
-            libc::AF_INET6 => size_of::<libc::sockaddr_in6>(),
-            _ => 0,
+        let peer = match (family, m.msg_hdr.msg_namelen as usize) {
+            (libc::AF_INET, len) if len == size_of::<libc::sockaddr_in>() => {
+                // SAFETY: family and length match `sockaddr_in`.
+                let sin = unsafe { address.view_as::<libc::sockaddr_in>() };
+                let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                let port = u16::from_be(sin.sin_port);
+                Some(std::net::SocketAddr::from((ip, port)))
+            }
+            (libc::AF_INET6, len) if len == size_of::<libc::sockaddr_in6>() => {
+                // SAFETY: family and length match `sockaddr_in6`.
+                let sin6 = unsafe { address.view_as::<libc::sockaddr_in6>() };
+                let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                let port = u16::from_be(sin6.sin6_port);
+                Some(ip.to_ipv4_mapped().map_or_else(
+                    || {
+                        std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                            ip,
+                            port,
+                            sin6.sin6_flowinfo,
+                            sin6.sin6_scope_id,
+                        ))
+                    },
+                    |v4| std::net::SocketAddr::from((v4, port)),
+                ))
+            }
+            _ => None,
         };
-        if size == 0 || m.msg_hdr.msg_namelen as usize != size {
+        let Some(peer) = peer else {
             b.invalid = Some("malformed_udp_peer");
-        }
+            b.peer = ([0; 4], 0).into();
+            if N != 0 {
+                meta[i] = UdpRxMeta::default();
+            }
+            continue;
+        };
         if b.invalid.is_some() {
             b.peer = ([0; 4], 0).into();
             if N != 0 {
@@ -418,23 +513,95 @@ pub(super) fn receive<const N: usize>(
             }
             continue;
         }
-        // SAFETY: recvmmsg initialized an IP sockaddr of the validated family and length.
-        let peer = unsafe { SockAddr::new(address, m.msg_hdr.msg_namelen) }
-            .as_socket()
-            .expect("validated IP peer");
-        b.peer = match peer {
-            std::net::SocketAddr::V6(v) => v
-                .ip()
-                .to_ipv4_mapped()
-                .map_or(peer, |ip| (ip, v.port()).into()),
-            _ => peer,
-        };
+        b.peer = peer;
         if N != 0 {
             meta[i].peer = b.peer;
             meta[i].gro_stride = b.stride;
         }
     }
+}
+
+pub(super) fn receive_batch_with(
+    buffers: &mut [Buffer],
+    addresses: &mut [SockAddrStorage],
+    iov: &mut [libc::iovec],
+    msgs: &mut [libc::mmsghdr],
+    recv: impl FnOnce(*mut libc::mmsghdr, usize) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let count = buffers.len();
+    assert!(count > 0 && addresses.len() >= count && iov.len() >= count && msgs.len() >= count);
+    let addr_len = addresses[0].size_of();
+    let ctrl_len = buffers[0].control.bytes.len();
+    let buffers_ptr = buffers.as_mut_ptr();
+    let addresses_ptr = addresses.as_mut_ptr();
+    let iov_ptr = iov.as_mut_ptr();
+    let msgs_ptr = msgs.as_mut_ptr();
+    for i in 0..count {
+        // SAFETY: `i < count` is within bounds of all four disjoint `&mut` slices. Deriving all
+        // element pointers from the slice base pointers avoids creating intermediate slice borrows
+        // that would invalidate earlier slots' pointers under Stacked/Tree Borrows; no Rust
+        // references to `buffers`, `addresses`, `iov`, or `msgs` are formed again until `recv`
+        // returns.
+        unsafe {
+            let b = buffers_ptr.add(i);
+            let data = &mut (*b).data;
+            let data_len = data.len();
+            let data_ptr = data.as_mut_ptr();
+            let ctrl_ptr = (&raw mut (*b).control.bytes).cast::<libc::c_void>();
+            let addr_ptr = addresses_ptr.add(i).cast::<libc::c_void>();
+            let iov_slot = iov_ptr.add(i);
+            let msg_slot = msgs_ptr.add(i);
+
+            (*iov_slot).iov_base = data_ptr.cast();
+            (*iov_slot).iov_len = data_len;
+
+            let m = &raw mut (*msg_slot).msg_hdr;
+            (*m).msg_name = addr_ptr;
+            (*m).msg_namelen = addr_len;
+            (*m).msg_iov = iov_slot;
+            (*m).msg_iovlen = 1;
+            (*m).msg_control = ctrl_ptr;
+            (*m).msg_controllen = ctrl_len as _;
+            (*m).msg_flags = 0;
+            (*msg_slot).msg_len = 0;
+        }
+    }
+    let n = recv(msgs_ptr, count)?;
+    if n == 0 {
+        return Err(io::Error::other("empty nonblocking recvmmsg result"));
+    }
+    assert!(n <= count);
+    decode_received::<0>(
+        &mut buffers[..n],
+        &msgs[..n],
+        &mut addresses[..n],
+        &[],
+        &mut [],
+    );
     Ok(n)
+}
+
+pub(super) fn receive_batch(
+    socket: &(impl AsFd + ?Sized),
+    buffers: &mut [Buffer],
+    addresses: &mut [SockAddrStorage],
+    iov: &mut [libc::iovec],
+    msgs: &mut [libc::mmsghdr],
+) -> io::Result<usize> {
+    receive_batch_with(buffers, addresses, iov, msgs, |msgs_ptr, count| {
+        // SAFETY: `receive_batch_with` freshly derived every `msg_name`, `msg_iov`, `iov_base`,
+        // and `msg_control` pointer from the active `&mut` slice arguments for `0..count`, and no
+        // Rust references alias those regions while `recvmmsg` writes into them.
+        syscall(|| unsafe {
+            libc::recvmmsg(
+                socket.as_fd().as_raw_fd(),
+                msgs_ptr,
+                count as _,
+                libc::MSG_DONTWAIT as _,
+                ptr::null_mut(),
+            ) as isize
+        })
+    })
 }
 
 #[cfg(test)]

@@ -132,7 +132,7 @@ mod sys;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use crate::BufferCharge;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND};
+pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND, ReceiveBatch};
 
 #[cfg(test)]
 mod tests {
