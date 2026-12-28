@@ -212,25 +212,24 @@ fn reset_refuses_while_a_daemon_has_the_db_open() {
     assert!(store_in(data.path()).setup_required());
 }
 
+const LIFETIME: Duration = Duration::from_secs(DEFAULT_SESSION_SECONDS as u64);
+
 #[test]
 fn session_expiry_revocation_and_capacity() {
-    let sessions = Sessions::default();
+    let sessions = Sessions::new(DEFAULT_SESSION_SECONDS);
     let now = Instant::now();
     let issued = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
     assert!(issued.token.starts_with(TOKEN_PREFIX));
-    assert_eq!(issued.expires_at, SystemTime::UNIX_EPOCH + SESSION_LIFETIME);
+    assert_eq!(issued.expires_at, SystemTime::UNIX_EPOCH + LIFETIME);
     assert!(sessions.authenticate_at(&issued.token, now).is_some());
     assert!(
         sessions
-            .authenticate_at(
-                &issued.token,
-                now + SESSION_LIFETIME - Duration::from_secs(1)
-            )
+            .authenticate_at(&issued.token, now + LIFETIME - Duration::from_secs(1))
             .is_some()
     );
     assert!(
         sessions
-            .authenticate_at(&issued.token, now + SESSION_LIFETIME)
+            .authenticate_at(&issued.token, now + LIFETIME)
             .is_none()
     );
     assert!(sessions.authenticate_at("hnk1_nope", now).is_none());
@@ -250,10 +249,26 @@ fn session_expiry_revocation_and_capacity() {
         sessions.authenticate_at(&first.token, now).is_none(),
         "the oldest session is evicted"
     );
-    let fresh = Sessions::default();
+    let fresh = Sessions::new(DEFAULT_SESSION_SECONDS);
     assert!(
         fresh.authenticate_at(&first.token, now).is_none(),
         "a new process knows no session"
+    );
+}
+
+#[test]
+fn a_stored_session_lifetime_survives_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let open = || Auth::open(Arc::new(StateDb::open(data.path()).unwrap())).unwrap();
+    let auth = open();
+    assert_eq!(auth.session_seconds(), DEFAULT_SESSION_SECONDS);
+    auth.set_session_seconds(3600).unwrap();
+    drop(auth);
+    let now = Instant::now();
+    let issued = open().sessions.issue_at(now, SystemTime::UNIX_EPOCH);
+    assert_eq!(
+        issued.expires_at,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(3600)
     );
 }
 
@@ -265,7 +280,7 @@ async fn ends_soon(lease: SessionLease) -> bool {
 
 #[tokio::test]
 async fn a_lease_ends_with_revocation_replacement_or_expiry() {
-    let sessions = Sessions::default();
+    let sessions = Sessions::new(DEFAULT_SESSION_SECONDS);
     let now = Instant::now();
     let kept = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
     let live = sessions.authenticate_at(&kept.token, now).unwrap();
@@ -287,8 +302,8 @@ async fn a_lease_ends_with_revocation_replacement_or_expiry() {
         );
     }
     assert!(ends_soon(replaced).await);
-    let expiring = Sessions::default();
-    let issued_at = Instant::now() - SESSION_LIFETIME + Duration::from_millis(50);
+    let expiring = Sessions::new(DEFAULT_SESSION_SECONDS);
+    let issued_at = Instant::now() - LIFETIME + Duration::from_millis(50);
     let issued = expiring.issue_at(issued_at, SystemTime::UNIX_EPOCH);
     let lease = expiring.authenticate_at(&issued.token, issued_at).unwrap();
     assert!(ends_soon(lease).await);

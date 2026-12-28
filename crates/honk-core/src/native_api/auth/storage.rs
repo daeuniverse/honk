@@ -146,6 +146,23 @@ impl CredentialStore {
         })
     }
 
+    pub(super) fn session_seconds(&self) -> Result<Option<u32>, StoreError> {
+        self.db
+            .strict()
+            .query_row(
+                "SELECT session_lifetime_seconds FROM auth_settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| StoreError::Unavailable("state db"))
+    }
+
+    pub(super) fn store_session_seconds(&self, seconds: u32) -> rusqlite::Result<()> {
+        self.db.strict().execute("INSERT INTO auth_settings (id, session_lifetime_seconds) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET session_lifetime_seconds = excluded.session_lifetime_seconds", [seconds])?;
+        Ok(())
+    }
+
     pub(crate) fn setup_required(&self) -> bool {
         matches!(*self.state.lock(), StoreState::Uninitialized)
     }
