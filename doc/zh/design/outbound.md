@@ -411,15 +411,22 @@ Basic Authorization header；显式配置的 Authorization 优先。同源重定
 
 每轮查询带 bypass mark，在调用方截止时间内最多用 3 秒。UDP 在同一 socket 上于 0、400、1200 ms 发包。忽略不匹配的包，不延长等待。仅匹配且明确截断的响应允许用剩余时间改走 TCP。双方都校验 ID、响应位、opcode 和唯一的问题。只接收问题名或其 CNAME 链上的 IN 地址。首个非空答案到达后，等次选族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 记录查询也用这条有时限的交换路径。
 
-解析完成后，`src/address_race.rs` 为代理服务器的 TCP `connect_marked` 和共享
-QUIC `QuicClient` 安排连接尝试。IPv4 和 IPv6 稳定交错，最多同时 race 两个地址。
-首个地址立即开始，fallback 在 250 ms 后启动。首个地址更早失败时会提前 fallback，
-但物理尝试之间仍至少相隔 10 ms。每个在途的地址尝试分别持有 generation 和进程级拨
-号 permit；达到配置上限时，fallback 必须等先前的尝试结束，所以
-`max_concurrent_dials: 1` 会串行尝试地址。race 始终发生在已经选定的同一节点内部，
-socket mark 和安全配置保持一致。TCP TLS 建立与 QUIC 协议初始化，包括 QUIC 协议认
-证，只在胜出的 transport 上执行；QUIC TLS 握手也参与地址 race。错误按原始地址顺
-序确定性地上报。
+解析完成后，`src/address_race.rs` 为代理服务器的 TCP `connect_marked`、裸 TCP
+健康探测和共享 QUIC `QuicClient` 安排连接尝试。IPv4 和 IPv6 稳定交错，最多同时
+race 六个地址。首个地址立即开始，首次 fallback 在 250 ms 后启动，后续仍有在途尝
+试时每 150 ms 追加一次 fallback。首个地址更早失败时会提前 fallback，但物理尝试之
+间仍至少相隔 10 ms。针对包含多个不同端点的目标，按协议层隔离的有界
+`(kind, SocketAddr)` LRU 健康表（区分裸 TCP、TCP+TLS/REALITY 和 QUIC）会优先尝
+试近期成功地址（5 分钟窗口），其次尝试未知地址，并将失败或停滞地址按指数退避降权
+（30 s 至 300 s，激活惩罚窗口内并发失败去重，且降权层仍按地址族交错）。多地址 TLS/REALITY 代理拨号会把胜出晋升和停滞降权延迟到 TLS/REALITY（及 XHTTP
+`h2` ALPN）握手完成；TLS/REALITY 节点的裸 TCP 预连接与连接池补池会复用 `TcpTls`
+健康排序，但丢弃延迟提交，避免未经握手验证的对端提前晋升。握手建立带有显式阶段超时（标准 TLS 与 AnyTLS TLS 握手为 `connect_timeout`，REALITY 为 `3 × connect_timeout`，XHTTP 载体建立为 `4 × connect_timeout`），使静默对端在外层截止时间未提前取消时能够超时并降权。网络变化会清空该表并推进 generation 围栏，阻止过期的
+在途结果重新污染；单端点与调用方固定地址跳过该表。每个在途的地址尝试分别持有
+generation 和进程级拨号 permit；达到配置上限时，fallback 必须等先前的尝试结束，
+所以 `max_concurrent_dials: 1` 会串行尝试地址。race 始终发生在已经选定的同一节点
+内部，socket mark 和安全配置保持一致。TCP TLS 建立与 QUIC 协议初始化，包括 QUIC
+协议认证，只在胜出的 transport 上执行；QUIC TLS 握手也参与地址 race。错误按原始
+地址顺序确定性地上报。
 
 `crates/honk-outbound/src/util.rs` 提供 `connect_marked`、`connect_outbound` 和 `udp_marked_bind`。`connect_marked` 与 `connect_outbound` 负责 TCP `SO_MARK`、保活和超时。`marked_udp_socket` 请求 8 MiB 的 `SO_RCVBUF`/`SO_SNDBUF`；Linux 会分别按 `rmem_max`/`wmem_max` 限制，并报告两倍的记账值。honk-core 在真实 TC 模式启动时尝试把 `net.core.rmem_max`/`wmem_max` 提高到 16 MiB，失败时只记录 warning。XDP 和 TUN 启动不调整这两个值。208 KiB 的默认窗口会让 QUIC 在 1 ms RTT 下大约受限于 2 Gbps。必须遵守 runtime 的 Bypass mark 不变量，否则 `wan_egress` 会把 socket 循环导入 `daens`。
 

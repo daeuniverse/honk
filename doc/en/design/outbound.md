@@ -469,12 +469,28 @@ nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
 the preferred family. HTTPS records for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
-`connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6
-interleaving and at most two addresses in flight. The first starts immediately;
-the fallback starts after 250 ms. An earlier failure advances the fallback while
-keeping physical attempts at least 10 ms apart. Every in-flight address attempt
-holds its own generation and process dial permits. At the configured ceiling, a
-fallback therefore waits for an earlier attempt to finish;
+`connect_marked`, raw TCP health probes, and shared QUIC `QuicClient` attempts
+with stable IPv4/IPv6 interleaving and at most six addresses in flight. The
+first starts immediately; the first fallback starts after 250 ms, and further
+fallbacks while earlier attempts remain in flight start every 150 ms. An earlier
+failure advances the fallback while keeping physical attempts at least 10 ms
+apart. For targets with more than one distinct endpoint, a bounded per-layer
+`(kind, SocketAddr)` LRU health table (separating raw TCP, TCP+TLS/REALITY, and
+QUIC) remembers recent winners (five-minute window) ahead of unknown addresses
+and demotes failed or stalled addresses with exponential penalty backoff (30 s
+to 300 s, deduplicated within an active penalty window and interleaved by family
+in the penalized tier). Multi-address TLS/REALITY proxy dials defer winner
+promotion and stalled-loser demotion until TLS/REALITY (and XHTTP `h2` ALPN)
+completes; bare-TCP preconnect and pool refills for TLS/REALITY nodes consult
+`TcpTls` health and drop their deferred commit so unverified TCP peers are not
+promoted. Handshake setup carries explicit per-stage timeouts (`connect_timeout` for
+standard TLS and AnyTLS TLS, `3 × connect_timeout` for REALITY, and
+`4 × connect_timeout` for XHTTP carrier setup) so silent peers time out and
+demote when an outer deadline does not cancel the dial earlier. Network changes clear the table and advance
+its generation fence so stale in-flight outcomes cannot re-poison it;
+single-endpoint and caller-pinned targets bypass the table. Every in-flight
+address attempt holds its own generation and process dial permits. At the
+configured ceiling, a fallback therefore waits for an earlier attempt to finish;
 `max_concurrent_dials: 1` serializes addresses. The race stays inside the
 already selected node: socket marks and security settings are identical. TCP TLS
 setup and QUIC protocol setup and authentication run only on the winning

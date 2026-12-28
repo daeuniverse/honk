@@ -79,8 +79,8 @@ impl ControlPlane {
                 let _ = task_owner.spawn_background(async move {
                     let _permit = sem.acquire_owned().await;
                     match generation
-                        .scope_dials(honk_outbound::util::connect_outbound(
-                            &addr,
+                        .scope_dials(honk_outbound::util::connect_outbound_for_node(
+                            &node,
                             connect_timeout,
                         ))
                         .await

@@ -243,8 +243,8 @@ pub(in crate::control) async fn warm_selector_candidate(
         if !connection_pool.has_live_bare_entry(&addr) {
             let epoch = honk_outbound::util::current_network_epoch();
             let stream = match generation
-                .scope_dials(honk_outbound::util::connect_outbound(
-                    &addr,
+                .scope_dials(honk_outbound::util::connect_outbound_for_node(
+                    &node,
                     connect_timeout,
                 ))
                 .await

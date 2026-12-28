@@ -222,7 +222,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     anyhow::bail!("resolve {host}: no addresses");
                 }
 
-                let raced = crate::address_race::race_resolved_addrs(
+                let raced = crate::address_race::race_resolved_addrs_for(
+            crate::address_race::AddressKind::Quic,
             &addrs,
             |e: &anyhow::Error| crate::util::socket_protection_terminal(e.as_ref()),
             |server_addr| {

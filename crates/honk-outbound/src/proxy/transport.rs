@@ -189,13 +189,22 @@ pub(crate) async fn maybe_tls_wrap_concrete(
 ) -> anyhow::Result<MaybeTls> {
     let tls = node.tls().unwrap();
     validate_stream_options(node)?;
+    let reality = crate::reality::parse_reality_config(node)?;
+    let uses_tls = reality.is_some() || tls.enabled;
     let cold = tcp.is_none();
     let initial_tcp = async {
-        let tcp = match tcp {
-            Some(tcp) => tcp,
+        let (tcp, commit) = match tcp {
+            Some(tcp) => (tcp, None),
             None => {
                 let addr = format!("{}:{}", node.host(), node.port);
-                crate::util::connect_proxy(&addr, connect_timeout).await?
+                if uses_tls {
+                    crate::util::connect_proxy_tls(&addr, connect_timeout).await?
+                } else {
+                    (
+                        crate::util::connect_proxy(&addr, connect_timeout).await?,
+                        None,
+                    )
+                }
             }
         };
         if (!cold || node.is_xhttp())
@@ -203,13 +212,15 @@ pub(crate) async fn maybe_tls_wrap_concrete(
         {
             observer.attached(tcp.peer_addr().ok());
         }
-        Ok::<_, std::io::Error>(tcp)
+        Ok::<_, std::io::Error>((tcp, commit))
     };
-    if let Some(reality) = crate::reality::parse_reality_config(node)? {
-        let deadline = tokio::time::Instant::now() + connect_timeout * 3;
+    if let Some(reality) = reality {
+        let deadline = tokio::time::Instant::now() + connect_timeout.saturating_mul(3);
         let alpn = node.is_xhttp().then_some(b"\x02h2".as_slice());
+        let mut commit = None;
         let setup = async {
-            let tcp = initial_tcp.await?;
+            let (tcp, health_commit) = initial_tcp.await?;
+            commit = health_commit;
             let peer = tcp.peer_addr()?;
             let tcp = ObservedTcp::new(tcp);
             let chrome = crate::tls::chrome_mode();
@@ -260,22 +271,69 @@ pub(crate) async fn maybe_tls_wrap_concrete(
             );
             Ok(MaybeTls::Tls(tls_stream))
         };
-        return tokio::time::timeout_at(deadline, setup)
+        let result = tokio::time::timeout_at(deadline, setup)
             .await
             .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "REALITY setup timeout")
-            })?;
+                anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "REALITY setup timeout",
+                ))
+            })
+            .and_then(|inner| inner);
+        match &result {
+            Ok(_) => {
+                if let Some(commit) = commit {
+                    commit.record_success();
+                }
+            }
+            Err(error) => {
+                if let Some(commit) = commit
+                    && !crate::fault::is_local_refusal(error.as_ref())
+                {
+                    commit.record_failure();
+                }
+            }
+        }
+        return result;
     }
-    let mut tcp = ObservedTcp::new(initial_tcp.await?);
+    let (tcp, commit) = initial_tcp.await?;
+    let mut tcp = ObservedTcp::new(tcp);
     if tls.enabled {
         let connector = crate::tls::build_connector(node)?;
         let server_name = node.tls_server_name();
-        let mut tls_stream = connector.connect(&server_name, tcp).await?;
-        if node.is_xhttp() {
-            anyhow::ensure!(
-                tls_stream.ssl().selected_alpn_protocol() == Some(b"h2"),
-                "XHTTP requires negotiated h2 ALPN"
-            );
+        // Bound standard TLS handshake by `connect_timeout` (matching AnyTLS) so
+        // silent peers time out and demote inside outer dial/probe/carrier budgets.
+        let tls_timeout = connect_timeout;
+        let mut tls_stream =
+            match tokio::time::timeout(tls_timeout, connector.connect(&server_name, tcp)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    if let Some(commit) = commit
+                        && !crate::fault::is_local_refusal(error.as_ref())
+                    {
+                        commit.record_failure();
+                    }
+                    return Err(error);
+                }
+                Err(_) => {
+                    if let Some(commit) = commit {
+                        commit.record_failure();
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TLS handshake timeout",
+                    )
+                    .into());
+                }
+            };
+        if node.is_xhttp() && tls_stream.ssl().selected_alpn_protocol() != Some(b"h2") {
+            if let Some(commit) = commit {
+                commit.record_failure();
+            }
+            anyhow::bail!("XHTTP requires negotiated h2 ALPN");
+        }
+        if let Some(commit) = commit {
+            commit.record_success();
         }
         tls_stream.get_mut().get_mut().activate();
         crate::runtime::flow_observation::milestone(

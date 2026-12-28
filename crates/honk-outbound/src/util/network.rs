@@ -58,8 +58,9 @@ static POLICY: parking_lot::RwLock<Policy> = parking_lot::RwLock::new(Policy {
 static DISABLE_IPV6: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "socket-protect")]
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-// Always outside POLICY: a pinned connect poll takes the ordinary policy
-// snapshot too. No guard is held while a host callback is awaited.
+// Lock order: TRANSITION -> POLICY -> ADDRESS_HEALTH (leaf). A pinned connect
+// poll takes the ordinary policy snapshot too. No guard is held while a host
+// callback is awaited.
 #[cfg(feature = "socket-protect")]
 static TRANSITION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
@@ -113,6 +114,7 @@ fn advance_locked(_transition: parking_lot::RwLockWriteGuard<'_, ()>) -> Network
     let previous = EPOCH
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .expect("network epoch exhausted");
+    crate::address_race::clear_address_health();
     NetworkEpoch(previous + 1)
 }
 

@@ -355,15 +355,24 @@ pub async fn connect_marked(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    connect_marked_inner(addr, mark, connect_timeout, false).await
+    connect_marked_inner(
+        addr,
+        mark,
+        connect_timeout,
+        TcpPeer::Direct,
+        crate::address_race::AddressKind::Tcp,
+    )
+    .await
+    .map(|(stream, _)| stream)
 }
 
 async fn connect_marked_inner(
     addr: &str,
     mark: Option<u32>,
     connect_timeout: Duration,
-    proxy: bool,
-) -> io::Result<TcpStream> {
+    peer: TcpPeer,
+    kind: crate::address_race::AddressKind,
+) -> io::Result<(TcpStream, Option<crate::address_race::AddressHealthCommit>)> {
     // Server hostnames are resolved through the bootstrap resolver when one
     // is configured, so proxy-server DNS does not depend on the regular
     // (potentially self-intercepted) DNS path — see `bootstrap` module docs.
@@ -385,26 +394,35 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(
-        &addrs,
-        |e| socket_protection_terminal(e),
-        |addr| {
-            let selection = &selection;
-            async move {
-                if let Some(selection) = selection {
-                    selection.selected_ip(addr.ip());
-                }
-                let peer = if proxy {
-                    TcpPeer::Proxy
-                } else {
-                    TcpPeer::Direct
-                };
-                connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
+    let dial = |addr: SocketAddr| {
+        let selection = &selection;
+        async move {
+            if let Some(selection) = selection {
+                selection.selected_ip(addr.ip());
             }
-        },
-    )
-    .await
-    .unwrap_or_else(|| {
+            connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
+        }
+    };
+    let result = match kind {
+        crate::address_race::AddressKind::TcpTls => {
+            crate::address_race::race_resolved_addrs_deferred(
+                kind,
+                &addrs,
+                |e| socket_protection_terminal(e),
+                dial,
+            )
+            .await
+        }
+        _ => crate::address_race::race_resolved_addrs_for(
+            kind,
+            &addrs,
+            |e| socket_protection_terminal(e),
+            dial,
+        )
+        .await
+        .map(|res| res.map(|stream| (stream, None))),
+    };
+    result.unwrap_or_else(|| {
         Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "no address",
@@ -413,7 +431,8 @@ async fn connect_marked_inner(
 }
 
 /// Connect to the first of the already-resolved `addrs` that accepts, racing
-/// them the way [`connect_marked`] does.
+/// them without updating the shared endpoint health table (callers such as
+/// HTTPS downloads run their own TLS handshake above this socket).
 pub async fn connect_marked_resolved(
     addrs: &[SocketAddr],
     mark: Option<u32>,
@@ -433,14 +452,72 @@ pub async fn connect_marked_resolved(
     })
 }
 
+fn node_uses_tls(node: &honk_config::node::Node) -> bool {
+    node.anytls().is_some()
+        || node.tls().is_some_and(|tls| {
+            tls.enabled
+                || tls
+                    .effective_reality_public_key()
+                    .map_or(true, |key| key.is_some())
+        })
+}
+
 /// Connect to a proxy server from the control plane, bypassing eBPF re-routing.
 pub async fn connect_outbound(addr: &str, connect_timeout: Duration) -> io::Result<TcpStream> {
     connect_marked(addr, Some(bypass_mark()), connect_timeout).await
 }
 
+/// Connect a bare TCP socket to `node`'s server address for preconnect or
+/// pool refill. TLS/REALITY nodes consult `AddressKind::TcpTls` rankings and
+/// record TCP failures there, while dropping the deferred commit so an
+/// unverified TCP SYN-ACK cannot promote a TLS-broken peer to Tier 0.
+pub async fn connect_outbound_for_node(
+    node: &honk_config::node::Node,
+    connect_timeout: Duration,
+) -> io::Result<TcpStream> {
+    let addr = format!("{}:{}", node.host(), node.port);
+    if node_uses_tls(node) {
+        connect_marked_inner(
+            &addr,
+            Some(bypass_mark()),
+            connect_timeout,
+            TcpPeer::Direct,
+            crate::address_race::AddressKind::TcpTls,
+        )
+        .await
+        .map(|(stream, _commit)| stream)
+    } else {
+        connect_outbound(&addr, connect_timeout).await
+    }
+}
+
 /// Connect to a fresh proxy endpoint with socket failure provenance.
 pub(crate) async fn connect_proxy(addr: &str, connect_timeout: Duration) -> io::Result<TcpStream> {
-    connect_marked_inner(addr, Some(bypass_mark()), connect_timeout, true).await
+    connect_marked_inner(
+        addr,
+        Some(bypass_mark()),
+        connect_timeout,
+        TcpPeer::Proxy,
+        crate::address_race::AddressKind::Tcp,
+    )
+    .await
+    .map(|(stream, _)| stream)
+}
+
+/// Connect to a fresh TLS/REALITY proxy endpoint, deferring winner health
+/// promotion until the higher-layer handshake completes.
+pub(crate) async fn connect_proxy_tls(
+    addr: &str,
+    connect_timeout: Duration,
+) -> io::Result<(TcpStream, Option<crate::address_race::AddressHealthCommit>)> {
+    connect_marked_inner(
+        addr,
+        Some(bypass_mark()),
+        connect_timeout,
+        TcpPeer::Proxy,
+        crate::address_race::AddressKind::TcpTls,
+    )
+    .await
 }
 
 /// Connect to an already-resolved proxy endpoint with socket failure provenance.
@@ -679,5 +756,244 @@ mod tests {
         let mark = !(honk_ebpf_common::SKB_MARK_RESERVED_MASK | honk_ebpf_common::TPROXY_MARK);
         init_dae_socket_mark(mark, true).unwrap();
         assert_eq!(bypass_mark(), mark);
+    }
+
+    #[tokio::test]
+    async fn connect_marked_resolved_stays_stateless_while_connect_marked_tracks_health() {
+        if crate::bootstrap::run_global_test_in_child(
+            "util::tests::connect_marked_resolved_stays_stateless_while_connect_marked_tracks_health",
+        ) {
+            return;
+        }
+
+        use crate::bootstrap::{NodeHostLookup, NodeHostResolver, set_node_host_resolver};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // Bind a live listener on 127.0.0.2 and a closed port on 127.0.0.1 with the same port.
+        let (dead_addr, live_listener) = {
+            let mut found = None;
+            for _ in 0..32 {
+                let probe = tokio::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                    .await
+                    .unwrap();
+                let port = probe.local_addr().unwrap().port();
+                drop(probe);
+                if let Ok(live) =
+                    tokio::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), port)).await
+                {
+                    found = Some((SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port)), live));
+                    break;
+                }
+            }
+            found.expect("failed to allocate matching dead/live loopback pair")
+        };
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept =
+            tokio::spawn(
+                async move { while let Ok((_stream, _)) = live_listener.accept().await {} },
+            );
+
+        // 1. connect_marked_resolved races past dead_addr without mutating shared
+        // Tcp health (so HTTPS download callers do not pin TLS-broken peers at Tier 0).
+        crate::address_race::clear_address_health();
+        let stream = connect_marked_resolved(&[dead_addr, live_addr], None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        drop(stream);
+
+        let probe_order = crate::address_race::race_resolved_addrs_for(
+            crate::address_race::AddressKind::Tcp,
+            &[dead_addr, live_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            probe_order, dead_addr,
+            "connect_marked_resolved must not mutate shared Tcp health"
+        );
+
+        // 2. connect_marked resolves via NodeHostResolver and demotes dead_addr in Tcp health.
+        struct StaticPair(Vec<IpAddr>);
+        impl NodeHostResolver for StaticPair {
+            fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+                let ips = self.0.clone();
+                (host == "raw-tcp-health.example").then(|| Box::pin(async move { Ok(ips) }) as _)
+            }
+        }
+
+        crate::address_race::clear_address_health();
+        set_node_host_resolver(Some(std::sync::Arc::new(StaticPair(vec![
+            dead_addr.ip(),
+            live_addr.ip(),
+        ]))));
+        let stream = connect_marked(
+            &format!("raw-tcp-health.example:{}", live_addr.port()),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        drop(stream);
+        set_node_host_resolver(None);
+
+        let attempts = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let winner = crate::address_race::race_resolved_addrs_for(
+            crate::address_race::AddressKind::Tcp,
+            &[dead_addr, live_addr],
+            |_| false,
+            {
+                let attempts = std::sync::Arc::clone(&attempts);
+                move |addr| {
+                    attempts.lock().push(addr);
+                    async move { Ok::<_, io::Error>(addr) }
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner, live_addr);
+        assert_eq!(
+            *attempts.lock(),
+            vec![live_addr],
+            "connect_marked must demote the previously failed address for subsequent dials"
+        );
+        crate::address_race::clear_address_health();
+        accept.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_outbound_for_node_respects_tcptls_without_promoting_bare_tcp() {
+        if crate::bootstrap::run_global_test_in_child(
+            "util::tests::connect_outbound_for_node_respects_tcptls_without_promoting_bare_tcp",
+        ) {
+            return;
+        }
+
+        use crate::address_race::{
+            AddressKind, clear_address_health, race_resolved_addrs_for, record_failure_for_test,
+        };
+        use crate::bootstrap::{NodeHostLookup, NodeHostResolver, set_node_host_resolver};
+        use honk_config::node::{Node, OutboundConfig, TlsOptions, TrojanConfig};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        let (first_listener, second_listener) = {
+            let mut bound = None;
+            for _ in 0..16 {
+                let a = tokio::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0))
+                    .await
+                    .unwrap();
+                let port = a.local_addr().unwrap().port();
+                if let Ok(b) =
+                    tokio::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), port)).await
+                {
+                    bound = Some((a, b));
+                    break;
+                }
+            }
+            bound.expect("failed to bind matching loopback port")
+        };
+        let first_addr = first_listener.local_addr().unwrap();
+        let second_addr = second_listener.local_addr().unwrap();
+        let a_accept =
+            tokio::spawn(async move { while let Ok((_s, _)) = first_listener.accept().await {} });
+        let b_accept =
+            tokio::spawn(async move { while let Ok((_s, _)) = second_listener.accept().await {} });
+
+        struct StaticPair(Vec<IpAddr>);
+        impl NodeHostResolver for StaticPair {
+            fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+                let ips = self.0.clone();
+                (host == "pool-refill.example").then(|| Box::pin(async move { Ok(ips) }) as _)
+            }
+        }
+
+        clear_address_health();
+        set_node_host_resolver(Some(Arc::new(StaticPair(vec![
+            first_addr.ip(),
+            second_addr.ip(),
+        ]))));
+
+        let tls_node = Node {
+            name: "trojan-tls".into(),
+            address: format!("pool-refill.example:{}", first_addr.port()),
+            host: "pool-refill.example".into(),
+            port: first_addr.port(),
+            outbound: OutboundConfig::Trojan(TrojanConfig {
+                password: Some("secret".into()),
+                tls: TlsOptions {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 1. Cold bare-TCP preconnect for a TLS node must NOT promote first_addr to Tier 0.
+        let stream = connect_outbound_for_node(&tls_node, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), first_addr);
+        drop(stream);
+        let probe = race_resolved_addrs_for(
+            AddressKind::TcpTls,
+            &[second_addr, first_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            probe, second_addr,
+            "bare TCP preconnect must not promote an unverified TLS peer to Tier 0"
+        );
+
+        // 2. Once first_addr is penalized in TcpTls, bare-TCP pool refill must skip it.
+        clear_address_health();
+        record_failure_for_test(AddressKind::TcpTls, first_addr);
+        let stream = connect_outbound_for_node(&tls_node, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.peer_addr().unwrap(),
+            second_addr,
+            "bare TCP refill for a TLS node must avoid TcpTls-penalized peers"
+        );
+        drop(stream);
+
+        // 3. A plaintext node uses AddressKind::Tcp and stays isolated from TcpTls penalties.
+        let plain_node = Node {
+            outbound: OutboundConfig::Trojan(TrojanConfig {
+                password: Some("secret".into()),
+                tls: TlsOptions {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..tls_node
+        };
+        let stream = connect_outbound_for_node(&plain_node, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.peer_addr().unwrap(),
+            first_addr,
+            "plaintext node refill must remain isolated from TcpTls penalties"
+        );
+        drop(stream);
+
+        set_node_host_resolver(None);
+        clear_address_health();
+        a_accept.abort();
+        b_accept.abort();
     }
 }

@@ -1520,7 +1520,7 @@ async fn connect_transport(
 ) -> anyhow::Result<(BoxedReader, BoxedWriter, Vec<u8>)> {
     let password = node.anytls().unwrap().password.as_deref().unwrap_or("");
     let auth = authentication_payload(password, padding);
-    let tcp = crate::util::connect_proxy(addr, connect_timeout).await?;
+    let (tcp, commit) = crate::util::connect_proxy_tls(addr, connect_timeout).await?;
     let tcp = crate::transport_quality::tcp::ObservedTcp::new(tcp);
     debug!("AnyTLS: TCP connected to {}", addr);
 
@@ -1535,11 +1535,27 @@ async fn connect_transport(
         .sni
         .clone()
         .unwrap_or_else(|| node.host().to_string());
-    let mut tls = tokio::time::timeout(connect_timeout, connector.connect(&server_name, tcp))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("AnyTLS TLS handshake timed out after {connect_timeout:?}")
-        })??;
+    let mut tls =
+        match tokio::time::timeout(connect_timeout, connector.connect(&server_name, tcp)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                if let Some(commit) = commit
+                    && !crate::fault::is_local_refusal(error.as_ref())
+                {
+                    commit.record_failure();
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                if let Some(commit) = commit {
+                    commit.record_failure();
+                }
+                anyhow::bail!("AnyTLS TLS handshake timed out after {connect_timeout:?}");
+            }
+        };
+    if let Some(commit) = commit {
+        commit.record_success();
+    }
     tls.get_mut().get_mut().activate();
     crate::runtime::flow_observation::milestone(
         crate::runtime::flow_observation::Milestone::TransportReady,

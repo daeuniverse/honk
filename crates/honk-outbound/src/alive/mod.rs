@@ -704,6 +704,7 @@ impl AliveDialerSet {
     /// fail-closed until a fresh probe succeeds, but let that verified
     /// success satisfy the recovery hysteresis immediately.
     pub fn notify_network_change(&self) {
+        crate::address_race::clear_address_health();
         let node_ids: Vec<Uuid> = self.registered.read().nodes.keys().copied().collect();
         let now = Instant::now();
         {

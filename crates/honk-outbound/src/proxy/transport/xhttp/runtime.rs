@@ -245,7 +245,9 @@ impl XhttpRuntime {
             let quality = runtime.transport_quality();
             let scope = crate::runtime::capture_dial_scope().physical_setup();
             let feedback = scope.clone();
-            let deadline = Instant::now() + timeout * 3;
+            // Keep outer carrier setup strictly above maybe_tls_wrap_concrete's
+            // TLS (2×) and REALITY (3×) budgets so silent peers demote first.
+            let deadline = Instant::now() + timeout.saturating_mul(4);
             let setup = scope.scope(quality.scope(async move {
                 let permit = runtime.acquire_carrier_permit()?;
                 let tcp = tcp.lock().take();

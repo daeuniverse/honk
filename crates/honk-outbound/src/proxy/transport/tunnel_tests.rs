@@ -580,4 +580,266 @@ mod relayed_request {
     }
 }
 
+#[tokio::test]
+async fn fresh_tls_handshake_failure_demotes_multi_addr_domain_only() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::transport::tunnel_tests::fresh_tls_handshake_failure_demotes_multi_addr_domain_only",
+    ) {
+        return;
+    }
+
+    use crate::address_race::{AddressKind, clear_address_health, race_resolved_addrs_for};
+    use crate::bootstrap::{NodeHostLookup, NodeHostResolver, set_node_host_resolver};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    async fn bind_loopback_pair(
+        ip_a: Ipv4Addr,
+        ip_b: Ipv4Addr,
+    ) -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+        for _ in 0..16 {
+            let a = tokio::net::TcpListener::bind((ip_a, 0)).await.unwrap();
+            let port = a.local_addr().unwrap().port();
+            if let Ok(b) = tokio::net::TcpListener::bind((ip_b, port)).await {
+                return (a, b);
+            }
+        }
+        panic!("failed to bind matching loopback port on {ip_a} and {ip_b}");
+    }
+
+    struct StaticHost {
+        name: &'static str,
+        ips: Vec<IpAddr>,
+    }
+    impl NodeHostResolver for StaticHost {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            let ips = self.ips.clone();
+            (host == self.name).then(|| Box::pin(async move { Ok(ips) }) as _)
+        }
+    }
+
+    // Pair 1: bad_addr drops TCP immediately (TLS EOF); good_addr speaks TLS.
+    let (bad_listener, good_listener) =
+        bind_loopback_pair(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 2)).await;
+    let bad_addr = bad_listener.local_addr().unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    let bad_accept = tokio::spawn(async move {
+        while let Ok((stream, _)) = bad_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let tls_acceptor = acceptor();
+    let good_accept = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = good_listener.accept().await {
+            let acc = tls_acceptor.clone();
+            tokio::spawn(async move {
+                let _ = tokio_boring::accept(&acc, &mut stream).await;
+            });
+        }
+    });
+
+    clear_address_health();
+
+    let mut domain_node = tls_node(skip_verify_tls());
+    domain_node.host = "broken-tls.example".into();
+    domain_node.port = bad_addr.port();
+    domain_node.address = format!("broken-tls.example:{}", bad_addr.port());
+
+    // 1. Pooled (cold == false) TCP stream failing TLS must NOT touch TcpTls health.
+    let pooled_tcp = tokio::net::TcpStream::connect(bad_addr).await.unwrap();
+    assert!(
+        super::maybe_tls_wrap_concrete(&domain_node, Some(pooled_tcp), TIMEOUT)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        race_resolved_addrs_for(
+            AddressKind::TcpTls,
+            &[bad_addr, good_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        bad_addr,
+        "pooled-TCP handshake failure must not demote peer"
+    );
+
+    // 2. IP-literal node failing TLS must NOT touch TcpTls health.
+    clear_address_health();
+    let mut ip_node = tls_node(skip_verify_tls());
+    ip_node.host = "127.0.0.1".into();
+    ip_node.port = bad_addr.port();
+    ip_node.address = bad_addr.to_string();
+    assert!(
+        super::maybe_tls_wrap_concrete(&ip_node, None, TIMEOUT)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        race_resolved_addrs_for(
+            AddressKind::TcpTls,
+            &[bad_addr, good_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        bad_addr,
+        "IP-literal handshake failure must not touch address health"
+    );
+
+    // 3. Single-IP domain node failing TLS must NOT touch TcpTls health.
+    clear_address_health();
+    set_node_host_resolver(Some(Arc::new(StaticHost {
+        name: "broken-tls.example",
+        ips: vec![bad_addr.ip()],
+    })));
+    assert!(
+        super::maybe_tls_wrap_concrete(&domain_node, None, TIMEOUT)
+            .await
+            .is_err()
+    );
+    set_node_host_resolver(None);
+    assert_eq!(
+        race_resolved_addrs_for(
+            AddressKind::TcpTls,
+            &[bad_addr, good_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        bad_addr,
+        "single-IP domain handshake failure must not pollute shared address health"
+    );
+
+    // 4. Multi-IP domain failing TLS EOF demotes bad_addr in TcpTls (isolated from Tcp)
+    // and the next dial immediately routes to good_addr and completes TLS.
+    clear_address_health();
+    set_node_host_resolver(Some(Arc::new(StaticHost {
+        name: "broken-tls.example",
+        ips: vec![bad_addr.ip(), good_addr.ip()],
+    })));
+    assert!(
+        super::maybe_tls_wrap_concrete(&domain_node, None, TIMEOUT)
+            .await
+            .is_err(),
+        "EOF during TLS handshake must fail"
+    );
+    assert_eq!(
+        race_resolved_addrs_for(
+            AddressKind::Tcp,
+            &[bad_addr, good_addr],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        bad_addr,
+        "TcpTls failure must stay isolated from raw Tcp health"
+    );
+    let recovered = super::maybe_tls_wrap_concrete(&domain_node, None, TIMEOUT)
+        .await
+        .expect("second dial must skip demoted bad_addr and succeed on good_addr");
+    assert!(matches!(recovered, super::MaybeTls::Tls(_)));
+    set_node_host_resolver(None);
+
+    // 5. Standard TLS handshake timeout (peer accepts TCP then never sends ServerHello)
+    // must time out bounded by connect_timeout, demote the silent IP, and recover
+    // on the next dial.
+    let (silent_listener, good_listener2) =
+        bind_loopback_pair(Ipv4Addr::new(127, 0, 0, 3), Ipv4Addr::new(127, 0, 0, 4)).await;
+    let silent_addr = silent_listener.local_addr().unwrap();
+    let good_addr2 = good_listener2.local_addr().unwrap();
+    let silent_accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent_listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let tls_acceptor2 = acceptor();
+    let good_accept2 = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = good_listener2.accept().await {
+            let acc = tls_acceptor2.clone();
+            tokio::spawn(async move {
+                let _ = tokio_boring::accept(&acc, &mut stream).await;
+            });
+        }
+    });
+
+    clear_address_health();
+    let mut silent_node = tls_node(skip_verify_tls());
+    silent_node.host = "silent-tls.example".into();
+    silent_node.port = silent_addr.port();
+    silent_node.address = format!("silent-tls.example:{}", silent_addr.port());
+    set_node_host_resolver(Some(Arc::new(StaticHost {
+        name: "silent-tls.example",
+        ips: vec![silent_addr.ip(), good_addr2.ip()],
+    })));
+    let short_timeout = Duration::from_millis(80);
+    let err = super::maybe_tls_wrap_concrete(&silent_node, None, short_timeout)
+        .await
+        .err()
+        .expect("silent TLS peer must time out");
+    assert_eq!(
+        err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut),
+        "silent standard TLS handshake must fail with TimedOut: {err:#}"
+    );
+    let recovered = super::maybe_tls_wrap_concrete(&silent_node, None, TIMEOUT)
+        .await
+        .expect("subsequent dial must skip timed-out silent_addr and succeed on good_addr2");
+    assert!(matches!(recovered, super::MaybeTls::Tls(_)));
+
+    // 6. XHTTP carrier setup outer deadline (4×) must allow maybe_tls_wrap_concrete's
+    // inner TLS timeout (1×) to fire and demote silent_addr before outer cancellation.
+    clear_address_health();
+    let mut xhttp_silent = silent_node.clone();
+    {
+        let transport = xhttp_silent.transport_mut().unwrap();
+        transport.transport = "xhttp".into();
+        transport.xhttp = Some(honk_config::node::XhttpOptions {
+            mode: honk_config::node::XhttpMode::StreamOne,
+            ..Default::default()
+        });
+    }
+    xhttp_silent.normalize_stream_transport().unwrap();
+    xhttp_silent.id = xhttp_silent.derive_id();
+    let xhttp_owner = crate::runtime::NodeRuntime::try_ephemeral_guarded(&xhttp_silent).unwrap();
+    let xhttp_rt = xhttp_owner.runtime();
+    let err = super::xhttp::XhttpRuntime::warm(&xhttp_rt, short_timeout)
+        .await
+        .expect_err("XHTTP silent TLS peer must time out");
+    assert!(
+        err.chain().any(|cause| cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)),
+        "XHTTP silent TLS peer must return TimedOut: {err:#}"
+    );
+    assert_eq!(
+        race_resolved_addrs_for(
+            AddressKind::TcpTls,
+            &[silent_addr, good_addr2],
+            |_| false,
+            |addr| async move { Ok::<_, io::Error>(addr) },
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        good_addr2,
+        "XHTTP inner TLS timeout must demote silent_addr before outer carrier deadline"
+    );
+    set_node_host_resolver(None);
+
+    clear_address_health();
+    bad_accept.abort();
+    good_accept.abort();
+    silent_accept.abort();
+    good_accept2.abort();
+}
+
 mod quic_submission;

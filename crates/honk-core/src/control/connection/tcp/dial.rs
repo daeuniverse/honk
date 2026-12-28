@@ -471,8 +471,8 @@ impl TcpPoolRefill {
             }
             let node_addr = format!("{}:{}", node.host(), node.port);
             match generation
-                .scope_dials(honk_outbound::util::connect_outbound(
-                    &node_addr,
+                .scope_dials(honk_outbound::util::connect_outbound_for_node(
+                    node,
                     connect_timeout,
                 ))
                 .await
