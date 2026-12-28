@@ -191,7 +191,7 @@ impl UdpQueue {
 pub(super) struct Slot {
     pub(super) rx: Option<Waker>,
     pub(super) tx: Option<Waker>,
-    pub(super) forced_waker: Option<Waker>,
+    forced_notify: Option<Arc<Notify>>,
     scope: u64,
     pub(super) forced: Option<Forced>,
     pub(super) udp: Option<UdpQueue>,
@@ -202,7 +202,7 @@ impl Slot {
         Self {
             rx: None,
             tx: None,
-            forced_waker: None,
+            forced_notify: None,
             scope,
             forced: None,
             udp: udp.then(|| UdpQueue {
@@ -219,8 +219,8 @@ impl Slot {
         if tx && let Some(waker) = self.tx.take() {
             waker.wake();
         }
-        if let Some(waker) = self.forced_waker.take() {
-            waker.wake();
+        if let Some(notify) = self.forced_notify.take() {
+            notify.notify_waiters();
         }
     }
 
@@ -1632,66 +1632,37 @@ impl Tunnel {
     /// Resolves as soon as flow `id` receives a forced error (such as `close_scope` on a shared
     /// tunnel whose other scopes remain open) or disappears from `Inner::flows`.
     pub(super) async fn wait_forced(&self, id: FlowId) -> io::Error {
-        struct WaitForced<'a> {
-            shared: &'a Shared,
-            id: FlowId,
-            waker: Option<Waker>,
-        }
-
+        #[cfg(test)]
+        struct WaitForced<'a>(&'a Shared);
+        #[cfg(test)]
         impl Drop for WaitForced<'_> {
             fn drop(&mut self) {
-                if let Some(waker) = self.waker.take() {
-                    #[cfg(test)]
-                    if let Some(hook) = self.shared.wait_forced_drop_hook.lock().take() {
-                        hook();
-                    }
-                    let mut guard = self.shared.inner.lock();
-                    if let Some(slot) = guard.flows.get_mut(&self.id)
-                        && slot
-                            .forced_waker
-                            .as_ref()
-                            .is_some_and(|cur| cur.will_wake(&waker))
-                    {
-                        slot.forced_waker = None;
-                    }
+                if let Some(hook) = self.0.wait_forced_drop_hook.lock().take() {
+                    hook();
                 }
             }
         }
 
-        impl std::future::Future for WaitForced<'_> {
-            type Output = io::Error;
-
-            fn poll(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                let mut guard = self.shared.inner.lock();
-                if let Some(error) = guard.forced(self.id) {
-                    self.waker = None;
-                    return std::task::Poll::Ready(error);
-                }
-                let Some(slot) = guard.flows.get_mut(&self.id) else {
-                    self.waker = None;
-                    return std::task::Poll::Ready(io::ErrorKind::NotConnected.into());
+        loop {
+            let notified = {
+                let mut inner = self.0.inner.lock();
+                let Some(slot) = inner.flows.get_mut(&id) else {
+                    return io::ErrorKind::NotConnected.into();
                 };
-                match &mut slot.forced_waker {
-                    Some(waker) => waker.clone_from(cx.waker()),
-                    None => slot.forced_waker = Some(cx.waker().clone()),
+                if let Some(error) = &slot.forced {
+                    return error.io();
                 }
-                match &mut self.waker {
-                    Some(waker) => waker.clone_from(cx.waker()),
-                    None => self.waker = Some(cx.waker().clone()),
-                }
-                std::task::Poll::Pending
-            }
+                // Capture the notify_waiters generation before releasing Inner. Each send
+                // owns its registration even when two futures share a task waker.
+                slot.forced_notify
+                    .get_or_insert_default()
+                    .clone()
+                    .notified_owned()
+            };
+            #[cfg(test)]
+            let _hook = WaitForced(&self.0);
+            notified.await;
         }
-
-        WaitForced {
-            shared: &self.0,
-            id,
-            waker: None,
-        }
-        .await
     }
 }
 
@@ -2627,6 +2598,87 @@ mod tests {
 
         check_close(Link::connecting().await, 0); // waiting for renewal
         check_close(Link::established().await, 1); // sealed, waiting for flush
+    }
+
+    fn check_concurrent_close(link: Link, sealed: usize, cancel: Option<usize>, same_waker: bool) {
+        let shared = &link.shared;
+        link.tunnel().attach(1);
+        link.tunnel().attach(2);
+        let (udp, hits) = observed_udp(&link);
+        let admitted = [AtomicBool::new(false), AtomicBool::new(false)];
+        let mut sends = admitted
+            .each_ref()
+            .map(|flag| Some(confirmed(&udp, &[0x55; 48], Some(flag))));
+        let mut wakes = [(); 2].map(|_| Arc::new(CountingWaker(AtomicUsize::new(0))));
+        if same_waker {
+            wakes[1] = Arc::clone(&wakes[0]);
+        }
+        let wakers = wakes.each_ref().map(|wake| Waker::from(Arc::clone(wake)));
+        let old = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let old_waker = Waker::from(Arc::clone(&old));
+        let first = sends[0].as_mut().unwrap();
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&old_waker))
+                .is_pending()
+        );
+        for (send, waker) in sends.iter_mut().zip(&wakers) {
+            let mut cx = Context::from_waker(waker);
+            assert!(send.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(shared.inner.lock().out_seq, sealed as u64);
+        assert_eq!(shared.flushed_waiters.load(Ordering::SeqCst), sealed);
+        if let Some(index) = cancel {
+            drop(sends[index].take());
+        }
+        assert!(wakes.iter().all(|wake| wake.0.load(Ordering::SeqCst) == 0));
+        shared.close_scope(1);
+        assert!(!shared.is_dead(), "scope 2 must keep the tunnel alive");
+        assert_eq!(old.0.load(Ordering::SeqCst), 0, "stale waker");
+        let counts = wakes.each_ref().map(|wake| wake.0.load(Ordering::SeqCst));
+        for (i, send) in sends.iter_mut().enumerate() {
+            if let Some(send) = send {
+                assert!(counts[i] > 0, "sender {i} missed close: wakes={counts:?}");
+                assert_runtime_closed(send.as_mut().poll(&mut Context::from_waker(&wakers[i])));
+            } else if !same_waker {
+                assert_eq!(counts[i], 0, "cancelled sender was woken");
+            }
+            assert_unadmitted(&admitted[i], &hits);
+        }
+        assert_eq!(shared.flushed_waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_confirmed_close_during_renewal() {
+        check_concurrent_close(Link::connecting().await, 0, None, false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_confirmed_close_during_flush() {
+        check_concurrent_close(Link::established().await, 2, None, false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_confirmed_close_after_cancellation_during_renewal() {
+        for index in [1, 0] {
+            check_concurrent_close(Link::connecting().await, 0, Some(index), false);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_confirmed_close_after_cancellation_during_flush() {
+        for index in [1, 0] {
+            check_concurrent_close(Link::established().await, 2, Some(index), false);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_confirmed_close_with_a_shared_waker() {
+        for index in [1, 0] {
+            check_concurrent_close(Link::connecting().await, 0, Some(index), true);
+            check_concurrent_close(Link::established().await, 2, Some(index), true);
+        }
     }
 
     #[tokio::test]
