@@ -273,6 +273,19 @@ fn anytls_alpn_import_preserves_distinct_endpoints() {
 }
 
 #[test]
+fn clash_hysteria2_hopping_ignores_the_random_nominal_port() {
+    let fetch = |port: u16| {
+        let yaml = format!(
+            "proxies:\n  - {{name: hy2, type: hysteria2, server: hy2.example, port: {port}, ports: 32000-32999, password: secret}}\n"
+        );
+        parse_clash_subscription(&yaml, None).unwrap().remove(0)
+    };
+    let (before, after) = (fetch(32112), fetch(32745));
+    assert_eq!(after.id, before.id);
+    assert!(after.semantic_eq(&before));
+}
+
+#[test]
 fn clash_alpn_keeps_opaque_members_and_rejects_non_strings() {
     let nodes = parse_clash_subscription(
         r#"proxies:

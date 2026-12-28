@@ -296,6 +296,8 @@ VMess JSON 的 `ps` 備註缺失或為空時，節點先以 `vmess-{host}` 通�
 protocol|host|port|credential-fingerprint|dial-shape
 ```
 
+啟用埠跳躍的 Hysteria2 節點不使用 `port`，改用跳躍埠集合，因為撥號時不會用到 `port`。
+
 憑據指紋遵循各 handler 的欄位優先順序。撥號形態包含：
 
 - `sni`、傳輸方式和 WebSocket/gRPC 形態；

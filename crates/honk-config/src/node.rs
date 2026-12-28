@@ -114,7 +114,8 @@ impl Default for Node {
 }
 
 impl Node {
-    /// Full configuration equality for runtime reuse, ignoring only the two parse timestamps.
+    /// Full configuration equality for runtime reuse, ignoring the two parse timestamps and
+    /// the nominal port of a hopping node, whose ID covers its host and hop set.
     pub fn semantic_eq(&self, other: &Self) -> bool {
         let Self {
             id,
@@ -132,9 +133,8 @@ impl Node {
         } = self;
         id == &other.id
             && name == &other.name
-            && address == &other.address
             && host == &other.host
-            && port == &other.port
+            && (address == &other.address && port == &other.port || self.hop_ranges().is_some())
             && outbound == &other.outbound
             && mark == &other.mark
             && tags == &other.tags
@@ -564,24 +564,39 @@ impl Node {
         self.outbound.network()
     }
 
+    fn hop_ranges(&self) -> Option<Vec<(u16, u16)>> {
+        crate::options::vocab::port_hopping_ranges(self.hysteria2()?.port_hopping.as_deref()?)
+    }
+
     pub(crate) fn identity_material(&self) -> String {
         let host = if self.wireguard().is_some() {
             normalized_wireguard_host(self.host())
         } else {
             Cow::Borrowed(self.host())
         };
+        // Hopping never dials the nominal port, which some providers draw at
+        // random for each fetch, so the hop set stands in for it.
+        let port = match self.hop_ranges() {
+            Some(ranges) => ranges
+                .iter()
+                .map(|(low, high)| format!("{low}-{high}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            None => self.port.to_string(),
+        };
         format!(
             "{}|{}|{}|{}|{}",
             self.protocol().as_str(),
             identity_field(&host),
-            self.port,
+            port,
             self.outbound.credential_fingerprint(),
             self.outbound.dial_shape_fingerprint()
         )
     }
 
     /// Content-derived stable identity: UUID v5 over
-    /// `protocol|host|port|credential-fingerprint|dial-shape`.
+    /// `protocol|host|port|credential-fingerprint|dial-shape`, with the hop set
+    /// as the port of a hopping Hysteria2 node.
     /// Explicit ALPN derives a child UUID from the legacy ID and an ordered JSON list.
     /// Chains use their ordered physical hop IDs and have a nil derivation until bound.
     pub fn derive_id(&self) -> uuid::Uuid {

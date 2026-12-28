@@ -296,6 +296,8 @@ In the legacy `ss://base64(method:password@host:port)` form, honk treats decoded
 protocol|host|port|credential-fingerprint|dial-shape
 ```
 
+A Hysteria2 node with port hopping uses its hop set in place of `port`, which it never dials.
+
 The credential fingerprint follows each handler's field precedence. The dial shape includes:
 
 - `sni`, transport, and WebSocket/gRPC shape;
