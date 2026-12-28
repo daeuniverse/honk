@@ -14,6 +14,10 @@ use super::recovery::State;
 const SECOND: u64 = 1_000_000_000;
 const MS: u64 = SECOND / 1000;
 const EXTRA_ROUNDS: usize = 10;
+const LOSS_SCALE: u32 = 1_000_000;
+const BASE_LOSS_THRESH_PPM: u32 = 20_000;
+const MAX_AMBIENT_LOSS_PPM: u32 = 50_000;
+const MAX_AMBIENT_SAMPLE_PPM: u32 = 80_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
@@ -101,6 +105,9 @@ pub struct Bbr {
 
     loss_round: u64,
     loss_events: u8,
+    round_lost: u32,
+    ambient_loss_ppm: u32,
+    round_min_rtt: u64,
     bw_latest: u64,
     inflight_latest: u32,
     recovery: State,
@@ -157,6 +164,9 @@ impl Bbr {
             idle_restart: false,
             loss_round: 0,
             loss_events: 0,
+            round_lost: 0,
+            ambient_loss_ppm: 0,
+            round_min_rtt: u64::MAX,
             bw_latest: 0,
             inflight_latest: 0,
             recovery: State::Open,
@@ -325,10 +335,13 @@ impl Bbr {
             self.next_round = delivered;
             self.rounds_since_probe = self.rounds_since_probe.saturating_add(1);
         }
+        if let Some(ns) = rtt {
+            self.round_min_rtt = self.round_min_rtt.min(ns);
+        }
         if rate >= self.max_bw() || !rs.is_app_limited {
             self.max_bw[0] = self.max_bw[0].max(rate);
         }
-        let loss_round = self.congestion_signals(ack, rate);
+        let loss_round = self.congestion_signals(ack, rate, rtt, floor);
         self.ack_aggregation(now, rs.acked_sacked, round, bw);
         self.update_phase(ack, rate, round, loss_round);
         let probing = self.update_rtt(ack, round, rtt, expired);
@@ -337,6 +350,8 @@ impl Bbr {
             self.bw_latest = rate;
             self.inflight_latest = rs.delivered.min(u64::from(u32::MAX)) as u32;
             self.loss_events = 0;
+            self.round_lost = 0;
+            self.round_min_rtt = u64::MAX;
         }
         let rate = self.rate(self.mode.gains().0);
         if self.bw() != 0 && (self.filled || rate > self.pacing_rate) {
@@ -358,6 +373,7 @@ impl Bbr {
         assert!(self.bdp(50) <= self.bdp(100));
         assert!(self.headroom() <= self.bounds.inflight_longterm.max(self.min_pipe()));
         assert!(self.up_rounds <= 30);
+        assert!(self.ambient_loss_ppm <= MAX_AMBIENT_LOSS_PPM);
         assert!(!self.precautionary || self.stopping);
         assert!(self.mode != Mode::Up || (self.up_per_inc > 0 && self.check_probe_loss));
         assert!(self.mode == Mode::ProbeRtt || self.filled == (self.mode != Mode::Startup));

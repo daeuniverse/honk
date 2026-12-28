@@ -850,6 +850,121 @@ fn bbr_coarse_timer_half_percent_loss_no_decay() {
     );
 }
 
+fn bbr_upload(cfg: &SimConfig) -> Sim<HonkHost, HonkServerHost> {
+    let plan = Plan::upload(512 * MIB);
+    Sim::new(
+        cfg,
+        HonkHost::with_cc(Family::V4, 4 * MIB, plan.clone(), Bbr),
+        HonkServerHost::with_cc(Family::V4, 4 * MIB, plan, None, Bbr),
+    )
+}
+
+#[test]
+fn bbr_sustained_two_percent_iid_loss_no_collapse() {
+    let mut cfg = path_q(SEED ^ 17, 60_000_000, ms(40), 0.02, 384 * 1420);
+    cfg.b_to_a.loss = 0.02;
+    let mut s = bbr_upload(&cfg);
+    let mut prev = 0usize;
+    let mut bins = Vec::with_capacity(6);
+    for step in 1..=6 {
+        s.run(epoch() + sec(step * 10), |_| false);
+        let cur = s.b.app.flows[0].received;
+        bins.push((cur - prev) as f64 * 8.0 / 10.0 / 1e6);
+        prev = cur;
+    }
+    let first_half: f64 = bins[..3].iter().sum::<f64>() / 3.0;
+    let second_half: f64 = bins[3..].iter().sum::<f64>() / 3.0;
+    let overall = prev as f64 * 8.0 / 60.0 / 1e6;
+    let st = s.a.io.stack.tcp_stats(s.a.app.flows[0].id).unwrap();
+    assert!(
+        second_half >= 40.0 && overall >= 42.0 && st.rto_count == 0,
+        "2% IID loss collapsed: overall={overall:.2} first30={first_half:.2} second30={second_half:.2} bins={bins:.2?} rto={}",
+        st.rto_count
+    );
+}
+
+#[test]
+fn bbr_step_bandwidth_drop_converges_cleanly() {
+    let cfg = {
+        let mut c = path_q(SEED ^ 18, 60_000_000, ms(40), 0.0, 384 * 1420);
+        c.a_to_b = c.a_to_b.with_rate_schedule(vec![(sec(25), 30_000_000)]);
+        c
+    };
+    let mut s = bbr_upload(&cfg);
+    s.run(epoch() + sec(25), |_| false);
+    let b1 = s.b.app.flows[0].received;
+    s.run(epoch() + sec(30), |_| false);
+    let b_mid = s.b.app.flows[0].received;
+    s.run(epoch() + sec(60), |_| false);
+    let b2 = s.b.app.flows[0].received;
+    let pre = b1 as f64 * 8.0 / 25.0 / 1e6;
+    let post = (b2 - b_mid) as f64 * 8.0 / 30.0 / 1e6;
+    let st = s.a.io.stack.tcp_stats(s.a.app.flows[0].id).unwrap();
+    let srtt_ms = st.srtt.unwrap_or_default().as_secs_f64() * 1e3;
+    assert!(
+        pre >= 52.0 && (26.0..=30.0).contains(&post) && srtt_ms <= 46.0 && st.rto_count == 0,
+        "60->30 step failed: pre={pre:.2} post={post:.2} srtt={srtt_ms:.1}ms rto={} qdrop={}",
+        st.rto_count,
+        s.a_to_b.stats.dropped_queue
+    );
+}
+
+#[test]
+fn bbr_step_down_after_sustained_iid_loss() {
+    // One high-rate BDP of buffering becomes two after the step. Keep both loss streams live.
+    let mut cfg = path_bdp(SEED ^ 17, 60_000_000, ms(40), 0.02, 1, 1);
+    cfg.b_to_a.loss = 0.02;
+    cfg.a_to_b = cfg.a_to_b.with_rate_schedule(vec![(sec(25), 30_000_000)]);
+    let mut s = bbr_upload(&cfg);
+    let ten_sec_mbps = |bytes: usize| bytes as f64 * 8.0 / 10.0 / 1e6;
+    let estimate_mbps = |st: &TcpStats| st.estimated_bw.unwrap() as f64 * 8.0 / 1e6;
+    s.run(epoch() + sec(15), |_| false);
+    let id = s.a.app.flows[0].id;
+    let warm = s.b.app.flows[0].received;
+    s.run(epoch() + sec(25), |_| false);
+    let at_step = s.b.app.flows[0].received;
+    let pre = ten_sec_mbps(at_step - warm);
+    let losses = s.a_to_b.stats.dropped_loss;
+    let before = s.a.io.stack.tcp_stats(id).unwrap();
+    let high = estimate_mbps(&before);
+    assert!(
+        pre >= 40.0 && high >= 40.0 && losses >= 1000,
+        "pre={pre:.2} estimate={high:.2} Mbps losses={losses}"
+    );
+
+    // A saturated link alone can cap goodput. Check the sender and the queue as well.
+    s.run(epoch() + sec(30), |_| false);
+    let mut rx = s.b.app.flows[0].received;
+    let fwd = s.a_to_b.transit_delays_us().len();
+    let rev = s.b_to_a.transit_delays_us().len();
+    let drops = s.a_to_b.stats.dropped_queue;
+    for end in [40, 50, 60] {
+        s.run(epoch() + sec(end), |_| false);
+        let next = s.b.app.flows[0].received;
+        let post = ten_sec_mbps(next - rx);
+        let st = s.a.io.stack.tcp_stats(id).unwrap();
+        let estimate = estimate_mbps(&st);
+        assert!(
+            (24.0..=30.0).contains(&post) && (20.0..=33.0).contains(&estimate),
+            "t={end}s post={post:.2} estimate={estimate:.2} Mbps"
+        );
+        rx = next;
+    }
+    let st = s.a.io.stack.tcp_stats(id).unwrap();
+    let retrans = st.retrans_bytes - before.retrans_bytes;
+    // Use the shallow/deep queue inflation budgets on settled packets only.
+    let (rtt, _) = rtt_stats(
+        &s.a_to_b.transit_delays_us()[fwd..],
+        &s.b_to_a.transit_delays_us()[rev..],
+        &cfg,
+        40.0,
+    );
+    assert_eq!(s.a_to_b.stats.dropped_queue, drops);
+    assert!(rtt[0] <= 40.0 * 1.15 && rtt[1] <= 40.0 * 2.3, "{rtt:?}");
+    assert!(retrans * 20 <= (rx - at_step) as u64, "retrans={retrans}");
+    assert_eq!(st.rto_count, 0);
+}
+
 // ============================================================================
 // Tier 2: Full Spec §7 Matrix Report (invoked by root `bbr_full_matrix`)
 // ============================================================================
