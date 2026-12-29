@@ -211,7 +211,14 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
         .ok_or_else(|| invalid_link(source))?
         .to_string();
     let port = match url.port() {
-        Some(0) => return Err(invalid_link(source)),
+        Some(0) => {
+            return Err(options::query_error(
+                source,
+                &["port"],
+                "invalid-config-value",
+                "node port must not be zero",
+            ));
+        }
         Some(port) => port,
         None => 443,
     };

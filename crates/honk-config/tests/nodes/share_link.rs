@@ -2605,6 +2605,19 @@ fn c15_hopping_sets_reject_duplicates_and_keep_valid_spelling() {
 }
 
 #[test]
+fn explicit_port_zero_names_the_port_without_echoing_the_link() {
+    let error =
+        Node::from_share_link("trojan://credential-sentinel@host-sentinel.example:0#name-sentinel")
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("nodes.port: node port must not be zero"),
+        "{error}"
+    );
+    assert!(!error.contains("sentinel"), "{error}");
+}
+
+#[test]
 fn c16_all_share_link_completions_reject_intrinsic_errors() {
     for link in [
         "tuic://invalid:password@example.com:443",

@@ -903,7 +903,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整个 JSON 最多 64 KiB，最多 1,024 个物理行）。空行不产生结果。`importable` 含原行号、安全名称、协议和警告代码；`skipped` 包含行号、错误代码和可选的 `field`。兼容性警告仍计入可导入行数。每行最多保留 8 个警告，每次最多 128 个；有省略时 `warnings_truncated` 为真。不安全的名称替换为“协议-行号”。预览不联网、不写配置，只读、Standby 和 Recovery 模式也可使用。
   `skipped[].code` 的终态码为 `config-parse`、`unknown-protocol`、`invalid-config-value`、`removed-vless-mode`、`unsupported-vless-parameter`、`duplicate-vless-parameter`、`unsupported-wireguard-peers`。`legacy-*` 警告属于可导入的行。
-  `skipped[].field` 仅返回静态配置字段路径，例如 `nodes.tls`、`nodes.multiplex.padding` 或 `config.protocol`，不回显提交的键名或值。整条链接的语法错误和含下标的路径均省略此字段。
+  `skipped[].field` 仅返回静态配置字段路径，例如 `nodes.tls`、`nodes.multiplex.padding` 或 `config.protocol`，不回显提交的键名或值。链接显式写端口 `0` 时返回 `nodes.port`。整条链接的语法错误和含下标的路径均省略此字段。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
 文件模式下，import 和修订路由返回 `404 capability_not_supported`。
