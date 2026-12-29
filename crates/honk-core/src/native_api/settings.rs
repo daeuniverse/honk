@@ -550,6 +550,12 @@ struct FlowPatch {
     retention_seconds: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthPatch {
+    session_lifetime_seconds: u32,
+}
+
 pub(super) fn capability(state: &NativeState) -> Value {
     let settings = &state.settings;
     let mut fields = vec!["record_flows", "record_logs", "record_dns_log"];
@@ -567,6 +573,9 @@ pub(super) fn capability(state: &NativeState) -> Value {
     }
     if state.subscription_db.is_some() {
         fields.push("subscriptions.auto_update");
+    }
+    if state.auth.is_some() {
+        fields.push("auth.session_lifetime_seconds");
     }
     json!({"available":true,"fields":fields,"log_level_if_match":settings.record_logs})
 }
@@ -592,6 +601,9 @@ fn with_stored_settings(state: &NativeState, mut value: Value, active: &Config) 
     {
         value["subscriptions"] = json!({"auto_update": auto_update});
     }
+    if let Some(auth) = state.auth.as_ref() {
+        value["auth"] = json!({"session_lifetime_seconds": auth.session_seconds()});
+    }
     if let Some(sources) = state.geodata.as_ref() {
         let secrets = state.observation.configuration.secrets_with(active);
         value["geodata"] = sources.effective().json(
@@ -613,7 +625,10 @@ pub(super) async fn patch(
     let bytes = super::body::buffered(request.into_body()).await;
     let mut value = super::body::value(&bytes, || invalid(id))?;
     let object = value.as_object_mut().ok_or_else(|| invalid(id))?;
-    if (object.contains_key("geodata") || object.contains_key("subscriptions"))
+    let persistent = ["geodata", "subscriptions", "auth"]
+        .iter()
+        .any(|key| object.contains_key(*key));
+    if persistent
         && !state
             .observation
             .configuration
@@ -628,9 +643,7 @@ pub(super) async fn patch(
         ));
     }
     if if_match.is_some()
-        && (object.contains_key("geodata")
-            || object.contains_key("subscriptions")
-            || object.get("log").and_then(|log| log.get("level")).is_none())
+        && (persistent || object.get("log").and_then(|log| log.get("level")).is_none())
     {
         return Err(invalid(id));
     }
@@ -650,6 +663,16 @@ pub(super) async fn patch(
             Ok((db, patch))
         })
         .transpose()?;
+    let auth = object
+        .remove("auth")
+        .map(|patch| -> Result<_, ApiError> {
+            let patch: AuthPatch = super::body::decode_value(patch, "auth", || invalid(id))?;
+            if !super::auth::SESSION_SECONDS.contains(&patch.session_lifetime_seconds) {
+                return Err(invalid(id));
+            }
+            Ok(patch.session_lifetime_seconds)
+        })
+        .transpose()?;
     let geodata = object
         .remove("geodata")
         .map(|patch| -> Result<_, ApiError> {
@@ -667,7 +690,7 @@ pub(super) async fn patch(
             .values()
             .filter_map(Value::as_object)
             .any(|object| object.values().any(Value::is_null))
-        || (!others && geodata.is_none() && subscriptions.is_none())
+        || (!others && geodata.is_none() && subscriptions.is_none() && auth.is_none())
     {
         return Err(invalid(id));
     }
@@ -683,6 +706,10 @@ pub(super) async fn patch(
         Some(patch)
     } else {
         None
+    };
+    let auth = match auth {
+        None => None,
+        Some(seconds) => Some((state.auth.clone().ok_or_else(|| unsupported(id))?, seconds)),
     };
     let stored = match geodata {
         None => None,
@@ -716,37 +743,39 @@ pub(super) async fn patch(
     // thread even if this request is dropped, and keep the gate until then.
     let settings = tokio::task::spawn_blocking(move || {
         let _gate = gate;
-        let geodata_stored = stored.is_some();
+        // What an error after a partial commit reports as already stored.
+        let mut landed = serde_json::Map::new();
+        let partial = |error: ApiError, landed: &serde_json::Map<String, Value>| {
+            if landed.is_empty() {
+                error
+            } else {
+                error.with_details(Value::Object(landed.clone()))
+            }
+        };
         if let Some((sources, patch)) = stored {
             sources.apply(patch).map_err(|error| match error {
                 super::geodata::SourcesError::ScheduleUnavailable => invalid(&request_id),
                 super::geodata::SourcesError::Storage(_) => unavailable(&request_id),
             })?;
+            landed.insert("geodata_stored".into(), true.into());
         }
-        let subscriptions_stored = subscriptions.is_some();
         if let Some((db, patch)) = subscriptions {
-            patch.store(&db).map_err(|_| {
-                let error = unavailable(&request_id);
-                if geodata_stored {
-                    error.with_details(json!({"geodata_stored":true}))
-                } else {
-                    error
-                }
-            })?;
+            patch
+                .store(&db)
+                .map_err(|_| partial(unavailable(&request_id), &landed))?;
             owner.providers.set_auto_update(patch.auto_update);
+            landed.insert("subscriptions_stored".into(), true.into());
+        }
+        if let Some((auth, seconds)) = auth {
+            auth.set_session_seconds(seconds)
+                .map_err(|_| partial(unavailable(&request_id), &landed))?;
+            landed.insert("auth_stored".into(), true.into());
         }
         match staged {
             Some(patch) => owner
                 .settings
                 .land(&owner, &config, patch, if_match.as_ref(), &request_id)
-                .map_err(|error| match (geodata_stored, subscriptions_stored) {
-                    (false, false) => error,
-                    (true, false) => error.with_details(json!({"geodata_stored": true})),
-                    (false, true) => error.with_details(json!({"subscriptions_stored": true})),
-                    (true, true) => error.with_details(
-                        json!({"geodata_stored": true, "subscriptions_stored": true}),
-                    ),
-                }),
+                .map_err(|error| partial(error, &landed)),
             None => Ok(owner.settings.snapshot()),
         }
     })

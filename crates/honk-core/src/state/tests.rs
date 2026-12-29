@@ -52,7 +52,7 @@ fn pragmas_read_back_on_a_fresh_and_a_reopened_file() {
         ("page_size", "Integer(4096)"),
         ("auto_vacuum", "Integer(2)"),
         ("application_id", "Integer(1752133227)"),
-        ("user_version", "Integer(5)"),
+        ("user_version", "Integer(6)"),
     ]
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
@@ -582,7 +582,7 @@ pub(crate) fn previous_databases()
             .execute_batch(
                 "ALTER TABLE revision DROP COLUMN restored_from;
             ALTER TABLE revision DROP COLUMN name;
-            DROP TABLE traffic_usage_hourly; DROP TABLE subscription_settings;",
+            DROP TABLE traffic_usage_hourly; DROP TABLE subscription_settings; DROP TABLE auth_settings;",
             )
             .unwrap();
         let content = "routing { fallback: direct }\n";
@@ -660,6 +660,7 @@ fn v4_usage_and_revision_survive_read_only_export_and_upgrade() {
     old.execute_batch(
         "ALTER TABLE revision DROP COLUMN restored_from;
         ALTER TABLE traffic_usage_hourly DROP COLUMN connection_count;
+        DROP TABLE auth_settings;
         PRAGMA user_version=4;
         INSERT INTO traffic_usage_hourly VALUES(3600,7,9);",
     )
@@ -695,7 +696,7 @@ fn v4_usage_and_revision_survive_read_only_export_and_upgrade() {
     }
     let state = StateDb::open(dir.path()).unwrap();
     let db = state.strict();
-    assert_eq!(pragma(&db, "user_version"), Ok(5));
+    assert_eq!(pragma(&db, "user_version"), Ok(SCHEMA_VERSION));
     let row: (i64,i64,i64) = db.query_row("SELECT upload_bytes,download_bytes,connection_count FROM traffic_usage_hourly WHERE bucket_start=3600", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(row, (7, 9, 0));
     let revision: (String, Option<i64>) = db

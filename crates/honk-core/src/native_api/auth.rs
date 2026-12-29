@@ -5,6 +5,7 @@
 //! SHA-256 digests; a restart forgets them all.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -33,7 +34,10 @@ mod tests;
 
 const RECORD_LIMIT: usize = 4096;
 pub(crate) const PBKDF2_ITERATIONS: u32 = 100_000;
-pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// How long a session lasts until an administrator stores another lifetime.
+pub(crate) const DEFAULT_SESSION_SECONDS: u32 = 12 * 60 * 60;
+/// One hour to 90 days.
+pub(crate) const SESSION_SECONDS: std::ops::RangeInclusive<u32> = 60 * 60..=90 * 24 * 60 * 60;
 pub(crate) const SESSION_LIMIT: usize = 32;
 const TOKEN_PREFIX: &str = "hnk1_";
 
@@ -71,10 +75,11 @@ pub(crate) fn valid_password(password: &str) -> bool {
     (8..=128).contains(&scalars) && password.len() <= 512
 }
 
-/// Sessions issued by login: at most `SESSION_LIMIT`, each `SESSION_LIFETIME` long, known only by digest.
-#[derive(Default)]
+/// Sessions issued by login: at most `SESSION_LIMIT`, known only by digest.
 pub(crate) struct Sessions {
     inner: Mutex<Vec<Session>>,
+    /// Seconds the next session lasts; a live session keeps the expiry it was issued with.
+    lifetime: AtomicU32,
 }
 
 struct Session {
@@ -108,11 +113,19 @@ pub(crate) struct Issued {
 }
 
 impl Sessions {
+    fn new(lifetime: u32) -> Self {
+        Self {
+            inner: Mutex::default(),
+            lifetime: AtomicU32::new(lifetime),
+        }
+    }
+
     pub(crate) fn issue(&self) -> Issued {
         self.issue_at(Instant::now(), SystemTime::now())
     }
 
     fn issue_at(&self, now: Instant, wall: SystemTime) -> Issued {
+        let lifetime = Duration::from_secs(self.lifetime.load(Ordering::Relaxed).into());
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let token = format!("{TOKEN_PREFIX}{}", BASE64.encode(bytes));
@@ -130,12 +143,12 @@ impl Sessions {
         sessions.push(Session {
             digest: Sha256::digest(token.as_bytes()).into(),
             issued: now,
-            expires: now + SESSION_LIFETIME,
+            expires: now + lifetime,
             ended: watch::Sender::new(()),
         });
         Issued {
             token,
-            expires_at: wall + SESSION_LIFETIME,
+            expires_at: wall + lifetime,
         }
     }
 
@@ -309,12 +322,25 @@ struct Work {
 
 impl Auth {
     pub(crate) fn open(db: Arc<StateDb>) -> Result<Self, StoreError> {
+        let store = CredentialStore::open(db)?;
+        let lifetime = store.session_seconds()?.unwrap_or(DEFAULT_SESSION_SECONDS);
         Ok(Self {
-            store: CredentialStore::open(db)?,
-            sessions: Sessions::default(),
+            store,
+            sessions: Sessions::new(lifetime),
             rate: AuthRate::default(),
             work: Mutex::new(Work::default()),
         })
+    }
+
+    pub(crate) fn session_seconds(&self) -> u32 {
+        self.sessions.lifetime.load(Ordering::Relaxed)
+    }
+
+    /// Stores the lifetime of sessions issued from now on.
+    pub(crate) fn set_session_seconds(&self, seconds: u32) -> rusqlite::Result<()> {
+        self.store.store_session_seconds(seconds)?;
+        self.sessions.lifetime.store(seconds, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn run(

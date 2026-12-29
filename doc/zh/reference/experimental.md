@@ -211,7 +211,7 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 
 流、日志和 DNS 日志三种自动捕获各有独立的 60 秒宽限期。普通 events 请求只打开事件捕获。成功的流读取或显式的流事件过滤器打开流捕获；`/logs` SSE 打开日志捕获；成功的 `/dns/log` GET 打开 DNS 日志捕获。其他 API 请求、配置校验、失败的 GET 和 HEAD 都不会打开诊断捕获；运行时的 On/Off 和配置禁止按[用户态记录流](./api.md#用户态记录流)的契约处理。
 
-`PATCH /api/v1/runtime/settings` 可以临时调整已支持的日志、DNS 日志和流的上限以及原生日志级别（不能打开已关闭的 recorder），也可由已认证调用方持久化 `geodata` 来源与 `subscriptions.auto_update` 到状态数据库。合并后的完整设置在通过校验后原子生效。已接受的显式激活（哪怕只是 no-op）会恢复临时配置值（持久化项保留，配置文件里改动过的 geodata URL 和出口除外）；provider 刷新或网络刷新则保留全部覆盖值。激活恢复语义见 [原生日志与运行时设置](./api.md#原生日志与运行时设置)。
+`PATCH /api/v1/runtime/settings` 可以临时调整已支持的日志、DNS 日志和流的上限以及原生日志级别（不能打开已关闭的 recorder），也可由已认证调用方持久化 `geodata` 来源、`subscriptions.auto_update` 与 `auth.session_lifetime_seconds` 到状态数据库。合并后的完整设置在通过校验后原子生效。已接受的显式激活（哪怕只是 no-op）会恢复临时配置值（持久化项保留，配置文件里改动过的 geodata URL 和出口除外）；provider 刷新或网络刷新则保留全部覆盖值。激活恢复语义见 [原生日志与运行时设置](./api.md#原生日志与运行时设置)。
 
 ### 配置管理的信任边界
 

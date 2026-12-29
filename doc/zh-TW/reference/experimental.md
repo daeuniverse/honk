@@ -211,7 +211,7 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 
 流、日誌和 DNS 日誌三種自動擷取各有獨立的 60 秒寬限期。普通 events 請求只開啟事件擷取。成功的流讀取或明確的流事件過濾器開啟流擷取；`/logs` SSE 開啟日誌擷取；成功的 `/dns/log` GET 開啟 DNS 日誌擷取。其他 API 請求、設定驗證、失敗的 GET 和 HEAD 都不會開啟診斷擷取；執行時的 On/Off 和設定禁止依[使用者態記錄流](./api.md#使用者態記錄流)的契約處理。
 
-`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源與 `subscriptions.auto_update` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留，設定檔中改動過的 geodata URL 和出口除外）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
+`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源、`subscriptions.auto_update` 與 `auth.session_lifetime_seconds` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留，設定檔中改動過的 geodata URL 和出口除外）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
 
 ### 設定管理的信任邊界
 

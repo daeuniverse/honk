@@ -325,7 +325,7 @@ Only one credential job runs at a time, off Tokio workers. Overlapping attempts 
 
 Discovery reads short-lived credential state, not a lock held across KDF or database I/O.
 
-Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Each has a fixed 12-hour lifetime. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
+Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Each lasts 12 hours by default. `auth.session_lifetime_seconds` in [runtime settings](#native-logs-and-runtime-settings) changes the lifetime of sessions issued afterwards; a live session keeps its `expires_at`. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
 
 Restart ends every session. A session that ends by logout, expiry or eviction also closes the `/events` and `/logs` streams it opened. The client then reconnects and must authenticate again.
 
@@ -1578,7 +1578,7 @@ Use `Last-Event-ID` for resume. Logs have independent stream- and filter-bound c
 
 A new stream while all 16 slots are taken returns `503 temporarily_unavailable` with `Retry-After`. Retention shrink invalidates evicted cursors.
 
-`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Persistent geodata and subscription settings are read separately and may reflect a concurrent update.
+`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Persistent geodata, subscription and session settings are read separately and may reflect a concurrent update.
 
 Supported fields are:
 
@@ -1592,18 +1592,21 @@ Supported fields are:
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; activation replaces only a URL or route that changed in the file |
 | `subscriptions.auto_update` | Boolean | `true`; stored in state db, not reset by activation |
+| `auth.session_lifetime_seconds` | 3600–7776000 (1 hour to 90 days) | 43200; stored in state db, not reset by activation |
 
-Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata` or `subscriptions` returns `403 permission_denied` before those settings are decoded.
+Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata`, `subscriptions` or `auth` returns `403 permission_denied` before those settings are decoded.
 
 With a state db, `resources.runtime_settings.fields` includes `subscriptions.auto_update`. `PATCH` with `{"subscriptions":{"auto_update":false}}` pauses automatic fetches while preserving subscription intervals, cached-node restore and manual refreshes. Without a db, an authenticated write returns `404 capability_not_supported`.
 
-`422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, and `geodata` without a state db or geodata owner. The full merge is validated before any store changes, and shrinking discards old records.
+`auth.session_lifetime_seconds` is available in password mode. `PATCH` with `{"auth":{"session_lifetime_seconds":2592000}}` makes the next setup or login issue a 30-day session. The setting survives a restart; sessions do not.
+
+`422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, `geodata` without a state db or geodata owner, and `auth` outside password mode. The full merge is validated before any store changes, and shrinking discards old records.
 
 The capabilities advertise the bounds, not the current values: `logs.min_buffered_records`, `dns_log.min_records` and `flows.min_flows` are 64, and the `flows` capability reports the largest `max_flows` (1024) and `retention_seconds` (300). A patched `log.level` also replaces the console and log file filters, including one from `RUST_LOG` or `--debug`. Clash `/logs` keeps its per-request level.
 
 Recorder overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
 
-When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata` or `subscriptions`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
+When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata`, `subscriptions` or `auth`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
 
 The top-level recorder fields accept `"on"` to keep a permitted recorder on, `"off"` to force it off, or `"auto"` to follow the corresponding independent flow, log or DNS-log demand. Omitted fields remain unchanged. Null is rejected.
 

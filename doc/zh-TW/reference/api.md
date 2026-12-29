@@ -319,7 +319,7 @@ Media type 不區分大小寫。`Content-Type` 重複或不是文字時，回傳
 
 憑證任務最多同時執行一個，放在 Tokio worker 之外執行；重疊的請求回傳 429 與 `Retry-After: 1`。HTTP 請求取消不會釋放這個名額，也不會丟棄它已經算出的憑證處理結果。發現介面只讀取一份短時持有的憑證狀態，不會去等跨越 KDF 或資料庫 I/O 的鎖。
 
-session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。每個 session 固定有效 12 小時。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
+session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。每個 session 預設有效 12 小時。[執行時設定](#原生日誌與執行時設定)的 `auth.session_lifetime_seconds` 可調整之後簽發的 session 的有效期，已簽發的 session 仍依原來的 `expires_at` 到期。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
 
 簽發新 session 時會淘汰最早的 session，重啟則結束全部 session。session 因登出、過期或被淘汰而結束時，它開啟的 `/events` 與 `/logs` flow 也隨之關閉，用戶端要重新認證後再連。
 
@@ -1223,12 +1223,15 @@ reload 被拒絕時保留舊的表示式。歷史 flow 保留各自 generation �
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | 見 [Geodata 來源與自動更新](#geodata-來源與自動更新) | 單獨儲存，啟用時只替換設定檔中改動過的 URL 和出口 |
 | `subscriptions.auto_update` | 布林值 | `true`；儲存在狀態資料庫中，不因重啟或啟用重設 |
+| `auth.session_lifetime_seconds` | 3600–7776000（1 小時到 90 天） | 43200；儲存在狀態資料庫中，不因重啟或啟用重設 |
 
-未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。匿名請求包含 `geodata` 或 `subscriptions` 時，會在解析這些設定之前回傳 `403 permission_denied`。以下欄位在未宣告支援時會回傳 `422 unsupported_value`，包括設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，或沒有狀態資料庫與 geodata owner 時的 `geodata`。
+未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。匿名請求包含 `geodata`、`subscriptions` 或 `auth` 時，會在解析這些設定之前回傳 `403 permission_denied`。以下欄位在未宣告支援時會回傳 `422 unsupported_value`，包括設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，沒有狀態資料庫與 geodata owner 時的 `geodata`，以及非密碼模式下的 `auth`。
 
 有狀態資料庫時，`resources.runtime_settings.fields` 包含 `subscriptions.auto_update`。提交 `{"subscriptions":{"auto_update":false}}` 可暫停自動抓取，訂閱管理器仍會還原快取節點、接受手動重新整理，各訂閱的間隔會保留。有憑證但沒有狀態資料庫時，寫入會回傳 `404 capability_not_supported`。
 
-GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。持久化的 geodata 與訂閱設定分開讀取，可能已反映並行更新。
+密碼模式支援 `auth.session_lifetime_seconds`。提交 `{"auth":{"session_lifetime_seconds":2592000}}` 後，下次首次設定或登入簽發的 session 有效 30 天。重啟後設定保留，session 不保留。
+
+GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。持久化的 geodata、訂閱與 session 設定分開讀取，可能已反映並行更新。
 
 整個合併結果通過驗證後，記錄器設定由同一個 owner 原子發布，`source` 為 `runtime`。只改 geodata 或訂閱設定時，頂層 `source` 保持不變。縮容會淘汰舊記錄，並讓受影響的游標失效。
 
@@ -1236,7 +1239,7 @@ capability 宣告的是取值範圍，不是目前值：`logs.min_buffered_recor
 
 這些記錄器覆寫值不會寫進 `.dae` 或快取資料庫。每次明確的設定啟用被接受時，包括 no-op 或提交後 degraded 的啟用，都會恢復設定中的等級、啟動時的主控台與日誌檔案過濾器、初始留存上限，並把記錄模式重設成 `"auto"`。啟用被拒絕、provider 重新整理或網路重新整理時，執行時設定保留。
 
-`resources.runtime_settings.log_level_if_match` 為真時，用戶端可以還原暫時的日誌層級，不會蓋掉較新的設定。每次成功寫入 `log.level`，即使層級相同，也會回傳新的 `log.level_version` UUID。變更其他欄位不影響版本，重新啟用設定後版本為 `null`。條件式更新請將 UUID 加上雙引號作為 `If-Match`，並在 PATCH 中包含 `log.level`，不可混用 `geodata` 或 `subscriptions`。僅強標籤能比對成功；`*` 要求目前已有覆寫值。過期或弱標籤回傳 `412 stale_revision`，語法有誤或不適用的條件回傳 `400 invalid_request`。設定回應不傳送 `ETag`。
+`resources.runtime_settings.log_level_if_match` 為真時，用戶端可以還原暫時的日誌層級，不會蓋掉較新的設定。每次成功寫入 `log.level`，即使層級相同，也會回傳新的 `log.level_version` UUID。變更其他欄位不影響版本，重新啟用設定後版本為 `null`。條件式更新請將 UUID 加上雙引號作為 `If-Match`，並在 PATCH 中包含 `log.level`，不可混用 `geodata`、`subscriptions` 或 `auth`。僅強標籤能比對成功；`*` 要求目前已有覆寫值。過期或弱標籤回傳 `412 stale_revision`，語法有誤或不適用的條件回傳 `400 invalid_request`。設定回應不傳送 `ETag`。
 
 在頂層記錄欄位中，`"on"` 讓已放行的記錄器一直開著，`"off"` 強制關閉。初始的 `"auto"` 讓 flow、日誌、DNS 日誌各自依對應的獨立診斷需求決定。省略的欄位保持不變。
 
