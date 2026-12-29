@@ -110,7 +110,7 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 
 `src_mac` is the lowercase, colon-separated MAC captured at admission, or `null` if the handoff or packet snapshot has no reliable source MAC. A return path alone is not proof. Unknown MACs never match `mac`. The filter works even in summary mode. Mixed separators and malformed values return 400.
 
-`owner_uid` is a nullable SafeUInt (0–4294967294). An embedder can install a blocking OS UID resolver. The engine queries it asynchronously for the original TCP or UDP tuple. `started_at` uses retained flow evidence when available and otherwise the UTC time of connection registration, including when flow recording is off. An in-process router caller must hold the guard returned by `enable_connection_tracking()` for as long as it needs tracking.
+`owner_uid` is a nullable SafeUInt (0–4294967294). An embedder can install a blocking OS UID resolver. An installation error means the engine could not confirm the installation. The engine queries it asynchronously for the original TCP or UDP tuple. `started_at` uses retained flow evidence when available and otherwise the UTC time of connection registration, including when flow recording is off. An in-process router caller must hold the guard returned by `enable_connection_tracking()` for as long as it needs tracking.
 
 Filters apply before totals and the combined limit, so totals include every matching visible row. Rows appear newest registered first, with lexical ID order breaking ties.
 

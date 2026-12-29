@@ -83,7 +83,7 @@ impl Commands {
         &self,
         resolver: Option<crate::control::UidResolver>,
     ) -> anyhow::Result<()> {
-        self.request(|tx| Command::SetUid(resolver, tx)).await
+        self.request(|tx| Command::SetUid(resolver, tx)).await?
     }
 }
 
@@ -440,7 +440,7 @@ mod tests {
             assert!(futures::poll!(&mut uid).is_pending());
             inbox.close();
             assert!(change.await.is_err());
-            uid.await;
+            uid.await.unwrap();
             assert!(flush.is_closed() && set.is_closed());
             engine.stop_tunnel().await.unwrap();
 

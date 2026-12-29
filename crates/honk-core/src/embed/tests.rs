@@ -572,7 +572,8 @@ fn management_survives_two_packet_epochs() {
                 let _ = tx.send(());
                 Some(42)
             })))
-            .await;
+            .await
+            .unwrap();
             let _track = e.enable_connection_tracking();
             for pass in 0..2 {
                 let (cfg, peer) = pair(p.clone());
@@ -650,6 +651,36 @@ fn failed_thread_entry_does_not_run_the_exit_hook() {
         0,
         "exit hook ran after entry panicked"
     );
+}
+
+#[tokio::test]
+async fn uid_resolver_install_reports_a_failed_worker_thread() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    // The process limit is lowered in a child so that it cannot reach other tests.
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::uid_resolver_install_reports_a_failed_worker_thread",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let resolver: UidResolver = Arc::new(|_, _, _| None);
+    let (soft, hard) = getrlimit(Resource::RLIMIT_NPROC).unwrap();
+    setrlimit(Resource::RLIMIT_NPROC, 0, hard).unwrap();
+    // Privileged processes are exempt from the limit and cannot force the failure.
+    let limited = thread::Builder::new().spawn(|| {}).is_err();
+    let installed = engine.set_uid_resolver(Some(resolver.clone())).await;
+    let cleared = engine.set_uid_resolver(None).await;
+    setrlimit(Resource::RLIMIT_NPROC, soft, hard).unwrap();
+    if limited {
+        assert!(installed.is_err());
+    } else {
+        eprintln!("not run: thread creation failure needs an unprivileged process");
+    }
+    cleared.unwrap();
+    engine.set_uid_resolver(Some(resolver)).await.unwrap();
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -812,6 +843,9 @@ fn corrupt_head_recovers_without_reimport() {
         let e = recovered.engine();
         let r = e.api_router();
         assert_eq!(e.state().await, "recovery");
+        let resolver: UidResolver = Arc::new(|_, _, _| None);
+        assert!(e.set_uid_resolver(Some(resolver)).await.is_err());
+        e.set_uid_resolver(None).await.unwrap();
         let rows = ok(&r, Method::GET, REVS, None).await;
         let preview_body = Some(json!({"text":"socks5://127.0.0.1:1234#edge"}));
         let preview = ok(

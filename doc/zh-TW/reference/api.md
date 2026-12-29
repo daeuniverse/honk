@@ -111,7 +111,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 
 `src_mac` 是准入時取得的來源 MAC，以小寫冒號格式表示。交接資料或封包快照沒有可靠來源 MAC 時為 `null`，不能僅憑回程路徑推斷。未知 MAC 不符合 `mac`。摘要模式也可過濾。混用分隔符號或格式錯誤回傳 400。
 
-`owner_uid` 是可為 `null` 的 SafeUInt（0–4294967294）。嵌入端可註冊系統 UID 解析器，引擎在背景依原始 TCP 或 UDP 元組查詢。`started_at` 優先採用保留的 flow 記錄時間，關閉 flow 記錄或記錄已淘汰時採用連線登錄的 UTC 時間。行程內直接呼叫 router 的用戶端需在觀測期間持有 `enable_connection_tracking()` 回傳的 guard。
+`owner_uid` 是可為 `null` 的 SafeUInt（0–4294967294）。嵌入端可註冊可阻塞的作業系統 UID 解析器。註冊回傳錯誤表示引擎無法確認註冊成功。引擎在背景依原始 TCP 或 UDP 元組查詢。`started_at` 優先採用保留的 flow 記錄時間，關閉 flow 記錄或記錄已淘汰時採用連線登錄的 UTC 時間。行程內直接呼叫 router 的用戶端需在觀測期間持有 `enable_connection_tracking()` 回傳的 guard。
 
 過濾發生在總量統計與合計上限檢查之前，總量包含所有匹配的可見記錄。記錄依註冊的觀測時間由新到舊排列；時間相同時，依 ID 字典序由低到高排列。
 

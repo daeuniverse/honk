@@ -527,21 +527,32 @@ impl EmbeddedEngine {
             })
             .await?
     }
-    pub async fn set_uid_resolver(&self, resolver: Option<UidResolver>) {
+    /// Installs or, with `None`, clears the UID resolver. An error means that the
+    /// installation could not be confirmed; clearing returns `Ok`.
+    pub async fn set_uid_resolver(&self, resolver: Option<UidResolver>) -> anyhow::Result<()> {
         let inner = self.inner.clone();
-        let _ = self
+        let install = resolver.is_some();
+        let result = self
             .inner
             .main
             .spawn(async move {
                 let commands = match &inner.life.lock().await.mode {
                     Mode::Live(l) => l.commands.clone(),
-                    Mode::Recovery(..) | Mode::Closed => return,
+                    Mode::Recovery(..) | Mode::Closed if install => {
+                        anyhow::bail!("embedded control plane is unavailable")
+                    }
+                    Mode::Recovery(..) | Mode::Closed => return Ok(()),
                 };
-                if let Err(error) = commands.uid(resolver).await {
-                    tracing::warn!(parent: &tracing::warn_span!("embedded", %error), stage = "uid_worker", message = "Embedded engine operation failed");
+                match commands.uid(resolver).await {
+                    Err(error) if !install => {
+                        tracing::warn!(parent: &tracing::warn_span!("embedded", %error), stage = "uid_worker", message = "Embedded engine operation failed");
+                        Ok(())
+                    }
+                    result => result,
                 }
             })
             .await;
+        if install { result? } else { Ok(()) }
     }
     /// Atomically replace the bare TUN policy, or disable it with `None`. Returns the
     /// policy generation after changed owners retire; the capture epoch is unchanged.

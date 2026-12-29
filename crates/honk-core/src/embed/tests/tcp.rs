@@ -668,7 +668,8 @@ mod app {
                 _ => Some(A),
             }
         })))
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             e.replace_app_routing_policy(Some(bypass())).await.unwrap(),
             1
@@ -860,7 +861,8 @@ mod app {
             lookups.fetch_add(1, Ordering::Relaxed);
             Some(if src.port() % 2 == 1 { A } else { B })
         })))
-        .await;
+        .await
+        .unwrap();
         let mut tun = Device::start(&e).await;
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
         let ip = physical_ip();
@@ -932,7 +934,9 @@ mod app {
             _ => unreachable!(),
         };
         flows.set_recording(true);
-        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A))))
+            .await
+            .unwrap();
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
         let mut tun = Device::start(&e).await;
         let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
@@ -1004,7 +1008,8 @@ mod app {
             lookups.fetch_add(1, Ordering::Relaxed);
             Some(A)
         })))
-        .await;
+        .await
+        .unwrap();
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
         let mut tun = Device::start(&e).await;
         let query = honk_dns::wire::build_dns_query("reuse.test", 1);
@@ -1055,7 +1060,9 @@ mod app {
         }
         let dir = tempfile::tempdir().unwrap();
         let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
-        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A))))
+            .await
+            .unwrap();
         let mut tun = Device::start(&e).await;
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
         let udp = UdpSocket::bind((physical_ip(), 0)).await.unwrap();
@@ -1103,7 +1110,8 @@ mod app {
                 Some(A)
             }
         })))
-        .await;
+        .await
+        .unwrap();
         let mut tun = Device::start(&e).await;
         let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
         let (server_stream, _) = tun.open(&tcp, slow_port, RuleDirect).await;
@@ -1247,7 +1255,9 @@ mod app {
             honk_outbound::proxy::wireguard::init_memory_share(expected_wg_mem).is_ok(),
             "embedded Live::new did not apply targeted wireguard_memory cap ({expected_wg_mem})"
         );
-        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A))))
+            .await
+            .unwrap();
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
 
         // Session 1: UID A is bypassed (AppDirect).
@@ -1287,7 +1297,9 @@ mod app {
         )
         .unwrap();
         let e = EmbeddedEngine::open(opts).await.unwrap();
-        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A))))
+            .await
+            .unwrap();
         e.replace_app_routing_policy(Some(bypass())).await.unwrap();
 
         let ip = physical_ip();
