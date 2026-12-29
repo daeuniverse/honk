@@ -972,7 +972,7 @@ HTTP 用配置里的检查 URL，不跟随重定向。DNS 执行真实的 UDP �
 
 对 `direct`、`block` 节点做 `tcp_connect`、以[链式节点](./nodes.md#链式节点)为目标做 `tcp_connect`，或对不支持 UDP 的节点做 UDP 探测，会在这项测量开始之前返回 `422 unsupported_value`。对组做 `tcp_connect` 探测时，其他成员照常测量；链式节点成员结果行的 `state` 为 `unavailable`，`error` 为 `no_node_address`，因为链式节点没有自己的服务端地址。
 
-探测结果行包含 `socket_error`，通常为 `null`。若错误为 `probe_failed`，该字段可能包含 `dialed_ip`（实际首跳的规范 IP 地址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。订阅和地理数据下载失败时，错误详情也可包含同一对象。使用环境代理时记录的是代理 IP；该诊断不含 URL 主机名、端口或原始系统错误文本。
+探测结果行包含 `socket_error`，通常为 `null`。若错误为 `probe_failed`、`timeout` 或 `connection_refused`，该字段可能包含 `dialed_ip`（实际首跳的规范 IP 地址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。订阅和地理数据下载失败时，错误详情也可包含同一对象。使用环境代理时记录的是代理 IP；该诊断不含 URL 主机名、端口或原始系统错误文本。
 
 原生接口的链式 HTTP 探测（`cold` 和 `warm`）及带长度帧的 TCP DNS 探测，每次测量都新建受清理守卫管理的私有链运行时和各实体跳的私有运行时。它们共用该代和进程的拨号额度，以及 VLESS 载体额度。探测不借用业务会话，也不会向业务池写入会话。准备时用任务捕获的 DNS 代分别固定探测目标 IP 和实体入口服务器 IP。后续跳的服务器域名仍交给前一跳解析。
 
@@ -993,7 +993,7 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 
 批量探测按请求顺序返回结果，任务结束前会占用每个节点的探测名额。其他批次或单节点任务只要有重叠就返回 429。结果上限为 256 行，按节点数 × 传输种类数 × 地址族数计算（`any` 算两种）。例如同时使用两种传输和两个地址族的 DNS 探测最多接受 64 个节点。空列表、重复或格式错误的 ID 返回 400，未知 ID 返回 404。直接展开超限返回 413 并附带 `error.details: {"max_members": 64, "max_results": 256}`；若是子组展开超限，`error.details` 给出 `group_id`、脱敏后的 `group_name` 和 `max_results`（256）。
 
-每个叶子节点、传输和地址族的组合从开始尝试时单独计算 `attempt_timeout_ms`，包括等待拨号许可和 HTTP 或 DNS 往返。所有尝试共用该任务的按波次缩放期限（30–90 秒，按 `ceil(attempts / 32) × attempt_timeout_ms` 缩放，上限为 `job_timeout_ms: 90000`）。超时行的 `state` 为 `unknown`，`error` 为 `deadline`，不降低节点健康度。大批量任务可能在所有行开始前就到期。
+每个叶子节点、传输和地址族的组合从开始尝试时单独计算 `attempt_timeout_ms`，包括等待拨号许可和 HTTP 或 DNS 往返。所有尝试共用该任务的按波次缩放期限（30–90 秒，按 `ceil(attempts / 32) × attempt_timeout_ms` 缩放，上限为 `job_timeout_ms: 90000`）。因 `attempt_timeout_ms` 或任务期限而中断的行，`state` 为 `unknown`，`error` 为 `deadline`，不降低节点健康度。大批量任务可能在所有行开始前就到期；这些行保留 `error: "not_started"`。在尝试的截止时间之前报告的超时返回 `timeout`。套接字连接被拒绝时报告 `connection_refused`。两者与 `probe_failed` 一样属于已完成的失败。代理回复的拒绝仍报告 `probe_failed`。
 
 已完成的测量更新各节点的健康和稳定度。组探测保留各成员的组级观测；使用全局目标时，另为实际测量的叶子节点记录一次。组显式指定 `check_url` 时，即使与全局 URL 相同，HTTP 样本也只用于该组。过期票据不能写回样本。
 

@@ -972,7 +972,7 @@ HTTP 使用設定中的檢查 URL，不跟隨重新導向。DNS 執行真實的 
 
 對 `direct`、`block` 節點做 `tcp_connect`、以[鏈式節點](./nodes.md#鏈式節點)為目標做 `tcp_connect`，或對不支援 UDP 的節點做 UDP 探測，會在這項測量開始之前回傳 `422 unsupported_value`。對群組做 `tcp_connect` 探測時，其他成員照常測量；鏈式節點成員結果列的 `state` 為 `unavailable`，`error` 為 `no_node_address`，因為鏈式節點沒有自己的伺服器位址。
 
-探測結果列包含 `socket_error`，通常為 `null`。若錯誤為 `probe_failed`，此欄位可能包含 `dialed_ip`（實際第一跳的正規 IP 位址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。訂閱與地理資料下載失敗時，錯誤詳細資料也可包含相同物件。使用環境代理伺服器時記錄的是代理伺服器的 IP；此診斷不含 URL 主機名稱、連接埠或原始系統錯誤訊息。
+探測結果列包含 `socket_error`，通常為 `null`。若錯誤為 `probe_failed`、`timeout` 或 `connection_refused`，此欄位可能包含 `dialed_ip`（實際第一跳的正規 IP 位址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。訂閱與地理資料下載失敗時，錯誤詳細資料也可包含相同物件。使用環境代理伺服器時記錄的是代理伺服器的 IP；此診斷不含 URL 主機名稱、連接埠或原始系統錯誤訊息。
 
 原生介面的鏈式 HTTP 探測（`cold` 和 `warm`）及採用長度訊框的 TCP DNS 探測，每次測量都會建立由清理守衛管理的私有鏈執行環境和各實體跳的私有執行環境。它們共用當代與行程的撥號額度，以及 VLESS 載體額度。探測不借用業務工作階段，也不會將工作階段放入業務連線池。準備時會用任務擷取的 DNS 世代分別固定探測目標 IP 和實體入口伺服器 IP。後續跳的伺服器網域名稱仍由前一跳解析。
 
@@ -993,7 +993,7 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 
 批次探測依請求順序回傳結果，任務結束前會占用每個節點的探測名額。其他批次或單一節點任務只要有重疊就回傳 429。結果上限為 256 列，依節點數 × 傳輸種類數 × 位址族數計算（`any` 算兩種）。例如同時使用兩種傳輸和兩個位址族的 DNS 探測最多接受 64 個節點。空清單、重複或格式錯誤的 ID 回傳 400，未知的 ID 回傳 404。直接展開超出上限時回傳 413 並附帶 `error.details: {"max_members": 64, "max_results": 256}`；若是子群組展開超限，`error.details` 會提供 `group_id`、遮罩後的 `group_name` 和 `max_results`（256）。
 
-每個葉節點、傳輸和位址族的組合從開始嘗試時個別計算 `attempt_timeout_ms`，包括等候撥號許可與 HTTP 或 DNS 往返。所有嘗試共用該任務依波次縮放的期限（30–90 秒，依 `ceil(attempts / 32) × attempt_timeout_ms` 縮放，上限為 `job_timeout_ms: 90000`）。逾時列的 `state` 為 `unknown`，`error` 為 `deadline`，不降低節點健康度。大型批次可能在所有列開始前就到期。
+每個葉節點、傳輸和位址族的組合從開始嘗試時個別計算 `attempt_timeout_ms`，包括等候撥號許可與 HTTP 或 DNS 往返。所有嘗試共用該任務依波次縮放的期限（30–90 秒，依 `ceil(attempts / 32) × attempt_timeout_ms` 縮放，上限為 `job_timeout_ms: 90000`）。因 `attempt_timeout_ms` 或任務期限而中斷的列，`state` 為 `unknown`，`error` 為 `deadline`，不降低節點健康度。大型批次可能在所有列開始前就到期；這些列保留 `error: "not_started"`。在嘗試的期限之前回報的逾時會傳回 `timeout`。通訊端連線遭拒時回報 `connection_refused`。兩者與 `probe_failed` 一樣屬於已完成的失敗。代理伺服器回覆的拒絕仍回報 `probe_failed`。
 
 已完成的測量會更新各節點的健康狀態與穩定度。群組探測保留各成員的群組觀測；使用全域目標時，也會為實際測量的葉節點記錄一次。群組明確指定 `check_url` 時，即使與全域 URL 相同，HTTP 樣本也只用於該群組。過期票據不能寫回樣本。
 

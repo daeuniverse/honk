@@ -136,7 +136,7 @@ async fn raw_probe_projects_only_a_completed_physical_failure() {
     let state = state(config).await;
     for (stop, remaining, reason) in [
         (false, 2, "probe_failed"),
-        (false, 0, "deadline"),
+        (false, 0, "not_started"),
         (true, 2, "cancelled"),
     ] {
         let input = request(

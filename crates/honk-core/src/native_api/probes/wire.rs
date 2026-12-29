@@ -52,7 +52,7 @@ pub(super) async fn execute(
                     return (attempt, Err("cancelled"));
                 }
                 if Instant::now() >= deadline {
-                    return (attempt, Err("deadline"));
+                    return (attempt, Err("not_started"));
                 }
                 let until = deadline.min(Instant::now() + context.spec.attempt_timeout);
                 let outcome = attempt_wire(context, attempt, until, stop).await;
@@ -203,19 +203,31 @@ impl AttemptOutcome {
                 cleanup: Ok(()),
             },
             Err(error) => {
-                let reason = match classify_dial_error(&error, deadline, cancel) {
+                let class = classify_dial_error(&error, deadline, cancel);
+                // `PhysicalSocketError` omits refusals; only the socket's own carries an OS code.
+                let refused = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .any(|cause| cause.raw_os_error() == Some(libc::ECONNREFUSED));
+                let reason = match class {
                     DialClassification::Cancelled => "cancelled",
                     DialClassification::Deadline => "deadline",
                     DialClassification::ProtocolUnsupported | DialClassification::LocalRefusal => {
                         "local_refusal"
                     }
-                    DialClassification::Timeout | DialClassification::Failed => "probe_failed",
+                    DialClassification::Timeout => "timeout",
+                    DialClassification::Failed if refused => "connection_refused",
+                    DialClassification::Failed => "probe_failed",
                 };
+                let completed = matches!(
+                    class,
+                    DialClassification::Timeout | DialClassification::Failed
+                );
                 Self {
                     sample: None,
-                    completed: reason == "probe_failed",
+                    completed,
                     error: Some(reason),
-                    socket_error: (reason == "probe_failed")
+                    socket_error: completed
                         .then(|| PhysicalSocketError::extract(error.as_ref()))
                         .flatten(),
                     observed_at: SystemTime::now(),
@@ -378,6 +390,25 @@ mod tests {
         );
         assert!(outcome.completed);
         assert_eq!(outcome.error, Some("probe_failed"));
+    }
+
+    #[test]
+    fn timeouts_and_refused_connections_are_named_completed_failures() {
+        let (_stop, cancel) = watch::channel(false);
+        for (error, reason) in [
+            (std::io::ErrorKind::TimedOut.into(), "timeout"),
+            (
+                std::io::Error::from_raw_os_error(libc::ECONNREFUSED),
+                "connection_refused",
+            ),
+            // An error kind alone is not kernel evidence.
+            (std::io::ErrorKind::ConnectionRefused.into(), "probe_failed"),
+        ] {
+            let outcome =
+                AttemptOutcome::completed(Err(error.into()), Instant::now() + DEADLINE, &cancel);
+            assert!(outcome.completed);
+            assert_eq!(outcome.error, Some(reason));
+        }
     }
 
     #[test]
