@@ -166,6 +166,64 @@ async fn full_validation_applies_include_overrides_before_semantic_admission() {
 }
 
 #[tokio::test]
+async fn full_validation_locates_diagnostics_in_an_included_file_on_disk() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let config = fixture.get(CONFIG).await;
+    let locked = &source(&config, &fixture.originals["locked.dae"])["id"];
+    // A load failure and a warning from a loaded tree.
+    for (content, level, line, column) in [
+        (
+            "group {\n  broken {\n    policy: honk\n  }\n}\n",
+            "error",
+            3,
+            13,
+        ),
+        ("ignored {\n}\n", "warning", 1, 9),
+    ] {
+        std::fs::write(fixture.path("locked.dae"), content).unwrap();
+        let result = ok(fixture
+            .validate("full", &fixture.originals["main.dae"])
+            .send()
+            .await
+            .unwrap())
+        .await;
+        let row = result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["level"] == level && row["source_id"] == *locked)
+            .unwrap_or_else(|| panic!("{result}"));
+        assert_eq!(row["line"], line, "{row}");
+        assert_eq!(row["span"]["start_line"], line, "{row}");
+        assert_eq!(row["column"], column, "{row}");
+        assert_eq!(row["span"]["start_column"], column, "{row}");
+    }
+
+    // A file added since the last reload has no accepted ID.
+    std::fs::create_dir(fixture.path("added")).unwrap();
+    std::fs::write(
+        fixture.path("added/fresh.dae"),
+        "group {\n  broken {\n    policy: honk\n  }\n}\n",
+    )
+    .unwrap();
+    let main = fixture.originals["main.dae"]
+        .replace(" 'locked.dae'\n", " 'locked.dae'\n 'added/fresh.dae'\n");
+    std::fs::write(fixture.path("locked.dae"), &fixture.originals["locked.dae"]).unwrap();
+    let result = ok(fixture.validate("full", &main).send().await.unwrap()).await;
+    let row = result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["level"] == "error")
+        .unwrap();
+    assert_eq!(row["source_id"], "included-1", "{row}");
+    assert_eq!(row["line"], 3, "{row}");
+    assert_eq!(row["column"], 13, "{row}");
+    assert_eq!(row["span"]["start_column"], 13, "{row}");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn full_validation_checks_unused_structure_without_applying_unused_settings() {
     let fixture = Fixture::new(Access::Admin, false).await;
     let baseline = ok(fixture

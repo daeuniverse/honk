@@ -55,7 +55,7 @@ use axum::{
 };
 use honk_config::{
     Config,
-    diagnostic::{DetailedDiagnostic, Severity},
+    diagnostic::{DetailedDiagnostic, Severity, SourceRef},
     experimental::NativeApiConfig,
     parser::{SourceLimits, SourceSnapshot},
 };
@@ -993,6 +993,16 @@ const DIAGNOSTIC_FIELD_ROOTS: &[&str] = &[
     "include",
 ];
 
+/// The path recorded for a diagnostic source in its attempt table.
+pub(super) fn diagnostic_path(source: &SourceRef) -> Option<PathBuf> {
+    source
+        .sources()
+        .metadata()
+        .get(source.index())?
+        .path
+        .clone()
+}
+
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
     sources: &[SourceSnapshot],
@@ -1004,9 +1014,7 @@ fn project_diagnostic(
         .find(|source| source.source.same_source(&diagnostic.source));
     let mapped = source.and_then(|source| ids.get(&source.path)).or_else(|| {
         fallback?;
-        let origin = &diagnostic.source;
-        let metadata = origin.sources().metadata();
-        ids.get(metadata.get(origin.index())?.path.as_ref()?)
+        ids.get(&diagnostic_path(&diagnostic.source)?)
     });
     let source_id = mapped
         .map(String::as_str)

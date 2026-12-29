@@ -451,11 +451,10 @@ fn declaring_source<'a>(
     {
         return Some(&snapshot.source);
     }
-    let metadata = declared.sources().metadata();
-    let path = metadata.get(declared.index())?.path.as_ref()?;
+    let path = super::config::diagnostic_path(declared)?;
     sources
         .iter()
-        .find(|snapshot| &snapshot.path == path)
+        .find(|snapshot| snapshot.path == path)
         .map(|snapshot| &snapshot.source)
 }
 
