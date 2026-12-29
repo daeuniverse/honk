@@ -185,6 +185,7 @@ impl Live {
         };
         let dns_service = plane.dns_service();
         bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(&dns_service)));
+        bootstrap::set_ech_resolver(Some(Arc::new(dns_service.clone())));
         subscriptions.route_through(crate::download_route::SharedOutbounds {
             published: plane.published(),
             proxy_registry: plane.proxy_registry(),
@@ -376,6 +377,7 @@ impl Live {
             Err(e) => self.background.abort_without_plane().await.and(Err(e)),
         });
         bootstrap::set_node_host_resolver(None);
+        bootstrap::set_ech_resolver(None);
         result
     }
 }

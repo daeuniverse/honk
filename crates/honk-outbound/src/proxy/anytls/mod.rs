@@ -1520,26 +1520,21 @@ async fn connect_transport(
 ) -> anyhow::Result<(BoxedReader, BoxedWriter, Vec<u8>)> {
     let password = node.anytls().unwrap().password.as_deref().unwrap_or("");
     let auth = authentication_payload(password, padding);
-    let tcp = crate::util::connect_proxy(addr, connect_timeout).await?;
-    let tcp = crate::transport_quality::tcp::ObservedTcp::new(tcp);
-    debug!("AnyTLS: TCP connected to {}", addr);
-
     let connector = match tls_connector {
         Some(connector) => connector,
         None => Arc::new(crate::tls::build_connector(node)?),
     };
-    let server_name = node
-        .anytls()
-        .unwrap()
-        .tls
-        .sni
-        .clone()
-        .unwrap_or_else(|| node.host().to_string());
-    let mut tls = tokio::time::timeout(connect_timeout, connector.connect(&server_name, tcp))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("AnyTLS TLS handshake timed out after {connect_timeout:?}")
-        })??;
+    let server_name = node.tls_server_name();
+    let discovery = connector.preflight_ech(&server_name).await?;
+    let tcp = crate::util::connect_proxy(addr, connect_timeout).await?;
+    let tcp = crate::transport_quality::tcp::ObservedTcp::new(tcp);
+    debug!("AnyTLS: TCP connected to {}", addr);
+    let mut tls = tokio::time::timeout(
+        connect_timeout,
+        connector.handshake(&server_name, tcp, discovery),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("AnyTLS TLS handshake timed out after {connect_timeout:?}"))??;
     tls.get_mut().get_mut().activate();
     crate::runtime::flow_observation::milestone(
         crate::runtime::flow_observation::Milestone::TransportReady,

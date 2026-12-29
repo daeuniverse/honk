@@ -212,7 +212,7 @@ pub async fn client_config(
     options: QuicClientOptions,
 ) -> anyhow::Result<Arc<QuicClientConfig>> {
     Ok(Arc::new(QuicClientConfig::new(
-        PreparedTls::for_node(node, alpn).await?,
+        PreparedTls::for_node(node, alpn)?,
         options,
     )?))
 }
@@ -330,8 +330,7 @@ pub struct QuicClient<C> {
     prefix: Option<(Arc<crate::proxy::PacketPrefix>, AtomicBool)>,
     udp_filter_factory: Option<Arc<dyn Fn() -> Box<dyn UdpFilter> + Send + Sync>>,
     flow_control_profiles: Arc<AdaptiveFlowProfiles>,
-    // A cold dial remains single-flight while the embedder calls outside the state lock.
-    #[cfg(feature = "socket-protect")]
+    // Serialize cold setup without holding state across discovery or host callbacks.
     setup: tokio::sync::Semaphore,
     state: Mutex<State<C>>,
     connections: Arc<Connections<C>>,

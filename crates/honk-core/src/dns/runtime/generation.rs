@@ -42,6 +42,7 @@ pub struct DnsResources {
     pub(crate) hosts_digest: [u8; 32],
     pub(crate) prefixes: Arc<Prefixes>,
     pub(crate) strategy: DnsStrategy,
+    pub(crate) ech_upstream: Option<String>,
     evidence: Arc<crate::observe::flows::dns::PolicyEvidence>,
     pub(crate) pool: Arc<UpstreamPool>,
     pub(crate) cache: Arc<DnsCacheService>,
@@ -123,6 +124,7 @@ impl DnsResources {
             hosts_digest,
             prefixes,
             strategy: cfg.dns.strategy,
+            ech_upstream: cfg.dns.ech_upstream.clone(),
             pool,
             cache,
             node_hosts,
@@ -185,8 +187,9 @@ impl DnsResources {
             result
         };
         let mut result = if let Some(mut g) = guard {
+            // Pass a pointer through the observation scopes, not the whole DNS future.
             let (r, id) = g
-                .scope(async {
+                .scope(std::pin::pin!(async {
                     let result = run.await;
                     let id = result
                         .as_ref()
@@ -194,7 +197,7 @@ impl DnsResources {
                         .and_then(|o| o.answer.fresh.revision)
                         .map(|r| self.cache.entry_id(r));
                     (result, id)
-                })
+                }))
                 .await;
             g.outcome(&r, id);
             r
@@ -230,6 +233,49 @@ impl DnsResources {
             },
         });
         result
+    }
+
+    pub(crate) async fn exchange_ech(&self, name: &str) -> std::io::Result<Vec<u8>> {
+        use honk_dns::{
+            executor::{ExchangeBudget, ExchangeTarget, exchange_attempts},
+            ir::EcsPolicy,
+            query::{IngressProfile, QueryContext},
+            response::{ResponseTemplate, response_rcode},
+            wire::build_dns_query,
+        };
+        use std::io;
+
+        let upstream = self
+            .ech_upstream
+            .as_deref()
+            .ok_or(io::ErrorKind::Interrupted)?;
+        let wire = build_dns_query(name, 65);
+        let query = QueryContext::parse(&wire).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut trace = CountedTrace::default();
+        let response = exchange_attempts(
+            self.pool.as_ref(),
+            &ExchangeBudget::default(),
+            ExchangeTarget::Named(upstream),
+            &wire,
+            IngressProfile::Internal,
+            0,
+            EcsPolicy::Strip,
+            false,
+            &mut trace.0,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        // This leaf bypasses the policy executor, not the response identity checks.
+        if !response.wire.starts_with(&query.txid().get().to_be_bytes())
+            || ResponseTemplate::check(&query, &response.wire).is_err()
+            || !matches!(response_rcode(&response.wire), Ok(0 | 3))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid DNS response for ECH discovery",
+            ));
+        }
+        Ok(response.wire.to_vec())
     }
 
     pub fn prefetch(&self, domains: &[String]) {

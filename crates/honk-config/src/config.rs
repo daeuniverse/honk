@@ -887,6 +887,7 @@ impl Config {
                             | REMOVED_DATAPATH_CODE
                             | "invalid-datapath-config"
                             | "dns-name-conflict"
+                            | "invalid-ech-upstream"
                     ) {
                         return Err(error);
                     }

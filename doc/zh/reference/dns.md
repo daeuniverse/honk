@@ -223,6 +223,7 @@ Tier 2 的平铺 `routing`、`node_host` 和 `response` 表只接受 `fallback:`
 | `bind` | 新版 / 旧版 | `省略`（`""`） | 可选的独立 DNS listener；空值只关掉这个 listener。**修改需重启。**见 [`bind`](#独立-listenerbind)。 |
 | `use_host` | 新版 / 旧版 | `省略`（`false`） | 可重复配置的 hosts 来源：`true` 或路径 `/etc/hosts` 按标准 hosts 语法读取，其他路径按 OxiDNS 兼容的规则文件读取。见 [`use_host`](#hosts-快照use_host)。 |
 | `client_subnet` | 新版 / 旧版 | `省略`（`""`） | 命名上游使用的可选 EDNS Client Subnet 预设值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。见 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
+| `ech_upstream` | 新版 / 旧版 | `省略` | 用于严格 ECH 发现的直连加密 DNS 上游。见 [ECH 发现](#ech-发现ech_upstream)。 |
 | `upstream { ... }` | 新版 / 旧版 | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游服务器，即 Clash 配置中的 `nameserver`；第一个显式 `upstream` 块会替换内置条目。见[上游](#上游)。 |
 | `routing { ... }` | 新版 / 旧版 | `省略`（无规则；request fallback 为 `default`；response fallback 为 `accept`） | 新版 Tier 2 平铺客户端规则，或旧版 Tier 0/1 `request` 和 `response` 表；第一条匹配的规则生效。见[解析器管线](#解析器管线)和[DNS 路由](#dns-路由)。 |
 | `resolver { ... }` | **新版** | `省略` | 命名解析器管线，可用于 Tier 2 规则、Tier 1 请求路由和其他解析器。见[解析器管线](#解析器管线)。 |
@@ -336,6 +337,22 @@ dns {
 - 查询没有 ECS、又发往合格的命名上游时，honk 在 cache/singleflight admission 之后加上配置的选项，校验上游回显的 ECS，并在缓存或答复之前只移除自己注入的状态。
 - 有效前缀参与 DNS 策略身份，所以自动前缀变化前后的应答不会交叉复用。`asis` 请求保持逐字节不变。
 
+## ECH 发现（`ech_upstream`）
+
+在 `dns { ... }` 中设置 `ech_upstream: secure`，即可要求使用动态发现（`ech=1`）的节点必须启用加密客户端问候（ECH）。在 `upstream { ... }` 中声明 `secure: 'https://dns.example/dns-query' -> direct`。Tier 0、1、2 和结构化配置的字符串字段 `dns.ech_upstream` 均适用同一规则。
+
+名称不区分 ASCII 大小写，不能为空或管线保留关键字（如 `direct`、`reject`、`forward`）。必须唯一指向显式指定 `-> direct` 的 DoH、DoT、DoQ 或 DoH3 上游，不能使用 `resolver` 管线、隐式路由、代理或明文传输。即使在 Tier 0，所选上游重名也报错，不采用最后一条声明。上游使用域名时需配置 bootstrap 解析；替换内置 `default` 后仍需为客户端配置有效的回退目标。
+
+内部 HTTPS 记录查询（类型 65）直接发给该上游，不携带 ECS，绕过包括 `qtype(https, svcb) -> reject` 在内的客户端规则。DNS 连接器本身不执行 ECH 发现。查询失败、记录缺失、配置列表格式错误或没有可选配置时，连接会在发送 ClientHello 前终止。TCP 要求 TLS 1.3。TCP 和 QUIC 均拒绝未接受 ECH 的握手，不回退到明文。
+
+配置 `ech_upstream` 时，若 `ech=1` 且生效的 TLS 服务器名为 IP 字面量，就没有可查询的域名。直连和链式 TCP、QUIC 均在本地拒绝，不回退到未使用 ECH 的握手。后续跳不发起本地发现查询。在最终查询名下的 HTTPS 记录中，honk 选择含可用 ECH 配置且正优先级数值最小的记录。如果其中有优先级为零的记录（AliasMode），honk 不跟随该别名，也不使用这组记录中的 ECH 配置。
+
+显式 `ech_query_server_name`（`ech=<domain>`、Clash 的 `query-server-name` 或 sing-box 的 `query_server_name`）必须配合 `dns.ech_upstream`。它只改变 HTTPS 记录查询名，不改变 SNI 或证书校验名称。导入时不检查当前 DNS 配置。若拨号时生效的配置缺少该上游，honk 会在 DNS 查询、TCP 连接、UDP 绑定或发送 ClientHello 前拒绝新建连接。这是本地能力限制，不影响 Score 评分或节点健康状态。
+
+省略 `ech_upstream` 时，只有 `ech=1` 这类默认发现才通过 bootstrap 解析尽力查询。静态列表不走此查询。直连 QUIC 新建连接时，各地址和重试共用一次发现结果；复用连接不查询。正缓存采用 CNAME 链和选中 HTTPS 记录中的最短 TTL，最长一天。TTL 为 0 时仅供本次连接使用。仅尽力发现模式将空答或不可用答案缓存五分钟，瞬态 DNS 错误不缓存。重载 DNS 设置或清空 DNS 缓存会使发现缓存失效。
+
+嵌入模式下，若宿主解析器只支持地址查询，honk 跳过尽力发现，不改用其他网络。
+
 ## 上游
 
 每行写 `name: 'uri'`，后面可选 `-> node-or-group`：
@@ -351,7 +368,7 @@ upstream {
 
 启动和 reload 时，完整配置校验会检查生效的请求规则、应答规则，以及 `fallback` 引用的每个上游名称。只解析配置的 API 不做这项校验。第一个显式 `upstream` 块会替换内置条目，所以必须保留名为 `default` 的声明，或者选一个已声明的回退上游，或者把请求 `fallback` 设为 `reject`、`asis`。即使请求规则覆盖了所有查询，`fallback` 校验也免不掉。
 
-后续的 `upstream` 块，honk 会追加到第一个块后面。没有解析器管线时，重复名称使用最后一条声明。使用 `resolver`、`node_host`、平铺 `routing` 或 `cache {}` 时，重复的上游或解析器名称，以及与管线保留关键字同名的上游名称，都是 `dns-name-conflict` 错误。
+后续的 `upstream` 块，honk 会追加到第一个块后面。没有解析器管线时，除 `ech_upstream` 指向的名称外，重复名称使用最后一条声明。使用 `resolver`、`node_host`、平铺 `routing` 或 `cache {}` 时，重复的上游或解析器名称，以及与管线保留关键字同名的上游名称，都是 `dns-name-conflict` 错误。
 
 ### URI scheme 与默认值
 
@@ -511,7 +528,7 @@ dns {
 - 接管按域名生效，不是端到端的下载目标解析策略。下载时为选路而预先解析 URL 域名，只是尽力而为；代理下载的 URL 域名仍由代理解析，而承载代理自身的节点服务器解析遵守这条规则。显式使用 bootstrap 解析器的下载绕过这个 hook。
 - tag 属于主机名，不属于节点：不同订阅里共用同一主机名的节点，各自的 tag 会合并，所以第一条匹配的规则就为这个主机名选定一个上游。
 - 旧 `subtag` 规则只能与 `qname` 组合。`node_host` 目标可达的每个叶子上游都必须显式声明 `-> direct`，可用 ECS、超时、并发和备用分支，不接受缓存、视图、hosts、合成应答及响应阶段。
-- 上游自身的域名、ECH 发现和离线 `delay` 子命令仍使用 bootstrap 解析器。
+- 上游自身的域名和离线 `delay` 子命令仍使用 bootstrap 解析器。只有省略 `ech_upstream` 时，ECH 发现才使用 bootstrap 解析器。
 - 域名匹配到 `use_host` 中的[别名](#hosts-快照use_host)时，honk 改为解析别名目标。别名链停在地址条目上，就直接用这些地址；否则把目标域名当作节点域名解析，也就是交给接管该目标的 `subtag()` 规则，没有接管就走 bootstrap。直接匹配原始域名的地址条目不会经这个 hook 接管；honk 用的是别名链终点的地址条目。所有被接管的查询，包括本地地址结果和 bootstrap 目标，都遵守 DNS 运行时 admission 与取消机制。目标或 subtag 路径一旦选定，该路径失败就是最终结果。查询执行前 reload 删掉了这个别名时，原域名按没有别名的情况解析。
 - 别名匹配所有交给 bootstrap 解析器的域名，不限于节点服务器域名：没有指定显式 bootstrap 解析器的订阅、Geo 数据和外部 UI 下载的 URL 域名，SOCKS5 节点的 UDP 中继域名，以及健康检查、延迟测试、连通性探测和内部解析回退到 bootstrap 时的域名。DNS 上游自身的域名和 ECH 发现不走这个 hook。
 - 流记录显示本代实际采用的节点规则、索引未命中、别名或权威失败。`bootstrap::query_ech_config` 直接使用全局 bootstrap 解析器，不查此表。

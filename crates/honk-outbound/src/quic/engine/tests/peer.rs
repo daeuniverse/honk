@@ -21,10 +21,9 @@ pub(super) fn direct() -> DirectUdp {
 }
 pub(super) async fn connect(remote: SocketAddr, cfg: Arc<QuicClientConfig>) -> QuicConnection {
     bounded(QuicConnection::connect_direct(
-        direct(),
+        std::future::ready(Ok((direct(), None))),
         remote,
         cfg,
-        None,
         None,
     ))
     .await

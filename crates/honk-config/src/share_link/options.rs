@@ -138,6 +138,23 @@ pub(super) fn parse_query(
         }
         query.push(key, value);
     }
+    // WireGuard parses its own fields and never enters apply_tls.
+    if !protocol.capabilities().tls {
+        let explicit = query.contains_key("ech_config") || query.contains_key("echconfig");
+        let ech = query.get("ech").map_or("", |s| s.trim_ascii());
+        if explicit || (!ech.is_empty() && !super::ech::is_ech_disable(ech)) {
+            return Err(query_error(
+                source,
+                &["ech_config"],
+                "invalid-config-value",
+                if !explicit && ech.contains("://") {
+                    "ECH query parameter does not support resolver URLs"
+                } else {
+                    "ECH requires enabled TLS"
+                },
+            ));
+        }
+    }
     if protocol != NodeProtocol::VLess
         && (query.contains_key("vless_mode")
             || (!shadowrocket_vmess && query.get("packetEncoding").is_some_and(|v| v != "none")))

@@ -1085,6 +1085,24 @@ trait DaemonManagement: Send {
     async fn shutdown(&mut self, failed: Option<&control::ControlPlane>);
 }
 
+struct DaemonDnsHooks;
+
+impl DaemonDnsHooks {
+    fn install(service: dns::DnsService) -> Self {
+        let guard = Self;
+        honk_outbound::bootstrap::set_node_host_resolver(Some(dns::node_host::resolver(&service)));
+        honk_outbound::bootstrap::set_ech_resolver(Some(Arc::new(service)));
+        guard
+    }
+}
+
+impl Drop for DaemonDnsHooks {
+    fn drop(&mut self) {
+        honk_outbound::bootstrap::set_node_host_resolver(None);
+        honk_outbound::bootstrap::set_ech_resolver(None);
+    }
+}
+
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     cli.validate_object_option()?;
     let mut diagnostics = Vec::new();
@@ -1436,9 +1454,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         control_plane =
             control_plane.with_process_polling(control::PollBudgetBinding::Publisher(publisher))?;
     }
-    honk_outbound::bootstrap::set_node_host_resolver(Some(dns::node_host::resolver(
-        &control_plane.dns_service(),
-    )));
+    let _dns_hooks = DaemonDnsHooks::install(control_plane.dns_service());
     if nfqueue_unavailable {
         control_plane
             .startup_downgrades()

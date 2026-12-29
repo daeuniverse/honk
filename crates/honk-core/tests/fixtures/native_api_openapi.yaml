@@ -2938,6 +2938,11 @@ paths:
         A full bounded queue returns 503 temporarily_unavailable with Retry-After.
         A successful provider_refresh operation returns the refreshed Provider in result;
         failure uses SafeError and leaves the last successfully loaded nodes intact.
+        If the download succeeds but no usable nodes can be parsed from the body,
+        the operation fails with error.code fetch_failed and error.details exactly
+        {"stage":"parse_failed"}. The error includes no route, node, group, URL,
+        credentials, body or raw cause. Other error codes never inherit this stage
+        from an earlier fetch. The provider's updated_at does not change.
         The fetch takes the provider's download route. When that route has no usable
         node yet, as when the routing rules send a subscription to a group of the nodes
         it has not delivered, the fetch fails with route_unavailable and never falls
@@ -11134,7 +11139,7 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/SafeError'
-          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. A rejected HTTP status sets details.http_status here and on the failed refresh operation. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
+          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. When a downloaded body yields no usable nodes, fetch_failed has details.stage parse_failed with node and group_id both null; the refresh operation reports only the stage in its error details. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. A rejected HTTP status sets details.http_status here and on the failed refresh operation. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
         download:
           description: The route a subscription's fetches take, with the values of the geodata download route. routing follows the routing rules like user traffic, group always goes through the group in group_id, and direct connects straight to the host. group_id is null for routing and direct and for a group that no longer exists. Null for file and inline providers. Engines that fetch subscriptions only directly omit it.
           oneOf:

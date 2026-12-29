@@ -1002,3 +1002,36 @@ async fn early_psh_exchanges_only_an_untouched_exact_buffer() {
     }
     session.close();
 }
+
+#[tokio::test]
+async fn explicit_ech_does_not_open_an_anytls_session_without_private_dns() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::anytls::tests::explicit_ech_does_not_open_an_anytls_session_without_private_dns",
+    ) {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let node = Node::from_share_link(&format!(
+        "anytls://p@{address}?ech=owner.test&sni=127.0.0.1"
+    ))
+    .unwrap();
+    let error = dial_session(
+        &node,
+        &address,
+        Duration::from_millis(250),
+        None,
+        test_padding(),
+        test_inbound_payload_budget(),
+    )
+    .await
+    .err()
+    .unwrap();
+    crate::test_support::assert_ech_capability_refusal(&error);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "unexpected AnyTLS connect"
+    );
+}

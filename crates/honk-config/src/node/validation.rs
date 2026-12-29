@@ -265,6 +265,21 @@ impl Node {
             .effective_reality_public_key()
             .map_err(|message| ValidationFailure::new(Some("reality_public_key"), message))?
             .is_some();
+        if let Some(name) = &tls.ech_query_server_name {
+            let field = Some("ech_query_server_name");
+            if !self.uses_tls() || reality || !tls.uses_ech_discovery() {
+                return Err(ValidationFailure::new(
+                    field,
+                    "ECH query server name requires dynamic ECH on non-REALITY TLS",
+                ));
+            }
+            if !super::ech::valid_query_name(name) || name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(ValidationFailure::new(
+                    field,
+                    "ECH query server name must be a lowercase multi-label ASCII DNS name",
+                ));
+            }
+        }
         if !self.uses_tls()
             && !reality
             && (tls.ech_enabled || tls.ech_config.is_some() || tls.ech_config_path.is_some())

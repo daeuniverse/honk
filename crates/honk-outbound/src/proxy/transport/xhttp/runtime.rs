@@ -165,6 +165,21 @@ impl XhttpRuntime {
         })
     }
 
+    fn check_split_ech(&self) -> io::Result<()> {
+        // A split GET can dial first; check upload capability without starting its lookup.
+        if self.download.is_some()
+            && self
+                .upload
+                .node
+                .tls()
+                .is_some_and(|tls| tls.ech_query_server_name.is_some())
+            && !crate::bootstrap::ech_required()?
+        {
+            return Err(crate::tls::missing_ech_upstream());
+        }
+        Ok(())
+    }
+
     fn peers(&self) -> impl Iterator<Item = &Peer> {
         std::iter::once(&self.upload).chain(self.download.as_ref())
     }
@@ -286,6 +301,7 @@ impl XhttpRuntime {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no XHTTP runtime"))?;
         anyhow::ensure!(!transport.is_retired(), "XHTTP runtime retired");
+        transport.check_split_ech()?;
         for peer in transport.peers() {
             let dial_runtime = runtime.clone();
             let node = peer.node.clone();
@@ -320,6 +336,7 @@ impl XhttpRuntime {
         tcp: Option<TcpStream>,
         timeout: Duration,
     ) -> anyhow::Result<(Box<dyn AsyncReadWrite>, XhttpPreparation)> {
+        self.check_split_ech()?;
         let state = PreparationState::new(self.clone(), self.upload.clone());
         let download = self
             .download

@@ -307,6 +307,9 @@ DnsConfig, DnsInput {
     pub resolved_client_subnet: Option<Ipv4Net>,
     #[serde(default = "default_upstreams", deserialize_with = "declared_upstreams")]
     pub upstream: Vec<DnsUpstream>,
+    /// Direct encrypted leaf for strict ECH discovery, independent of client routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_upstream: Option<String>,
     #[serde(default, with = "serde_yaml::with::singleton_map_recursive")]
     pub routing: DnsRouting,
     /// DNS request strategy
@@ -916,6 +919,7 @@ impl Default for DnsConfig {
             client_subnet: String::new(),
             resolved_client_subnet: None,
             upstream: default_upstreams(),
+            ech_upstream: None,
             routing: DnsRouting::default(),
             strategy: DnsStrategy::Both,
             cache: DnsCacheConfig::default(),

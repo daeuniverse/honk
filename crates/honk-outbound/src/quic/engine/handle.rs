@@ -109,25 +109,39 @@ impl QuicConnection {
         owner: Option<&Arc<TaskOwner>>,
     ) -> anyhow::Result<Self> {
         let remote = crate::quic::canonical_direct_peer(remote);
-        let (mut socket, admission) = DirectUdp::bind(remote).await?;
-        socket.credit = credit;
-        Self::connect_direct(socket, remote, config, Some(admission), owner).await
+        let bind = async move {
+            let (mut socket, admission) = DirectUdp::bind(remote).await?;
+            socket.credit = credit;
+            Ok((socket, Some(admission)))
+        };
+        Self::connect_direct(bind, remote, config, owner).await
     }
 
     pub(super) fn shared(&self) -> &Shared {
         &self.0.shared
     }
 
-    pub(crate) async fn connect_direct(
-        socket: DirectUdp,
+    pub(super) async fn connect_direct(
+        bind: impl Future<Output = io::Result<(DirectUdp, Option<SocketAdmission>)>>,
         remote: SocketAddr,
         config: Arc<QuicClientConfig>,
-        admission: Option<SocketAdmission>,
         owner: Option<&Arc<TaskOwner>>,
     ) -> anyhow::Result<Self> {
-        let lease = Admission::new(admission);
+        let epoch = crate::util::current_network_epoch();
+        let discovery = config.discover_ech().await?;
+        epoch.check()?;
+        let (socket, admission) = bind.await?;
+        if let Some(token) = &admission {
+            token.epoch.check()?;
+        }
         Self::connect(
-            Driver::new(DriverIo::direct(Arc::new(socket)), remote, config, lease)?,
+            Driver::with_ech(
+                DriverIo::direct(Arc::new(socket)),
+                remote,
+                config,
+                Admission::new(admission),
+                &discovery,
+            )?,
             owner,
         )
         .await
@@ -179,15 +193,17 @@ impl QuicConnection {
         socket: Arc<DirectUdp>,
         remote: SocketAddr,
         config: Arc<QuicClientConfig>,
+        discovery: &crate::tls::EchDiscovery,
         admission: SocketAdmission,
         filter: Option<Box<dyn UdpFilter>>,
     ) -> anyhow::Result<Self> {
         Self::start(
-            Driver::new(
+            Driver::with_ech(
                 DriverIo::direct(socket).with_filter(filter),
                 remote,
                 config,
                 Admission::new(Some(admission)),
+                discovery,
             )?,
             None,
         )

@@ -51,7 +51,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 |(r, _)| r.flow_control_profiles(),
             ),
             task_scope: crate::runtime::TaskScope::capture(),
-            #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
             connections: Default::default(),
             state: Mutex::new(State {
@@ -146,7 +145,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         Fut: Future<Output = anyhow::Result<C>>,
         H: FnMut(&C, &QuicConnection),
     {
-        #[cfg(feature = "socket-protect")]
         let _setup = self
             .setup
             .acquire()
@@ -179,12 +177,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             return Ok((conn, ctx));
         }
         state.conn = None;
-        #[cfg(feature = "socket-protect")]
         drop(state);
 
         // Box the cold dial path so cached connection reuse does not copy it.
         Box::pin(async {
             let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
+                self.config.check_packet_ech()?;
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
                 let packet = prefix
                     .open(
@@ -209,6 +207,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 .map_err(crate::proxy::quic_carrier_error)?;
                 (conn, None, remote.is_ipv6())
             } else {
+                let discovery = self.config.discover_ech().await?;
+                epoch.check()?;
                 let host = format!("{}:{}", self.server_host, self.server_port);
                 let resolution = crate::bootstrap::resolve(&self.server_host);
                 let (resolved, selection) =
@@ -222,12 +222,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     anyhow::bail!("resolve {host}: no addresses");
                 }
 
+                epoch.check()?;
                 let raced = crate::address_race::race_resolved_addrs(
             &addrs,
             |e: &anyhow::Error| crate::util::socket_protection_terminal(e.as_ref()),
             |server_addr| {
                 let ipv6 = server_addr.is_ipv6();
                 let dial_config = self.config.clone();
+                let discovery = &discovery;
                 let selection = selection.as_ref();
                 let resolved = &resolved;
                 async move {
@@ -258,6 +260,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                             socket.clone(),
                             server_addr,
                             dial_config.clone(),
+                            discovery,
                             admission,
                             self.udp_filter_factory.as_ref().map(|factory| factory()),
                         )
@@ -323,7 +326,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     crate::runtime::flow_observation::Milestone::TransportReady,
                 );
             }
-            #[cfg(feature = "socket-protect")]
             let mut state = self.state.lock().await;
             epoch.check()?;
             if let Some((prefix, _)) = &self.prefix {
@@ -390,7 +392,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// in-flight dial's single-flight section so its late connection is also
     /// closed; a try-lock skip would leak that connection and endpoint driver.
     pub async fn force_close(&self) {
-        #[cfg(feature = "socket-protect")]
         let _setup = self
             .setup
             .acquire()

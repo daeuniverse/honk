@@ -119,7 +119,7 @@ impl PinnedNameResolver {
             }
         });
         let resolve = std::pin::pin!(operation.run(lookup));
-        let addresses = match &self.runtime {
+        let result = match &self.runtime {
             Some(runtime) => {
                 use honk_outbound::proxy::PacketRejection;
                 use tokio::sync::TryAcquireError;
@@ -131,11 +131,16 @@ impl PinnedNameResolver {
                             TryAcquireError::NoPermits => PacketRejection::Capacity,
                             TryAcquireError::Closed => PacketRejection::Cancelled,
                         })?;
-                self.service.observer.run(Some(runtime), resolve).await??
+                self.service.observer.run(Some(runtime), resolve).await?
             }
-            None => self.service.observer.run(None, resolve).await??,
-        }?;
-        super::outbound_addresses(domain, addresses)
+            None => self.service.observer.run(None, resolve).await?,
+        };
+        // Cache invalidation skips this target, not the whole probe batch. Runtime
+        // admission and resolver refusals still propagate to the caller.
+        match result {
+            Ok(addresses) => super::outbound_addresses(domain, addresses?),
+            Err(_) => Ok(Vec::new()),
+        }
     }
 
     async fn resolve_family(&self, domain: &str, qtype: u16) -> anyhow::Result<DnsOutcome> {

@@ -452,6 +452,93 @@ async fn probe_measures_handshake_and_flushes_close_in_callers_task() {
 }
 
 #[tokio::test]
+async fn probe_and_packet_carrier_skip_dynamic_ech_discovery() {
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::engine::tests::packet::probe_and_packet_carrier_skip_dynamic_ech_discovery",
+    ) {
+        return;
+    }
+    let mut node =
+        honk_config::node::Node::from_share_link("hy2://p@node.test:443?ech=1&sni=127.0.0.1")
+            .unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    let config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    let server = Server::new(echo()).await;
+    quic_handshake_probe(
+        Carrier::new(server.addr).await,
+        server.addr,
+        config.clone(),
+        Duration::from_secs(2),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let server = Server::new(echo()).await;
+    let connection = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        config,
+        None,
+        0,
+    )
+    .unwrap()
+    .handshake(Duration::from_secs(2))
+    .await
+    .unwrap();
+    connection.close(0, b"done");
+    let ip_config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    crate::test_support::forbid_ech_lookup("unexpected DNS during packet handshake");
+    let err = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        ip_config.clone(),
+        None,
+        0,
+    )
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&err));
+    let direct = ip_config.discover_ech().await.err().unwrap();
+    assert_eq!(direct.to_string(), "ECH requires a DNS name");
+    assert_eq!(
+        crate::fault::local_refusal(&direct),
+        Some(crate::fault::LocalRefusal::Capability)
+    );
+    node.tls_mut().unwrap().ech_query_server_name = Some("owner.test".into());
+    let explicit = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    crate::bootstrap::set_ech_resolver(None);
+    let carrier = Carrier::new(server.addr).await;
+    let error = quic_handshake_probe(
+        carrier.clone(),
+        server.addr,
+        explicit.clone(),
+        Duration::from_secs(1),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&error));
+    assert_eq!(carrier.ordinary.load(SeqCst), 0);
+    let err = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        explicit,
+        None,
+        0,
+    )
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&err));
+}
+
+#[tokio::test]
 async fn probe_timeout_and_mid_handshake_cancellation_release_carrier() {
     bounded(async {
         for stop in [false, true] {

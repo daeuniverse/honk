@@ -607,3 +607,146 @@ async fn direct_race_preserves_per_flow_marks() {
         );
     }
 }
+
+#[tokio::test]
+async fn explicit_ech_excludes_preconnect_selector_refill_and_bare_checkout() {
+    use crate::control::reload::{SelectorWarmResources, warm_selector_candidate};
+    use honk_outbound::bootstrap::{NodeHostLookup, NodeHostResolver, set_node_host_resolver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if crate::test_support::run_exact_in_child(
+        "HONK_BARE_ECH_CHILD",
+        "control::connection::tcp::dial_permit_scope_tests::explicit_ech_excludes_preconnect_selector_refill_and_bare_checkout",
+    ) {
+        return;
+    }
+    struct Endpoints(AtomicUsize);
+    impl NodeHostResolver for Endpoints {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            assert_eq!(host, "edge.test");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(Box::pin(std::future::ready(Ok(vec![
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            ]))))
+        }
+    }
+    let resolutions = Arc::new(Endpoints(AtomicUsize::new(0)));
+    set_node_host_resolver(Some(resolutions.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let addr = format!("edge.test:{}", server.port());
+    let node =
+        Node::from_share_link(&format!("trojan://p@{addr}?type=ws&ech=owner.test#edge")).unwrap();
+    let mut config = Config::default();
+    config.nodes.push(node.clone());
+    config.groups.push(honk_config::group::Group {
+        name: "pick".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![node.id],
+        ..Default::default()
+    });
+    let startup = crate::control::tests::support::control_plane(config.clone());
+    startup.start_preconnect().await;
+    let startup_registry = startup.published.load().runtime_registry.clone();
+    assert!(
+        crate::control::preconnect_candidates(
+            &config,
+            &startup.published.load().group_manager,
+            config.global.preconnect_node_count
+        )
+        .is_empty()
+    );
+    config.global.preconnect_node_count = 0;
+    let cp = crate::control::tests::support::control_plane(config);
+    let generation = cp.published.load().runtime_registry.clone();
+    let timeout = Duration::from_secs(2);
+    warm_selector_candidate(
+        node.clone(),
+        SelectorWarmResources {
+            generation: generation.clone(),
+            proxy_registry: cp.proxy_registry.clone(),
+            connection_pool: cp.connection_pool.clone(),
+            stats: cp.stats.clone(),
+            selected_ids: cp.selector_warm_ids.clone(),
+            bare_warm: cp.selector_bare_warm.clone(),
+        },
+        timeout,
+    )
+    .await;
+    let target = "192.0.2.1:443".parse().unwrap();
+    let losing = Arc::new(node.clone());
+    dial::TcpPoolRefill {
+        pool: cp.connection_pool.clone(),
+        registry: cp.proxy_registry.clone(),
+        generation: generation.clone(),
+        target: (target, None),
+        connect_timeout: timeout,
+    }
+    .deposit(losing.clone(), dial::PoolDemand::RaceLoser);
+    // Wait until the deposit task drops its argument rather than sampling a timer.
+    tokio::time::timeout(timeout, async {
+        while Arc::strong_count(&losing) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!generation.tasks_failed());
+    assert_eq!(
+        resolutions.0.load(Ordering::SeqCst),
+        0,
+        "unexpected physical DNS"
+    );
+    assert_eq!(
+        startup
+            .stats
+            .warm_snapshot(&startup_registry, &startup.connection_pool)
+            .preconnect_nodes,
+        0
+    );
+    assert_eq!(
+        cp.stats
+            .warm_snapshot(&generation, &cp.connection_pool)
+            .selector_nodes,
+        0
+    );
+    assert!(!cp.selector_bare_warm.lock().contains_key(&node.id));
+    assert!(!cp.connection_pool.has_live_bare_entry(&addr));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+
+    // A different node can have deposited a silent socket under the same host:port.
+    let tcp = tokio::net::TcpStream::connect(server).await.unwrap();
+    let (_peer, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        cp.connection_pool
+            .deposit_tcp(honk_outbound::util::current_network_epoch(), &addr, tcp)
+            .await
+    );
+    let err = ControlPlaneHandle::dial_pooled(
+        &cp.proxy_registry,
+        &cp.connection_pool,
+        &generation,
+        &node,
+        (target, None),
+        timeout,
+        None,
+        &generation.dial_scope(|| {}),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(
+        honk_outbound::fault::local_refusal(err.as_ref()),
+        Some(honk_outbound::fault::LocalRefusal::Capability)
+    );
+    assert!(cp.connection_pool.acquire_tcp(&addr).await.is_some());
+    assert_eq!(resolutions.0.load(Ordering::SeqCst), 0);
+    generation.stop_background_dials().await;
+    startup_registry.stop_background_dials().await;
+}

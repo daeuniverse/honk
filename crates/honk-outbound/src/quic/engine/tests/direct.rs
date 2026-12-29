@@ -192,9 +192,14 @@ async fn gso_refusal_delivers_original_ciphertext() {
             c.wire.get_mut().set_initial_rtt(Duration::from_millis(2));
             let io = direct();
             let inject = io.gso_error.clone();
-            let conn = QuicConnection::connect_direct(io, server.addr, cfg, None, None)
-                .await
-                .unwrap();
+            let conn = QuicConnection::connect_direct(
+                std::future::ready(Ok((io, None))),
+                server.addr,
+                cfg,
+                None,
+            )
+            .await
+            .unwrap();
             inject.store(errno, SeqCst);
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
             let data = Bytes::from((0..32000).map(|n| (n % 251) as u8).collect::<Vec<_>>());
@@ -402,6 +407,7 @@ fn direct_pipe(local: SocketAddr, remote: SocketAddr) -> Pipe {
                 local,
                 remote,
                 None,
+                &Default::default(),
             )
             .unwrap(),
         server: quiche::accept(

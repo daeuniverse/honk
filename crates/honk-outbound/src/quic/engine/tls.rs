@@ -28,16 +28,22 @@ pub(crate) struct PreparedTls {
     pub(super) session: SessionPolicy,
 }
 
+pub(super) enum EchIntent {
+    Off,
+    Static(Vec<u8>),
+    Discover(Option<Arc<str>>),
+}
+
 pub(super) struct SessionPolicy {
     pub name: String,
     // None for a pinned connection: a PSK handshake does not verify a certificate.
     pub ticket_key: Option<Arc<str>>,
     chrome: bool,
-    ech: Option<Vec<u8>>,
+    pub(super) ech: EchIntent,
 }
 
 impl PreparedTls {
-    pub(crate) async fn for_node(node: &Node, alpn: &[&[u8]]) -> Result<Self> {
+    pub(crate) fn for_node(node: &Node, alpn: &[&[u8]]) -> Result<Self> {
         let tls = node.tls().context("node has no QUIC TLS configuration")?;
         if !tls.alpn.is_empty() {
             return Err(honk_config::ConfigError::Validation(
@@ -66,7 +72,8 @@ impl PreparedTls {
             },
         )?;
         if tls.uses_ech_discovery() {
-            prepared.session.ech = crate::tls::discover_ech_config(&prepared.session.name).await?;
+            let query_name = tls.ech_query_server_name.as_deref().map(Arc::from);
+            prepared.session.ech = EchIntent::Discover(query_name);
         }
         Ok(prepared)
     }
@@ -137,18 +144,35 @@ impl PreparedTls {
                 name: name.to_owned(),
                 ticket_key,
                 chrome: options.chrome,
-                ech: options.ech,
+                ech: options.ech.map_or(EchIntent::Off, EchIntent::Static),
             },
         })
     }
 }
 
+#[derive(Default)]
+pub(super) struct ConnectionTickets {
+    pub key: Option<Arc<str>>,
+    pub ech: bool,
+    pub offered: Option<Bytes>,
+}
+
 impl SessionPolicy {
+    pub(super) fn check_packet_ech(&self) -> Result<()> {
+        if let EchIntent::Discover(owner) = &self.ech
+            && (owner.is_some() || crate::bootstrap::ech_required()?)
+        {
+            return Err(crate::proxy::TunnelUnsupported("tls ech discovery").into());
+        }
+        Ok(())
+    }
+
     pub(super) fn before_io(
         &self,
         conn: &mut quiche::Connection<BytesBufFactory>,
         ip: Option<IpAddr>,
-    ) -> Result<Option<Bytes>> {
+        discovered: Option<&[u8]>,
+    ) -> Result<ConnectionTickets> {
         let ssl = conn.as_mut();
         let param = ssl.param_mut();
         param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
@@ -161,22 +185,46 @@ impl SessionPolicy {
             crate::tls::set_chrome_key_shares_ssl_ref(ssl)?;
             ssl.set_enable_ech_grease(true);
         }
-        if let Some(list) = &self.ech {
+        let list = match &self.ech {
+            EchIntent::Static(list) => Some(list.as_slice()),
+            EchIntent::Discover(_) if discovered.is_none() => {
+                self.check_packet_ech()?;
+                None
+            }
+            EchIntent::Discover(_) => discovered,
+            EchIntent::Off => None,
+        };
+        if let Some(list) = list {
             ssl.set_ech_config_list(list)?;
+            // An unknown-only static list can yield a plain hello, so never offer a PSK.
+            if !honk_config::node::has_selectable_ech_v13(list) {
+                return Ok(ConnectionTickets::default());
+            }
         }
         let Some(key) = &self.ticket_key else {
-            return Ok(None);
+            return Ok(ConnectionTickets::default());
         };
-        let offered = TICKETS.lock().get(key);
+        // Discovery can change on a cold dial with the same QuicClientConfig.
+        let ech = list.is_some();
+        let key = match (&self.ech, ech) {
+            (EchIntent::Discover(Some(name)), true) => Arc::from(format!("{key}|ech-query={name}")),
+            (_, true) => Arc::from(format!("{key}|ech")),
+            (_, false) => Arc::clone(key),
+        };
+        let mut offered = TICKETS.lock().get(&key);
         if let Some(der) = &offered
             && conn.set_tls_session_1rtt(der).is_err()
         {
-            if TICKETS.lock().remove_if_current(key, der) {
+            if TICKETS.lock().remove_if_current(&key, der) {
                 tracing::warn!("cached QUIC TLS session rejected; using a full handshake");
             }
-            return Ok(None);
+            offered = None;
         }
-        Ok(offered)
+        Ok(ConnectionTickets {
+            key: Some(key),
+            ech,
+            offered,
+        })
     }
 }
 

@@ -48,6 +48,7 @@ impl ProcessLease {
 impl Drop for ProcessLease {
     fn drop(&mut self) {
         bootstrap::set_node_host_resolver(None);
+        bootstrap::set_ech_resolver(None);
         bootstrap::set_global(None);
         bootstrap::set_fallback_resolvers(Vec::new());
         set_protect_policy(ProtectPolicy::Inactive);

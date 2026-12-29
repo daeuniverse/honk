@@ -39,9 +39,10 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `sni` | string? | `null` | TLS server name; non-empty `sni` and `peer` claims must agree, then an unconsumed `host` supplies the fallback. |
 | `tls_alpn` | string[] | `[]` | Raw-TCP TLS ALPN names for AnyTLS and TCP Trojan/VMess/VLESS. See [`tls_alpn`](#tls_alpn). |
 | `skip_cert_verify` | bool | `false` | Certificate-verification bypass from the `allowInsecure`, `allow_insecure` and `insecure` claims. See [`skip_cert_verify`](#skip_cert_verify). |
-| `ech_enabled` | bool | `false` | Static ECH config present, or `ech=1`/`true`. |
+| `ech_enabled` | bool | `false` | Static ECH config present, or `ech=1`/`true`/`<domain>`. |
 | `ech_config` | string? | `null` | Base64 ECHConfigList from `ech_config` or `echconfig`. |
 | `ech_config_path` | string? | `null` | Structured-loader path to a base64 ECHConfigList; not a share-link query. |
+| `ech_query_server_name` | string? | `null` | Explicit HTTPS record owner for dynamic ECH. Requires `ech_enabled: true` and no static list or path. |
 | `reality_public_key` | string? | `null` | REALITY X25519 public key from `pbk`. |
 | `reality_short_id` | string? | `null` | REALITY short ID from `sid`. |
 | `reality_spider_x` | string? | `null` | Stored `spx`; a REALITY link defaults it to `/`. |
@@ -867,6 +868,7 @@ Per-node ECH controls are:
 | `ech_config=<base64>` / `echconfig=<base64>` | Static ECHConfigList; implies `ech_enabled` and takes precedence |
 | `ech_config_path` | Structured-loader file path; `ech_config` wins when both exist |
 | `ech=1` / `ech=true` | Enable DNS HTTPS-RR discovery when no static config exists |
+| `ech=<domain>` | Use `ech=owner.example` to query HTTPS records for `owner.example` without changing the endpoint, inner SNI or certificate verification name. An IP address still uses its IP SAN. VMess exports this option in authority form. |
 
 `ech_config` and the `ech_config_path` file hold Base64 text, standard or URL-safe, padding optional; the file is not binary ECHConfigList data. A read or decode failure rejects the node instead of falling back to discovery.
 
@@ -876,9 +878,14 @@ The list must be structurally valid, with at most 87,384 Base64 characters and 6
 - `ech=<base64>` also supplies a static list. Empty `ech`, `0` and `false` turn discovery off. Resolver URLs are unsupported.
 - A literal `+` and `%2B` both mean `+` in those three values. `%20` is a space. Other query values keep form decoding.
 
+A non-TLS share link (for example SOCKS5, Shadowsocks or WireGuard) rejects `ech_config`, `echconfig` and active `ech` values. In flat structured input, protocols without TLS support instead strip incompatible fields with a warning. A TLS-capable stream with TLS disabled and a REALITY node both reject explicit query names. Nodes with explicit query names never use bare TCP preconnect, warming or pooling; a completed Trojan stream can still be reused.
+
 Plaintext streams cannot enable ECH. QUIC and AnyTLS use TLS even when the flat `tls` flag is false. REALITY ignores external ECH files but inline syntax is still checked.
 A rejected real ECH handshake fails without a plaintext retry. When no supported configuration is selected, `utls` sends ECH GREASE.
-Discovery uses the bootstrap resolver or the first system nameserver. IP literals skip discovery. Malformed answers count as misses for five minutes; a socket protection refusal still fails the dial.
+
+The query name must contain at least two ASCII labels and no trailing dot. Each label has 1–63 letters, digits or hyphens, with no leading or trailing hyphen. The whole name is at most 253 bytes. IP literals, whitespace, decimal or hexadecimal numeric endings, resolver URLs and `domain+https://…` are invalid. Imports lowercase ASCII letters.
+
+`Node::derive_id()` derives a child UUID from the explicit owner after ALPN; omission preserves the previous ID. QUIC separates tickets by owner and from default discovery, which uses the TLS name and skips IP literals in best-effort mode. An explicit owner requires [an encrypted direct upstream](./dns.md#ech-discovery-ech_upstream) at dial time. Without `dns.ech_upstream`, honk refuses locally before DNS or transport I/O without penalizing the node.
 
 ## WireGuard
 
@@ -952,7 +959,7 @@ Each hop must name a node. A subscription refresh is rejected if it removes a re
 
 AnyTLS and WireGuard are entry-only. VMess and VLESS require a build with `rprx` at any position.
 
-honk resolves the entry server as usual. A later stream server name goes to the preceding proxy. For a later QUIC hop, an application proxy resolves the server name remotely, including on port changes. A WireGuard entry instead requires an IP literal or an explicit address pin. Neither path falls back to local DNS or a direct connection. Later hops refuse hostname-based ECH discovery; static ECH, an IP-literal TLS name and REALITY do not require that lookup.
+honk resolves the entry server as usual. A later stream server name goes to the preceding proxy. For a later QUIC hop, an application proxy resolves the server name remotely, including on port changes. A WireGuard entry instead requires an IP literal or an explicit address pin. Neither path falls back to local DNS or a direct connection. Later hops refuse ECH discovery whenever a DNS name must be queried. An explicit query name still requires DNS with an IP-literal TLS name. Static ECH and REALITY do not require that lookup.
 
 A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, and TOML store `protocol: chain` and the two to four hop names in entry-to-exit order under `hops`. The admitted snapshot exposes a [chain ID](#node-identity) derived from `chain` and the ordered, resolved physical node UUIDs. A chain display rename or a hop display rename with references updated keeps that ID. Changing a hop's physical UUID, for example by replacing its endpoint, credentials, or protocol under the same name, rekeys the chain. Reordering distinct hops or adding or removing a hop also changes the ID. Two chains with the same ordered physical UUIDs fail admission with `duplicate-node-id`. The ordinary node ID rules stay the same.
 

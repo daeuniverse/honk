@@ -2245,3 +2245,27 @@ fn chained_ss_udp_refuses_an_xhttp_stream_prefix() {
     let generation = OutboundRuntimeRegistry::build(&[via.clone(), first, middle, exit]).unwrap();
     assert!(!generation.udp_capable(&via));
 }
+
+#[tokio::test]
+async fn strict_ip_ech_chain_refuses_before_opening_udp_prefix() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::chain::tests::strict_ip_ech_chain_refuses_before_opening_udp_prefix",
+    ) {
+        return;
+    }
+    crate::test_support::forbid_ech_lookup("the chain cannot resolve a later hop locally");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = socks5("front", "127.0.0.1", listener.local_addr().unwrap().port());
+    let land = Node::from_share_link("hy2://p@land.test:443?ech=1&sni=127.0.0.1#land").unwrap();
+    let nodes = [chain(&[&front, &land]), front, land];
+    let err = tokio::select! {
+        result = dial_chain(&nodes) => result.expect_err("strict ECH required"),
+        _ = listener.accept() => panic!("opened SOCKS prefix before ECH admission"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("chain did not refuse"),
+    };
+    assert_eq!(
+        dial_failure_scope(err.as_ref()),
+        DialFailureScope::LocalRejection
+    );
+    assert!(crate::proxy::tunnel_unsupported(&err), "{err:#}");
+}

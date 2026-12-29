@@ -854,6 +854,11 @@ async fn c19_invalid_http_encoding_preserves_saved_body() {
     assert_eq!(store.body(&sub).as_deref(), Some(C19_PARTIAL));
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, "invalid-subscription-encoding");
+    assert_eq!(
+        diagnostics[0].message,
+        "subscription body is not valid UTF-8"
+    );
+    assert_eq!(diagnostics[0].value, SafeValue::Redacted);
     assert!(diagnostics[0].terminal);
     let error = result.unwrap_err();
     let error = error.downcast_ref::<DetailedConfigError>().unwrap();

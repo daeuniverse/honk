@@ -46,7 +46,11 @@ fn always(_: &Node) -> bool {
 }
 
 fn stream_pool_bare_tcp(node: &Node) -> bool {
+    // A bare connection would bypass the explicit owner's pre-dial DNS admission.
     !node.is_xhttp()
+        && !node
+            .tls()
+            .is_some_and(|tls| tls.ech_query_server_name.is_some())
 }
 
 fn stream_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
@@ -412,6 +416,31 @@ mod tests {
             NodeProtocol::Chain,
         ] {
             assert_eq!(descriptor(protocol).protocol, protocol);
+        }
+    }
+
+    #[test]
+    fn explicit_ech_disables_only_bare_stream_pooling() {
+        for protocol in [
+            NodeProtocol::Trojan,
+            NodeProtocol::VMess,
+            NodeProtocol::VLess,
+        ] {
+            let descriptor = descriptor(protocol);
+            let mut node = Node {
+                outbound: honk_config::node::OutboundConfig::from_protocol(protocol),
+                ..Default::default()
+            };
+            let tls = node.tls_mut().unwrap();
+            tls.enabled = true;
+            tls.ech_enabled = true;
+            assert!((descriptor.pool_bare_tcp)(&node));
+            node.tls_mut().unwrap().ech_query_server_name = Some("owner.test".into());
+            assert!(!(descriptor.pool_bare_tcp)(&node));
+            assert_eq!(
+                (descriptor.pool_ready_streams)(&node),
+                protocol == NodeProtocol::Trojan
+            );
         }
     }
 

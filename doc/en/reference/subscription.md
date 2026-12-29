@@ -233,9 +233,11 @@ Normalized entries are admitted incrementally, without retaining a body-sized li
 | `unsupported-subscription-entry` | Skip an entry that needs an unsupported protocol or feature. |
 | `duplicate-subscription-entry` | Skip a later entry with the same node identity. |
 | `subscription-profile-entry` | Ignore non-proxy profile content. |
-| `invalid-subscription-encoding` | Reject a body that is not UTF-8, including decoded Base64. |
-| `invalid-subscription-body` | Reject a structured body that does not parse. |
-| `empty-subscription-body` | Reject a body with no usable node. |
+| `invalid-subscription-encoding` | The raw or Base64-decoded body is not valid UTF-8. |
+| `invalid-subscription-body` | honk cannot parse the body in a supported subscription format. |
+| `empty-subscription-body` | Parsing and validation produced no usable nodes. |
+
+These three body errors reject the whole subscription. A [native API refresh](./api.md#provider-observations-and-refresh) reports them as `fetch_failed` at the `parse_failed` stage, without the body or individual diagnostics.
 
 Clash, SIP008, and sing-box credential scalars preserve string bytes and convert native finite numbers to the source format's canonical decimal text. Missing or null values are absent. Booleans, lists, maps, and nonfinite numbers reject the entry. A valid alias cannot hide an invalid supplied credential. Numeric UUIDs still fail UUID validation. Empty passwords remain subject to each protocol's requirements.
 
@@ -251,13 +253,19 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 
 Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored and produce no node warning. Every remaining line is parsed by `Node::from_share_link`. Unsupported or malformed lines are skipped with a warning. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
 
+`ech=<domain>` stores the [HTTPS record owner](./nodes.md#tls-fingerprint-and-ech) in lowercase as `ech_query_server_name`. Different owners have distinct node IDs. Only dialing checks `dns.ech_upstream`, not import. Non-TLS links with active ECH settings are rejected per entry, as are plaintext streams and REALITY nodes with explicit query names.
+
+The `ech` query parameter does not support resolver URLs. When `ech` supplies the ECH value and its decoded value contains `://`, the share-link parser reports `invalid-config-value`. Subscription import reports `malformed-subscription-entry` without the value and skips only that link. Other valid links still load.
+
+For discovery, Clash `query-server-name` and sing-box `query_server_name` treat `""` as omitted. Whitespace alone or around a name is invalid. Invalid names yield `malformed-subscription-entry` without exposing the value.
+
 ### Clash YAML and JSON
 
 Hysteria2, TUIC and Juicity accept `disable-mtu-discovery`, `disable_mtu_discovery`, `disable-path-mtu-discovery`, `disable_path_mtu_discovery` and `disablePathMTUDiscovery`.
 Use agreeing booleans; `null` is absent. An active setting is invalid on other protocols, including WireGuard. WireGuard's own `mtu` is independent.
 
 `ech-opts` uses `enable: true`, not `enabled`. Inactive blocks are ignored. An active block requires TLS and accepts a Base64 `config` or discovery without a list.
-A static list takes precedence over `query-server-name`. Discovery with this override, unknown active settings and malformed lists skip only that entry.
+A static list takes precedence over `query-server-name`. Otherwise `ech-opts.query-server-name` follows the same rules as `ech=<domain>`. An invalid name, unknown active option or malformed list skips only that entry.
 
 A full profile or provider payload must contain a top-level `proxies` sequence. Entries without a supported `type`, server address, valid nonzero port, or required credentials are skipped. Ports may be integers or numeric strings. JSON is decoded natively, including UTF-16 surrogate-pair escapes in display names.
 
@@ -405,7 +413,7 @@ Canonical VLESS share links use exact `packetEncoding=auto|none|xudp|uot-v2`, `m
 For Hysteria2, TUIC and Juicity, specify at most one boolean: `disable_path_mtu_discovery` or `disable_mtu_discovery`. Even equal duplicates, strings and `null` reject the entry.
 
 `tls.ech.enabled: true` requires enabled TLS. Supply one `ECH CONFIGS` PEM block in `config` as a string or an array of lines. Omit `config` or leave it blank for discovery.
-Empty blocks, headers, multiple blocks, trailing data, active `config_path`, unknown active options and discovery-only `query_server_name` reject that entry.
+A static list takes precedence over `query_server_name`. Otherwise `tls.ech.query_server_name` follows the same rules as `ech=<domain>`. Empty PEM blocks, headers, multiple blocks, trailing data, active `config_path`, unknown active options and invalid names reject only that entry.
 
 SIP008 and sing-box bodies may be JSON or the equivalent YAML. SIP008 `{"servers":[...]}` wrappers and bare server arrays import Shadowsocks `server`, `server_port`, `method`, `password`, and `remarks`. A wrapper `version` must be the integer `1` or `2`. Empty plugin fields are harmless. Active plugins remain unsupported.
 

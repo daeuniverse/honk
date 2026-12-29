@@ -443,7 +443,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `b880e6ce9496d5b7e3552e4c52713e7a794099f3d8afb06e09a55e9eb3b2bb0d`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -1022,6 +1022,8 @@ Requests accept no caller URL, and a probe never follows redirects. Probes apply
 
 Probe targets and node server names resolve with the DNS configuration captured at admission. If it cannot answer, for example under `asis` routing, the probe uses that configuration's bootstrap resolver, not one published by a later reload. IPv4-mapped IPv6 is normalized, and the selected IP is pinned while HTTP Host and TLS SNI keep the configured name. Probes, geodata and shared downloads use configured targets without an address or port allowlist, including private or loopback addresses and nondefault ports.
 
+If a proxy entry needs an explicit ECH query name but the captured DNS configuration has no `ech_upstream`, HTTP and DNS probes and exit-IP checks report `local_refusal` without resolving the physical entry or its split download peer. No health sample is published. Other batch members and raw `tcp_connect` probes are unaffected.
+
 Whoever can write the configuration or control subscription content decides those targets. Provider content is trusted configuration. Raw TCP permits only the actual configured node port, not an arbitrary caller port.
 
 A node-targeted `tcp_connect` probe of `direct`, `block`, or a [proxy chain](./nodes.md#proxy-chains) returns `422 unsupported_value` before measuring. A UDP probe of a node without UDP returns the same error. A group's `tcp_connect` probe still measures its other members. A chain member has `state` `unavailable` and `error` `no_node_address` because the chain has no server endpoint of its own.
@@ -1255,6 +1257,8 @@ Subscription rows carry `download`, derived from `download_detour` and shaped li
 Inline rows report `download: null`. There is no file-provider kind.
 
 A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Invalid URLs and unclassified redirect refusals have `details: null`. HTTP subscriptions are allowed. A redirect from HTTPS to HTTP is refused before fetching the next URL, even if the subscription started on HTTP. Both the provider and the failed refresh report `fetch_failed` with `details.stage` set to `redirect_downgrade`; the operation carries no URL or socket error. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
+
+If the download succeeds but honk cannot parse any usable nodes from the body, the refresh operation fails with `error.code` set to `fetch_failed`. Its `error.details` is exactly `{"stage":"parse_failed"}`. The provider's `last_error.details` remains `{"stage":"parse_failed","node":null,"group_id":null}`. The active nodes and `updated_at` stay unchanged. Neither `supervisor_stopped` nor `provider_replaced` inherits `parse_failed` from a previous fetch.
 
 When the subscription server returns a rejected status, `last_error.details.http_status` and the failed refresh operation’s `error.details.http_status` carry the integer status (for example 403, 404 or 503). The stage is `http_not_found` for 404 and `http_status_rejected` otherwise. Other failures omit `http_status`. Neither error includes the URL, credentials or response body.
 

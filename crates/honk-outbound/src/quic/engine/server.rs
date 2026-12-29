@@ -118,7 +118,7 @@ impl ServerConfig {
             DriverIo::packet(PacketTransportIo::new(carrier, remote, false)?),
             addr,
             remote,
-            QuicConnCore::new(conn, Arc::new(cfg), None),
+            QuicConnCore::new(conn, Arc::new(cfg), Default::default()),
             Default::default(),
         )
     }

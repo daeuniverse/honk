@@ -577,51 +577,199 @@ async fn udp_exchange_accepts_only_the_reply_matching_the_query() {
     );
 }
 
-/// Build a DNS response carrying one HTTPS (65) answer for the query's
-/// question, with the given priority and `ech` SvcParam (or none).
-fn make_https_response(query: &[u8], priority: u16, ech: Option<&[u8]>, ttl: u32) -> Vec<u8> {
-    let mut resp = query.to_vec();
-    resp[2] = 0x81;
-    resp[3] = 0x80;
-    resp[6] = 0;
-    resp[7] = 1; // ancount = 1
-    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer to question
-    resp.extend_from_slice(&65u16.to_be_bytes()); // TYPE HTTPS
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&ttl.to_be_bytes());
-    let mut rdata = Vec::new();
-    rdata.extend_from_slice(&priority.to_be_bytes());
-    rdata.push(0); // target name = root
-    if let Some(ech) = ech {
-        rdata.extend_from_slice(&5u16.to_be_bytes()); // SvcParam key ech
-        rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
-        rdata.extend_from_slice(ech);
-    }
-    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    resp.extend_from_slice(&rdata);
-    resp
-}
+const ECH_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
+
+use crate::test_support::make_https_response;
 
 #[test]
 fn test_parse_https_rr_ech() {
     let query = build_query("example.com", 65).unwrap();
-    let ech = b"\x00\x01fake-ech-config";
+    let ech = ECH_LIST;
     // ServiceMode (priority >= 1) with an ech param.
     let resp = make_https_response(&query, 1, Some(ech), 300);
     assert_eq!(
-        parse_https_rr_ech(&resp),
+        parse_https_rr_ech(&resp).unwrap(),
         Some((ech.to_vec(), 300)),
         "ServiceMode HTTPS RR with ech param"
     );
 
-    // AliasMode (priority 0) carries no SvcParams — skipped even when
-    // bytes shaped like params follow (they are part of the TargetName).
+    // AliasMode must not supply a configuration.
     let resp = make_https_response(&query, 0, Some(ech), 300);
-    assert_eq!(parse_https_rr_ech(&resp), None);
+    assert_eq!(parse_https_rr_ech(&resp).unwrap(), None);
 
     // ServiceMode without an ech param.
     let resp = make_https_response(&query, 1, None, 300);
-    assert_eq!(parse_https_rr_ech(&resp), None);
+    assert_eq!(parse_https_rr_ech(&resp).unwrap(), None);
+}
+
+#[test]
+fn https_ech_follows_cname_and_selects_lowest_positive_priority() {
+    let query = build_query("example.com", 65).unwrap();
+    let mut response = query.clone();
+    response[2..4].copy_from_slice(&[0x81, 0x80]);
+    response[7] = 6;
+    response.extend_from_slice(&[192, 12, 0, 5, 0, 1, 0, 0, 0, 7, 0, 3, 1, b'B', 0]);
+    for (owner, priority, ech, ttl) in [
+        (b'x', 1, b'x', 1),
+        (b'x', 0, b'z', 1),
+        (b'b', 4, b'a', 2),
+        (b'b', 2, b'b', 9),
+        (b'b', 3, b'c', 1),
+    ] {
+        let mut list = ECH_LIST.to_vec();
+        list[6] = ech;
+        let rr = make_https_response(&query, priority, Some(&list), ttl);
+        response.extend_from_slice(&[1, owner, 0]);
+        response.extend_from_slice(&rr[query.len() + 2..]);
+    }
+    let mut expected = ECH_LIST.to_vec();
+    expected[6] = b'b';
+    assert_eq!(
+        parse_https_rr_ech(&response).unwrap(),
+        Some((expected.clone(), 7))
+    );
+    response[query.len() + 9] = 60;
+    assert_eq!(parse_https_rr_ech(&response).unwrap(), Some((expected, 9)));
+}
+
+#[test]
+fn https_alias_suppresses_service_records_in_either_order() {
+    let query = build_query("owner.test", QTYPE_HTTPS).unwrap();
+    let service = make_https_response(&query, 1, Some(ECH_LIST), 60);
+    let alias = make_https_response(&query, 0, None, 60);
+    for (first, second) in [(&alias, &service), (&service, &alias)] {
+        let mut reply = first.clone();
+        reply[7] = 2;
+        reply.extend_from_slice(&second[query.len()..]);
+        assert_eq!(parse_https_rr_ech(&reply).unwrap(), None);
+    }
+}
+
+#[test]
+fn https_ech_preserves_dns_and_rdata_errors() {
+    let q = build_query("a.test", 65).unwrap();
+    let valid = make_https_response(&q, 1, Some(b"ech"), 1);
+    let mut response = valid.clone();
+    response[3] = 0x83;
+    assert_eq!(parse_https_rr_ech(&response).unwrap(), None);
+    response[3] = 0x82;
+    assert!(parse_https_rr_ech(&response).is_err());
+    for end in 0..valid.len() {
+        assert!(parse_https_rr_ech(&valid[..end]).is_err());
+    }
+    for (offset, byte) in [
+        (2, 0x83),
+        (q.len() + 14, 63),
+        (q.len() + 14, 192),
+        (q.len() + 18, 4),
+        (q.len() + 18, 2),
+    ] {
+        let mut bad = valid.clone();
+        bad[offset] = byte;
+        assert!(parse_https_rr_ech(&bad).is_err(), "{offset} {byte}");
+    }
+}
+
+#[test]
+fn ech_rejects_wrong_question_header_and_cname_cycles_or_overflow() {
+    let q = build_query("a", 65).unwrap();
+    let valid = make_https_response(&q, 1, Some(b"ech"), 1);
+    for (pos, value) in [(2, 1), (2, 0x89), (q.len() - 3, 1), (q.len() - 1, 3)] {
+        let mut bad = valid.clone();
+        bad[pos] = value;
+        assert_eq!(
+            parse_https_rr_ech(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    for (hops, cycle) in [(2, true), (16, false), (17, false)] {
+        let mut response = q.clone();
+        response[2] = 0x81;
+        response[7] = hops;
+        for n in 0..hops {
+            let next = if cycle && n + 1 == hops {
+                b'a'
+            } else {
+                b'b' + n
+            };
+            response.extend_from_slice(&[1, b'a' + n, 0]);
+            response.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 30, 0, 3]);
+            response.extend_from_slice(&[1, next, 0]);
+        }
+        assert_eq!(parse_https_rr_ech(&response).is_err(), cycle || hops > 16);
+    }
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn ech_fallback_keeps_valid_negative_and_last_error_without_system_dns() {
+    if run_global_test_in_child(
+        "bootstrap::tests::ech_fallback_keeps_valid_negative_and_last_error_without_system_dns",
+    ) {
+        return;
+    }
+    let extra = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let extra_addr = extra.local_addr().unwrap();
+    for code in [0, 3] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = spawn_udp_stub(move |q| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut resp = q.to_vec();
+            resp[2] = 0x81;
+            resp[3] = 0x80 | code;
+            vec![resp]
+        })
+        .await;
+        set_global(None);
+        set_fallback_resolvers(vec![server]);
+        let host = format!("no-{code}.test");
+        SYSTEM_NAMESERVER
+            .scope(None, async {
+                for _ in 0..2 {
+                    assert!(
+                        crate::tls::discover_ech_config(&host)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            })
+            .await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "valid negatives must reach cache"
+        );
+        set_global(Some(udp(server)));
+        set_fallback_resolvers(vec![extra_addr]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            SYSTEM_NAMESERVER.scope(Some(udp(extra_addr)), query_ech_config(&host)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            extra.try_recv(&mut [0; 512]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    let failed = spawn_udp_stub(|q| {
+        let mut resp = q.to_vec();
+        resp[2] = 0x81;
+        resp[3] = 0x82;
+        vec![resp]
+    })
+    .await;
+    set_global(None);
+    set_fallback_resolvers(vec![failed]);
+    let error = SYSTEM_NAMESERVER
+        .scope(None, query_ech_config("servfail.test"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("RCODE 2"), "{error:?}");
 }
 
 /// End-to-end: stub UDP DNS server answering HTTPS records with an ech
@@ -631,7 +779,7 @@ async fn test_query_ech_config_via_bootstrap_udp() {
     if run_global_test_in_child("bootstrap::tests::test_query_ech_config_via_bootstrap_udp") {
         return;
     }
-    let ech = b"\x00\x02real-ech-bytes";
+    let ech = ECH_LIST;
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     tokio::spawn(async move {
@@ -772,7 +920,7 @@ async fn network_fallback_supplies_addresses_and_https_records() {
             let ty = qtype(q);
             types.push(ty);
             let answer = if ty == 65 {
-                make_https_response(q, 1, Some(b"ECH"), 97)
+                make_https_response(q, 1, Some(ECH_LIST), 97)
             } else {
                 addr_response(q, &ips)
             };
@@ -784,7 +932,7 @@ async fn network_fallback_supplies_addresses_and_https_records() {
     assert_eq!(resolve("mobile.invalid").await.unwrap(), ips);
     assert_eq!(
         query_ech_config("mobile.invalid").await.unwrap(),
-        Some((b"ECH".to_vec(), 97))
+        Some((ECH_LIST.to_vec(), 97))
     );
     assert_eq!(peer.await.unwrap(), [1, 28, 65]);
     crate::util::protect_tests::install(|_| Err(io::Error::from_raw_os_error(libc::EPERM)));
@@ -964,4 +1112,83 @@ async fn tunnel_family_policy_applies_to_bootstrap_wire_and_node_claims() {
     set_protect_policy(ProtectPolicy::Inactive);
     assert_eq!(resolve("dual.invalid").await.unwrap(), [v6, v4]);
     assert_eq!(udp(server).query("dual.invalid").await.unwrap(), [v4, v6]);
+}
+
+#[test]
+fn https_selects_a_usable_record_over_a_higher_priority_unknown_version() {
+    let q = build_query("owner.test", QTYPE_HTTPS).unwrap();
+    let mut reply = make_https_response(&q, 1, Some(&[0, 4, 0xfe, 14, 0, 0]), 2);
+    assert_eq!(parse_https_rr_ech(&reply).unwrap(), None);
+    reply[7] = 2;
+    reply.extend_from_slice(&make_https_response(&q, 2, Some(ECH_LIST), 71)[q.len()..]);
+    assert_eq!(
+        parse_https_rr_ech(&reply).unwrap(),
+        Some((ECH_LIST.to_vec(), 71))
+    );
+}
+
+#[test]
+fn https_rejects_ambiguous_parameters_and_truncated_alias_targets() {
+    let q = build_query("owner.test", QTYPE_HTTPS).unwrap();
+    let rdlength = q.len() + 10;
+    let mut alias = make_https_response(&q, 0, None, 20);
+    *alias.last_mut().unwrap() = 1;
+    assert!(parse_https_rr_ech(&alias).is_err(), "missing alias label");
+    for key in [5, 4] {
+        let mut reply = make_https_response(&q, 1, Some(ECH_LIST), 20);
+        reply[rdlength + 1] += 4;
+        reply.extend_from_slice(&[0, key, 0, 0]);
+        assert!(parse_https_rr_ech(&reply).is_err(), "key {key}");
+    }
+}
+
+#[test]
+fn https_address_hints_must_contain_whole_addresses() {
+    let query = build_query("owner.test", QTYPE_HTTPS).unwrap();
+    for (key, width) in [(4, 4), (6, 16)] {
+        for len in [0, width - 1, width, width * 2] {
+            let mut reply = make_https_response(&query, 1, Some(ECH_LIST), 60);
+            let rdlength = query.len() + 10;
+            reply[rdlength + 1] += 4 + len;
+            let offset = if key == 4 { rdlength + 5 } else { reply.len() };
+            let mut hint = vec![0, key, 0, len];
+            hint.resize(4 + usize::from(len), 1);
+            reply.splice(offset..offset, hint);
+            let result = parse_https_rr_ech(&reply);
+            if len < width {
+                assert!(result.is_err(), "key {key}, length {len}");
+            } else {
+                assert_eq!(result.unwrap(), Some((ECH_LIST.to_vec(), 60)));
+            }
+        }
+    }
+}
+
+#[test]
+fn bootstrap_validates_all_sections_and_extended_rcode_before_negative_answers() {
+    let mut msg = build_query("owner.test", QTYPE_HTTPS).unwrap();
+    msg[2] = 0x81;
+    for code in [0, 3] {
+        msg[3] = code;
+        for count in [9, 11] {
+            msg[count] = 1;
+            assert!(
+                parse_https_rr_ech(&msg).is_err(),
+                "truncated section {count}"
+            );
+            msg[count] = 0;
+        }
+        assert_eq!(parse_https_rr_ech(&msg).unwrap(), None);
+    }
+    msg[3] = 0;
+    msg[11] = 1;
+    msg.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
+    let err = parse_https_rr_ech(&msg).unwrap_err();
+    assert!(err.to_string().contains("RCODE 16"));
+    let n = msg.len();
+    msg[n - 6] = 0;
+    assert_eq!(parse_https_rr_ech(&msg).unwrap(), None);
+    msg[n - 1] = 1;
+    msg.push(0);
+    assert!(parse_https_rr_ech(&msg).is_err());
 }

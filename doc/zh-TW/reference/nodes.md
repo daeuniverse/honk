@@ -39,9 +39,10 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `sni` | string? | `null` | TLS 伺服器端名稱；非空的 `sni` 與 `peer` 必須一致，未被傳輸層使用的 `host` 作為回退值。 |
 | `tls_alpn` | string[] | `[]` | AnyTLS 與 TCP 傳輸的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名稱。見 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 宣告得出的憑證驗證旁路。見 [`skip_cert_verify`](#skip_cert_verify)。 |
-| `ech_enabled` | bool | `false` | 存在靜態 ECH 設定，或 `ech=1`/`true`。 |
+| `ech_enabled` | bool | `false` | 存在靜態 ECH 設定，或 `ech=1`/`true`/`<domain>`。 |
 | `ech_config` | string? | `null` | 來自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
 | `ech_config_path` | string? | `null` | 結構化 loader 中指向 base64 ECHConfigList 的路徑；不是分享連結查詢參數。 |
+| `ech_query_server_name` | string? | `null` | 動態 ECH 的 HTTPS 記錄查詢名稱。必須設定 `ech_enabled: true`，且不能同時設定靜態清單或路徑。 |
 | `reality_public_key` | string? | `null` | 來自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 來自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 儲存的 `spx`；REALITY 連結預設設為 `/`。 |
@@ -851,9 +852,10 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 | --- | --- |
 | `ech_config=<base64>` / `echconfig=<base64>` | 靜態 ECHConfigList；隱含 `ech_enabled` 且優先 |
 | `ech_config_path` | 結構化 loader 檔案路徑；兩者同時存在時 `ech_config` 優先 |
-| `ech=1` / `ech=true` | 沒有靜態設定時開啟 DNS HTTPS-RR 發現 |
+| `ech=1` / `ech=true` | 沒有靜態設定時開啟 DNS HTTPS-RR 探索 |
+| `ech=<domain>` | `ech=owner.example` 指定查詢 `owner.example` 的 HTTPS 記錄，不變更連線位址、內部 SNI 或憑證驗證名稱。IP 位址仍依 IP SAN 驗證。VMess 使用位址形式的連結匯出此選項。 |
 
-`ech_config` 和 `ech_config_path` 檔案的內容是 Base64 文字，標準或 URL-safe 均可，填充可選；檔案不能是二進位 ECHConfigList。讀取或解碼失敗會使節點被拒絕，不會回退到發現。
+`ech_config` 和 `ech_config_path` 檔案的內容是 Base64 文字，標準或 URL-safe 均可，填充可選；檔案不能是二進位 ECHConfigList。讀取或解碼失敗會使節點被拒絕，不會回退到探索。
 
 清單必須通過結構驗證，Base64 最多 87,384 個字元，解碼後最多 65,537 位元組。只忽略首尾 ASCII 空白，不可混用兩種字母表。
 
@@ -861,9 +863,14 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 - `ech=<base64>` 也能指定靜態清單。空 `ech`、`0` 和 `false` 關閉探索，不支援解析器 URL。
 - 這三個參數值中的 `+` 與 `%2B` 都表示加號，`%20` 表示空格。其他參數值仍按表單解碼。
 
+不支援 TLS 的分享連結（如 SOCKS5、Shadowsocks、WireGuard）拒絕 `ech_config`、`echconfig` 和啟用 ECH 的 `ech` 值。平面結構化設定則依原規則移除不屬於該協定的欄位並發出警告。支援 TLS 但未啟用的明文串流與 REALITY 節點均拒絕明確指定的查詢名稱。指定查詢名稱後不預先連線、保溫或重複使用裸 TCP，仍可重複使用已完成交握的 Trojan 就緒串流。
+
 明文串流不能啟用 ECH。QUIC 與 AnyTLS 即使扁平欄位 `tls` 為假也使用 TLS。REALITY 忽略外部 ECH 檔案，但仍驗證內嵌內容。
 真正的 ECH 遭拒後交握失敗，不降級重試。無法選出支援的設定時，`utls` 傳送 ECH GREASE。
-探索使用引導解析器或系統第一部名稱伺服器，IP 位址略過探索。格式錯誤的回覆視為查無記錄並快取五分鐘，通訊端保護遭拒仍會中止撥號。
+
+查詢名稱至少包含兩個 ASCII 標籤，結尾不能有點。每個標籤由 1–63 個字母、數字或連字號組成，開頭與結尾不能是連字號。總長度不得超過 253 位元組。不接受 IP 字面值、空白、十進位或十六進位數字結尾、解析器 URL 或 `網域名稱+https://…`。匯入時將 ASCII 字母轉為小寫。
+
+`Node::derive_id()` 在 ALPN 衍生後用明確指定的查詢名稱衍生子 UUID，省略時保留原 ID。QUIC 會將不同查詢名稱與預設探索的工作階段票證分開儲存。預設探索使用 TLS 伺服器名稱，盡力模式略過 IP 字面值。明確指定查詢名稱時，撥號時必須已有[直連加密上游](./dns.md#ech-探索ech_upstream)；缺少 `dns.ech_upstream` 時，在 DNS 查詢或傳輸層操作前於本機拒絕，不計為節點故障。
 
 ## WireGuard
 
@@ -937,7 +944,7 @@ honk 依一般方式連線到入口。後續各跳使用前一跳提供的串流
 
 AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。
 
-honk 依一般方式解析入口伺服器。串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
+honk 依一般方式解析入口伺服器。串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。後續跳點拒絕需要 DNS 查詢的 ECH 探索。即使 TLS 伺服器名稱是 IP 字面值，明確指定的查詢名稱仍需 DNS。靜態 ECH 與 REALITY 不需要此查詢。
 
 鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生[鏈 ID](#節點身分)。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。一般節點的 ID 規則維持不變。
 

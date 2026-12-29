@@ -83,11 +83,19 @@ pub(super) fn config(tls: PreparedTls, transport: TransportOptions) -> Arc<QuicC
     Arc::new(QuicClientConfig::new(tls, transport).unwrap())
 }
 pub(super) fn client(cfg: &Arc<QuicClientConfig>) -> QuicConnCore {
+    client_with_discovery(cfg, &Default::default())
+}
+
+pub(super) fn client_with_discovery(
+    cfg: &Arc<QuicClientConfig>,
+    discovery: &crate::tls::EchDiscovery,
+) -> QuicConnCore {
     cfg.connect(
         &quiche::ConnectionId::from_ref(b"client01"),
         CLIENT,
         SERVER,
         None,
+        discovery,
     )
     .unwrap()
 }

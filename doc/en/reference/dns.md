@@ -223,6 +223,7 @@ Without a `cache {}` block, the legacy cache defaults apply, including the 600-s
 | `bind` | Modern / Legacy | `omitted` (`""`) | Optional standalone DNS listener; an empty value disables only this listener. **Restart-required.** See [`bind`](#standalone-listener-bind). |
 | `use_host` | Modern / Legacy | `omitted` (`false`) | Repeatable hosts source: `true` or the path `/etc/hosts` reads standard hosts syntax, and any other path reads an OxiDNS-compatible rule file. See [`use_host`](#hosts-snapshot-use_host). |
 | `client_subnet` | Modern / Legacy | `omitted` (`""`) | Optional EDNS Client Subnet preset for named upstreams: IPv4, IPv4 CIDR, `auto` or `auto(IPv4)`. See [`client_subnet`](#edns-client-subnet-client_subnet). |
+| `ech_upstream` | Modern / Legacy | `omitted` | Direct encrypted DNS upstream for strict ECH discovery. See [ECH discovery](#ech-discovery-ech_upstream). |
 | `upstream { ... }` | Modern / Legacy | `omitted` (`default: 'udp://223.5.5.5:53'`) | Named upstream servers, equivalent to the Clash configuration's `nameserver`; the first explicit block replaces the built-in entry. See [Upstreams](#upstreams). |
 | `routing { ... }` | Modern / Legacy | `omitted` (no rules; request fallback `default`; response fallback `accept`) | Modern Tier 2 flat client rules, or legacy Tier 0/1 `request` and `response` tables; the first matching rule wins. See [Resolver pipelines](#resolver-pipelines) and [DNS routing](#dns-routing). |
 | `resolver { ... }` | **Modern** | `omitted` | Named resolver pipelines usable from Tier 2 rules, Tier 1 `request` rules, and other resolvers. See [Resolver pipelines](#resolver-pipelines). |
@@ -336,6 +337,22 @@ honk never overrides client-supplied ECS, including `/0`. A client query carryin
 - For an eligible named-upstream query without ECS, honk adds the configured option after cache/singleflight admission. It validates any echoed ECS and removes only its injected state before caching or replying.
 - The effective prefix partitions DNS policy identity, so answers cannot cross a changed automatic prefix. `asis` requests remain byte-for-byte unchanged.
 
+## ECH discovery (`ech_upstream`)
+
+Set `ech_upstream: secure` inside `dns { ... }` to require Encrypted Client Hello (ECH) for nodes using dynamic discovery (`ech=1`). Declare `secure: 'https://dns.example/dns-query' -> direct` inside `upstream { ... }`. The same rule applies in Tier 0, 1 and 2, and to the string field `dns.ech_upstream` in structured configuration.
+
+The name is ASCII case-insensitive, nonempty and not a reserved pipeline keyword (`direct`, `reject`, `forward`, etc.). It must select exactly one declared DoH, DoT, DoQ or DoH3 upstream with an explicit `-> direct`, never a `resolver`, implicit route, proxy or plaintext transport. Even in Tier 0, duplicate declarations of the selected name are an error, not a last-declaration override. Configure bootstrap resolution for an upstream hostname and keep a valid client fallback when replacing the built-in `default`.
+
+Internal HTTPS (type 65) lookups go straight to that upstream without ECS. They bypass client rules, including `qtype(https, svcb) -> reject`. The DNS connectors do not discover ECH themselves. A failed lookup or missing, malformed or unselectable list stops the connection before ClientHello. TCP requires TLS 1.3. TCP and QUIC reject a handshake that did not accept ECH, with no plaintext fallback.
+
+With `ech_upstream`, `ech=1` and an IP literal as the effective TLS name cannot supply a DNS owner. Both direct and chained TCP and QUIC dials refuse this locally without falling back to a handshake without ECH. Later hops never issue a local discovery query. For HTTPS records at the final owner, honk chooses the lowest positive priority with a selectable ECH configuration. If any record there has priority zero (AliasMode), honk does not follow the alias or use ECH from that set.
+
+An explicit `ech_query_server_name` (`ech=<domain>`, Clash `query-server-name` or sing-box `query_server_name`) always requires `dns.ech_upstream`. Only the HTTPS record owner changes, not SNI or the certificate name. Imports do not check the current DNS settings. If the active generation has no such upstream, honk refuses a new dial before DNS, TCP, UDP binding or ClientHello. This local capability refusal does not penalize Score or node health.
+
+Omitting `ech_upstream` keeps best-effort bootstrap discovery for `ech=1` only. Static lists do not use this lookup. A cold direct QUIC dial shares one result across addresses and retries; reusing a connection does not trigger discovery. Positive entries follow the shortest CNAME and selected HTTPS record TTL, capped at one day. A zero TTL applies only to the current dial. Only best-effort discovery caches empty or unusable answers for five minutes, never transient DNS failures. Reloading DNS settings or flushing the DNS cache invalidates discovery entries.
+
+An embedded address-only host resolver cannot query HTTPS records, so honk skips best-effort discovery rather than using another network.
+
 ## Upstreams
 
 Each line has the form `name: 'uri'`, optionally followed by `-> node-or-group`:
@@ -351,7 +368,7 @@ Upstream and resolver names are ASCII-lowercased before lookup. The request and 
 
 Whole-config validation checks every effective named request and response rule or fallback against the declarations. It runs at startup and on reload. Parse-only loading APIs accept unresolved names for callers that do not validate the whole configuration. The first explicit `upstream` block replaces the built-in `default`: retain a declaration named `default`, select a declared fallback, or use a terminal request fallback such as `reject` or `asis`. A catch-all request rule does not waive fallback validation.
 
-Later `upstream` blocks append to the first. Without resolver pipelines, a repeated name uses the last declaration. With `resolver`, `node_host`, flat `routing` or `cache {}`, duplicate upstream or resolver names and upstream names that match reserved pipeline keywords are `dns-name-conflict` errors.
+Later `upstream` blocks append to the first. Without resolver pipelines, a repeated name other than the `ech_upstream` target uses the last declaration. With `resolver`, `node_host`, flat `routing` or `cache {}`, duplicate upstream or resolver names and upstream names that match reserved pipeline keywords are `dns-name-conflict` errors.
 
 ### URI schemes and defaults
 
@@ -511,7 +528,7 @@ dns {
 - A claim applies to the hostname. It is not an end-to-end policy for the download destination. A download's preliminary URL lookup for routing is best effort; proxied URL domains are still resolved by the proxy, while that proxy's own node-server lookup obeys the rule. Downloads using an explicit bootstrap resolver bypass the hook.
 - Tags attach to the hostname, not the node. Nodes from different subscriptions that share a hostname share the union of their tags, so the first matching rule picks one upstream for that hostname.
 - A legacy `subtag` rule permits only `qname` companions. All reachable leaf declarations of a `node_host` target must explicitly use `-> direct`. ECS, deadlines, parallel and fallback are allowed; cache, view, hosts, reply and response stages are not.
-- The upstream's own hostname, ECH discovery and the offline `delay` subcommand still use the bootstrap resolver.
+- The upstream's own hostname and the offline `delay` subcommand still use the bootstrap resolver. ECH discovery uses bootstrap only when `ech_upstream` is omitted.
 - A host matching a `use_host` [alias](#hosts-snapshot-use_host) resolves to its target instead. If the alias chain ends at an address entry, it resolves to those addresses. Otherwise it resolves as a node host with that name would: through a `subtag()` rule claiming the target, or else bootstrap. A direct address entry matching the original hostname does not claim it through this hook. An address entry at the end of an alias chain is used. Every claimed lookup, including a local address result or a bootstrap target, obeys DNS runtime admission and cancellation. Once the target/subtag path is selected, its failure is authoritative. A reload that removes the alias before the lookup runs resolves the original host as if it had no alias.
 - Aliases are matched against every hostname that reaches the bootstrap resolver, not only node server hosts. That includes the URL host of a subscription, geodata or external UI download that names no explicit bootstrap resolver. It also includes a SOCKS5 node's UDP relay host, and the bootstrap fallback of health checks, latency tests, connectivity probes and internal name resolution. DNS upstream hostnames and ECH discovery do not reach the hook.
 - Recorded flows show the pinned node-host decision, including indexed misses, aliases and authoritative errors. `bootstrap::query_ech_config` uses the global bootstrap resolver directly, not this table.
