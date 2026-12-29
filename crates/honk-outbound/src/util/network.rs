@@ -113,6 +113,7 @@ fn advance_locked(_transition: parking_lot::RwLockWriteGuard<'_, ()>) -> Network
     let previous = EPOCH
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .expect("network epoch exhausted");
+    crate::tls::invalidate_ech_cache();
     NetworkEpoch(previous + 1)
 }
 

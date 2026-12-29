@@ -47,13 +47,11 @@ pub(super) fn read(value: Value, tls: &mut TlsOptions) -> Result<(), &'static st
         }
         Some(_) => return Err("sing-box ECH config must be a string or string array"),
     };
-    if config.is_none()
-        && query_server_name
-            .as_deref()
-            .is_some_and(|name| !name.trim().is_empty())
-    {
-        return Err("unsupported sing-box ECH query_server_name");
-    }
+    tls.ech_query_server_name = query_server_name
+        .as_deref()
+        .filter(|name| config.is_none() && !name.is_empty())
+        .map(honk_config::node::normalize_ech_query_name)
+        .transpose()?;
     tls.ech_enabled = true;
     tls.ech_config = config;
     Ok(())

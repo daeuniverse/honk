@@ -264,12 +264,25 @@ impl QuicClientConfig {
         connect(&guard.wire)
     }
 
+    pub(in crate::quic) fn check_packet_ech(&self) -> Result<()> {
+        self.session.check_packet_ech()
+    }
+
+    pub(in crate::quic) async fn discover_ech(&self) -> std::io::Result<crate::tls::EchDiscovery> {
+        if let super::tls::EchIntent::Discover(query_name) = &self.session.ech {
+            crate::tls::discover_ech(&self.session.name, query_name.as_deref()).await
+        } else {
+            Ok(Default::default())
+        }
+    }
+
     pub(crate) fn connect(
         self: &Arc<Self>,
         scid: &quiche::ConnectionId<'_>,
         local: SocketAddr,
         peer: SocketAddr,
         packet_mtu: Option<PacketMtu>,
+        discovery: &crate::tls::EchDiscovery,
     ) -> Result<QuicConnCore> {
         let ip = self.session.name.parse().ok();
         let server_name = ip.is_none().then_some(self.session.name.as_str());
@@ -293,8 +306,11 @@ impl QuicClientConfig {
         } else {
             connect(&self.wire.read())?
         };
-        let offered = self.session.before_io(&mut conn, ip)?;
-        let mut core = QuicConnCore::new(conn, self.clone(), offered);
+        let tickets = self
+            .session
+            .before_io(&mut conn, ip, discovery.config.as_deref())?;
+        let mut core = QuicConnCore::new(conn, self.clone(), tickets);
+        core.require_ech = discovery.required;
         if let Some(mtu) = packet_mtu {
             core.max_udp_payload_size = mtu.send;
             core.max_recv_udp_payload_size = mtu.recv;

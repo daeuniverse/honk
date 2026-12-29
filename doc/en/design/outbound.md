@@ -466,7 +466,7 @@ the deadline. Only a matching truncated reply permits TCP with the remaining
 time. Match ID, response bit, opcode and the single question. Accept IN
 addresses only for the queried name or its CNAME chain. After the first
 nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
-the preferred family. HTTPS records for ECH use the same bounded exchange.
+the preferred family. Best-effort HTTPS lookups for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
 `connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6
@@ -497,8 +497,7 @@ replaces PKI.
   classic X25519 shares, Chrome-derived sigalgs/curves/ciphers, brotli
   certificate compression, ALPS-h2, and ECH GREASE. This is protocol emulation,
   not a claim of complete Chrome identity. Per-node ECH uses `ech_config` /
-  `ech_config_path`. Discovery uses DNS HTTPS records and remains best-effort
-  and fail-open; an explicit server ECH rejection fails closed.
+  `ech_config_path`. Dynamic discovery requires ECH when `dns.ech_upstream` is configured. A real ECH rejection fails closed.
   `build_reality_connector(chrome)` replaces PKI with post-handshake ed25519
   authentication in `reality.rs`, permits TLS 1.3 only, and never offers REALITY
   resumption. REALITY necessarily adds ed25519 to the signature list, another
@@ -536,20 +535,14 @@ browser identity.
 ### ECH and certificate pins
 
 TCP and QUIC share a structural check of the list and each known entry before BoringSSL selects a configuration. Unknown versions are skipped by length.
-QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name. IP literals never trigger discovery.
+QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name.
 Offline validation captures only files the active handshake uses. An inline list masks the file; REALITY grants no file access.
 
 A node can provide a static ECHConfigList inline or by file. Invalid explicit
 configuration fails registry construction. A server-side `ECH_REJECTED` is
 fail-closed; offered retry configs are logged but not persisted.
 
-When only ECH discovery is enabled, the connector queries DNS HTTPS records at
-connect time through the bootstrap path. Positive results follow a bounded
-record TTL, and negative results cache for five minutes. Discovery is
-best-effort and fail-open: a lookup failure means no real ECH for that
-connection, while Chrome mode can still send ECH GREASE.
-
-Malformed lists from HTTPS records are cached as misses for 300 seconds. Socket protection refusals propagate instead of falling back.
+Dynamic [ECH discovery](../reference/dns.md#ech-discovery-ech_upstream) queries the TLS name or `ech_query_server_name` without changing TLS identity. An explicit owner requires `dns.ech_upstream` before endpoint I/O. With this encrypted direct leaf, TCP and QUIC require ECH acceptance; later hops refuse discovery even with an IP TLS name, never querying locally. Only default discovery without the leaf uses best-effort bootstrap DNS. Socket protection refusals always propagate.
 
 `pinSHA256` (`tls_pin_sha256`) compares the SHA-256 digest of the leaf certificate and replaces
 both PKI chain validation and hostname validation. An invalid pin fails closed.

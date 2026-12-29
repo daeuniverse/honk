@@ -1,5 +1,6 @@
 use super::*;
 use crate::dns::service::name_resolution::diagnostic::PinnedNameResolver;
+use crate::native_api::diagnostic_dial::ServerPins;
 use crate::observe::catalog::member_id;
 use honk_config::group::GroupPolicy;
 use honk_outbound::runtime::PinnedServers;
@@ -20,7 +21,7 @@ pub(super) struct Candidate {
 pub(super) struct Attempt {
     pub(super) candidate: Candidate,
     pub(super) addr: SocketAddr,
-    pub(super) servers: PinnedServers,
+    pub(super) servers: ServerPins,
 }
 pub(super) struct AddressUnavailable {
     pub(super) rows: Vec<usize>,
@@ -565,7 +566,7 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
             };
             resolve_servers(&context.dns, &mut resolved, entry).await?
         } else {
-            Some(PinnedServers::default())
+            Some(Ok(PinnedServers::default()))
         };
         match (addr, servers) {
             (Some(addr), Some(servers)) => attempts.push(Attempt {
@@ -597,7 +598,7 @@ fn missing_entry() -> ApiError {
 pub(in crate::native_api) async fn physical_server_pins(
     dns: &PinnedNameResolver,
     entry: &Node,
-) -> Result<Option<PinnedServers>, ApiError> {
+) -> Result<Option<ServerPins>, ApiError> {
     resolve_servers(dns, &mut ResolvedHosts::default(), entry).await
 }
 
@@ -605,7 +606,14 @@ async fn resolve_servers(
     dns: &PinnedNameResolver,
     resolved: &mut ResolvedHosts,
     entry: &Node,
-) -> Result<Option<PinnedServers>, ApiError> {
+) -> Result<Option<ServerPins>, ApiError> {
+    if dns.resources.ech_upstream.is_none()
+        && entry
+            .tls()
+            .is_some_and(|tls| tls.ech_query_server_name.is_some())
+    {
+        return Ok(Some(Err(honk_outbound::fault::LocalRefusal::Capability)));
+    }
     let upload = entry.host();
     let upload_ip = resolve_server(dns, resolved, upload).await?;
     let download = entry.xhttp_download().map(|peer| peer.address.as_str());
@@ -627,7 +635,7 @@ async fn resolve_servers(
         }
         None => None,
     };
-    Ok(upload_ip.map(|ip| PinnedServers::new((upload, ip), download_pin)))
+    Ok(upload_ip.map(|ip| Ok(PinnedServers::new((upload, ip), download_pin))))
 }
 
 async fn resolve_destination<'a>(

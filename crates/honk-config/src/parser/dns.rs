@@ -119,6 +119,7 @@ fn raw_fields<'d, 'a>(
             "hosts_file",
             "use_host",
             "client_subnet",
+            "ech_upstream",
             "ipversion_prefer",
             "optimistic_cache",
             "optimistic_cache_ttl",
@@ -131,7 +132,7 @@ fn raw_fields<'d, 'a>(
                 diagnostics,
                 Severity::Warning,
                 "unknown-key",
-                "unknown DNS key ignored; expected bind, use_host, client_subnet, ipversion_prefer, optimistic_cache, optimistic_cache_ttl, optimistic_stale_reply_ttl or max_cache_size",
+                "unknown DNS key ignored; expected bind, use_host, client_subnet, ech_upstream, ipversion_prefer, optimistic_cache, optimistic_cache_ttl, optimistic_stale_reply_ttl or max_cache_size",
             );
             continue;
         }
@@ -141,7 +142,14 @@ fn raw_fields<'d, 'a>(
         if key == "use_host" {
             hosts.push(value);
         }
-        raw.insert(key, value);
+        if raw.insert(key, value).is_some() && key == "ech_upstream" {
+            return Err(dns_error(
+                value,
+                "invalid-ech-upstream",
+                "ech_upstream",
+                "ech_upstream may only be declared once",
+            ));
+        }
     }
     Ok((raw, hosts))
 }
@@ -217,6 +225,15 @@ pub(super) fn parse_section_observed<'d, 'a>(
     }
     for value in hosts {
         crate::dns::push_host_source(&mut cfg.hosts, value.unquote().raw());
+    }
+    if let Some(value) = settings.get("ech_upstream") {
+        cfg.ech_upstream = Some(value.unquote().raw().to_owned());
+        cfg.pipeline_sources.record(
+            crate::dns::pipeline::Place("ech_upstream", None),
+            value.source,
+            value.span,
+            value.source.reference(),
+        );
     }
     if let Some(value) = settings.get("client_subnet") {
         cfg.client_subnet = value.unquote().raw().to_owned();

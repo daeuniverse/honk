@@ -940,3 +940,143 @@ async fn dotted_literal_split_download_reaches_the_pinned_peer_without_dns() {
     drop(plan);
     state.dns.provider().unwrap().shutdown().await;
 }
+
+#[tokio::test]
+async fn missing_ech_skips_physical_pins_for_batch_chain_split_and_exit_ip() {
+    use crate::native_api::exit_ip;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingDns(AtomicUsize);
+    #[async_trait::async_trait]
+    impl WireFixture for CountingDns {
+        async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let (_, qtype) = parse_dns_question(query).unwrap();
+            Ok(address_reply(query, qtype, LIVE.into()))
+        }
+    }
+    #[async_trait::async_trait]
+    impl RuntimeTransport for CountingDns {
+        async fn close(&self) {}
+    }
+    let (mut config, _, _) = split_config(ENTRY, 443, DOWNLOAD, 8443);
+    config.nodes.pop();
+    let mut split = config.nodes.remove(0);
+    let tls = split.tls_mut().unwrap();
+    tls.enabled = true;
+    tls.ech_enabled = true;
+    tls.ech_query_server_name = Some("owner.test".into());
+    split.id = split.derive_id();
+    let node =
+        Node::from_share_link("trojan://p@plain-entry.test:443?ech=owner.test#entry").unwrap();
+    let via = Node::chain_from_nodes("via", &[&node, &config.nodes[0]]).unwrap();
+    let ids = [node.id, via.id, split.id];
+    config.nodes.extend([node, via, split]);
+    config.global.tcp_check_url = vec!["http://127.0.0.1:8080/check".into()];
+    config.global.udp_check_dns = Some(vec!["127.0.0.1:53".into()]);
+    let (mut state, _control) = state_with_control(config).await;
+    let queries = Arc::new(CountingDns(AtomicUsize::new(0)));
+    // Retiring the plane's initial DNS runtime would also retire its outbound registry.
+    state.dns = DnsService::with_provider(Arc::new(DnsServiceProvider::new(dns_runtime(
+        0,
+        queries.clone(),
+        &Default::default(),
+    ))));
+    let state = Arc::new(state);
+    let capture_ipv4 = async |target, kind: &str, transport| {
+        let input = request(target, kind, transport, "ipv4");
+        capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap()
+    };
+    let one = json!({"type":"node", "node_id":ids[0]});
+    for (kind, transport, target) in [
+        (
+            "http",
+            json!(["tcp"]),
+            json!({"type":"nodes", "node_ids":ids}),
+        ),
+        ("dns", json!(["tcp", "udp"]), one.clone()),
+    ] {
+        let plan = capture_ipv4(target, kind, transport).await;
+        let mut prepared = tokio::time::timeout(TIMEOUT, prepare(plan))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.attempts.len(), if kind == "http" { 3 } else { 2 });
+        let (_stop, receiver) = watch::channel(false);
+        execute(&state, &mut prepared, Instant::now() + TIMEOUT, receiver)
+            .await
+            .unwrap();
+        for row in &prepared.result.results {
+            assert_eq!(row.error, Some("local_refusal"));
+            assert!(!row.health_updated);
+            assert!(row.latency_ms.is_none());
+        }
+        assert_eq!(
+            queries.0.load(Ordering::SeqCst),
+            0,
+            "queried a refused entry or split peer"
+        );
+    }
+    let listener = TcpListener::bind((LIVE, 0)).await.unwrap();
+    let _tls = exit_ip::tests::tls(&state, [listener.local_addr().unwrap(); 2], TIMEOUT);
+    let input = Request::builder()
+        .method("POST")
+        .uri(exit_ip::PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"target":one,"ip_version":"ipv4"}).to_string(),
+        ))
+        .unwrap();
+    let result = body(
+        tokio::time::timeout(
+            TIMEOUT,
+            exit_ip::serve(state.clone(), input, &RequestId("ech".into())),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(result["ipv4"]["error"], "local_refusal", "{result}");
+    assert_eq!(queries.0.load(Ordering::SeqCst), 0);
+
+    let mixed = capture_ipv4(
+        json!({"type":"nodes","node_ids":[ids[0],honk_config::config::DIRECT_NODE_ID]}),
+        "http",
+        json!(["tcp"]),
+    )
+    .await;
+    let mixed = prepare(mixed).await.unwrap();
+    assert_eq!(mixed.attempts.len(), 2);
+    assert_eq!(
+        mixed.attempts.iter().filter(|a| a.servers.is_ok()).count(),
+        1
+    );
+    assert_eq!(queries.0.load(Ordering::SeqCst), 0);
+    let raw = capture_ipv4(one, "tcp_connect", json!(["tcp"])).await;
+    assert_eq!(prepare(raw).await.unwrap().attempts.len(), 1);
+    assert!(
+        queries.0.swap(0, Ordering::SeqCst) > 0,
+        "raw TCP must still resolve"
+    );
+    let dns = honk_config::parser::parse_dae_config(
+        "dns {\n ech_upstream: default\n upstream { default: 'tls://127.0.0.1' -> direct }\n}",
+    )
+    .unwrap()
+    .dns;
+    publish_dns(&state, queries.clone(), &dns);
+    let batch = capture_ipv4(
+        json!({"type":"nodes","node_ids":ids}),
+        "http",
+        json!(["tcp"]),
+    )
+    .await;
+    let prepared = prepare(batch).await.unwrap();
+    assert_eq!(prepared.attempts.len(), 3);
+    assert!(prepared.attempts.iter().all(|a| a.servers.is_ok()));
+    assert!(
+        queries.0.load(Ordering::SeqCst) >= 3,
+        "entry, upload and download should be pinned"
+    );
+}

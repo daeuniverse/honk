@@ -40,6 +40,8 @@ struct OperationToken {
 #[error("DNS operation cancelled by cache flush at generation {generation}")]
 struct OperationCancelled {
     generation: u64,
+    #[source]
+    reason: honk_outbound::proxy::PacketRejection,
 }
 
 impl OperationToken {
@@ -47,10 +49,12 @@ impl OperationToken {
         &mut self,
         operation: impl Future<Output = T>,
     ) -> Result<T, OperationCancelled> {
+        let cancelled = OperationCancelled {
+            generation: self.generation,
+            reason: honk_outbound::proxy::PacketRejection::Cancelled,
+        };
         if *self.updates.borrow() != self.generation {
-            return Err(OperationCancelled {
-                generation: self.generation,
-            });
+            return Err(cancelled);
         }
         tokio::pin!(operation);
         // Operation first avoids a watch waiter per ready query; a flush
@@ -59,13 +63,9 @@ impl OperationToken {
             biased;
             result = &mut operation => match self.updates.has_changed() {
                 Ok(false) => Ok(result),
-                Ok(true) | Err(_) => Err(OperationCancelled {
-                    generation: self.generation,
-                }),
+                Ok(true) | Err(_) => Err(cancelled),
             },
-            _ = self.updates.changed() => Err(OperationCancelled {
-                generation: self.generation,
-            }),
+            _ = self.updates.changed() => Err(cancelled),
         }
     }
 }
@@ -221,5 +221,48 @@ impl DnsService {
             generation,
             updates,
         }
+    }
+}
+
+impl honk_outbound::bootstrap::EchResolver for DnsService {
+    fn required(&self) -> std::io::Result<bool> {
+        match self.backend.as_ref() {
+            DnsServiceBackend::Runtime(provider) => {
+                provider.ech_required().map_err(std::io::Error::other)
+            }
+            DnsServiceBackend::Standalone(resources) => Ok(resources.ech_upstream.is_some()),
+        }
+    }
+
+    fn lookup(&self, host: &str) -> std::io::Result<Option<honk_outbound::bootstrap::EchLookup>> {
+        use std::io;
+
+        let mut operation = self.operation();
+        let (lease, resources) = match self.backend.as_ref() {
+            DnsServiceBackend::Runtime(provider) => {
+                let Some(lease) = provider.try_acquire_ech().map_err(io::Error::other)? else {
+                    return Ok(None);
+                };
+                let resources = lease.runtime().resources().clone();
+                (Some(lease), resources)
+            }
+            DnsServiceBackend::Standalone(resources) if resources.ech_upstream.is_some() => {
+                (None, Arc::clone(resources))
+            }
+            DnsServiceBackend::Standalone(_) => return Ok(None),
+        };
+        let observer = self.observer.clone();
+        let host =
+            honk_config::node::ech_discovery_name(host).ok_or(io::ErrorKind::InvalidInput)?;
+        let name = name_resolution::normalize_domain(host)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(Some(Box::pin(async move {
+            let exchange = std::pin::pin!(resources.exchange_ech(&name));
+            operation
+                .run(observer.run(lease.as_ref(), exchange))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?
+        })))
     }
 }

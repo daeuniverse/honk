@@ -698,3 +698,82 @@ fn vmess_uot_identity_wire_and_chain_edges() {
     }
     assert_eq!(ids.len(), 3);
 }
+
+#[test]
+fn explicit_ech_owner_derives_a_child_after_alpn_only_when_present() {
+    let mut n =
+        Node::from_share_link("trojan://p@edge.example:443?ech=1&sni=127.0.0.1#name").unwrap();
+    let legacy = uuid::Uuid::new_v5(&NODE_ID_NAMESPACE, n.identity_material().as_bytes());
+    assert_eq!(n.id, legacy);
+    assert!(n.ech_query_name().is_none());
+    assert!(n.supports_tunneled_dial());
+    for alpn in [vec![], vec!["h2".to_string()]] {
+        n.tls_mut().unwrap().alpn = alpn.clone();
+        let parent = if alpn.is_empty() {
+            legacy
+        } else {
+            uuid::Uuid::new_v5(&legacy, br#"["tls-alpn",["h2"]]"#)
+        };
+        assert_eq!(n.derive_id(), parent);
+        let mut ids = std::collections::HashSet::new();
+        for name in ["one.test", "two.test"] {
+            n.tls_mut().unwrap().ech_query_server_name = Some(name.into());
+            n.validate().unwrap();
+            assert_ne!(
+                n.derive_id(),
+                parent,
+                "explicit query owner must change identity"
+            );
+            assert!(ids.insert(n.derive_id()));
+            assert_eq!(n.ech_query_name().as_deref(), Some(name));
+            assert_eq!(n.tls_server_name(), "127.0.0.1");
+            assert!(!n.supports_tunneled_dial());
+            assert!(!n.supports_tunneled_udp());
+        }
+        n.tls_mut().unwrap().ech_query_server_name = None;
+        assert_eq!(n.derive_id(), parent);
+    }
+}
+
+#[test]
+fn explicit_ech_owner_rejects_noncanonical_or_conflicting_nodes() {
+    let original = Node::from_share_link("trojan://p@edge.example:443?ech=owner.test").unwrap();
+    for bad in [
+        "",
+        " ",
+        "One.test",
+        "one.test.",
+        "a..test",
+        "test",
+        "1.2.3.4",
+        "a.0x42",
+        "a.12",
+        "_a.test",
+        "-a.test",
+        "a-.test",
+        "a.test ",
+        "a.b/",
+        "a.中",
+    ] {
+        let mut n = original.clone();
+        n.tls_mut().unwrap().ech_query_server_name = Some(bad.into());
+        assert!(n.validate().is_err(), "{bad}");
+    }
+    for mutate in [0, 1, 2, 3, 4] {
+        let mut n = original.clone();
+        let t = n.tls_mut().unwrap();
+        match mutate {
+            0 => t.enabled = false,
+            1 => t.reality_public_key = Some("key".into()),
+            2 => t.ech_enabled = false,
+            3 => t.ech_config = Some("ABb+DQASAQAgAAKquwAEAAEAASABYQAA".into()),
+            _ => t.ech_config_path = Some("test".into()),
+        }
+        assert!(n.validate().is_err());
+        assert!(n.ech_query_name().is_none());
+    }
+    let default =
+        Node::from_share_link("trojan://p@edge.example:443?type=ws&host=ws.example%3A8443&ech=1")
+            .unwrap();
+    assert_eq!(default.ech_query_name().as_deref(), Some("ws.example"));
+}

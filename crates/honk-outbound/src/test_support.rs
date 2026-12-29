@@ -317,3 +317,67 @@ pub(crate) async fn assert_legacy_bulk_echo<S: AsyncRead + AsyncWrite + Unpin + 
     let expected: Vec<u8> = payload.iter().map(|b| b.to_ascii_uppercase()).collect();
     assert_eq!(received, expected);
 }
+
+pub(crate) fn forbid_ech_lookup(message: &'static str) {
+    struct Forbidden(&'static str);
+    impl crate::bootstrap::EchResolver for Forbidden {
+        fn lookup(&self, _: &str) -> std::io::Result<Option<crate::bootstrap::EchLookup>> {
+            panic!("{}", self.0)
+        }
+    }
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(Forbidden(message))));
+}
+
+/// Build a DNS response carrying one HTTPS (65) answer for the query's
+/// question, with the given priority and `ech` SvcParam (or none).
+pub(crate) fn make_https_response(
+    query: &[u8],
+    priority: u16,
+    ech: Option<&[u8]>,
+    ttl: u32,
+) -> Vec<u8> {
+    let mut resp = query.to_vec();
+    resp[2..4].copy_from_slice(&[0x81, 0x80]);
+    resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&[0xc0, 0x0c, 0, 65, 0, 1]); // question owner, HTTPS, IN
+    resp.extend_from_slice(&ttl.to_be_bytes());
+    let mut rdata = priority.to_be_bytes().to_vec();
+    rdata.push(0); // target name = root
+    if let Some(ech) = ech {
+        rdata.extend_from_slice(&5u16.to_be_bytes()); // SvcParam key ech
+        rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(ech);
+    }
+    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    resp.extend_from_slice(&rdata);
+    resp
+}
+
+pub(crate) fn assert_ech_capability_refusal(error: &anyhow::Error) {
+    use crate::fault::{FaultOrigin, FaultPhase, HealthEffect, LocalRefusal, local_refusal};
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("ECH query_server_name requires dns.ech_upstream"),
+        "{message}"
+    );
+    assert_eq!(
+        local_refusal(error.as_ref()),
+        Some(LocalRefusal::Capability)
+    );
+    let origin = FaultOrigin::from_error(error, FaultPhase::PreSetup);
+    assert_eq!(
+        origin,
+        FaultOrigin::LocalRefusal {
+            kind: LocalRefusal::Capability
+        }
+    );
+    assert_eq!(
+        origin.to_score_outcome(),
+        crate::group::ScoreOutcome::Rejected
+    );
+    assert_eq!(origin.bare_health_effect(), HealthEffect::None);
+    assert_eq!(
+        crate::proxy::dial_failure_scope(error.as_ref()),
+        crate::proxy::DialFailureScope::LocalRejection
+    );
+}

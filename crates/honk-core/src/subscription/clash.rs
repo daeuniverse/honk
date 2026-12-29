@@ -561,13 +561,14 @@ fn apply_ech(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
     }
     let text = |key| match yaml_value(opts, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
         _ => Err("Clash ECH setting must be a string"),
     };
-    let config = text("config")?;
-    if text("query-server-name")?.is_some() && config.is_none() {
-        return Err("unsupported Clash ech-opts query-server-name");
-    }
+    let config = text("config")?.map(str::trim).filter(|s| !s.is_empty());
+    tls.ech_query_server_name = text("query-server-name")?
+        .filter(|name| config.is_none() && !name.is_empty())
+        .map(honk_config::node::normalize_ech_query_name)
+        .transpose()?;
     tls.ech_enabled = true;
     tls.ech_config = config.map(str::to_owned);
     Ok(())

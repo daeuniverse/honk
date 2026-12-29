@@ -58,6 +58,9 @@ struct Check<'a, F> {
 
 impl DnsConfig {
     pub(crate) fn fold_upstream_names(&mut self) {
+        if let Some(name) = &mut self.ech_upstream {
+            name.make_ascii_lowercase();
+        }
         let mixed = |name: &str| name.bytes().any(|b| b.is_ascii_uppercase());
         if !self.upstream.iter().any(|u| mixed(&u.name)) {
             return;
@@ -111,6 +114,50 @@ impl DnsConfig {
         bootstrap: bool,
         warn: impl FnMut(DetailedDiagnostic),
     ) -> Result<()> {
+        if let Some(name) = &self.ech_upstream {
+            let invalid = |reason| {
+                Place("ech_upstream", None).error(self, source, "invalid-ech-upstream", reason)
+            };
+            if name.trim().is_empty() {
+                return Err(invalid("the ECH upstream name must not be empty"));
+            }
+            if RESERVED.iter().any(|word| word.eq_ignore_ascii_case(name)) {
+                return Err(invalid("the ECH upstream name is reserved"));
+            }
+            let mut matching = self
+                .upstream
+                .iter()
+                .filter(|up| up.name.eq_ignore_ascii_case(name));
+            let Some(up) = matching.next() else {
+                return Err(invalid(
+                    "ECH discovery requires a declared DNS upstream, not a resolver pipeline",
+                ));
+            };
+            if up.name != *name
+                || matching.next().is_some()
+                || self
+                    .resolver
+                    .as_ref()
+                    .is_some_and(|r| r.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+            {
+                return Err(invalid(
+                    "ECH discovery requires one uniquely named upstream matching the configured name",
+                ));
+            }
+            if !up
+                .outbound
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("direct"))
+            {
+                return Err(invalid("the ECH upstream must explicitly select direct"));
+            }
+            if !matches!(
+                up.protocol,
+                DnsProtocol::Https | DnsProtocol::Tls | DnsProtocol::Quic | DnsProtocol::H3
+            ) {
+                return Err(invalid("the ECH upstream must use HTTPS, TLS, QUIC or H3"));
+            }
+        }
         if self.pipeline_field().is_none() {
             if let Some((first, later)) = self.pipeline_sources.folded_conflict {
                 self.validate_node_host_rules_detailed(source)?;

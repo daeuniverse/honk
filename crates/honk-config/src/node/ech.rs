@@ -72,6 +72,16 @@ fn decode_ech_config_list(encoded: &str) -> Result<Vec<u8>, &'static str> {
 /// for forward compatibility, non-empty `public_name` values are not LDH-checked,
 /// and mandatory high-bit extensions are accepted structurally.
 pub fn validate_ech_config_list(bytes: &[u8]) -> Result<(), &'static str> {
+    check_list(bytes).map(|_| ())
+}
+
+/// Whether a structurally valid list offers a supported v13 configuration for strict discovery.
+pub fn has_selectable_ech_v13(bytes: &[u8]) -> bool {
+    check_list(bytes).unwrap_or(false)
+}
+
+fn check_list(bytes: &[u8]) -> Result<bool, &'static str> {
+    let mut selectable = false;
     let mut cursor = bytes;
     let mut list = read_u16_prefixed(&mut cursor).ok_or("truncated ECHConfigList outer length")?;
     if !cursor.is_empty() {
@@ -84,10 +94,10 @@ pub fn validate_ech_config_list(bytes: &[u8]) -> Result<(), &'static str> {
         let version = read_u16(&mut list).ok_or("truncated ECHConfigList entry version")?;
         let contents = read_u16_prefixed(&mut list).ok_or("truncated ECHConfigList entry")?;
         if version == ECH_CONFIG_VERSION_V13 {
-            validate_ech_config_contents(contents)?;
+            selectable |= validate_ech_config_contents(contents)?;
         }
     }
-    Ok(())
+    Ok(selectable)
 }
 
 /// Decode a Base64 `ECHConfigList` and validate its RFC 9849 wire structure.
@@ -97,9 +107,9 @@ pub fn decode_and_validate_ech_config_list(encoded: &str) -> Result<Vec<u8>, &'s
     Ok(bytes)
 }
 
-fn validate_ech_config_contents(mut contents: &[u8]) -> Result<(), &'static str> {
+fn validate_ech_config_contents(mut contents: &[u8]) -> Result<bool, &'static str> {
     read_u8(&mut contents).ok_or("truncated ECHConfig config_id")?;
-    read_u16(&mut contents).ok_or("truncated ECHConfig kem_id")?;
+    let kem = read_u16(&mut contents).ok_or("truncated ECHConfig kem_id")?;
     let public_key = read_u16_prefixed(&mut contents).ok_or("truncated ECHConfig public_key")?;
     if public_key.is_empty() {
         return Err("invalid ECHConfig: empty public_key");
@@ -117,11 +127,52 @@ fn validate_ech_config_contents(mut contents: &[u8]) -> Result<(), &'static str>
     if !contents.is_empty() {
         return Err("invalid ECHConfig: trailing bytes in contents");
     }
+    let mut mandatory = false;
     while !exts.is_empty() {
-        read_u16(&mut exts).ok_or("truncated ECHConfig extension type")?;
+        let kind = read_u16(&mut exts).ok_or("truncated ECHConfig extension type")?;
+        mandatory |= kind & 0x8000 != 0;
         read_u16_prefixed(&mut exts).ok_or("truncated ECHConfig extension body")?;
     }
-    Ok(())
+    Ok(!mandatory
+        && valid_public_name(public_name)
+        && kem == 0x0020
+        && public_key.len() == 32
+        && suites
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|s| matches!(s, [0, 1, 0, 1..=3])))
+}
+
+// Match BoringSSL's LDH and numeric-ending checks without narrowing structural validation.
+fn valid_public_name(name: &[u8]) -> bool {
+    if name.len() > 253
+        || !name.split(|&b| b == b'.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with(b"-")
+                && !label.ends_with(b"-")
+                && label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+    {
+        return false;
+    }
+    let last = name.rsplit(|&b| b == b'.').next().unwrap();
+    !last.iter().all(u8::is_ascii_digit)
+        && !matches!(last, [b'0', b'x' | b'X', rest @ ..] if rest.iter().all(u8::is_ascii_hexdigit))
+}
+
+pub(super) fn valid_query_name(name: &str) -> bool {
+    name.contains('.') && valid_public_name(name.as_bytes())
+}
+
+/// Validate a multi-label ECH query owner without accepting URLs, IPs or surrounding whitespace.
+pub fn normalize_ech_query_name(name: &str) -> Result<String, &'static str> {
+    if !valid_query_name(name) {
+        return Err("ECH query server name must be a multi-label ASCII DNS name");
+    }
+    Ok(name.to_ascii_lowercase())
 }
 
 fn read_u8(input: &mut &[u8]) -> Option<u8> {
@@ -163,6 +214,71 @@ pub fn ech_discovery_name(server_name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectable_ech_requires_a_supported_entry_in_a_valid_list() {
+        let valid = decode_and_validate_ech_config_list(
+            "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==",
+        ).unwrap();
+        for (i, byte, accepted) in [
+            (3, 14, false),
+            (8, 33, false),
+            (46, 2, false),
+            (48, 1, true),
+            (48, 2, true),
+            (48, 3, true),
+            (48, 4, false),
+        ] {
+            let mut changed = valid.clone();
+            changed[i] = byte;
+            validate_ech_config_list(&changed).unwrap();
+            assert_eq!(has_selectable_ech_v13(&changed), accepted, "{i}: {byte}");
+        }
+        let mut list = valid.clone();
+        list[1] += 4;
+        list[5] += 4;
+        *list.last_mut().unwrap() = 4;
+        list.extend_from_slice(&[0x80, 1, 0, 0]);
+        validate_ech_config_list(&list).unwrap();
+        assert!(!has_selectable_ech_v13(&list));
+        list[1] += valid.len() as u8 - 2;
+        list.extend_from_slice(&valid[2..]);
+        assert!(has_selectable_ech_v13(&list));
+        list.push(0);
+        assert!(!has_selectable_ech_v13(&list));
+        assert!(!has_selectable_ech_v13(
+            &decode_and_validate_ech_config_list("ABb+DQASAQAgAAKquwAEAAEAASABYQAA").unwrap()
+        ));
+    }
+
+    #[test]
+    fn ech_public_name_requires_ldh_and_a_non_numeric_final_label() {
+        for name in [
+            "",
+            "_ech.test",
+            "bad..test",
+            ".test",
+            "test.",
+            "-bad.test",
+            "a-.test",
+            "127.0.0.1",
+            "[::1]",
+            "test.123",
+            "test.0xFf",
+            "test.0X",
+            "tést.com",
+        ] {
+            assert!(!valid_public_name(name.as_bytes()), "{name}");
+        }
+        assert!(valid_public_name(b"xn--e1a.123.Ex-Ample"));
+        assert!(!valid_public_name(&[b'a'; 64]));
+        let mut name = format!("{}{}", "a".repeat(63) + ".", "b.".repeat(94));
+        name.push('c');
+        assert_eq!(name.len(), 253);
+        assert!(valid_public_name(name.as_bytes()));
+        name.push('d');
+        assert!(!valid_public_name(name.as_bytes()));
+    }
 
     #[test]
     fn ech_wire_lengths_and_vectors() {

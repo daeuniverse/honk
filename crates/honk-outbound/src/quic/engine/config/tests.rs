@@ -17,6 +17,7 @@ fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<PacketMtu>) -> u64
             CLIENT,
             SERVER,
             packet_mtu,
+            &Default::default(),
         )
         .unwrap();
     let mut pipe = Pipe::with_client(client, &mut Peer::new());
@@ -121,6 +122,7 @@ fn explicit_budget_limits_both_directions_and_salt_fits() {
                     CLIENT,
                     SERVER,
                     cfg.wire_budget.map(PacketMtu::symmetric),
+                    &Default::default(),
                 )
                 .err()
                 .expect("raw packet budget must reject an undersized Initial");

@@ -20,7 +20,7 @@ fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
     let mut peer = Peer::new();
     peer.config.set_initial_max_streams_bidi(4);
     let mut first = Pipe::new(&cfg, &mut peer);
-    assert!(first.client.offered_ticket.is_none());
+    assert!(first.client.tickets.offered.is_none());
     first.deliver_to_server();
     first.deliver_to_client(1500);
     first.deliver_to_server();
@@ -58,7 +58,7 @@ fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
     assert_eq!(first.client.conn.peer_streams_left_bidi(), 4);
     peer.config.set_initial_max_streams_bidi(1);
     let mut second = Pipe::new(&cfg, &mut peer);
-    assert_eq!(second.client.offered_ticket, tickets.last().cloned());
+    assert_eq!(second.client.tickets.offered, tickets.last().cloned());
     second.handshake().unwrap();
     let hs = second.client.handshake_data().unwrap();
     assert!(hs.session_reused && !hs.early_data_accepted && second.server.is_resumed());
@@ -114,7 +114,7 @@ fn verification_policy_and_pin_never_share_resumption() {
         Default::default(),
     );
     let mut verify = Pipe::new(&strict, &mut peer);
-    assert!(verify.client.offered_ticket.is_none());
+    assert!(verify.client.tickets.offered.is_none());
     assert!(matches!(
         verify.handshake(),
         Err(ConnectionError::TlsAlert(_))
@@ -132,7 +132,7 @@ fn verification_policy_and_pin_never_share_resumption() {
             Default::default(),
         );
         let mut p = Pipe::new(&cfg, &mut peer);
-        assert!(p.client.offered_ticket.is_none());
+        assert!(p.client.tickets.offered.is_none());
         if pass {
             p.handshake().unwrap();
             p.turn();
@@ -156,7 +156,7 @@ fn rejected_cached_ticket_falls_back_to_verified_1rtt() {
         TICKETS.lock().insert(Arc::clone(&key), Bytes::new());
 
         let mut pipe = Pipe::new(&config(policy, Default::default()), &mut peer);
-        assert!(pipe.client.offered_ticket.is_none());
+        assert!(pipe.client.tickets.offered.is_none());
         assert!(TICKETS.lock().get(&key).is_none());
         if valid {
             pipe.handshake().unwrap();
@@ -182,7 +182,7 @@ fn failed_handshake_evicts_only_the_session_it_offered() {
     let key = cfg.session.ticket_key.as_ref().unwrap();
     let mut stale = Pipe::new(&cfg, &mut peer);
     let mut rejected = Pipe::new(&cfg, &mut peer);
-    let old = stale.client.offered_ticket.clone().unwrap();
+    let old = stale.client.tickets.offered.clone().unwrap();
     rejected
         .client
         .carrier_lost(std::io::Error::other("handshake carrier lost"))
@@ -276,10 +276,11 @@ fn check_sans(cases: &[(&str, &str, bool)]) {
                     CLIENT,
                     SERVER,
                     chrome.then_some(super::super::config::PacketMtu::symmetric(1200)),
+                    &Default::default(),
                 )
                 .unwrap();
             let mut pipe = Pipe::with_client(conn, &mut peer);
-            assert!(pipe.client.offered_ticket.is_none());
+            assert!(pipe.client.tickets.offered.is_none());
             let result = pipe.handshake();
             let dns = name.parse::<std::net::IpAddr>().is_err();
             assert_eq!(
@@ -296,8 +297,8 @@ fn check_sans(cases: &[(&str, &str, bool)]) {
     }
 }
 
-#[tokio::test]
-async fn ipv6_share_links_use_effective_quic_name_without_rewriting_identity() {
+#[test]
+fn ipv6_share_links_use_effective_quic_name_without_rewriting_identity() {
     use honk_config::node::Node;
     let uuid = "00000000-0000-4000-8000-000000000001";
     for scheme in [
@@ -313,7 +314,7 @@ async fn ipv6_share_links_use_effective_quic_name_without_rewriting_identity() {
             let node =
                 Node::from_share_link(&format!("{scheme}@[2001:db8::1]:443/{query}")).unwrap();
             let identity = node.derive_id();
-            let t = PreparedTls::for_node(&node, &[b"h3"]).await.unwrap();
+            let t = PreparedTls::for_node(&node, &[b"h3"]).unwrap();
             assert_eq!(t.session.name, expected, "{scheme} {query}");
             assert_eq!(node.host(), "[2001:db8::1]");
             assert_eq!(node.derive_id(), identity);
@@ -330,8 +331,8 @@ fn invalid_names() -> [String; 4] {
     ]
 }
 
-#[tokio::test]
-async fn invalid_quic_names_rejected_for_nodes_even_with_skip_or_pin() {
+#[test]
+fn invalid_quic_names_rejected_for_nodes_even_with_skip_or_pin() {
     use honk_config::node::Node;
     let mut node = Node::from_share_link("hysteria2://secret@127.0.0.1:443/").unwrap();
     for name in invalid_names() {
@@ -341,7 +342,6 @@ async fn invalid_quic_names_rejected_for_nodes_even_with_skip_or_pin() {
             options.skip_cert_verify = skip;
             options.pin_sha256 = pin;
             let err = PreparedTls::for_node(&node, &[b"h3"])
-                .await
                 .err()
                 .expect("bad node name");
             assert_eq!(err.to_string(), "invalid QUIC TLS server name");
@@ -384,6 +384,116 @@ fn unknown_ca_flushes_typed_transport_close_to_peer() {
         ConnectionError::from(close),
         ConnectionError::TlsAlert(48)
     ));
+}
+
+fn ech_peer(name: &str) -> Peer {
+    use boring::{hpke::HpkeKey, ssl::SslEchKeys};
+    Peer::with_sans(&[name], |builder| {
+        let key = HpkeKey::dhkem_p256_sha256(include_bytes!("../../../../tests/fixtures/echkey"))
+            .unwrap();
+        let mut keys = SslEchKeys::builder().unwrap();
+        keys.add_key(
+            true,
+            include_bytes!("../../../../tests/fixtures/echconfig"),
+            key,
+        )
+        .unwrap();
+        builder.set_ech_keys(&keys.build()).unwrap();
+    })
+}
+
+#[test]
+fn quic_tickets_are_isolated_in_both_directions_across_ech_dials() {
+    let mut peer = ech_peer("localhost");
+    let mut node = honk_config::node::Node::from_share_link(
+        "hy2://p@ticket-isolation.test:443?ech=1&sni=localhost",
+    )
+    .unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    let cfg = config(
+        PreparedTls::for_node(&node, &[b"h3"]).unwrap(),
+        Default::default(),
+    );
+    let dial = |ech: bool| {
+        let discovery = crate::tls::EchDiscovery {
+            config: ech.then(|| {
+                Arc::from(include_bytes!("../../../../tests/fixtures/echconfiglist").as_slice())
+            }),
+            required: ech,
+        };
+        client_with_discovery(&cfg, &discovery)
+    };
+    let first = dial(false);
+    assert!(first.tickets.offered.is_none());
+    let plain_key = first.tickets.key.clone().unwrap();
+    Pipe::with_client(first, &mut peer).handshake().unwrap();
+    let plain_ticket = TICKETS.lock().get(&plain_key).unwrap();
+    let encrypted = dial(true);
+    assert!(
+        encrypted.tickets.offered.is_none(),
+        "plain ticket offered on ECH dial"
+    );
+    let ech_key = encrypted.tickets.key.clone().unwrap();
+    let mut rejected = Pipe::with_client(dial(true), &mut Peer::new());
+    assert!(
+        rejected.handshake().is_err(),
+        "a peer without ECH keys cannot complete a strict dial"
+    );
+    assert!(TICKETS.lock().get(&ech_key).is_none());
+    let mut pipe = Pipe::with_client(encrypted, &mut peer);
+    pipe.handshake().unwrap();
+    assert!(pipe.client.conn.as_mut().ech_accepted());
+    let encrypted_ticket = TICKETS.lock().get(&ech_key).unwrap();
+    assert_ne!(plain_ticket, encrypted_ticket);
+    assert_eq!(
+        dial(false).tickets.offered,
+        Some(plain_ticket),
+        "ECH ticket crossed into plain dial"
+    );
+    assert_eq!(dial(true).tickets.offered, Some(encrypted_ticket));
+}
+
+#[test]
+fn strict_ech_rejects_a_completed_plain_handshake_before_ticket_publication() {
+    let cfg = config(
+        tls("strict-ech-rejection", "localhost", skip()),
+        Default::default(),
+    );
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    let mut pipe = Pipe::new(&cfg, &mut Peer::new());
+    // Inject an unaccepted TLS result at the post-handshake boundary, independently
+    // of BoringSSL's own early ECH_REJECTED alert for a real offer.
+    pipe.client.require_ech = true;
+    let result = pipe.handshake();
+    assert!(pipe.client.conn.is_established());
+    let close = pipe
+        .client
+        .conn
+        .local_error()
+        .expect("ECH refusal must send CONNECTION_CLOSE");
+    assert!(!close.is_app);
+    assert_eq!(close.error_code, 0x0150);
+    assert_eq!(close.reason, b"ech required");
+    assert!(matches!(
+        result,
+        Err(ConnectionError::Quic(quiche::Error::TlsFail))
+    ));
+    pipe.turn();
+    assert!(TICKETS.lock().get(key).is_none());
+}
+
+#[test]
+fn quic_does_not_store_unaccepted_ech_tickets() {
+    let cfg = config(
+        tls("unaccepted-ech", "localhost", skip()),
+        Default::default(),
+    );
+    let mut pipe = Pipe::new(&cfg, &mut Peer::new());
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    pipe.client.tickets.ech = true;
+    pipe.handshake().unwrap();
+    assert!(!pipe.client.conn.as_mut().ech_accepted());
+    assert!(TICKETS.lock().get(key).is_none());
 }
 
 #[test]
@@ -466,4 +576,108 @@ fn quic_ech_rejects_bad_wire_and_greases_unknown_versions() {
         pipe.handshake().unwrap();
         assert_eq!(*seen.lock(), Some(chrome));
     }
+}
+
+#[tokio::test]
+async fn explicit_ech_quic_owner_is_not_sni_or_ip_san_and_partitions_tickets() {
+    use crate::bootstrap::{EchLookup, EchResolver};
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::engine::tests::tls::explicit_ech_quic_owner_is_not_sni_or_ip_san_and_partitions_tickets",
+    ) {
+        return;
+    }
+    #[derive(Default)]
+    struct Resolver(parking_lot::Mutex<Vec<String>>);
+    impl EchResolver for Resolver {
+        fn lookup(&self, host: &str) -> std::io::Result<Option<EchLookup>> {
+            self.0.lock().push(host.into());
+            let mut reply = vec![0, 0, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+            for label in host.split('.') {
+                reply.push(label.len() as u8);
+                reply.extend_from_slice(label.as_bytes());
+            }
+            reply.extend_from_slice(&[
+                0, 0, 65, 0, 1, 192, 12, 0, 65, 0, 1, 0, 0, 0, 0, 0, 71, 0, 1, 0, 0, 5, 0, 64,
+            ]);
+            reply.extend_from_slice(include_bytes!("../../../../tests/fixtures/echconfiglist"));
+            Ok(Some(Box::pin(std::future::ready(Ok(reply)))))
+        }
+    }
+    let resolver = Arc::new(Resolver::default());
+    crate::bootstrap::set_ech_resolver(Some(resolver.clone()));
+    for name in ["origin.test", "127.0.0.1"] {
+        let mut peer = ech_peer(name);
+        let mut keys = std::collections::HashSet::new();
+        let mut queries = vec!["first.test", "second.test"];
+        if name == "origin.test" {
+            queries.extend(["1", "origin.test"]);
+        }
+        for owner in queries {
+            let node = honk_config::node::Node::from_share_link(&format!(
+                "hy2://p@peer.test:443?ech={owner}&sni={name}"
+            ))
+            .unwrap();
+            let mut tls = PreparedTls::for_node(&node, &[b"h3"]).unwrap();
+            let mut roots = X509StoreBuilder::new().unwrap();
+            roots.add_cert(peer.cert.clone()).unwrap();
+            tls.builder.set_verify_cert_store(roots.build()).unwrap();
+            let config = config(tls, Default::default());
+            assert_eq!(config.session.name, name);
+            let discovery = config.discover_ech().await.unwrap();
+            assert_eq!(
+                resolver.0.lock().pop().as_deref(),
+                Some(if owner == "1" { name } else { owner }),
+                "wrong QUIC HTTPS RR owner"
+            );
+            let connect = || client_with_discovery(&config, &discovery);
+            let core = connect();
+            assert!(
+                core.tickets.offered.is_none(),
+                "a different query owner must not resume this session"
+            );
+            assert!(keys.insert(core.tickets.key.clone().unwrap()));
+            let mut pipe = Pipe::with_client(core, &mut peer);
+            pipe.handshake().unwrap();
+            assert!(pipe.client.conn.as_mut().ech_accepted());
+            assert_eq!(
+                pipe.server.server_name(),
+                (name == "origin.test").then_some(name)
+            );
+            assert!(
+                connect().tickets.offered.is_some(),
+                "same query owner should reuse its own ticket"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_static_ech_never_offers_a_cached_quic_ticket() {
+    let identity = "unknown-static-psk.test";
+    let mut peer = ech_peer("localhost");
+    let session = |list: &[u8]| {
+        config(
+            tls(
+                identity,
+                "localhost",
+                TlsOptions {
+                    ech: Some(list.to_vec()),
+                    ..skip()
+                },
+            ),
+            Default::default(),
+        )
+    };
+    let real = session(include_bytes!("../../../../tests/fixtures/echconfiglist"));
+    let first = client(&real);
+    let key = first.tickets.key.clone().unwrap();
+    Pipe::with_client(first, &mut peer).handshake().unwrap();
+    let ticket = TICKETS.lock().get(&key).expect("peer issued an ECH ticket");
+    let unknown = client(&session(&[0, 4, 0xfe, 14, 0, 0]));
+    assert!(
+        unknown.tickets.offered.is_none(),
+        "unselectable list offered a PSK"
+    );
+    assert!(unknown.tickets.key.is_none());
+    assert_eq!(client(&real).tickets.offered, Some(ticket));
 }

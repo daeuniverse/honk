@@ -39,9 +39,10 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `sni` | string? | `null` | TLS 服务端名称；非空的 `sni` 与 `peer` 必须一致，未被传输层使用的 `host` 作为回退值。 |
 | `tls_alpn` | string[] | `[]` | AnyTLS 与 TCP 传输的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名称。见 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 声明得出的证书校验旁路。见 [`skip_cert_verify`](#skip_cert_verify)。 |
-| `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`。 |
+| `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`/`<domain>`。 |
 | `ech_config` | string? | `null` | 来自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
 | `ech_config_path` | string? | `null` | 结构化 loader 中指向 base64 ECHConfigList 的路径；不是分享链接查询参数。 |
+| `ech_query_server_name` | string? | `null` | 动态 ECH 的 HTTPS 记录查询名。要求 `ech_enabled: true`，且不能同时设置静态列表或路径。 |
 | `reality_public_key` | string? | `null` | 来自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 来自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 存储的 `spx`；REALITY 链接默认设为 `/`。 |
@@ -853,6 +854,7 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 | `ech_config=<base64>` / `echconfig=<base64>` | 静态 ECHConfigList；隐含 `ech_enabled` 且优先 |
 | `ech_config_path` | 结构化 loader 文件路径；两者同时存在时 `ech_config` 优先 |
 | `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现 |
+| `ech=<domain>` | `ech=owner.example` 指定查询 `owner.example` 的 HTTPS 记录，不更改连接地址、内部 SNI 或证书校验名称。IP 地址仍按 IP SAN 校验。VMess 使用地址形式的链接导出该选项。 |
 
 `ech_config` 和 `ech_config_path` 文件的内容是 Base64 文本，标准或 URL-safe 均可，填充可选；文件不能是二进制 ECHConfigList。读取或解码失败会使节点被拒绝，不会回退到发现。
 
@@ -862,9 +864,14 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 - `ech=<base64>` 也能指定静态列表。空 `ech`、`0` 和 `false` 关闭发现，不支持解析器 URL。
 - 这三个参数值中的 `+` 与 `%2B` 都表示加号，`%20` 表示空格。其他参数值仍按表单解码。
 
+不支持 TLS 的分享链接（如 SOCKS5、Shadowsocks、WireGuard）拒绝 `ech_config`、`echconfig` 和启用 ECH 的 `ech` 值。扁平结构化配置则按原规则剥离不属于该协议的字段并告警。支持 TLS 但未启用的明文流和 REALITY 节点都拒绝显式查询名。指定查询名后不预连、保温或复用裸 TCP，仍可复用已完成握手的 Trojan 就绪流。
+
 明文流不能启用 ECH。QUIC 与 AnyTLS 即使扁平字段 `tls` 为假也使用 TLS。REALITY 忽略外部 ECH 文件，但仍校验内联内容。
 真实 ECH 被拒后握手失败，不降级重试。无法选出受支持的配置时，`utls` 发送 ECH GREASE。
-发现使用引导解析器或系统首个域名服务器，IP 字面量跳过发现。畸形响应按未命中缓存五分钟，套接字保护被拒仍会中止拨号。
+
+查询名至少包含两个 ASCII 标签，末尾不能有点。每个标签由 1–63 个字母、数字或连字符组成，首尾不能是连字符。总长不超过 253 字节。不接受 IP 字面量、空白、十进制或十六进制数字结尾、解析器 URL 或 `域名+https://…`。导入时将 ASCII 字母转为小写。
+
+`Node::derive_id()` 在 ALPN 派生后用显式查询名派生子 UUID，省略时保留原 ID。QUIC 将不同查询名与默认发现的会话票据分开存放。默认发现使用 TLS 服务器名，尽力模式跳过 IP 字面量。显式查询名要求拨号时已有[直连加密上游](./dns.md#ech-发现ech_upstream)；缺少 `dns.ech_upstream` 时，在 DNS 查询或传输层操作前本地拒绝，不计为节点故障。
 
 ## WireGuard
 
@@ -938,7 +945,7 @@ honk 按常规方式连接入口。后续各跳使用前一跳提供的流或 UD
 
 AnyTLS 和 WireGuard 只能作入口。VMess 与 VLESS 各跳需要启用 `rprx`。
 
-honk 按常规方式解析入口服务器。流式后续跳的服务器域名交由前一跳解析。后置 QUIC 经过应用层代理时，由该代理远端解析服务器域名，跳频时也一样；经过 WireGuard 入口时，必须使用 IP 字面量或显式固定的地址。两种路径都不会回退到本地 DNS 或直连。后续跳拒绝按域名发现 ECH；静态 ECH、IP 字面量 TLS 服务器名和 REALITY 不需要该查询。
+honk 按常规方式解析入口服务器。流式后续跳的服务器域名交由前一跳解析。后置 QUIC 经过应用层代理时，由该代理远端解析服务器域名，跳频时也一样；经过 WireGuard 入口时，必须使用 IP 字面量或显式固定的地址。两种路径都不会回退到本地 DNS 或直连。后续跳拒绝需要 DNS 查询的 ECH 发现。即使 TLS 服务器名是 IP 字面量，显式查询名仍需 DNS。静态 ECH 和 REALITY 不需要该查询。
 
 链式节点没有自己的服务器地址、端口、凭据或分享链接。dae 声明和扁平 JSON、YAML、TOML 的 `hops` 列表都按入口到出口的顺序引用 2–4 个节点名。配置组装后，从协议 `chain` 和按顺序解析出的各实体节点 ID 派生[链 ID](#节点身份)。只改链名，或只改某一跳的名称并同步更新引用，都会保留链 ID。替换任一跳且改变该跳的实体节点 ID（例如更新地址、凭据或协议），或改变各跳 ID 的顺序、数量，都会生成新的链 ID。两条链的各跳 ID 及顺序相同时，配置会以 `duplicate-node-id` 被拒绝。普通节点的 ID 规则保持不变。
 

@@ -266,11 +266,12 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "REALITY setup timeout")
             })?;
     }
-    let mut tcp = ObservedTcp::new(initial_tcp.await?);
     if tls.enabled {
         let connector = crate::tls::build_connector(node)?;
         let server_name = node.tls_server_name();
-        let mut tls_stream = connector.connect(&server_name, tcp).await?;
+        let discovery = connector.preflight_ech(&server_name).await?;
+        let tcp = ObservedTcp::new(initial_tcp.await?);
+        let mut tls_stream = connector.handshake(&server_name, tcp, discovery).await?;
         if node.is_xhttp() {
             anyhow::ensure!(
                 tls_stream.ssl().selected_alpn_protocol() == Some(b"h2"),
@@ -283,6 +284,7 @@ pub(crate) async fn maybe_tls_wrap_concrete(
         );
         return Ok(MaybeTls::Tls(tls_stream));
     }
+    let mut tcp = ObservedTcp::new(initial_tcp.await?);
     tcp.activate();
     crate::runtime::flow_observation::milestone(
         crate::runtime::flow_observation::Milestone::TransportReady,
@@ -327,7 +329,7 @@ pub(crate) async fn wrap_tunnel(
             let server_name = node.tls_server_name();
             // Discovery would send this hop's server name to the local
             // resolver, outside the tunnel.
-            if connector.discovers_ech(&server_name) {
+            if connector.discovers_ech(&server_name)? {
                 return Err(crate::proxy::TunnelUnsupported("tls ech discovery").into());
             }
             let tls_stream = connector.connect(&server_name, carrier).await?;

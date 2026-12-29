@@ -223,7 +223,10 @@ fn tls_query(query: &mut QueryBuf<'_>, tls: &TlsOptions, insecure_key: &str) {
     }
     query.pair("pinSHA256", tls.pin_sha256.as_deref());
     if tls.ech_enabled {
-        query.pair("ech", Some("1"));
+        query.pair(
+            "ech",
+            Some(tls.ech_query_server_name.as_deref().unwrap_or("1")),
+        );
     }
     query.pair("ech_config", tls.ech_config.as_deref());
     if let Some(pbk) = tls.reality_public_key.as_deref() {

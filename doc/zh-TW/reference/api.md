@@ -428,7 +428,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `b880e6ce9496d5b7e3552e4c52713e7a794099f3d8afb06e09a55e9eb3b2bb0d`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -960,6 +960,8 @@ HTTP 使用設定中的檢查 URL，不跟隨重新導向。DNS 執行真實的 
 
 探測目標和節點伺服器名稱使用接納探測時的 DNS 設定。若這份設定無法回答（例如使用 `asis` 路由），探測使用同一份設定的 bootstrap DNS，不會改用重載後的解析器。IPv4-mapped IPv6 會正規化成 IPv4；選中的 IP 保持固定，HTTP Host 與 TLS SNI 保留設定中的名稱。探測、geodata 和共用下載都使用設定中的目標，不設位址或連接埠白名單，私網、loopback 位址和非預設連接埠也無需額外放行。
 
+代理入口指定了 ECH 查詢名稱，但接納時的 DNS 設定缺少 `ech_upstream` 時，HTTP、DNS 探測與出口 IP 檢查回報 `local_refusal`，不解析實體入口或分流下載端，也不寫入健康樣本。同批其他候選與裸 `tcp_connect` 探測不受影響。
+
 能夠寫入設定或控制訂閱內容的人，決定這些目標是什麼。provider 內容屬於可信的設定。
 
 對 `direct`、`block` 節點做 `tcp_connect`、以[鏈式節點](./nodes.md#鏈式節點)為目標做 `tcp_connect`，或對不支援 UDP 的節點做 UDP 探測，會在這項測量開始之前回傳 `422 unsupported_value`。對群組做 `tcp_connect` 探測時，其他成員照常測量；鏈式節點成員結果列的 `state` 為 `unavailable`，`error` 為 `no_node_address`，因為鏈式節點沒有自己的伺服器位址。
@@ -1168,6 +1170,8 @@ reload 被拒絕時保留舊的表示式。歷史 flow 保留各自 generation �
 只有真的失敗、且沒有可用節點時，狀態才是 `error`；保留了舊節點或快取節點時是 `stale`。訂閱項目還帶 `download`，也就是由 `download_detour` 決定的抓取路由，結構與 geodata 路由相同：`route` 為 `routing`、`direct` 或 `group`，`group_id` 是該群組在 `GET /groups` 中的 ID，其他路由或群組已不存在時為 `null`。inline 項目的 `download` 為 `null`。沒有檔案 provider 這種型別。
 
 抓取失敗時，`last_error.code` 為 `fetch_failed`。訂閱的下載路由暫時沒有可用節點時為 `route_unavailable`，見[訂閱參考](./subscription.md#抓取持久化與恢復)。已分類的 `fetch_failed` 錯誤會用 `details` 給出失敗階段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及選中的節點 `node` 和選中該節點的群組 `group_id`。無效 URL 或未分類的重新導向錯誤回傳 `details: null`。允許 HTTP 訂閱。即使起始位址是 HTTP，只要上一步是 HTTPS，就會在連線至下一個 HTTP 位址前拒絕降級。訂閱與重新整理作業皆回傳 `fetch_failed`，`details.stage` 為 `redirect_downgrade`；作業詳情不含 URL 或通訊端錯誤。直連下載、選中節點之前就失敗，以及解析失敗到無法保留抓取歸屬時，`node` 為 null；沒有群組歸屬，或對應的群組已經不在目錄中時，`group_id` 為 null。設定驗證拒絕發布時，例如節點與靜態節點重複，`last_error.code` 為 `publication_rejected`，診斷程式碼寫在 `details.diagnostic_code` 中，例如 `duplicate-node-id`。
+
+下載成功但無法從正文解析出可用節點時，重新整理作業失敗，`error.code` 為 `fetch_failed`，`error.details` 僅為 `{"stage":"parse_failed"}`。訂閱的 `last_error.details` 仍為 `{"stage":"parse_failed","node":null,"group_id":null}`。目前生效的節點與 `updated_at` 維持不變。`supervisor_stopped` 與 `provider_replaced` 都不會沿用上次抓取的 `parse_failed` 階段。
 
 訂閱伺服器傳回不接受的 HTTP 狀態時，`last_error.details.http_status` 和重新整理操作的 `error.details.http_status` 都提供整數狀態碼（如 403、404、503）。404 的階段是 `http_not_found`，其他遭拒的狀態對應 `http_status_rejected`。其他失敗省略 `http_status`。兩處錯誤都不含 URL、憑證或回應正文。
 

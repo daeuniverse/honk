@@ -180,6 +180,16 @@ impl Driver {
         config: Arc<QuicClientConfig>,
         admission: Admission,
     ) -> anyhow::Result<Self> {
+        Self::with_ech(io, remote, config, admission, &Default::default())
+    }
+
+    pub(super) fn with_ech(
+        io: DriverIo,
+        remote: SocketAddr,
+        config: Arc<QuicClientConfig>,
+        admission: Admission,
+        discovery: &crate::tls::EchDiscovery,
+    ) -> anyhow::Result<Self> {
         let local = io.local(remote);
         let cid = rand::random::<[u8; 16]>();
         let core = config.connect(
@@ -187,6 +197,7 @@ impl Driver {
             local,
             remote,
             io.packet_mtu(config.wire_budget),
+            discovery,
         )?;
         Self::from_core(io, local, remote, core, admission)
     }

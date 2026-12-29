@@ -14,7 +14,7 @@ use super::{
     buf::BytesBufFactory,
     config::QuicClientConfig,
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
-    tls::TicketUpdate,
+    tls::{ConnectionTickets, TicketUpdate},
 };
 
 pub(crate) struct QuicConnCore {
@@ -29,7 +29,8 @@ pub(crate) struct QuicConnCore {
     next_peer: [u64; 2],
     peer_limit: [u64; 2],
     pub waiters: Waiters,
-    pub(super) offered_ticket: Option<Bytes>,
+    pub(super) tickets: ConnectionTickets,
+    pub(super) require_ech: bool,
     terminal: Option<ConnectionError>,
     pub udp: UdpIoStats,
     pmtu_drops: u64,
@@ -157,7 +158,7 @@ impl QuicConnCore {
     pub(super) fn new(
         conn: quiche::Connection<BytesBufFactory>,
         config: Arc<QuicClientConfig>,
-        offered_ticket: Option<Bytes>,
+        tickets: ConnectionTickets,
     ) -> Self {
         let local = u64::from(conn.is_server());
         let peer = 1 - local;
@@ -170,7 +171,8 @@ impl QuicConnCore {
             next_peer: [peer, peer + 2],
             peer_limit: [peer, peer + 2],
             config,
-            offered_ticket,
+            tickets,
+            require_ech: false,
             h3: None,
             requests: Default::default(),
             waiters: Default::default(),
@@ -554,16 +556,27 @@ impl QuicConnCore {
                     }
                 });
         }
-        let done = self.terminal.is_some();
         let established = self.conn.is_established();
+        // Check once under the core lock, before waking handshake waiters or publishing tickets.
+        if established && self.require_ech && self.terminal.is_none() {
+            if self.conn.as_mut().ech_accepted() {
+                self.require_ech = false;
+            } else {
+                let _ = self.conn.close(false, 0x0100 + 80, b"ech required");
+                self.terminal = Some(ConnectionError::Quic(quiche::Error::TlsFail));
+            }
+        }
+        let done = self.terminal.is_some();
         let mut events = CoreEvents::default();
-        if let Some(key) = &self.config.session.ticket_key {
-            if established {
-                self.offered_ticket = None;
-                if let Some(der) = self.conn.take_tls_session_der() {
+        if let Some(key) = &self.tickets.key {
+            if established && !self.require_ech {
+                self.tickets.offered = None;
+                if let Some(der) = self.conn.take_tls_session_der()
+                    && self.tickets.ech == self.conn.as_mut().ech_accepted()
+                {
                     events.ticket = Some(TicketUpdate::Insert(key.clone(), der.into()));
                 }
-            } else if done && let Some(old) = self.offered_ticket.take() {
+            } else if done && let Some(old) = self.tickets.offered.take() {
                 events.ticket = Some(TicketUpdate::Evict(key.clone(), old));
             }
         }

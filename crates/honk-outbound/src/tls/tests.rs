@@ -1,7 +1,9 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose};
+use honk_config::node::validate_ech_config_list;
 const VALID_ECH: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
 use boring::pkey::PKey;
+use std::time::{Duration, Instant};
 
 #[test]
 fn root_store_clones_share_one_store() {
@@ -130,7 +132,10 @@ fn server_acceptor(cert_pem: &str, key_pem: &str) -> SslAcceptor {
 }
 
 fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
-    let acceptor = server_acceptor(cert_pem, key_pem);
+    spawn_acceptor(server_acceptor(cert_pem, key_pem))
+}
+
+fn spawn_acceptor(acceptor: SslAcceptor) -> (u16, thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -443,26 +448,12 @@ async fn probe_connector_negotiates_h2_and_http1() {
 /// DNS response with one HTTPS answer carrying the given ech SvcParam
 /// (`None` → NODATA), for the discovery stub server.
 fn https_response(query: &[u8], ech: Option<&[u8]>, ttl: u32) -> Vec<u8> {
+    if ech.is_some() {
+        return crate::test_support::make_https_response(query, 1, ech, ttl);
+    }
     let mut resp = query.to_vec();
-    resp[2] = 0x81;
-    resp[3] = 0x80;
-    let Some(ech) = ech else {
-        resp[6] = 0;
-        resp[7] = 0;
-        return resp;
-    };
-    resp[6] = 0;
-    resp[7] = 1;
-    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer to question
-    resp.extend_from_slice(&65u16.to_be_bytes()); // TYPE HTTPS
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&ttl.to_be_bytes());
-    let mut rdata = vec![0, 1, 0]; // ServiceMode priority 1, root target name
-    rdata.extend_from_slice(&5u16.to_be_bytes()); // SvcParam key ech
-    rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(ech);
-    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    resp.extend_from_slice(&rdata);
+    resp[2..4].copy_from_slice(&[0x81, 0x80]);
+    resp[6..8].fill(0);
     resp
 }
 
@@ -610,6 +601,15 @@ fn dns_connector_shares_context_and_root_store_per_shape() {
     assert_eq!(dns(false, b"\x03dot").context_ptr(), dot.context_ptr());
 }
 
+fn cache_entry(cfg: Option<&[u8]>, expires: Instant) -> EchCacheEntry {
+    EchCacheEntry {
+        epoch: crate::util::current_network_epoch(),
+        version: ECH_CACHE_VERSION.load(Ordering::Acquire),
+        config: cfg.map(Arc::from),
+        expires,
+    }
+}
+
 #[tokio::test]
 async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     use std::sync::atomic::Ordering as AOrd;
@@ -621,11 +621,6 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     }
 
     let now = Instant::now();
-    let entry = |cfg: Option<&[u8]>, expires| EchCacheEntry {
-        epoch: crate::util::current_network_epoch(),
-        config: cfg.map(<[u8]>::to_vec),
-        expires,
-    };
     let has = |k: &str| ECH_DISCOVERY_CACHE.lock().contains_key(k);
     let len = || ECH_DISCOVERY_CACHE.lock().len();
     {
@@ -634,16 +629,19 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
         for name in ["expired-1.test", "expired-2.test"] {
             cache.insert(
                 name.into(),
-                entry(Some(b"old"), now - Duration::from_secs(1)),
+                cache_entry(Some(b"old"), now - Duration::from_secs(1)),
             );
         }
         for name in ["tie-b.test", "tie-a.test"] {
-            cache.insert(name.into(), entry(None, now + Duration::from_secs(30)));
+            cache.insert(
+                name.into(),
+                cache_entry(None, now + Duration::from_secs(30)),
+            );
         }
         for i in 0..(MAX_ECH_CACHE_ENTRIES - 4) {
             cache.insert(
                 format!("live-{i:03}.test"),
-                entry(Some(&[i as u8]), now + Duration::from_secs(600)),
+                cache_entry(Some(&[i as u8]), now + Duration::from_secs(600)),
             );
         }
     }
@@ -664,7 +662,7 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     insert_ech_cache_entry(
         &mut ECH_DISCOVERY_CACHE.lock(),
         "fresh.test".into(),
-        entry(Some(b"updated"), now + Duration::from_secs(700)),
+        cache_entry(Some(b"updated"), now + Duration::from_secs(700)),
         Instant::now(),
     );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
@@ -696,6 +694,308 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-b.test") && has("tie-a.test"));
     crate::bootstrap::set_global(None);
+}
+
+#[tokio::test]
+async fn ech_transient_dns_failure_retries_and_zero_ttl_is_not_cached() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::ech_transient_dns_failure_retries_and_zero_ttl_is_not_cached",
+    ) {
+        return;
+    }
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &server.local_addr().unwrap().to_string(),
+    ));
+    let job = tokio::spawn(async move {
+        let mut buf = [0; 512];
+        for (rcode, ttl) in [(2, 0), (0, 0), (0, 1)] {
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let mut response = https_response(&buf[..n], Some(VALID_ECH), ttl);
+            response[3] |= rcode;
+            server.send_to(&response, peer).await.unwrap();
+        }
+    });
+    let host = "transient.test";
+    assert!(discover_ech_config(host).await.unwrap().is_none());
+    assert!(
+        !ECH_DISCOVERY_CACHE.lock().contains_key(host),
+        "SERVFAIL must not be cached"
+    );
+    assert_eq!(
+        discover_ech_config(host).await.unwrap().as_deref(),
+        Some(VALID_ECH)
+    );
+    assert!(
+        !ECH_DISCOVERY_CACHE.lock().contains_key(host),
+        "TTL zero must not be cached"
+    );
+    assert_eq!(
+        discover_ech_config(host).await.unwrap().as_deref(),
+        Some(VALID_ECH)
+    );
+    assert!(
+        ECH_DISCOVERY_CACHE.lock()[host].expires
+            <= std::time::Instant::now() + std::time::Duration::from_secs(1)
+    );
+    job.await.unwrap();
+    let (addr, hits) = spawn_https_dns(Some(VALID_ECH.to_vec()), 300).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &addr.to_string(),
+    ));
+    let list = discover_ech_config(host).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(
+        &list,
+        &discover_ech_config(host).await.unwrap().unwrap()
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn changed_bootstrap_fences_late_ech_publication() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::changed_bootstrap_fences_late_ech_publication",
+    ) {
+        return;
+    }
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &server.local_addr().unwrap().to_string(),
+    ));
+    let pending = tokio::spawn(discover_ech_config("late.test"));
+    let mut buf = [0; 512];
+    let (n, peer) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        server.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (next, hits) = spawn_https_dns(None, 120).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &next.to_string(),
+    ));
+    server
+        .send_to(&https_response(&buf[..n], Some(VALID_ECH), 120), peer)
+        .await
+        .unwrap();
+    let error = pending.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    use crate::fault::{FaultOrigin, FaultPhase, HealthEffect, LocalRefusal, local_refusal};
+    let kind = LocalRefusal::Packet(crate::proxy::PacketRejection::Cancelled);
+    assert_eq!(local_refusal(&error), Some(kind));
+    let origin = FaultOrigin::from_cause(&error, FaultPhase::PreSetup);
+    assert_eq!(origin, FaultOrigin::LocalRefusal { kind });
+    assert_eq!(
+        origin.to_score_outcome(),
+        crate::group::ScoreOutcome::Cancelled
+    );
+    assert_eq!(origin.bare_health_effect(), HealthEffect::None);
+    assert!(local_refusal(&io::Error::from(io::ErrorKind::Interrupted)).is_none());
+    assert!(!ECH_DISCOVERY_CACHE.lock().contains_key("late.test"));
+    assert!(discover_ech_config("late.test").await.unwrap().is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+struct StrictAnswer(Option<Vec<u8>>);
+
+impl crate::bootstrap::EchResolver for StrictAnswer {
+    fn lookup(&self, host: &str) -> io::Result<Option<crate::bootstrap::EchLookup>> {
+        let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in host.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 65, 0, 1]);
+        let reply = https_response(&query, self.0.as_deref(), 120);
+        Ok(Some(Box::pin(std::future::ready(Ok(reply)))))
+    }
+}
+
+async fn assert_strict_rejection(connector: &TlsConnector, answer: Option<Vec<u8>>, message: &str) {
+    use tokio::io::AsyncReadExt;
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(StrictAnswer(answer))));
+    let (client, mut server) = tokio::io::duplex(8192);
+    let (result, written) = tokio::join!(connector.connect("localhost", client), async move {
+        server.read(&mut [0; 1]).await.unwrap()
+    });
+    assert_eq!(written, 0, "{message}");
+    assert!(result.is_err());
+    assert!(!ECH_DISCOVERY_CACHE.lock().contains_key("localhost"));
+}
+
+#[tokio::test]
+async fn strict_ech_rejects_missing_and_unselectable_before_client_hello() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::strict_ech_rejects_missing_and_unselectable_before_client_hello",
+    ) {
+        return;
+    }
+    let mut node = test_node();
+    node.tls_mut().unwrap().ech_enabled = true;
+    let connector = build_connector(&node).unwrap();
+    for answer in [None, Some(vec![0, 4, 0xfe, 14, 0, 0]), Some(vec![0])] {
+        let reason = "no ClientHello before strict discovery succeeds";
+        assert_strict_rejection(&connector, answer, reason).await;
+    }
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(StrictAnswer(Some(VALID_ECH.to_vec())))));
+    ECH_DISCOVERY_CACHE.lock().insert(
+        "localhost".into(),
+        cache_entry(None, Instant::now() + Duration::from_secs(90)),
+    );
+    assert_eq!(
+        discover_ech_config("localhost").await.unwrap().as_deref(),
+        Some(VALID_ECH)
+    );
+    let (cert, key) = server_cert();
+    let (port, server) = spawn_ech_server(&cert, &key);
+    let stream = loopback_connect(&node, true, port).await.unwrap();
+    assert!(stream.ssl().ech_accepted());
+    drop(stream);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn strict_ech_rejects_unaccepted_handshake() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::strict_ech_rejects_unaccepted_handshake",
+    ) {
+        return;
+    }
+    let mut node = test_node();
+    node.tls_mut().unwrap().ech_enabled = true;
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(StrictAnswer(Some(VALID_ECH.to_vec())))));
+    let (cert, key) = server_cert();
+    // The v5 profile allows TLS 1.3 but this server has no ECH keys.
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder
+        .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
+        .unwrap();
+    builder
+        .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
+        .unwrap();
+    let (port, server) = spawn_acceptor(builder.build());
+    let error = loopback_connect(&node, true, port)
+        .await
+        .expect_err("unaccepted ECH must fail");
+    assert!(
+        error.to_string().contains("ECH_REJECTED")
+            || error.to_string().contains("did not accept required ECH"),
+        "{error:#}"
+    );
+    server.join().unwrap();
+    // The legacy intermediate profile disables TLS 1.3.
+    let (port, server) = spawn_server(&cert, &key);
+    let error = loopback_connect(&node, true, port)
+        .await
+        .expect_err("TLS 1.2 must not be negotiated");
+    assert!(error.to_string().contains("PROTOCOL_VERSION"), "{error:#}");
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn strict_ech_invalid_public_name_stops_before_hello_and_cache() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::strict_ech_invalid_public_name_stops_before_hello_and_cache",
+    ) {
+        return;
+    }
+    let mut node = test_node();
+    node.tls_mut().unwrap().ech_enabled = true;
+    let connector = build_connector(&node).unwrap();
+    for public_name in [
+        b"_ch.com", b"ech.co.", b"1.2.3.4", b"ech..co", b"-ch.com", b"ec-.com", b"abc.123",
+    ] {
+        let mut list = VALID_ECH.to_vec();
+        list[55..62].copy_from_slice(public_name);
+        validate_ech_config_list(&list).unwrap();
+        let reason = "invalid public_name must stop before ClientHello";
+        assert_strict_rejection(&connector, Some(list), reason).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_marked_quic_honors_strict_ech_before_first_packet() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::direct_marked_quic_honors_strict_ech_before_first_packet",
+    ) {
+        return;
+    }
+    let node = Node::from_share_link("hy2://p@127.0.0.1:443?ech=1&sni=localhost").unwrap();
+    let config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(StrictAnswer(None))));
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let start =
+        crate::quic::QuicConnection::connect_marked(peer.local_addr().unwrap(), config, None, None);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), start)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("no selectable ECH"), "{error:#}");
+    assert_eq!(
+        peer.try_recv(&mut [0; 1500]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn strict_ech_rechecks_network_on_failed_lookup() {
+    use crate::fault::{LocalRefusal, local_refusal};
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::strict_ech_rechecks_network_on_failed_lookup",
+    ) {
+        return;
+    }
+    struct Changed;
+    impl crate::bootstrap::EchResolver for Changed {
+        fn lookup(&self, _: &str) -> io::Result<Option<crate::bootstrap::EchLookup>> {
+            Ok(Some(Box::pin(async {
+                crate::util::advance_network_epoch();
+                Err(io::ErrorKind::TimedOut.into())
+            })))
+        }
+    }
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(Changed)));
+    let error = discover_ech_config("localhost").await.unwrap_err();
+    assert_eq!(local_refusal(&error), Some(LocalRefusal::SocketProtection));
+    assert!(!ECH_DISCOVERY_CACHE.lock().contains_key("localhost"));
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_resolver_precedes_even_a_current_ech_cache_hit() {
+    use crate::util::ProtectPolicy;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::network_resolver_precedes_even_a_current_ech_cache_hit",
+    ) {
+        return;
+    }
+    let (addr, count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 120).await;
+    crate::bootstrap::set_fallback_resolvers(vec![addr]);
+    ProtectPolicy::set_engine_resolver(Some(Arc::new(|_| panic!("no address lookup for ECH"))));
+    let name = "localhost";
+    ECH_DISCOVERY_CACHE.lock().insert(
+        name.into(),
+        cache_entry(Some(VALID_ECH), Instant::now() + Duration::from_secs(90)),
+    );
+    assert!(discover_ech_config(name).await.unwrap().is_none());
+    assert!(
+        discover_ech_config("uncached.test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(StrictAnswer(Some(VALID_ECH.to_vec())))));
+    assert_eq!(
+        discover_ech_config(name).await.unwrap().as_deref(),
+        Some(VALID_ECH)
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -765,6 +1065,182 @@ async fn tcp_ech_greases_unknown_versions() {
 }
 
 #[tokio::test]
+async fn quic_ech_redial_refreshes_expired_config_but_reuse_does_not_query() {
+    use std::time::Duration;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::quic_ech_redial_refreshes_expired_config_but_reuse_does_not_query",
+    ) {
+        return;
+    }
+    let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &dns.local_addr().unwrap().to_string(),
+    ));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = hits.clone();
+    let responder = tokio::spawn(async move {
+        let mut buf = [0; 1024];
+        loop {
+            let (n, peer) = dns.recv_from(&mut buf).await.unwrap();
+            let answer = (calls.fetch_add(1, Ordering::SeqCst) != 0).then_some(VALID_ECH);
+            dns.send_to(&https_response(&buf[..n], answer, 1), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let (endpoint, addr) = crate::quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let server = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    conn.closed().await;
+                }
+            });
+        }
+    });
+    let mut node = Node::from_share_link("hy2://p@127.0.0.1:443?ech=1&sni=localhost").unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    let config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "config creation must not resolve ECH"
+    );
+    let client = crate::quic::QuicClient::new("127.0.0.1", addr.port(), config);
+    let dial = || client.connection_with(Duration::from_secs(2), |_| async { Ok(()) });
+    let (first, held) = dial().await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // Expire the initial NODATA entry without sleeping for its five-minute TTL.
+    ECH_DISCOVERY_CACHE
+        .lock()
+        .get_mut("localhost")
+        .unwrap()
+        .expires = std::time::Instant::now();
+    assert_eq!(dial().await.unwrap().0.stable_id(), first.stable_id());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "hot reuse must skip discovery"
+    );
+    client.invalidate(&first).await;
+    assert!(
+        dial().await.is_err(),
+        "plain peer must reject the new real ECH offer"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "cold redial needs one fresh lookup"
+    );
+    assert_eq!(
+        ECH_DISCOVERY_CACHE.lock()["localhost"].config.as_deref(),
+        Some(VALID_ECH)
+    );
+    drop(held);
+    client.force_close().await;
+    server.abort();
+    responder.abort();
+}
+
+#[tokio::test]
+async fn quic_ech_one_zero_ttl_snapshot_for_all_addresses_and_retries() {
+    use std::time::Duration;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::quic_ech_one_zero_ttl_snapshot_for_all_addresses_and_retries",
+    ) {
+        return;
+    }
+    struct Addresses;
+    impl crate::bootstrap::NodeHostResolver for Addresses {
+        fn lookup(&self, host: &str) -> Option<crate::bootstrap::NodeHostLookup> {
+            assert_eq!(host, "node.test");
+            Some(Box::pin(async {
+                Ok(vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()])
+            }))
+        }
+    }
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(Addresses)));
+    let (dns, hits) = spawn_https_dns(Some(VALID_ECH.to_vec()), 0).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&dns.to_string()));
+    async fn peers() -> (tokio::net::UdpSocket, tokio::net::UdpSocket) {
+        for _ in 0..8 {
+            let v4 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            match tokio::net::UdpSocket::bind(("::1", v4.local_addr().unwrap().port())).await {
+                Ok(v6) => return (v4, v6),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("IPv6 bind: {e}"),
+            }
+        }
+        panic!("no shared port for the two loopback families")
+    }
+    async fn three_attempts(peer: &tokio::net::UdpSocket) {
+        let mut ids = std::collections::HashSet::new();
+        let mut buf = vec![0; 65535];
+        while ids.len() < 3 {
+            let n = peer.recv(&mut buf).await.unwrap();
+            let header = quiche::Header::from_slice(&mut buf[..n], 0).unwrap();
+            if header.ty == quiche::Type::Initial {
+                assert!(n >= 1200);
+                ids.insert(header.scid.as_ref().to_vec());
+            }
+        }
+    }
+    let (first, second) = peers().await;
+    let port = first.local_addr().unwrap().port();
+    let node = Node::from_share_link("hy2://p@node.test:443?ech=1&sni=localhost").unwrap();
+    let config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    let client = crate::quic::QuicClient::new("node.test", port, config);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (dial, (), ()) = tokio::join!(
+            client.connection_with(Duration::from_millis(400), |_| async { Ok(()) }),
+            three_attempts(&first),
+            three_attempts(&second)
+        );
+        assert!(dial.is_err());
+    })
+    .await
+    .expect("three distinct QUIC Initial flights per address");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(!ECH_DISCOVERY_CACHE.lock().contains_key("localhost"));
+}
+
+#[tokio::test]
+async fn dns_tls_and_quic_connectors_do_not_discover_ech() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::dns_tls_and_quic_connectors_do_not_discover_ech",
+    ) {
+        return;
+    }
+    crate::test_support::forbid_ech_lookup("recursive ECH discovery");
+    let (cert, key) = server_cert();
+    let (port, server) = spawn_server(&cert, &key);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let connector = build_dns_connector(true, b"\x03dot").unwrap();
+    drop(connector.connect("localhost", tcp).await.unwrap());
+    server.join().unwrap();
+    for doh3 in [true, false] {
+        let config =
+            crate::quic::QuicClientConfig::for_dns("127.0.0.1", 443, "localhost", doh3).unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            crate::quic::QuicClient::new("127.0.0.1", peer.local_addr().unwrap().port(), config);
+        let mut packet = vec![0; 65535];
+        tokio::select! {
+            result = client.connection_with(std::time::Duration::from_secs(3), |_| async { Ok(()) }) => panic!("unexpected DNS dial completion: {:?}", result.err()),
+            received = peer.recv(&mut packet) => assert!(received.unwrap() >= 1200),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("DNS QUIC sent no packet"),
+        }
+        client.force_close().await;
+    }
+}
+
+#[tokio::test]
 async fn quic_ech_discovery_only_after_validation_and_bad_rr_is_negative() {
     use std::time::{Duration, Instant};
     if crate::bootstrap::run_global_test_in_child(
@@ -791,8 +1267,18 @@ async fn quic_ech_discovery_only_after_validation_and_bad_rr_is_negative() {
     prepare(&node).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     node.tls_mut().unwrap().ech_config = None;
+    let config = prepare(&node).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client =
+        crate::quic::QuicClient::new("127.0.0.1", peer.local_addr().unwrap().port(), config);
     let start = Instant::now();
-    prepare(&node).await.unwrap();
+    assert!(
+        client
+            .connection_with(Duration::from_millis(20), |_| async { Ok(()) })
+            .await
+            .is_err()
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(discover_ech_config("ech-neg.test").await.unwrap(), None);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -1341,4 +1827,145 @@ mod relay_writes {
         client.write_all(&data).await.unwrap();
         expect_bytes(&mut peer, &data).await;
     }
+}
+
+async fn forbid_endpoint_lookup(message: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+    struct NoAddressLookup(&'static str);
+    impl crate::bootstrap::NodeHostResolver for NoAddressLookup {
+        fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
+            panic!("{}", self.0)
+        }
+    }
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(NoAddressLookup(message))));
+    let (addr, count) = spawn_https_dns(None, 90).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &addr.to_string(),
+    ));
+    count
+}
+
+#[tokio::test]
+async fn explicit_ech_without_upstream_refuses_before_tcp_or_dns() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::explicit_ech_without_upstream_refuses_before_tcp_or_dns",
+    ) {
+        return;
+    }
+    let count = forbid_endpoint_lookup("resolved TCP endpoint before ECH admission").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for host in ["node.test", "127.0.0.1"] {
+        let n = Node::from_share_link(&format!(
+            "trojan://p@{host}:{}?sni=127.0.0.1&ech=owner.test",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let error = crate::proxy::transport::maybe_tls_wrap(&n, None, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        crate::test_support::assert_ech_capability_refusal(&error);
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let connector = build_connector(&n).unwrap();
+        let server_name = n.tls_server_name();
+        let (result, bytes) = tokio::join!(connector.connect(&server_name, client), async move {
+            peer.read(&mut [0; 1]).await.unwrap()
+        });
+        assert_eq!(bytes, 0, "unexpected ClientHello");
+        crate::test_support::assert_ech_capability_refusal(&result.unwrap_err());
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0, "unexpected raw DNS");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn explicit_ech_without_upstream_refuses_before_quic_resolution_or_udp() {
+    use std::time::Duration;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::explicit_ech_without_upstream_refuses_before_quic_resolution_or_udp",
+    ) {
+        return;
+    }
+    let count = forbid_endpoint_lookup("resolved QUIC endpoint before ECH admission").await;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = peer.local_addr().unwrap();
+    let n = Node::from_share_link("hy2://p@node.test:443?sni=127.0.0.1&ech=owner.test").unwrap();
+    let config = crate::quic::client_config(&n, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    let client = crate::quic::QuicClient::new(n.host(), remote.port(), config.clone());
+    let error = client
+        .connection_with(Duration::from_millis(60), |_| async { Ok(()) })
+        .await
+        .err()
+        .unwrap();
+    crate::test_support::assert_ech_capability_refusal(&error);
+    #[cfg(feature = "socket-protect")]
+    crate::util::protect_tests::install(|_| {
+        panic!("UDP admission started before ECH capability check")
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::quic::QuicConnection::connect_marked(remote, config, None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    crate::test_support::assert_ech_capability_refusal(&error);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peer.try_recv(&mut [0; 1500]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn explicit_ech_tcp_query_is_not_the_verification_name() {
+    use boring::x509::store::X509StoreBuilder;
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::explicit_ech_tcp_query_is_not_the_verification_name",
+    ) {
+        return;
+    }
+    struct Resolver(Arc<parking_lot::Mutex<Vec<String>>>);
+    impl crate::bootstrap::EchResolver for Resolver {
+        fn lookup(&self, host: &str) -> io::Result<Option<crate::bootstrap::EchLookup>> {
+            self.0.lock().push(host.to_owned());
+            StrictAnswer(Some(VALID_ECH.to_vec())).lookup(host)
+        }
+    }
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(Resolver(calls.clone()))));
+    for name in ["localhost", "127.0.0.1"] {
+        let n = Node::from_share_link(&format!(
+            "trojan://p@edge.test:443?sni={name}&ech=Owner.Test"
+        ))
+        .unwrap();
+        let mut connector = build_connector(&n).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+        let mut roots = X509StoreBuilder::new().unwrap();
+        roots
+            .add_cert(X509::from_der(cert.cert.der()).unwrap())
+            .unwrap();
+        let mut builder = base_builder(false).unwrap();
+        builder.set_verify_cert_store(roots.build()).unwrap();
+        connector.connector = builder.build();
+        let (port, server) = spawn_ech_server(&cert.cert.pem(), &cert.signing_key.serialize_pem());
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let stream = connector.connect(&n.tls_server_name(), tcp).await.unwrap();
+        assert!(stream.ssl().ech_accepted());
+        assert_eq!(
+            stream.ssl().servername(boring::ssl::NameType::HOST_NAME),
+            (name == "localhost").then_some(name)
+        );
+        drop(stream);
+        server.join().unwrap();
+    }
+    assert_eq!(*calls.lock(), ["owner.test", "owner.test"]);
 }

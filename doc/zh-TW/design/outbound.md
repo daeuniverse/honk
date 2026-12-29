@@ -372,7 +372,7 @@ idle maintenance 負責，沒有新增協定 janitor，也不產生逐包 teleme
 
 ### 帶 mark socket 與名稱解析
 
-`crates/honk-outbound/src/bootstrap.rs` 提供與 dae `bootstrap_resolver` 對應的行程級解析，`util::connect_marked` 和 QUIC 建立路徑都會呼叫它。ECH 的 raw-query 發現由 `tls::discover_ech_config` 呼叫 `query_ech_config`。
+`crates/honk-outbound/src/bootstrap.rs` 提供與 dae `bootstrap_resolver` 對應的行程級解析，`util::connect_marked` 和 QUIC 建立路徑都會呼叫它。僅盡力探索透過 `query_ech_config` 使用 bootstrap 解析。
 
 `util.rs` 集中建立出站 socket：
 
@@ -447,18 +447,14 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 ### ECH 與證書 pin
 
 TCP 和 QUIC 在 BoringSSL 選擇設定前共用清單和已知項目的結構驗證，依長度略過未知版本。
-QUIC 在準備 TLS 前載入明確指定的設定，驗證有效伺服器名稱後才嘗試探索。IP 位址不觸發探索。
+QUIC 在準備 TLS 前載入明確指定的設定，驗證有效伺服器名稱後才嘗試探索。
 離線驗證只擷取交握實際使用的檔案。內嵌清單優先於檔案，REALITY 不授權讀取。
 
 節點可以內聯提供靜態 ECHConfigList，也可以透過檔案提供。顯式設定無效時，registry
 建置會失敗。伺服器返回 `ECH_REJECTED` 時 fail-closed；伺服器提供的 retry config
 會記錄日誌，但不持久化。
 
-只啟用 ECH discovery 時，connector 會在連線期間透過 bootstrap 路徑查詢 DNS HTTPS
-記錄。正結果採用受限的記錄 TTL，負結果快取五分鐘。discovery 是 best-effort，採用
-fail-open：查詢失敗時，這條連線不使用真實 ECH，Chrome 模式仍可傳送 ECH GREASE。
-
-HTTPS 記錄中的錯誤清單視為查無記錄並快取 300 秒。通訊端保護遭拒時會回報錯誤，不改走其他路徑。
+動態 [ECH 探索](../reference/dns.md#ech-探索ech_upstream) 查詢 TLS 伺服器名稱或 `ech_query_server_name`，不變更 TLS 身分。明確指定查詢名稱時，必須在端點 I/O 前已有 `dns.ech_upstream`。設定該直連加密上游後，TCP 與 QUIC 均要求對端接受 ECH；後續跳點不在本機查詢，即使 TLS 名稱為 IP 字面值也會拒絕探索。只有未設定該上游的預設探索才透過 bootstrap 解析盡力查詢。通訊端保護遭拒時一律回報錯誤。
 
 `pinSHA256`，對應 `tls_pin_sha256`，會比較葉證書的 SHA-256 digest，並替代 PKI
 chain 檢查碼主機名稱校驗。無效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto

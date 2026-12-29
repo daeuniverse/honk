@@ -117,6 +117,7 @@ flat_node_wire! { 'a;
     #[serde(default)] ech_enabled: bool => bool,
     #[serde(default)] ech_config: Option<String> => Option<&'a str>,
     #[serde(default)] ech_config_path: Option<String> => Option<&'a str>,
+    #[serde(default)] ech_query_server_name: Option<String> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a str>,
     #[serde(default)] reality_public_key: Option<String> => Option<&'a str>,
     #[serde(default)] reality_short_id: Option<String> => Option<&'a str>,
     #[serde(default)] reality_spider_x: Option<String> => Option<&'a str>,
@@ -353,6 +354,10 @@ impl FlatNode {
         strip!(self.ech_config.is_some() && !tls, ech_config);
         strip!(self.ech_config_path.is_some() && !tls, ech_config_path);
         strip!(
+            self.ech_query_server_name.is_some() && !tls,
+            ech_query_server_name
+        );
+        strip!(
             self.reality_public_key.is_some() && !reality,
             reality_public_key
         );
@@ -489,6 +494,9 @@ impl FlatNode {
     }
 
     fn take_tls(&mut self) -> TlsOptions {
+        if let Some(name) = &mut self.ech_query_server_name {
+            name.make_ascii_lowercase();
+        }
         TlsOptions {
             enabled: self.tls,
             sni: self.sni.take(),
@@ -496,6 +504,7 @@ impl FlatNode {
             ech_enabled: self.ech_enabled,
             ech_config: self.ech_config.take(),
             ech_config_path: self.ech_config_path.take(),
+            ech_query_server_name: self.ech_query_server_name.take(),
             reality_public_key: self.reality_public_key.take(),
             reality_short_id: self.reality_short_id.take(),
             reality_spider_x: self.reality_spider_x.take(),
@@ -753,6 +762,7 @@ impl<'a> WireOptions<'a> {
         self.ech_enabled = tls.ech_enabled;
         self.ech_config = tls.ech_config.as_deref();
         self.ech_config_path = tls.ech_config_path.as_deref();
+        self.ech_query_server_name = tls.ech_query_server_name.as_deref();
         self.reality_public_key = tls.reality_public_key.as_deref();
         self.reality_short_id = tls.reality_short_id.as_deref();
         self.reality_spider_x = tls.reality_spider_x.as_deref();

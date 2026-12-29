@@ -83,7 +83,7 @@ async fn tls_server(stream: DuplexStream) -> tokio_boring::SslStream<DuplexStrea
 
 #[tokio::test]
 async fn tls_runs_over_a_tunneled_carrier() {
-    // A literal IP gives ECH discovery no name to query, so it is allowed.
+    // Only best-effort discovery may skip the lookup for a literal IP.
     let ech_with_sni = |sni: &str| TlsOptions {
         ech_enabled: true,
         sni: Some(sni.into()),
@@ -581,3 +581,63 @@ mod relayed_request {
 }
 
 mod quic_submission;
+
+#[tokio::test]
+async fn explicit_ech_owner_forbids_ip_sni_inside_a_tunnel() {
+    for ip in ["127.0.0.1", "[::1]"] {
+        let node = tls_node(TlsOptions {
+            ech_enabled: true,
+            ech_query_server_name: Some("owner.test".into()),
+            sni: Some(ip.into()),
+            ..skip_verify_tls()
+        });
+        assert!(!node.supports_tunneled_dial());
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let error = wrap_tunnel(&node, Box::new(client), TunnelDialOptions::new(TIMEOUT))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TunnelUnsupported>(),
+            Some(&TunnelUnsupported("tls ech discovery"))
+        );
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn strict_ip_ech_tunnel_refuses_without_lookup_or_hello() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::transport::tunnel_tests::strict_ip_ech_tunnel_refuses_without_lookup_or_hello",
+    ) {
+        return;
+    }
+    crate::test_support::forbid_ech_lookup("unexpected HTTPS lookup for an IP");
+    let node = tls_node(TlsOptions {
+        ech_enabled: true,
+        sni: Some("127.0.0.1".into()),
+        ..skip_verify_tls()
+    });
+    let direct = super::maybe_tls_wrap(&node, None, TIMEOUT)
+        .await
+        .unwrap_err();
+    assert_eq!(direct.to_string(), "ECH requires a DNS name");
+    let origin = crate::fault::FaultOrigin::from_error(&direct, crate::fault::FaultPhase::PreSetup);
+    assert_eq!(
+        origin.bare_health_effect(),
+        crate::fault::HealthEffect::None
+    );
+    assert_eq!(origin.to_score_outcome(), ScoreOutcome::Rejected);
+    let (client, mut peer) = tokio::io::duplex(8192);
+    let error = tokio::time::timeout(
+        TIMEOUT,
+        wrap_tunnel(&node, Box::new(client), TunnelDialOptions::new(TIMEOUT)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TunnelUnsupported>(),
+        Some(&TunnelUnsupported("tls ech discovery"))
+    );
+    assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+}
