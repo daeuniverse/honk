@@ -403,15 +403,16 @@ Basic Authorization header；顯式設定的 Authorization 優先。同源重新
 
 每輪查詢帶 bypass mark，在呼叫端截止時間內最多用 3 秒。UDP 在同一 socket 上於 0、400、1200 ms 送出封包。忽略不相符的封包，不延長等待。只有相符且明確截斷的回應才允許用剩餘時間改走 TCP。兩者都核對 ID、回應位元、opcode 和唯一的問題。只接受問題名稱或其 CNAME 鏈上的 IN 位址。首個非空答案抵達後，等次選族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 記錄查詢也走這條有時限的交換路徑。
 
-解析完成後，`src/address_race.rs` 為代理伺服器的 TCP `connect_marked` 和共享
-QUIC `QuicClient` 安排連線嘗試。IPv4 和 IPv6 穩定交錯，最多同時 race 兩個位址。
-首個位址立即開始，fallback 在 250 ms 後啟動。首個位址更早失敗時會提前 fallback，
-但實體嘗試之間仍至少相隔 10 ms。每個在途的位址嘗試分別持有 generation 和行程級撥
-號 permit；達到設定上限時，fallback 必須等先前的嘗試結束，所以
-`max_concurrent_dials: 1` 會序列嘗試位址。race 始終發生在已經選定的同一節點內部，
-socket mark 和安全設定保持一致。TCP TLS 建立與 QUIC 協定初始化，包括 QUIC 協定認
-證，只在勝出的 transport 上執行；QUIC TLS 握手也參與位址 race。錯誤按原始位址順
-序確定性地回報。
+解析完成後，`src/address_race.rs` 為代理伺服器的 TCP `connect_marked`、已解析位址
+的 `connect_marked_resolved`（含直連 HTTP 下載）、按位址族劃分的裸 TCP 健康探測和
+共享 QUIC `QuicClient` 安排連線嘗試。IPv4 和 IPv6 穩定交錯，最多同時 race 六個位
+址。首個位址立即開始，首次 fallback 在 250 ms 後啟動，後續仍有在途嘗試時每 150 ms
+追加一次 fallback。首個位址更早失敗時會提前 fallback，但實體嘗試之間仍至少相隔
+10 ms。每個在途的位址嘗試分別持有 generation 和行程級撥號 permit；達到設定上限時，
+fallback 必須等先前的嘗試結束，所以 `max_concurrent_dials: 1` 會序列嘗試位址。
+race 始終發生在已經選定的同一節點內部，socket mark 和安全設定保持一致。TCP TLS 建
+立與 QUIC 協定初始化，包括 QUIC 協定認證，只在勝出的 transport 上執行；QUIC TLS 握
+手也參與位址 race。錯誤按原始位址順序確定性地回報。
 
 `crates/honk-outbound/src/util.rs` 提供 `connect_marked`、`connect_outbound` 和 `udp_marked_bind`。`connect_marked` 與 `connect_outbound` 負責 TCP `SO_MARK`、keepalive 和逾時。`marked_udp_socket` 請求 8 MiB 的 `SO_RCVBUF`/`SO_SNDBUF`；Linux 會分別按 `rmem_max`/`wmem_max` 限制，並報告兩倍的記帳值。honk-core 在真實 TC 模式啟動時嘗試把 `net.core.rmem_max`/`wmem_max` 提高到 16 MiB，失敗時只記錄 warning。XDP 和 TUN 啟動不調整這兩個值。208 KiB 的預設視窗會讓 QUIC 在 1 ms RTT 下大約受限於 2 Gbps。必須遵守 runtime 的 Bypass mark 不變量，否則 `wan_egress` 會把 socket 繞回 `daens`。
 
