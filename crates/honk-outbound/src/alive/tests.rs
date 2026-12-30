@@ -4739,6 +4739,52 @@ mod p23a_dial_admission_and_semaphore_tests {
 }
 
 #[tokio::test]
+async fn probe_node_tcp_races_all_same_family_addresses_past_unreachable_first() {
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let _ = live_listener.accept().await;
+    });
+
+    let alive = AliveDialerSet::new();
+    alive.set_resolver(Arc::new(move |_host, _port| {
+        Box::pin(async move { Ok(vec![dead_addr, live_addr]) })
+    }));
+    let node_id = Uuid::new_v4();
+    alive.register_node(
+        node_id,
+        "multi-ip-raw-tcp".to_string(),
+        Some(format!("multi.example:{}", live_addr.port())),
+    );
+
+    let ok = alive.probe_node(node_id, Duration::from_secs(2)).await;
+    assert!(
+        ok,
+        "raw TCP health probe must fall back past a failed first IPv4 address"
+    );
+    assert!(
+        alive
+            .store()
+            .is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4)
+    );
+    assert!(
+        alive
+            .store()
+            .has_probe_sample(node_id, ProbeDomain::Tcp, IpVersion::V4)
+    );
+    assert!(
+        !alive
+            .store()
+            .has_probe_sample(node_id, ProbeDomain::Tcp, IpVersion::V6)
+    );
+    accept_task.abort();
+}
+
+#[tokio::test]
 async fn dual_udp_success_retains_both_rtts_without_condemning_non_h3_udp() {
     let set = AliveDialerSet::new();
     let dns = Duration::from_millis(7);

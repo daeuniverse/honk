@@ -639,14 +639,17 @@ impl AliveDialerSet {
             }
         };
 
-        let probe_addrs = [
-            addrs.iter().find(|a| a.is_ipv4()),
-            addrs.iter().find(|a| a.is_ipv6()),
-        ];
+        let mut by_family: [Vec<SocketAddr>; 2] = [Vec::new(), Vec::new()];
+        for &a in &addrs {
+            by_family[usize::from(a.is_ipv6())].push(a);
+        }
 
         let mut any_ok = false;
-        for a in probe_addrs.into_iter().flatten() {
-            let ipver = if a.is_ipv4() {
+        for (idx, family_addrs) in by_family.iter().enumerate() {
+            if family_addrs.is_empty() {
+                continue;
+            }
+            let ipver = if idx == 0 {
                 IpVersion::V4
             } else {
                 IpVersion::V6
@@ -663,41 +666,55 @@ impl AliveDialerSet {
             let observer = factory.and_then(|open| open(node_id, ipver));
 
             let mark = Some(self.so_mark.unwrap_or_else(crate::util::bypass_mark));
-            let mut started = false;
-            let connect = async {
-                if !current() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-                }
-                started = true;
-                let at = Instant::now();
-                crate::util::connect_marked_addr(*a, mark, timeout)
-                    .await
-                    .map(|_| at.elapsed())
-            };
+            let last_started = parking_lot::Mutex::new(None);
+            let race = crate::address_race::race_resolved_addrs(
+                family_addrs,
+                |error| !current() || crate::fault::is_local_refusal(error),
+                |target_addr| {
+                    let last_started = &last_started;
+                    let current = &current;
+                    async move {
+                        if !current() {
+                            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                        }
+                        *last_started.lock() = Some(target_addr);
+                        let at = Instant::now();
+                        crate::util::connect_marked_addr(target_addr, mark, timeout)
+                            .await
+                            .map(|_| (target_addr, at.elapsed()))
+                    }
+                },
+            );
             let operation = async {
                 match &generation {
-                    Some(g) => {
-                        g.scope_dials(crate::runtime::admit_physical_dial(connect))
-                            .await
-                    }
-                    None => connect.await,
+                    Some(g) => g.scope_dials(race).await,
+                    None => race.await,
                 }
             };
             let result = cancel
                 .run(tokio::time::timeout_at(deadline, operation))
                 .await;
             drop(io_permit);
-            if !started || !current() {
+            let Some(last_addr) = *last_started.lock() else {
+                return any_ok;
+            };
+            if !current() {
                 return any_ok;
             }
-            let outcome = match result {
-                Some(Ok(Ok(elapsed))) => RawProbeOutcome::Connected(elapsed),
-                Some(Ok(Err(error))) if crate::fault::is_local_refusal(&error) => {
+            let (probed_addr, outcome) = match result {
+                Some(Ok(Some(Ok((target_addr, elapsed))))) => {
+                    (target_addr, RawProbeOutcome::Connected(elapsed))
+                }
+                Some(Ok(Some(Err(error)))) if crate::fault::is_local_refusal(&error) => {
                     drop(observer);
                     continue;
                 }
-                Some(Ok(Err(error))) => RawProbeOutcome::Io(error.kind()),
-                Some(Err(_)) => RawProbeOutcome::Timeout,
+                Some(Ok(Some(Err(error)))) => (
+                    *family_addrs.last().unwrap(),
+                    RawProbeOutcome::Io(error.kind()),
+                ),
+                Some(Ok(None)) => continue,
+                Some(Err(_)) => (last_addr, RawProbeOutcome::Timeout),
                 None => return any_ok,
             };
             let latency = match outcome {
@@ -719,7 +736,7 @@ impl AliveDialerSet {
             if let Some(guard) = observer {
                 guard.finish(outcome);
             }
-            tracing::debug!(node = node_name, addr = %a, ?outcome, "Raw TCP health probe");
+            tracing::debug!(node = node_name, addr = %probed_addr, ?outcome, "Raw TCP health probe");
             self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, latency);
             any_ok |= latency.is_some();
         }

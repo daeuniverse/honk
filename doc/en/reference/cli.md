@@ -192,7 +192,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 
 Resolves the address, connects over direct TCP and prints the elapsed milliseconds, resolution included. Without `--url`, it uses the node server address. A [proxy chain](./nodes.md#proxy-chains) has no server address of its own, so `delay` refuses one without `--url`.
 
-Resolved addresses are raced at most two at a time, 250 ms apart, and each attempt times out after five seconds.
+Resolved addresses are raced up to six at a time (first fallback after 250 ms, further fallbacks every 150 ms), and each attempt times out after five seconds.
 
 The dial is not proxied and is not an HTTP URLTest. No running engine is contacted.
 

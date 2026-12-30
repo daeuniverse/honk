@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub(super) const ADDRESS_RACE_DELAY: Duration = Duration::from_millis(250);
+const FALLBACK_RACE_DELAY: Duration = Duration::from_millis(150);
 const MIN_FAILURE_DELAY: Duration = Duration::from_millis(10);
-const MAX_IN_FLIGHT: usize = 2;
+const MAX_IN_FLIGHT: usize = 6;
 
 struct InterleavedAddrs<'a> {
     addrs: &'a [SocketAddr],
@@ -96,12 +97,36 @@ where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    race_resolved_addrs_with_stagger(addrs, ADDRESS_RACE_DELAY, terminal, dial).await
+    race_resolved_addrs_inner(
+        addrs,
+        ADDRESS_RACE_DELAY,
+        FALLBACK_RACE_DELAY,
+        terminal,
+        dial,
+    )
+    .await
 }
 
+// Compiled into `examples/address_race_bench.rs` via `#[path]` as well as unit tests.
+#[allow(dead_code)]
 pub(super) async fn race_resolved_addrs_with_stagger<T, E, F, Fut>(
     addrs: &[SocketAddr],
     stagger: Duration,
+    terminal: impl Fn(&E) -> bool,
+    dial: F,
+) -> Option<Result<T, E>>
+where
+    E: RaceError,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    race_resolved_addrs_inner(addrs, stagger, stagger, terminal, dial).await
+}
+
+async fn race_resolved_addrs_inner<T, E, F, Fut>(
+    addrs: &[SocketAddr],
+    initial_stagger: Duration,
+    fallback_stagger: Duration,
     terminal: impl Fn(&E) -> bool,
     mut dial: F,
 ) -> Option<Result<T, E>>
@@ -115,7 +140,7 @@ where
     let mut attempts = FuturesUnordered::new();
     attempts.push(indexed_attempt(first.0, dial(first.1)));
     let mut last_launch = tokio::time::Instant::now();
-    let launch_delay = tokio::time::sleep_until(last_launch + stagger);
+    let launch_delay = tokio::time::sleep_until(last_launch + initial_stagger);
     tokio::pin!(launch_delay);
     let mut last_error = None;
     let mut best: Option<(PhysicalSocketError, usize)> = None;
@@ -152,7 +177,12 @@ where
                 if let Some((next_index, next_addr)) = queued.next() {
                     attempts.push(indexed_attempt(next_index, dial(next_addr)));
                     last_launch = tokio::time::Instant::now();
-                    launch_delay.as_mut().reset(last_launch + stagger);
+                    let next_delay = if attempts.len() <= 1 {
+                        initial_stagger
+                    } else {
+                        fallback_stagger
+                    };
+                    launch_delay.as_mut().reset(last_launch + next_delay);
                 }
             }
         }
@@ -350,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn race_never_exceeds_two_attempts() {
+    async fn race_respects_max_in_flight_cap() {
         struct Active(Arc<AtomicUsize>);
         impl Drop for Active {
             fn drop(&mut self) {
@@ -360,7 +390,7 @@ mod tests {
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let addrs = [v4(1), v4(2), v6(1), v6(2)];
+        let addrs = [v4(1), v4(2), v4(3), v4(4), v6(1), v6(2), v6(3), v6(4)];
         let result =
             race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(10), |_| false, {
                 let active = Arc::clone(&active);
@@ -371,15 +401,75 @@ mod tests {
                     let guard = Active(Arc::clone(&active));
                     async move {
                         let _guard = guard;
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         Err::<(), _>(std::io::Error::other(addr.to_string()))
                     }
                 }
             })
             .await;
-        assert_eq!(result.unwrap().unwrap_err().to_string(), v6(2).to_string());
+        assert_eq!(result.unwrap().unwrap_err().to_string(), v6(4).to_string());
         assert_eq!(peak.load(Ordering::SeqCst), MAX_IN_FLIGHT);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_blackhole_pool_reaches_healthy_ip_without_waiting_for_connect_timeout() {
+        // Two blackhole IPv4s + three blackhole IPv6s ahead of one healthy IPv4:
+        // interleaved order puts v4(3) at launch index 4, which would starve for
+        // multiple 3 s connect timeouts under a 2-slot cap.
+        let addrs = [v4(1), v4(2), v4(3), v6(1), v6(2), v6(3)];
+        let started = tokio::time::Instant::now();
+        let winner = race_resolved_addrs(
+            &addrs,
+            |_| false,
+            |addr| async move {
+                if addr == v4(3) {
+                    tokio::time::sleep(Duration::from_millis(95)).await;
+                    Ok(addr)
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    Err::<SocketAddr, _>(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(winner, v4(3));
+        // Launches at 0 (v4(1)), 250 (v6(1)), 400 (v4(2)), 550 (v6(2)), 700 (v4(3)) + 95 ms.
+        assert_eq!(started.elapsed(), Duration::from_millis(795));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_stage_stagger_keeps_initial_delay_after_fast_failure() {
+        let addrs = [v6(1), v4(1), v4(2)];
+        let launches = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let started = tokio::time::Instant::now();
+        let winner = race_resolved_addrs(&addrs, |_| false, {
+            let launches = Arc::clone(&launches);
+            move |addr| {
+                launches.lock().push((addr, started.elapsed()));
+                async move {
+                    if addr == v6(1) {
+                        Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
+                    } else {
+                        // 200 ms exceeds FALLBACK_RACE_DELAY (150 ms) but stays under
+                        // ADDRESS_RACE_DELAY (250 ms), so v4(2) must not launch.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok(addr)
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner, v4(1));
+        assert_eq!(
+            *launches.lock(),
+            vec![(v6(1), Duration::ZERO), (v4(1), MIN_FAILURE_DELAY)]
+        );
     }
 
     #[tokio::test]

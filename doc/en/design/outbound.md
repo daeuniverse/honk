@@ -469,17 +469,19 @@ nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
 the preferred family. Best-effort HTTPS lookups for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
-`connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6
-interleaving and at most two addresses in flight. The first starts immediately;
-the fallback starts after 250 ms. An earlier failure advances the fallback while
-keeping physical attempts at least 10 ms apart. Every in-flight address attempt
-holds its own generation and process dial permits. At the configured ceiling, a
-fallback therefore waits for an earlier attempt to finish;
-`max_concurrent_dials: 1` serializes addresses. The race stays inside the
-already selected node: socket marks and security settings are identical. TCP TLS
-setup and QUIC protocol setup and authentication run only on the winning
-transport; QUIC TLS handshakes participate in address racing. Errors are
-reported deterministically in original address order.
+`connect_marked`, pre-resolved `connect_marked_resolved` (including direct HTTP
+downloads), per-family raw TCP health probes, and shared QUIC `QuicClient`
+attempts with stable IPv4/IPv6 interleaving and at most six addresses in flight.
+The first starts immediately; the first fallback starts after 250 ms, and
+further fallbacks while earlier attempts remain in flight start every 150 ms. An
+earlier failure advances the fallback while keeping physical attempts at least
+10 ms apart. Every in-flight address attempt holds its own generation and
+process dial permits. At the configured ceiling, a fallback therefore waits for
+an earlier attempt to finish; `max_concurrent_dials: 1` serializes addresses.
+The race stays inside the already selected node: socket marks and security
+settings are identical. TCP TLS setup and QUIC protocol setup and authentication
+run only on the winning transport; QUIC TLS handshakes participate in address
+racing. Errors are reported deterministically in original address order.
 
 `crates/honk-outbound/src/util.rs` holds `connect_marked` / `connect_outbound` (TCP `SO_MARK`, keepalive, timeout) and `udp_marked_bind`. `marked_udp_socket` requests 8 MiB `SO_RCVBUF`/`SO_SNDBUF`. Linux clamps each request to `rmem_max`/`wmem_max` respectively and reports twice the accounting value. Real TC-mode honk-core startup attempts to raise `net.core.rmem_max`/`wmem_max` to 16 MiB and only warns on failure: the 208 KiB default caps QUIC at ~2 Gbps/ms RTT. XDP and TUN startup leave both values unchanged. Follow the runtime Bypass mark invariant; otherwise `wan_egress` loops sockets into `daens`.
 
