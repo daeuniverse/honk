@@ -172,6 +172,10 @@ stats_alloc = "0.1.10"
 [profile.dev.package.honk-netstack]
 opt-level = 2
 
+# One test hashes the whole test binary, which takes up to 43 seconds unoptimised.
+[profile.dev.package.sha2]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = true
