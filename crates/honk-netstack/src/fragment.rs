@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
-use std::ops::{Deref, Range};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -969,9 +969,6 @@ fn insert_range(
         (false, false) => ranges.insert(at, (start, end)),
     }
 }
-
-#[allow(unused)]
-fn _range_type(_: Range<usize>) {}
 
 #[cfg(test)]
 mod tests {
