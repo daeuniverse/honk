@@ -1501,22 +1501,23 @@ fn ensure_traffic_sampler(s: &Arc<ClashState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = traffic_totals(&state).await;
+        let mut previous = None;
         loop {
             tick.tick().await;
             if tx.receiver_count() == 0 {
+                previous = None;
                 continue;
             }
             let current = traffic_totals(&state).await;
+            let before = previous.replace(current).unwrap_or(current);
             let frame = Arc::new(Bytes::from(
                 serde_json::json!({
-                    "up": current.0.saturating_sub(previous.0),
-                    "down": current.1.saturating_sub(previous.1),
+                    "up": current.0.saturating_sub(before.0),
+                    "down": current.1.saturating_sub(before.1),
                 })
                 .to_string(),
             ));
             let _ = tx.send(frame);
-            previous = current;
         }
     });
 }
