@@ -450,3 +450,28 @@ fn dead_node_count(alive: &AliveDialerSet) -> usize {
         })
         .count()
 }
+
+#[tokio::test]
+async fn custom_check_url_resolves_again_after_an_empty_answer() {
+    let alive = AliveDialerSet::with_probe_concurrency(1);
+    let addr: SocketAddr = "192.0.2.1:80".parse().unwrap();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    *alive.resolver.write() = Some(Arc::new(move |_, _| {
+        let first = !failed.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            anyhow::ensure!(!first, "dns timeout");
+            Ok(vec![addr])
+        })
+    }));
+    let permit = alive.acquire_health_probe().unwrap();
+    let cancel = permit.cancellation();
+    let url = "http://check.invalid/";
+    assert!(
+        alive
+            .check_ips_for_url(url, &cancel)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(alive.check_ips_for_url(url, &cancel).await.unwrap(), [addr]);
+}
