@@ -51,7 +51,7 @@ SIGNAL_KINDS = {
 SELECTION_JOBS = {
     "lint": "fmt + clippy",
     "test": "cargo nextest (workspace)",
-    "parser": "dae-config parser (conformance + fuzz replay)",
+    "parser": "dae-config parser + netstack (conformance + fuzz replay)",
     "smoke": "DNS smoke (release honk-core)",
     "ebpf-check": "eBPF feature compile guard",
     "ebpf": "eBPF real VM tests (floor, other)",
