@@ -691,6 +691,9 @@ async fn run_tcp_supervisor(
                             error_kind = ?error.kind(),
                             "standalone TCP DNS accept failed"
                         );
+                        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
                         continue;
                     }
                 };
