@@ -240,11 +240,11 @@ jobs:
 
       - name: Build honk-core (native gnu)
         if: endsWith(matrix.target, '-gnu')
-        run: cargo build --release -p honk-core --no-default-features --features "$FEATURES" --target ${{ matrix.target }}
+        run: cargo build --locked --release -p honk-core --no-default-features --features "$FEATURES" --target ${{ matrix.target }}
 
       - name: Build honk-core (native musl via Alpine 3.24)
         if: endsWith(matrix.target, '-musl')
-        run: ci/build-musl.sh honk-core --no-default-features --features "$FEATURES"
+        run: ci/build-musl.sh honk-core --locked --no-default-features --features "$FEATURES"
 
       - name: Package artifact
         run: |
