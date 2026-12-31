@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MAX_HEADERS: u32 = 64 * 1024;
 const MAX_WRITE: usize = 16 * 1024;
-const RECEIVE_WINDOW: u32 = 0x7fff_ffff;
+const RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 const MIN_ENVELOPE: usize = 7;
 
 pub(super) async fn wrap_grpc(
