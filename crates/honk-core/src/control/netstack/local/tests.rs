@@ -819,15 +819,6 @@ impl PacketDriver {
 mod refusals {
     use super::*;
 
-    fn bare() -> (PacketScope, PacketOwner, PacketDriver, Poller) {
-        let budget = MemoryBudget::new(24 << 20);
-        let (scope, owner) = PacketScope::bare_tun(65535, &budget).unwrap();
-        let mut driver = owner.hand_off();
-        let poll = driver.bind_bare(&budget);
-        assert!(driver.local.as_ref().unwrap().inner.tun_payload.is_none());
-        (scope, owner, driver, poll)
-    }
-
     fn refuse(shared: &LocalShared) {
         shared.refuse(
             &[0; 64],
@@ -839,7 +830,7 @@ mod refusals {
 
     #[tokio::test]
     async fn shutdown_refunds_queued_refusal_before_owner_drop() {
-        let (scope, owner, driver, poll) = bare();
+        let (scope, owner, driver, poll) = PacketScope::bare_fixture();
         let shared = scope.0.local.get().unwrap();
         let before = scope.budget().used();
         refuse(shared);
@@ -853,7 +844,7 @@ mod refusals {
 
     #[tokio::test]
     async fn refusal_before_unarmed_registration_wakes_owner() {
-        let (scope, owner, mut driver, poll) = bare();
+        let (scope, owner, mut driver, poll) = PacketScope::bare_fixture();
         let local = driver.local.as_mut().unwrap();
         let shared = scope.0.local.get().unwrap();
         let now = Instant::now();

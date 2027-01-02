@@ -253,6 +253,13 @@ impl LocalShared {
         self.close_replies();
         self.wake.wake();
     }
+    /// Producers wake only an empty FIFO, so whoever ends or unblocks a partial drain
+    /// must wake for the replies left in it.
+    pub(super) fn wake_queued_replies(&self) {
+        if self.has_replies.load(Ordering::Acquire) {
+            self.wake.wake();
+        }
+    }
     fn has_unarmed_work(&self) -> bool {
         #[cfg(feature = "embedded")]
         if self.has_udp_refuses.load(Ordering::Acquire) {
@@ -1753,9 +1760,7 @@ impl LocalOwner {
                 waiter.wake();
             }
         }
-        if shared.has_replies.load(Ordering::Acquire) {
-            shared.wake.wake();
-        }
+        shared.wake_queued_replies();
     }
     #[cfg(target_os = "linux")]
     fn send_cpu_reply(

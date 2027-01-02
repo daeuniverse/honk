@@ -525,6 +525,8 @@ impl TunWriter<'_> {
                 for waiter in owner.local_udp_credit_waiters.drain(..) {
                     waiter.wake();
                 }
+                let shared = self.driver.scope.0.local.get().expect("local owner");
+                shared.wake_queued_replies();
             }
             return Ok(out);
         }
