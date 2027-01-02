@@ -836,6 +836,52 @@ async fn startup_rejects_a_cached_provider_whose_node_duplicates_an_inline_node(
 }
 
 #[tokio::test]
+async fn startup_drops_provider_nodes_named_like_a_group() {
+    const BODY: &str = "socks5://127.0.0.1:1080#Proxy\nsocks5://127.0.0.1:1081#own";
+    for cached in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SubscriptionStore::in_dir(temp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = authorized(
+            uuid::Uuid::new_v4(),
+            1,
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = if cached {
+            store
+                .store_content(&provider.subscription, BODY.into())
+                .await
+                .unwrap();
+            None
+        } else {
+            Some(tokio::spawn(serve_once(listener, BODY)))
+        };
+        let mut config = Config {
+            groups: vec![Group {
+                name: "Proxy".into(),
+                ..Default::default()
+            }],
+            subscriptions: vec![provider.subscription.clone()],
+            ..Default::default()
+        };
+        let mut state =
+            SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
+        state.reconcile(vec![provider]);
+
+        state
+            .prepare_startup_for(&mut config, Vec::new(), true)
+            .await;
+
+        config.validate_assembled().unwrap();
+        assert_eq!(node_names(&config), ["own"], "cached: {cached}");
+        if let Some(server) = server {
+            server.await.unwrap();
+        }
+        state.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn startup_drops_provider_nodes_another_provider_published() {
     for (second_body, expected) in [
         (

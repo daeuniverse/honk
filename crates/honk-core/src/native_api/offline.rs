@@ -261,14 +261,20 @@ fn capture_inner(
                 notice.related_indices.clear();
                 diagnostics.push(notice);
             }
-            config.nodes.extend(nodes.map_err(|_| {
+            let mut nodes = nodes.map_err(|_| {
                 error(
                     declared,
                     "subscription",
                     "invalid-offline-dependency",
                     "cached subscription contains no usable configuration",
                 )
-            })?);
+            })?;
+            crate::subscription::drop_nodes_named_like_groups(
+                &config.groups,
+                &subscription.name,
+                &mut nodes,
+            );
+            config.nodes.extend(nodes);
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.

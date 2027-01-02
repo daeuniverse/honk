@@ -102,6 +102,15 @@ impl ControlPlane {
         }
         let published = self.published.load();
         let current = &published.config;
+        let provider = current
+            .subscriptions
+            .iter()
+            .find(|subscription| subscription.id == subscription_id);
+        crate::subscription::drop_nodes_named_like_groups(
+            &current.groups,
+            provider.map_or("", |subscription| subscription.name.as_str()),
+            &mut nodes,
+        );
         crate::subscription::drop_nodes_published_elsewhere(
             &current.nodes,
             &current.subscriptions,
@@ -115,11 +124,7 @@ impl ControlPlane {
         }
         let incoming_len = nodes.len();
         let mut new_config = config_with_subscription_nodes(current, subscription_id, nodes)?;
-        if let Some(subscription) = current
-            .subscriptions
-            .iter()
-            .find(|subscription| subscription.id == subscription_id)
-        {
+        if let Some(subscription) = provider {
             crate::config_diagnostics::declare_provider_diagnostics(subscription, &mut diagnostics);
         }
         let diagnostic_update = DiagnosticUpdate::ReplaceProvider {

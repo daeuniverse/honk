@@ -19,7 +19,12 @@ impl SupervisorState {
             };
             let mut diagnostics = Vec::new();
             match store.load_parsed(subscription, &mut diagnostics).await {
-                Ok(Some(nodes)) => {
+                Ok(Some(mut nodes)) => {
+                    super::drop_nodes_named_like_groups(
+                        &config.groups,
+                        &subscription.name,
+                        &mut nodes.nodes,
+                    );
                     honk_config::diagnostic::report_detailed_diagnostics(&diagnostics);
                     let Some(count) = self.add_startup_nodes(
                         &mut config.nodes,
@@ -120,7 +125,8 @@ impl SupervisorState {
                         } = completion;
                         let subscription = authorized.subscription;
                         match result {
-                            Some(Ok((nodes, userinfo))) => {
+                            Some(Ok((mut nodes, userinfo))) => {
+                                super::drop_nodes_named_like_groups(&config.groups, &subscription.name, &mut nodes.nodes);
                                 if let Some(count) = self.add_startup_nodes(&mut config.nodes, &config.subscriptions, &subscription, nodes, false, userinfo) {
                                     startup_diagnostics
                                         .replace_provider(subscription.id, diagnostics);

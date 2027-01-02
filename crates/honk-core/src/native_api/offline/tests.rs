@@ -892,6 +892,35 @@ fn a_node_two_cached_subscriptions_serve_is_admitted_once() {
 }
 
 #[test]
+fn cached_nodes_named_like_a_group_are_dropped_but_active_ones_are_refused() {
+    const BODY: &str = "socks5://127.0.0.1:1080#Proxy\nsocks5://127.0.0.1:1081#own";
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n sub: 'https://example.invalid/sub'\n}\ngroup {\n Proxy {\n policy: min\n }\n}",
+    );
+    let mut active = loaded.config.clone();
+    let subscription = &loaded.config.subscriptions[0];
+    cache_body(Path::new(&active.global.data_dir), subscription, BODY);
+
+    let admitted = admit(loaded.clone(), &active).unwrap().config;
+    let names: Vec<_> = admitted
+        .nodes
+        .iter()
+        .filter(|node| node.subscription_id == Some(subscription.id))
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(names, ["own"]);
+
+    // A new group still cannot take the name of a node that is in use.
+    active.groups.clear();
+    active.nodes.extend(
+        parse_subscription_content_with_diagnostics(subscription, BODY, &mut Vec::new()).unwrap(),
+    );
+    assert!(admit(loaded, &active).is_err());
+}
+
+#[test]
 fn offline_chain_admission_binds_the_effective_provider_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let loaded = fixture(

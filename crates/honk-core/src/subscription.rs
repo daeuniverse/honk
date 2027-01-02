@@ -32,8 +32,8 @@ pub(crate) use route::{failure_code, failure_stage};
 pub(crate) use supervisor::SubscriptionMergeReply;
 pub(crate) use supervisor::{
     AuthorizedSubscription, SubscriptionAuthorizations, SubscriptionSupervisor,
-    SubscriptionSupervisorHandle, drop_nodes_published_elsewhere, same_subscription_worker_set,
-    validate_subscription_ids,
+    SubscriptionSupervisorHandle, drop_nodes_named_like_groups, drop_nodes_published_elsewhere,
+    same_subscription_worker_set, validate_subscription_ids,
 };
 
 /// Bounds what a hostile or broken origin can make honk buffer before parsing.

@@ -1,5 +1,9 @@
 use crate::config_diagnostics::DiagnosticBuckets;
-use honk_config::{Config, node::Node, subscription::Subscription};
+use honk_config::{
+    Config,
+    node::{Group, Node},
+    subscription::Subscription,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,6 +252,30 @@ pub(crate) fn validate_subscription_ids(subscriptions: &[Subscription]) -> anyho
         );
     }
     Ok(())
+}
+
+/// Drops the nodes named like a group, which validation refuses together with
+/// the rest of the publication.
+pub(crate) fn drop_nodes_named_like_groups(
+    groups: &[Group],
+    subscription: &str,
+    nodes: &mut Vec<Node>,
+) {
+    let mut dropped = Vec::new();
+    nodes.retain(|node| {
+        let clash = groups.iter().any(|group| group.name == node.name);
+        if clash {
+            dropped.push(node.name.clone());
+        }
+        !clash
+    });
+    if !dropped.is_empty() {
+        warn!(
+            subscription,
+            nodes = %dropped.join(", "),
+            "Subscription nodes have the name of a group; dropped"
+        );
+    }
 }
 
 /// Drops the nodes whose IDs another provider already published, so an
