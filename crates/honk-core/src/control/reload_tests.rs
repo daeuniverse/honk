@@ -3941,6 +3941,44 @@ async fn normalized_routing_reload_preserves_sniff_only_facts() {
 }
 
 #[tokio::test]
+async fn subscription_merge_drops_only_nodes_named_like_a_group() {
+    let provider = honk_config::subscription::Subscription {
+        name: "provider".into(),
+        url: "http://127.0.0.1:1080/sub".into(),
+        ..Default::default()
+    };
+    let mut initial = Config::default();
+    initial.global.nfqueue_enable = false;
+    initial.groups.push(honk_config::node::Group {
+        name: "Proxy".into(),
+        ..Default::default()
+    });
+    initial.subscriptions.push(provider.clone());
+    let cp = control_plane(initial);
+    let nodes = [
+        "socks5://127.0.0.1:1080#Proxy",
+        "socks5://127.0.0.1:1081#own",
+    ]
+    .map(|link| Node::from_share_link(link).unwrap());
+    cp.merge_subscription_nodes(provider.id, nodes.into(), Vec::new())
+        .await;
+
+    let active = cp.published.load().config.clone();
+    let own: Vec<_> = active
+        .nodes
+        .iter()
+        .filter(|node| node.subscription_id == Some(provider.id))
+        .collect();
+    assert_eq!(
+        own.iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["own"]
+    );
+    assert_eq!(active.groups[0].nodes, [own[0].id]);
+}
+
+#[tokio::test]
 async fn identical_subscription_merge_skips_runtime_generation() {
     let subscription_id = uuid::Uuid::new_v4();
     let mut node = Node {

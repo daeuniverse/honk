@@ -101,37 +101,35 @@ impl ControlPlane {
             }
         }
         let published = self.published.load();
+        if nodes.is_empty() {
+            return Ok(ReloadOutcome::Noop {
+                generation: published.generation,
+            });
+        }
         let current = &published.config;
+        let provider = current
+            .subscriptions
+            .iter()
+            .find(|subscription| subscription.id == subscription_id);
+        crate::subscription::drop_nodes_named_like_groups(
+            &current.groups,
+            provider.map_or("", |subscription| subscription.name.as_str()),
+            &mut nodes,
+        );
         crate::subscription::drop_nodes_published_elsewhere(
             &current.nodes,
             &current.subscriptions,
             subscription_id,
             &mut nodes,
         );
-        if nodes.is_empty() {
-            return Ok(ReloadOutcome::Noop {
-                generation: published.generation,
-            });
-        }
-        let incoming_len = nodes.len();
-        let mut new_config = config_with_subscription_nodes(current, subscription_id, nodes)?;
-        if let Some(subscription) = current
-            .subscriptions
-            .iter()
-            .find(|subscription| subscription.id == subscription_id)
-        {
+        if let Some(subscription) = provider {
             crate::config_diagnostics::declare_provider_diagnostics(subscription, &mut diagnostics);
         }
         let diagnostic_update = DiagnosticUpdate::ReplaceProvider {
             id: subscription_id,
             diagnostics,
         };
-        let candidate_start = new_config.nodes.len() - incoming_len;
-        if subscription_nodes_unchanged(
-            current,
-            subscription_id,
-            &mut new_config.nodes[candidate_start..],
-        ) {
+        let publish_diagnostics = |diagnostic_update| {
             let diagnostics = published.updated_diagnostics(diagnostic_update);
             if !Arc::ptr_eq(&diagnostics, &published.diagnostics) {
                 self.published.publish(PublishedGeneration {
@@ -139,6 +137,22 @@ impl ControlPlane {
                     ..(*published).clone()
                 });
             }
+        };
+        if nodes.is_empty() {
+            publish_diagnostics(diagnostic_update);
+            return Ok(ReloadOutcome::Noop {
+                generation: published.generation,
+            });
+        }
+        let incoming_len = nodes.len();
+        let mut new_config = config_with_subscription_nodes(current, subscription_id, nodes)?;
+        let candidate_start = new_config.nodes.len() - incoming_len;
+        if subscription_nodes_unchanged(
+            current,
+            subscription_id,
+            &mut new_config.nodes[candidate_start..],
+        ) {
+            publish_diagnostics(diagnostic_update);
             debug!(
                 subscription_id = %subscription_id,
                 "subscription unchanged; skipping runtime rebuild"

@@ -1,5 +1,11 @@
 use super::*;
 
+enum StartupNodes {
+    Published(usize),
+    Rejected,
+    Unrestored,
+}
+
 impl SupervisorState {
     pub(super) async fn prepare_startup_for(
         &mut self,
@@ -21,15 +27,21 @@ impl SupervisorState {
             match store.load_parsed(subscription, &mut diagnostics).await {
                 Ok(Some(nodes)) => {
                     honk_config::diagnostic::report_detailed_diagnostics(&diagnostics);
-                    let Some(count) = self.add_startup_nodes(
+                    let count = match self.add_startup_nodes(
                         &mut config.nodes,
+                        &config.groups,
                         &config.subscriptions,
                         subscription,
                         nodes,
                         true,
                         SubscriptionUserinfo::default(),
-                    ) else {
-                        continue;
+                    ) {
+                        StartupNodes::Published(count) => count,
+                        StartupNodes::Rejected => continue,
+                        StartupNodes::Unrestored => {
+                            requires_network.insert(subscription.id);
+                            continue;
+                        }
                     };
                     crate::config_diagnostics::declare_provider_diagnostics(
                         subscription,
@@ -121,7 +133,15 @@ impl SupervisorState {
                         let subscription = authorized.subscription;
                         match result {
                             Some(Ok((nodes, userinfo))) => {
-                                if let Some(count) = self.add_startup_nodes(&mut config.nodes, &config.subscriptions, &subscription, nodes, false, userinfo) {
+                                if let StartupNodes::Published(count) = self.add_startup_nodes(
+                                    &mut config.nodes,
+                                    &config.groups,
+                                    &config.subscriptions,
+                                    &subscription,
+                                    nodes,
+                                    false,
+                                    userinfo,
+                                ) {
                                     startup_diagnostics
                                         .replace_provider(subscription.id, diagnostics);
                                     info!(
@@ -173,22 +193,28 @@ impl SupervisorState {
         startup_diagnostics
     }
 
-    /// Replaces the provider's nodes, less those another provider published
-    /// first, unless one of the remaining IDs is already taken, which a
-    /// runtime publication would reject as well. The check runs before
-    /// removal, so a rejection keeps the nodes accepted earlier. Returns the
-    /// number of nodes published.
+    /// Replaces the provider's nodes, less those named like a group or already
+    /// published by another provider, unless one of the remaining IDs is already
+    /// taken, which a runtime publication would reject as well. The check runs
+    /// before removal, so a rejection keeps the nodes accepted earlier.
+    #[allow(clippy::too_many_arguments)]
     fn add_startup_nodes(
         &mut self,
         current: &mut Vec<Node>,
+        groups: &[Group],
         subscriptions: &[Subscription],
         subscription: &Subscription,
         parsed: ParsedSubscription,
         cached: bool,
         userinfo: SubscriptionUserinfo,
-    ) -> Option<usize> {
+    ) -> StartupNodes {
         let ParsedSubscription { mut nodes, format } = parsed;
+        let dropped_group_names =
+            super::drop_nodes_named_like_groups(groups, &subscription.name, &mut nodes);
         super::drop_nodes_published_elsewhere(current, subscriptions, subscription.id, &mut nodes);
+        if cached && dropped_group_names > 0 && nodes.is_empty() {
+            return StartupNodes::Unrestored;
+        }
         let mut ids: HashSet<_> = current
             .iter()
             .filter(|node| {
@@ -210,11 +236,19 @@ impl SupervisorState {
             load.error = Some("publication_rejected");
             load.rejection = Some("duplicate-node-id");
             load.fetch = None;
-            return None;
+            return StartupNodes::Rejected;
         }
-        let count = nodes.len();
-        current.retain(|node| node.subscription_id != Some(subscription.id));
-        current.extend(nodes);
+        let count = if nodes.is_empty() {
+            current
+                .iter()
+                .filter(|node| node.subscription_id == Some(subscription.id))
+                .count()
+        } else {
+            let count = nodes.len();
+            current.retain(|node| node.subscription_id != Some(subscription.id));
+            current.extend(nodes);
+            count
+        };
         self.providers
             .get_mut(&subscription.id)
             .unwrap()
@@ -229,7 +263,7 @@ impl SupervisorState {
             fetch: None,
             refresh: load.refresh,
         };
-        Some(count)
+        StartupNodes::Published(count)
     }
 
     fn fail_startup_load(

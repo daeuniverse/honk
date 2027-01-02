@@ -892,6 +892,91 @@ fn a_node_two_cached_subscriptions_serve_is_admitted_once() {
 }
 
 #[test]
+fn cached_nodes_named_like_a_group_are_dropped_but_active_ones_are_refused() {
+    const BODY: &str = "socks5://127.0.0.1:1080#Proxy\nsocks5://127.0.0.1:1081#own";
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n sub: 'https://example.invalid/sub'\n}\ngroup {\n Proxy {\n policy: min\n }\n}",
+    );
+    let mut active = loaded.config.clone();
+    let subscription = &loaded.config.subscriptions[0];
+    cache_body(Path::new(&active.global.data_dir), subscription, BODY);
+
+    let admitted = admit(loaded.clone(), &active).unwrap().config;
+    let names: Vec<_> = admitted
+        .nodes
+        .iter()
+        .filter(|node| node.subscription_id == Some(subscription.id))
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(names, ["own"]);
+
+    // A new group still cannot take the name of a node that is in use.
+    active.groups.clear();
+    active.nodes.extend(
+        parse_subscription_content_with_diagnostics(subscription, BODY, &mut Vec::new()).unwrap(),
+    );
+    assert!(admit(loaded, &active).is_err());
+}
+
+#[test]
+fn offline_drops_unretained_cached_group_collisions_silently_before_dedup() {
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n active_sub: 'https://example.invalid/active'\n cached_a: 'https://example.invalid/a'\n cached_b: 'https://example.invalid/b'\n}\ngroup {\n Proxy {\n policy: min\n }\n}",
+    );
+    let mut active = loaded.config.clone();
+    let (active_sub_id, cached_b_id) = {
+        let [active_sub, cached_a, cached_b] = &loaded.config.subscriptions[..] else {
+            panic!("three subscriptions");
+        };
+        let data_dir = Path::new(&active.global.data_dir);
+        cache_body(
+            data_dir,
+            active_sub,
+            "socks5://127.0.0.1:1080#Proxy\nsocks5://127.0.0.1:1081#stale-cached",
+        );
+        cache_body(data_dir, cached_a, "socks5://127.0.0.1:1082#Proxy");
+        cache_body(data_dir, cached_b, "socks5://127.0.0.1:1082#survivor");
+        active.nodes.extend(
+            parse_subscription_content_with_diagnostics(
+                active_sub,
+                "socks5://127.0.0.1:1080#alive",
+                &mut Vec::new(),
+            )
+            .unwrap(),
+        );
+        (active_sub.id, cached_b.id)
+    };
+
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .finish();
+    let admitted = tracing::subscriber::with_default(subscriber, || admit(loaded, &active))
+        .unwrap()
+        .config;
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    assert!(
+        !log.contains("WARN"),
+        "offline admission must not emit runtime warnings: {log}"
+    );
+    let published: Vec<_> = admitted
+        .nodes
+        .iter()
+        .filter_map(|node| Some((node.name.as_str(), node.subscription_id?)))
+        .collect();
+    assert_eq!(
+        published,
+        [("alive", active_sub_id), ("survivor", cached_b_id)]
+    );
+}
+
+#[test]
 fn offline_chain_admission_binds_the_effective_provider_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let loaded = fixture(

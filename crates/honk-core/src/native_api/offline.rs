@@ -274,6 +274,14 @@ fn capture_inner(
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
     let retained =
         crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
+    crate::subscription::supervisor::filter_nodes_named_like_groups(
+        &config.groups,
+        &mut config.nodes,
+        |node| {
+            node.subscription_id
+                .is_some_and(|id| !retained.contains(&id))
+        },
+    );
     drop_repeated_cached_nodes(&retained, &mut config.nodes);
     let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 

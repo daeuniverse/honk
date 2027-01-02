@@ -836,6 +836,232 @@ async fn startup_rejects_a_cached_provider_whose_node_duplicates_an_inline_node(
 }
 
 #[tokio::test]
+async fn startup_drops_provider_nodes_named_like_a_group() {
+    const BODY: &str = "socks5://127.0.0.1:1080#Proxy\nsocks5://127.0.0.1:1081#own";
+    for cached in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SubscriptionStore::in_dir(temp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = authorized(
+            uuid::Uuid::new_v4(),
+            1,
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = if cached {
+            store
+                .store_content(&provider.subscription, BODY.into())
+                .await
+                .unwrap();
+            None
+        } else {
+            Some(tokio::spawn(serve_once(listener, BODY)))
+        };
+        let mut config = Config {
+            groups: vec![Group {
+                name: "Proxy".into(),
+                ..Default::default()
+            }],
+            subscriptions: vec![provider.subscription.clone()],
+            ..Default::default()
+        };
+        let mut state =
+            SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
+        state.reconcile(vec![provider]);
+
+        state
+            .prepare_startup_for(&mut config, Vec::new(), true)
+            .await;
+
+        config.validate_assembled().unwrap();
+        assert_eq!(node_names(&config), ["own"], "cached: {cached}");
+        if let Some(server) = server {
+            server.await.unwrap();
+        }
+        state.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn drop_nodes_named_like_groups_deduplicates_group_names() {
+    let groups = [
+        Group {
+            name: "Proxy".into(),
+            ..Default::default()
+        },
+        Group {
+            name: "Auto".into(),
+            ..Default::default()
+        },
+    ];
+    let body = [
+        "socks5://127.0.0.1:1080#Proxy",
+        "socks5://127.0.0.1:1081#Proxy",
+        "socks5://127.0.0.1:1082#Proxy",
+        "socks5://127.0.0.1:1083#Auto",
+        "socks5://127.0.0.1:1084#Auto",
+        "socks5://127.0.0.1:1085#own",
+    ]
+    .join("\n");
+    let mut nodes = inline(&body);
+    let mut logged = nodes.clone();
+
+    let (count, dropped_groups) =
+        super::filter_nodes_named_like_groups(&groups, &mut nodes, |_| true);
+    assert_eq!(count, 5);
+    assert_eq!(dropped_groups, ["Auto", "Proxy"]);
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["own"]
+    );
+
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .finish();
+    let dropped = tracing::subscriber::with_default(subscriber, || {
+        super::drop_nodes_named_like_groups(&groups, "sub", &mut logged)
+    });
+    assert_eq!(dropped, 5);
+    assert_eq!(
+        logged
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["own"]
+    );
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    assert!(log.contains("count=5"), "{log}");
+    assert!(log.contains("groups=Auto, Proxy"), "{log}");
+    assert_eq!(log.matches("Proxy").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn startup_all_group_name_collisions_require_first_fetch() {
+    // Active startup: an all-colliding cached body still waits for the first fetch.
+    let temp = tempfile::tempdir().unwrap();
+    let store = SubscriptionStore::in_dir(temp.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = authorized(
+        uuid::Uuid::new_v4(),
+        1,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    store
+        .store_content(
+            &provider.subscription,
+            "socks5://127.0.0.1:1080#Proxy".into(),
+        )
+        .await
+        .unwrap();
+    let server = tokio::spawn(serve_once(listener, "socks5://127.0.0.1:1081#fresh"));
+    let mut config = Config {
+        groups: vec![Group {
+            name: "Proxy".into(),
+            ..Default::default()
+        }],
+        subscriptions: vec![provider.subscription.clone()],
+        ..Default::default()
+    };
+    let mut state =
+        SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
+    state.reconcile(vec![provider.clone()]);
+
+    state
+        .prepare_startup_for(&mut config, Vec::new(), true)
+        .await;
+
+    server.await.unwrap();
+    config.validate_assembled().unwrap();
+    assert_eq!(node_names(&config), ["fresh"]);
+    state.shutdown().await.unwrap();
+
+    // Standby startup: an all-colliding cached body keeps needs_first_fetch=true.
+    let temp = tempfile::tempdir().unwrap();
+    let store = SubscriptionStore::in_dir(temp.path());
+    let standby = authorized(uuid::Uuid::new_v4(), 1, "http://127.0.0.1:9/standby".into());
+    store
+        .store_content(
+            &standby.subscription,
+            "socks5://127.0.0.1:1080#Proxy".into(),
+        )
+        .await
+        .unwrap();
+    let mut config = Config {
+        groups: vec![Group {
+            name: "Proxy".into(),
+            ..Default::default()
+        }],
+        subscriptions: vec![standby.subscription.clone()],
+        ..Default::default()
+    };
+    let mut state =
+        SupervisorState::new(Arc::new(SubscriptionManager::new().unwrap()), Some(store));
+    state.auto_schedule_active = false;
+    state.reconcile(vec![standby.clone()]);
+
+    state
+        .prepare_startup_for(&mut config, Vec::new(), false)
+        .await;
+
+    assert!(config.nodes.is_empty());
+    assert!(state.providers[&standby.subscription.id].needs_first_fetch);
+    assert!(
+        state
+            .providers
+            .get_mut(&standby.subscription.id)
+            .unwrap()
+            .due_on_resume(Instant::now())
+    );
+    let load = state.observations.loads.read()[&standby.subscription.id]
+        .load
+        .clone();
+    assert!(load.updated_at.is_none() && !load.cached);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_fetch_all_group_name_collisions_preserves_prior_nodes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = authorized(
+        uuid::Uuid::new_v4(),
+        1,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    let server = tokio::spawn(serve_once(listener, "socks5://127.0.0.1:1080#Proxy"));
+    let mut nodes = inline("socks5://127.0.0.1:1081#kept");
+    nodes.extend(parsed(
+        &provider.subscription,
+        "socks5://127.0.0.1:1082#cached-old",
+    ));
+    let mut config = Config {
+        groups: vec![Group {
+            name: "Proxy".into(),
+            ..Default::default()
+        }],
+        nodes,
+        subscriptions: vec![provider.subscription.clone()],
+        ..Default::default()
+    };
+    let mut state = state();
+    state.reconcile(vec![provider.clone()]);
+
+    state
+        .prepare_startup_for(&mut config, Vec::new(), true)
+        .await;
+
+    server.await.unwrap();
+    config.validate_assembled().unwrap();
+    assert_eq!(node_names(&config), ["kept", "cached-old"]);
+    assert!(!state.providers[&provider.subscription.id].needs_first_fetch);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn startup_drops_provider_nodes_another_provider_published() {
     for (second_body, expected) in [
         (
