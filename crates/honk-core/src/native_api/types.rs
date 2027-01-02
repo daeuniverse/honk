@@ -458,6 +458,7 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
                 "config_import": "/api/v1/x-honk/config/import",
                 "config_revisions": "/api/v1/x-honk/config/revisions",
                 "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+                "config_section_edit": "/api/v1/x-honk/config/sources/{source_id}/sections/{section}",
                 "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
                 "node_link_preview": super::nodes_preview::PATH,
                 "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
@@ -518,6 +519,10 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     let revisions = config.revisions_capability();
     let store = config.store_value();
     let compat_limit = honk_config::parser::source_edit::compat::MAX_COMPAT_ITEMS;
+    let mut config_extension = json!({"create_include_in":config.can_include_in(),"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit});
+    if config.editable() {
+        config_extension["section_edit"] = json!(super::config::EDITABLE_SECTIONS);
+    }
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -527,12 +532,13 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "max_json_body_bytes": super::security::MAX_BODY_BYTES,
         },
         "resources": {
-            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":config.can_include_in(),"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit}},
+            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":config_extension},
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
                 "config_revisions": revisions,
                 "config_revision": {"available": revisions["available"], "can_rename": revisions["can_activate"]},
+                "config_section_edit": {"available": config.editable()},
                 "node_share_link": {"available": true},
                 "node_link_preview": {"available":true,"max_bytes":super::security::MAX_BODY_BYTES,"max_lines":super::nodes_preview::MAX_PREVIEW_LINES},
                 "provider_edit": {"available": config.can_manage()},

@@ -192,6 +192,14 @@ impl ListenerSecrets {
         self.spellings().any(|secret| text.contains(secret))
     }
 
+    /// Whether any occurrence in `text` shares a byte with `range`.
+    pub(crate) fn overlaps(&self, text: &str, range: std::ops::Range<usize>) -> bool {
+        self.spellings().any(|secret| {
+            occurrences(text, secret)
+                .any(|start| start < range.end && range.start < start + secret.len())
+        })
+    }
+
     /// Whether any spelling occurs more often in `after` than in `before`.
     pub(crate) fn more_in(&self, before: &str, after: &str) -> bool {
         self.spellings()

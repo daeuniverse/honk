@@ -509,3 +509,151 @@ async fn guarded_delete_refusal_answers_403_while_unsafe_path_stays_503() {
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
+
+fn put_section(
+    fixture: &Fixture,
+    source: &Value,
+    section: &str,
+    content: &str,
+) -> reqwest::RequestBuilder {
+    let id = source["id"].as_str().unwrap();
+    let path = format!("/api/v1/x-honk/config/sources/{id}/sections/{section}");
+    fixture
+        .request(Method::PUT, &path)
+        .header("if-match", etag(source))
+        .json(&json!({"content":content}))
+}
+
+#[tokio::test]
+async fn section_edit_changes_only_its_section_of_a_single_file_with_a_secret() {
+    const EDITED: &str = "routing {\n domain(full:edited.test) -> block\n fallback: direct\n}";
+    let fixture = single_file_fixture().await;
+    let capabilities = fixture.get("/api/v1/capabilities").await;
+    assert_eq!(
+        capabilities["resources"]["config"]["x-honk"]["section_edit"],
+        json!(["routing", "dns"])
+    );
+    let main = &fixture.originals["main.dae"];
+    let expected = main.replace("routing {\n fallback: direct\n}", EDITED);
+    assert_ne!(&expected, main);
+    let config = fixture.get(CONFIG).await;
+    succeeds(
+        &fixture,
+        put_section(&fixture, source(&config, main), "routing", EDITED),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+        expected
+    );
+
+    let config = fixture.get(CONFIG).await;
+    let body = refused(
+        &fixture,
+        fixture.replace(source(&config, &expected), &expected),
+    )
+    .await;
+    assert_eq!(body["error"]["details"]["reason"], "listener_secret_source");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn section_edit_is_refused_before_any_write() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        let auth = files
+            .insert("auth.dae", "# Moved into main.\n".into())
+            .unwrap();
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace(
+            "routing {\n",
+            &format!("routing {{\n # {SECRET} copied here\n"),
+        );
+        main.push_str(&auth);
+    })
+    .await;
+    let before = disk(fixture.directory.path());
+    let config = fixture.get(CONFIG).await;
+    let main = source(&config, &fixture.originals["main.dae"]);
+    for content in [
+        "",
+        "routing {}",
+        "dns {}\ndns {}",
+        "dns {}\nrouting { fallback: block }",
+        "include { 'editable.dae' }\ndns {}",
+        "dns {}\nunknown {}",
+        "dns {}\n}",
+        "dns {} # outside",
+    ] {
+        let request = put_section(&fixture, main, "dns", content);
+        error(
+            request.send().await.unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+    }
+    let leak = format!("dns {{\n # {SECRET}\n}}");
+    refused_secret_content(&fixture, put_section(&fixture, main, "dns", &leak)).await;
+    let routing = "routing {\n fallback: direct\n}";
+    refused_secret_content(&fixture, put_section(&fixture, main, "routing", routing)).await;
+    let mut stale = main.clone();
+    stale["content_sha256"] = json!(sha256("stale"));
+    error(
+        put_section(&fixture, &stale, "dns", "dns {}")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
+    )
+    .await;
+    error(
+        put_section(&fixture, main, "experimental", "experimental {}")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
+    assert_eq!(disk(fixture.directory.path()), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn section_edit_appends_a_missing_section_and_refuses_a_duplicate_in_db_mode() {
+    const ADDED: &str = "routing {\n domain(full:added.test) -> block\n}";
+    let fixture = Fixture::new_db_custom(Access::Admin, |_, files| {
+        files.insert(
+            "locked.dae",
+            "routing {\n domain(full:a.test) -> block\n}\nrouting {\n domain(full:b.test) -> block\n}\n"
+                .into(),
+        );
+    })
+    .await;
+    let store = Arc::clone(fixture.database.as_ref().unwrap());
+    let config = fixture.get(CONFIG).await;
+    let twice = source(&config, &fixture.originals["locked.dae"]);
+    error(
+        put_section(&fixture, twice, "routing", ADDED)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+        "state_conflict",
+    )
+    .await;
+    assert_eq!(store.head().unwrap(), Some(1));
+
+    let editable = &fixture.originals["editable.dae"];
+    succeeds(
+        &fixture,
+        put_section(&fixture, source(&config, editable), "routing", ADDED),
+    )
+    .await;
+    let expected = format!("{editable}{ADDED}\n");
+    let config = fixture.get(CONFIG).await;
+    assert_eq!(source(&config, &expected)["content"], expected);
+    fixture.shutdown().await;
+}

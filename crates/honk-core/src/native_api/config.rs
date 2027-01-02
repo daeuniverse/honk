@@ -30,7 +30,9 @@ pub(crate) async fn recovery_validate(
     Ok(Json(response).into_response())
 }
 
-pub(super) use http::{administrative_projection, create, get, reload, replace, source, validate};
+pub(super) use http::{
+    administrative_projection, create, get, reload, replace, replace_section, source, validate,
+};
 pub(super) use revisions::{activate, export, import, revisions};
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) fn recovery_rows(store: &super::store::DbStore) -> anyhow::Result<Value> {
@@ -80,6 +82,9 @@ use honk_config::parser::source_edit::{SectionAnchor, SourceIndex, SourceLocatio
 /// Replacement and creation content bound: the body limit less the creation
 /// envelope with a 1024-byte path, even if JSON escapes every path byte.
 pub(super) const MAX_CONTENT_BYTES: usize = super::security::MAX_BODY_BYTES - 4096;
+
+/// The root sections a client may replace on their own.
+pub(super) const EDITABLE_SECTIONS: [&str; 2] = ["routing", "dns"];
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct DeclarationSource {
@@ -179,6 +184,8 @@ enum Work {
     },
     Replace {
         source_id: String,
+        /// The section `content` replaces; `None` replaces the whole source.
+        section: Option<&'static str>,
         content: String,
         if_match: IfMatch,
         reservation: Reservation,
