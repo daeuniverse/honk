@@ -9741,7 +9741,7 @@ components:
         source_id:
           type: string
           minLength: 1
-          description: Source ID in the effective snapshot, validation request, or source set being validated for replacement.
+          description: Source ID in the effective snapshot, validation request (or accepted or generated included-N ID for an unsubmitted include in full validation), or source set being validated for replacement.
         line:
           $ref: '#/components/schemas/NullableSafeUInt'
           minimum: 1
@@ -9875,7 +9875,7 @@ components:
           description: True when validation completes without error diagnostics. Successful validation does not guarantee a later apply will succeed.
         diagnostics:
           type: array
-          description: Source IDs identify submitted sources. Attribute a dependency failure to the referring submitted source and its include/subscription location.
+          description: Source IDs identify submitted sources; for an unsubmitted include in full validation, they use the accepted source ID when live and free or a generated included-N ID (matching x-honk.compatibility when present). Attribute a missing or inaccessible dependency failure to the referring source and its include/subscription location.
           items:
             $ref: '#/components/schemas/ConfigDiagnostic'
         generation_id:
