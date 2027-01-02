@@ -68,7 +68,7 @@ pin-project-lite.workspace = true
 # binary's allocator. Build without default features for a stock-malloc
 # binary. The crate compiles jemalloc from C source with the `cc` crate;
 # static musl builds run natively inside the Alpine 3.24 builder image.
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 # Encoding
 brotli.workspace = true
