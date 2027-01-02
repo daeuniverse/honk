@@ -89,6 +89,121 @@ fn buffered_stream_reset_precedes_later_carrier_loss() {
 }
 
 #[tokio::test]
+async fn exporter_auth_finishes_with_payload_and_survives_peer_stop_sending() {
+    peer::bounded(async {
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = peer::Server::new(move |c| {
+            for id in c.readable() {
+                let mut buf = [0; 64];
+                if let Ok((n, fin)) = c.stream_recv(id, &mut buf) {
+                    let _ = c.stream_shutdown(id, quiche::Shutdown::Read, 0);
+                    let _ = seen_tx.send((n, fin));
+                }
+            }
+        })
+        .await;
+        let conn =
+            peer::connect(server.addr, peer::settings("auth-stop", Default::default())).await;
+        let uuid = [0x11u8; 16];
+        let stream = crate::quic::exporter_auth(
+            &conn,
+            &uuid,
+            "secret",
+            0x05,
+            true,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen_rx.recv().await, Some((50, true)));
+        drop(stream);
+        assert!(conn.close_reason().is_none());
+
+        // Multi-chunk write_all_fin sets FIN only on the final chunk.
+        let mut small_peer = Peer::new();
+        small_peer.config.set_initial_max_stream_data_uni(16);
+        let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::unbounded_channel();
+        let small_server = peer::Server::with(small_peer, None, move |c| {
+            for id in c.readable() {
+                let mut buf = [0; 128];
+                while let Ok((n, fin)) = c.stream_recv(id, &mut buf) {
+                    let _ = chunks_tx.send((n, fin));
+                    if fin {
+                        let _ = c.stream_shutdown(id, quiche::Shutdown::Read, 0);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        let small_conn = peer::connect(
+            small_server.addr,
+            peer::settings("fin-chunks", Default::default()),
+        )
+        .await;
+        let mut send = small_conn.open_uni().await.unwrap();
+        send.write_all_fin(&[0xab; 128]).await.unwrap();
+        let mut total = 0;
+        let mut saw_fin = false;
+        while !saw_fin {
+            let (n, fin) = chunks_rx.recv().await.unwrap();
+            total += n;
+            assert!(!fin || total == 128, "FIN arrived before final byte");
+            saw_fin = fin;
+        }
+        assert_eq!(total, 128);
+        assert!(small_conn.close_reason().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn exporter_auth_prefers_closed_connection_over_elapsed_grace() {
+    peer::bounded(async {
+        let server = peer::Server::new(|_| {}).await;
+        let conn = peer::connect(
+            server.addr,
+            peer::settings("auth-close", Default::default()),
+        )
+        .await;
+        let uuid = [0x22u8; 16];
+        let mut pending = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut auth = Box::pin(crate::quic::exporter_auth(
+                &conn,
+                &uuid,
+                "secret",
+                0x05,
+                true,
+                Duration::from_millis(1),
+            ));
+            assert!(futures_util::poll!(&mut auth).is_pending());
+            pending.push(auth);
+        }
+        conn.close(0, b"rejected");
+        conn.closed().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for auth in pending {
+            let Err(err) = auth.await else {
+                panic!("expected auth to fail on closed connection");
+            };
+            assert!(
+                err.to_string()
+                    .contains("connection closed during authentication"),
+                "unexpected error: {err:#}"
+            );
+        }
+        // Closed connection under Duration::ZERO also fails immediately.
+        assert!(
+            crate::quic::exporter_auth(&conn, &uuid, "secret", 0x05, true, Duration::ZERO)
+                .await
+                .is_err()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn explicit_reset_after_finish_discards_only_unsubmitted_bytes() {
     peer::bounded(async {
         let (seen, mut reset) = tokio::sync::mpsc::unbounded_channel();

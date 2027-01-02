@@ -51,7 +51,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `udp_over_tcp` | bool | `false`（輸出時省略） | 僅適用於 VMess。啟用且 `network` 允許 UDP 時，使用非連線模式的 UoT v2。 |
 | `ws_path` / `ws_host` | string? | `null` | WebSocket 交握時，空路徑使用 `/`，相對路徑會補上開頭的 `/`，保留既有的跳脫字元與查詢字串。請求 URI 與 Host 標頭會替裸 IPv6 位址加上方括號，明確指定的 Host 會保留連接埠。 |
 | `ws_headers` | object | `{}`；輸出時省略空 map | 附加的 WebSocket 升級 header。見 [`ws_headers`](#ws_headers)。 |
-| `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
+| `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`；使用一般 TLS 且設定了 `sni` 時，`:authority` 取 `sni`，否則取節點位址（裸 IPv6 位址會加方括號）。 |
 | `xhttp` | object? | 省略 | 扁平結構化輸入與輸出中的標準 XHTTP 參數。見 [`xhttp`](#xhttp)。 |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 認證與 salamander 密碼。 |
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 頻寬提示](#hysteria2)。 |
@@ -432,7 +432,7 @@ Shadowsocks UDP（傳統 AEAD 與 2022）為每個用戶端源的所有目的地
 | --- | --- | --- |
 | 空字串或 `tcp` | 裸 TCP | — |
 | `ws` | WebSocket | `path` → `ws_path`；`host` → `ws_host`；升級 header 沒有分享連結欄位 |
-| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service` |
+| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service`；使用一般 TLS 且設定了 `sni` 時，`:authority` 取 `sni`，否則取節點位址 |
 | `xhttp` 或輸入別名 `splithttp` | XHTTP | 見下文的 H2 相容範圍。 |
 
 `type`、`network` 與相容的 `obfs` 傳輸選擇宣告必須一致，重複的選擇參數也須一致。`h2`、`kcp` 等不支援的名稱在解析時被拒絕。`sni` 獨立生效。除 XHTTP 外，分享連結的 `alpn` 仍只為相容而接受，不會儲存。

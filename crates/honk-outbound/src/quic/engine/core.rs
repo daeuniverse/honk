@@ -342,14 +342,19 @@ impl QuicConnCore {
         self.conn.timeout_instant()
     }
 
-    pub(super) fn write_stream(&mut self, id: u64, buf: &[u8]) -> Poll<Result<usize, StreamError>> {
+    pub(super) fn write_stream(
+        &mut self,
+        id: u64,
+        buf: &[u8],
+        fin: bool,
+    ) -> Poll<Result<usize, StreamError>> {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
         if let Some(e) = self.waiters.writer_error(id) {
             return Poll::Ready(Err(e.clone()));
         }
-        match self.conn.stream_send(id, buf, false) {
+        match self.conn.stream_send(id, buf, fin) {
             Err(quiche::Error::Done) => Poll::Pending,
             r => Poll::Ready(r.map_err(|e| self.waiters.record_write_error(id, e))),
         }

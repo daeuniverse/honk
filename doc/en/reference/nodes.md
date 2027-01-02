@@ -51,7 +51,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `udp_over_tcp` | bool | `false` (omitted on output) | Enables non-connect UoT v2 for VMess when `network` permits UDP. |
 | `ws_path` / `ws_host` | string? | `null` | At upgrade time an empty path becomes `/` and a relative path gains a leading `/`. Existing escapes and the query are preserved. The request URI and Host header bracket bare IPv6 literals. An explicit Host keeps its port. |
 | `ws_headers` | object | `{}`; empty maps are omitted on output | Additional WebSocket upgrade headers. See [`ws_headers`](#ws_headers). |
-| `grpc_service` | string? | `null` | gRPC `serviceName` or `service_name`. |
+| `grpc_service` | string? | `null` | gRPC `serviceName` or `service_name`; over ordinary TLS, `:authority` uses `sni` when set, otherwise the node host (bare IPv6 literals are bracketed). |
 | `xhttp` | object? | omitted | Canonical XHTTP options in flat structured input and output. See [`xhttp`](#xhttp). |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 authentication and salamander password. |
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 bandwidth hints](#hysteria2). |
@@ -443,7 +443,7 @@ Stream-capable share links select transport with `type=` or its `network=` alias
 | --- | --- | --- |
 | Empty or `tcp` | Raw TCP | — |
 | `ws` | WebSocket | `path` → `ws_path`; `host` → `ws_host`; upgrade headers have no share-link field |
-| `grpc` | gRPC | `serviceName` or `service_name` → `grpc_service` |
+| `grpc` | gRPC | `serviceName` or `service_name` → `grpc_service`; over ordinary TLS, `:authority` is `sni` when set, otherwise the node address |
 | `xhttp` or input alias `splithttp` | XHTTP | See the H2 profile below. |
 
 Stream-selector claims from `type`, `network`, and compatible `obfs` declarations must agree, including repeated selectors. Unsupported names such as `h2` and `kcp` reject the link during parsing. `sni` is independent. Outside XHTTP, share-link `alpn` remains compatibility-only and is not stored.

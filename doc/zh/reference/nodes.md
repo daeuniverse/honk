@@ -51,7 +51,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `udp_over_tcp` | bool | `false`（输出时省略） | 仅用于 VMess。开启且 `network` 允许 UDP 时，使用非连接模式 UoT v2。 |
 | `ws_path` / `ws_host` | string? | `null` | WebSocket 握手时，空路径使用 `/`，相对路径补前导 `/`，保留已有转义和查询串。请求 URI 和 Host 头会给裸 IPv6 地址加上方括号，显式 Host 保留端口。 |
 | `ws_headers` | object | `{}`；输出时省略空 map | 附加的 WebSocket 升级 header。见 [`ws_headers`](#ws_headers)。 |
-| `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
+| `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`；使用普通 TLS 且设置了 `sni` 时，`:authority` 取 `sni`，否则取节点地址（裸 IPv6 地址会加方括号）。 |
 | `xhttp` | object? | 省略 | 扁平结构化输入与输出中的规范 XHTTP 参数。见 [`xhttp`](#xhttp)。 |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 认证与 salamander 密码。 |
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 带宽提示](#hysteria2)。 |
@@ -433,7 +433,7 @@ Shadowsocks UDP（传统 AEAD 与 2022）为每个客户端源的所有目的地
 | --- | --- | --- |
 | 空文本或 `tcp` | 裸 TCP | — |
 | `ws` | WebSocket | `path` → `ws_path`；`host` → `ws_host`；升级 header 没有分享链接字段 |
-| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service` |
+| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service`；使用普通 TLS 且设置了 `sni` 时，`:authority` 取 `sni`，否则取节点地址 |
 | `xhttp` 或输入别名 `splithttp` | XHTTP | 见下文的 H2 兼容范围。 |
 
 `type`、`network` 与兼容的 `obfs` 传输选择声明必须一致，重复的选择参数也须一致。`h2`、`kcp` 等不支持的名称在解析时被拒绝。`sni` 独立生效。除 XHTTP 外，分享链接的 `alpn` 仍只为兼容而接受，不会存储。

@@ -337,6 +337,37 @@ async fn grpc_request_path_and_authority_length_boundaries() {
 }
 
 #[tokio::test]
+async fn grpc_authority_prefers_the_sni_of_ordinary_tls() {
+    for (enabled, sni, reality, authority) in [
+        (true, Some("cdn.example"), false, "cdn.example"),
+        (true, Some("::1"), false, "[::1]"),
+        (true, Some(""), false, "192.0.2.1"),
+        (true, None, false, "192.0.2.1"),
+        (false, Some("cdn.example"), false, "192.0.2.1"),
+        (true, Some("borrowed.example"), true, "192.0.2.1"),
+    ] {
+        let mut node = grpc_node();
+        node.host = "192.0.2.1".into();
+        let tls = node.tls_mut().unwrap();
+        tls.enabled = enabled;
+        tls.sni = sni.map(Into::into);
+        tls.reality_public_key = reality.then(|| "key".into());
+        let (client, server) = tokio::io::duplex(4096);
+        let serve = async {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (request, _) = connection.accept().await.expect("gRPC request").unwrap();
+            assert_eq!(request.uri().authority().unwrap().as_str(), authority);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (stream, ()) = tokio::join!(wrap_grpc(&node, Box::new(client)), serve);
+            stream.unwrap();
+        })
+        .await
+        .expect("request headers stalled awaiting a response");
+    }
+}
+
+#[tokio::test]
 async fn grpc_request_encodes_service_path() {
     let mut node = grpc_node();
     node.transport_mut().unwrap().grpc_service = Some("svc 雪%20name".into());

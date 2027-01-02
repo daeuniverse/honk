@@ -175,16 +175,14 @@ pub(crate) async fn exporter_auth(
         .open_uni()
         .await
         .context("QUIC exporter auth: open authenticate stream")?;
-    stream
-        .write_all(&auth)
-        .await
-        .context("QUIC exporter auth: send authenticate")?;
     if finish {
-        stream
-            .finish()
-            .context("QUIC exporter auth: finish authenticate stream")?;
+        stream.write_all_fin(&auth).await
+    } else {
+        stream.write_all(&auth).await
     }
+    .context("QUIC exporter auth: send authenticate")?;
     tokio::select! {
+        biased;
         e = conn.closed() => Err(anyhow::Error::new(e).context("QUIC exporter auth: connection closed during authentication")),
         _ = tokio::time::sleep(grace) => Ok(stream),
     }

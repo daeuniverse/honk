@@ -729,8 +729,51 @@ impl QuicSendStream {
         }
         Ok(())
     }
+    fn poll_write_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        fin: bool,
+    ) -> Poll<io::Result<usize>> {
+        if self.state != SendState::Open {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let shared = self.conn.shared();
+        let mut core = shared.core.lock();
+        let result = core.write_stream(self.id, buf, fin);
+        match &result {
+            Poll::Ready(Ok(n)) if fin && *n == buf.len() => {
+                self.state = SendState::Finished;
+                core.waiters.write.remove(&self.id);
+            }
+            Poll::Pending => {
+                core.waiters.write.insert(self.id, cx.waker().clone());
+            }
+            _ => {}
+        }
+        drop(core);
+        if matches!(result, Poll::Ready(Ok(_))) {
+            shared.wake_tx();
+        }
+        result.map_err(io::Error::from)
+    }
+    pub(crate) async fn write_fin(&mut self, buf: &[u8]) -> io::Result<usize> {
+        poll_fn(|cx| self.poll_write_inner(cx, buf, true)).await
+    }
     pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         AsyncWriteExt::write_all(self, buf).await
+    }
+    pub(crate) async fn write_all_fin(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        loop {
+            let n = self.write_fin(buf).await?;
+            buf = &buf[n..];
+            if buf.is_empty() {
+                return Ok(());
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
     }
     fn end(&mut self, reset: Option<u64>) -> Result<(), StreamError> {
         if self.state == SendState::Reset || self.state == SendState::Finished && reset.is_none() {
@@ -782,20 +825,7 @@ impl AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.state != SendState::Open {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let shared = self.conn.shared();
-        let mut core = shared.core.lock();
-        let result = core.write_stream(self.id, buf);
-        if result.is_pending() {
-            core.waiters.write.insert(self.id, cx.waker().clone());
-        }
-        drop(core);
-        if matches!(result, Poll::Ready(Ok(_))) {
-            shared.wake_tx();
-        }
-        result.map_err(io::Error::from)
+        self.get_mut().poll_write_inner(cx, buf, false)
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))

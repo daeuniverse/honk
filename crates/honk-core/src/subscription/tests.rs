@@ -234,6 +234,90 @@ fn simple_and_custom_detect_structured_bodies_without_fallback() {
 }
 
 #[test]
+fn yaml_aliases_expand_only_within_the_budget() {
+    let body = |values: usize, aliases: usize| {
+        format!(
+            "defaults: &a [{}]\nlist: [{}]\nproxies:\n  - &node {{type: socks5, server: 127.0.0.1, port: 1080, name: yaml, x: !tag [1, 2]}}\n  - {{<<: *node, type: socks5, server: 127.0.0.1, port: 1081, name: second}}\n",
+            "x,".repeat(values),
+            "*a ,".repeat(aliases),
+        )
+    };
+    for sub_type in [SubscriptionType::Simple, SubscriptionType::Clash] {
+        let subscription = Subscription {
+            sub_type,
+            ..Default::default()
+        };
+        let nodes = parse_subscription_content(&subscription, &body(100, 1000)).unwrap();
+        let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["yaml", "second"]);
+        // 1,000,000 values from about 6 KB exceeds the 64 MiB hard ceiling.
+        parse_subscription_content(&subscription, &body(1000, 1000)).unwrap_err();
+        // Comment padding cannot raise the budget ceiling.
+        let padded = format!("{}{}", "# padding\n".repeat(200_000), body(1000, 1000));
+        parse_subscription_content(&subscription, &padded).unwrap_err();
+    }
+    // Terminal: the URI and record importers never see the body.
+    assert!(
+        parse_structured_value(&body(1000, 1000))
+            .unwrap_err()
+            .is_limit()
+    );
+    assert!(parse_structured_value(&body(100, 1000)).is_ok());
+
+    // Single-entry mapping alias bomb hits the hard ceiling even when comment-padded.
+    let map_bomb = format!(
+        "{}a: &a [{}]\nb: [{}]\n",
+        "# pad\n".repeat(100_000),
+        "{k: 1},".repeat(400),
+        "*a ,".repeat(400),
+    );
+    assert!(parse_structured_value(&map_bomb).unwrap_err().is_limit());
+}
+
+#[test]
+fn yaml_tag_directives_are_rejected_without_false_positives() {
+    let bang_tag = format!(
+        "%TAG !a! !{}\n---\n[{}]\n",
+        "x".repeat(64 * 1024),
+        "!a! ,".repeat(10_000)
+    );
+    let uri_tag = format!(
+        "%TAG !a! tag:example.com,2000:{}\n---\n[{}]\n",
+        "x".repeat(64 * 1024),
+        "!a! ,".repeat(10_000)
+    );
+    let crlf_bom_multidoc = "\u{feff}---\r\na: 1\r\n...\r\n%TAG\t!a!\t!huge\r\n---\r\n[!a! x]\r\n";
+    for rejected in [&bang_tag, &uri_tag, &crlf_bom_multidoc.to_string()] {
+        assert!(parse_structured_value(rejected).unwrap_err().is_limit());
+        for sub_type in [SubscriptionType::Simple, SubscriptionType::Clash] {
+            let sub = Subscription {
+                sub_type,
+                ..Default::default()
+            };
+            assert!(parse_subscription_content(&sub, rejected).is_err());
+        }
+    }
+
+    // Normal Clash YAML containing `*` wildcards and `%TAG` text inside node names/comments works.
+    let normal = concat!(
+        "# %TAG !a! !comment\n",
+        "rules:\n",
+        "  - DOMAIN-WILDCARD,*.example.com,PROXY\n",
+        "proxies:\n",
+        "  - {type: socks5, server: 127.0.0.1, port: 1080, name: \"star * %TAG !a! node\"}\n",
+    );
+    for sub_type in [SubscriptionType::Simple, SubscriptionType::Clash] {
+        let sub = Subscription {
+            sub_type,
+            ..Default::default()
+        };
+        let nodes = parse_subscription_content(&sub, normal).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "star * %TAG !a! node");
+    }
+}
+
+#[test]
 fn explicit_sip008_uses_server_schema_not_uri_parser() {
     let sub = Subscription {
         sub_type: SubscriptionType::Sip008,

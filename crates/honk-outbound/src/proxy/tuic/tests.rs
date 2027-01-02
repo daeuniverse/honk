@@ -313,6 +313,104 @@ async fn test_udp_transport_over_stream_echo() {
 }
 
 #[tokio::test]
+async fn udp_over_stream_succeeds_when_peer_stops_auth_and_packet_streams() {
+    let (endpoint, server_addr) = testutil::server_endpoint(&[b"tuic"], false).unwrap();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                loop {
+                    let Ok(mut recv) = conn.accept_uni().await else {
+                        break;
+                    };
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 2];
+                        if read_exact(&mut recv, &mut head).await.is_err() {
+                            return;
+                        }
+                        match (head[0], head[1]) {
+                            (TUIC_VERSION, CMD_AUTHENTICATE) => {
+                                let mut rest = [0u8; 48];
+                                if read_exact(&mut recv, &mut rest).await.is_ok() {
+                                    let _ = recv.stop(0);
+                                }
+                            }
+                            (TUIC_VERSION, CMD_PACKET) => {
+                                let Ok(msg) = read_udp_message_stream(&mut recv).await else {
+                                    return;
+                                };
+                                let _ = recv.stop(0);
+                                let pkt = encode_udp_packet(
+                                    msg.session_id,
+                                    msg.packet_id,
+                                    msg.frag_total,
+                                    msg.frag_id,
+                                    &msg.addr,
+                                    &msg.data,
+                                );
+                                if let Ok(mut send) = conn.open_uni().await {
+                                    let _ = send.write_all_fin(&pkt).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = TuicHandler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let milestones = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observer = {
+        use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
+        let milestones = Arc::clone(&milestones);
+        FlowObserver::new(
+            FlowContext {
+                flow_id: uuid::Uuid::new_v4(),
+                generation: 1,
+                attempt_id: Some(uuid::Uuid::new_v4()),
+                lookup_id: None,
+                dns_purpose: "proxy_server",
+            },
+            Arc::new(move |_, event| {
+                if let FlowEvent::Milestone { milestone } = event {
+                    milestones.lock().push(milestone);
+                }
+            }),
+        )
+    };
+    let transport = observer
+        .scope(handler.udp_transport_via_client(
+            Arc::clone(&client),
+            target,
+            None,
+            Duration::from_secs(5),
+            true,
+        ))
+        .await
+        .expect("TuicClient auth and UDP session should succeed");
+    transport.send_packet(b"stream-stop-test").await.unwrap();
+    assert!(
+        milestones
+            .lock()
+            .contains(&crate::runtime::flow_observation::Milestone::TargetRequestSent),
+        "TargetRequestSent must be recorded after UDP-over-stream send"
+    );
+    let mut buf = [0u8; 256];
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("reply timed out")
+        .unwrap();
+    assert_eq!(src, target);
+    assert_eq!(&buf[..n], b"stream-stop-test");
+}
+
+#[tokio::test]
 async fn udp_local_carrier_close_is_not_node_failure() {
     for datagrams in [true, false] {
         let server_addr = start_server(datagrams, TEST_PASSWORD).await;
