@@ -433,7 +433,7 @@ Shadowsocks UDP（传统 AEAD 与 2022）为每个客户端源的所有目的地
 | --- | --- | --- |
 | 空文本或 `tcp` | 裸 TCP | — |
 | `ws` | WebSocket | `path` → `ws_path`；`host` → `ws_host`；升级 header 没有分享链接字段 |
-| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service` |
+| `grpc` | gRPC | `serviceName` 或 `service_name` → `grpc_service`；使用普通 TLS 且设置了 `sni` 时，`:authority` 取 `sni`，否则取节点地址 |
 | `xhttp` 或输入别名 `splithttp` | XHTTP | 见下文的 H2 兼容范围。 |
 
 `type`、`network` 与兼容的 `obfs` 传输选择声明必须一致，重复的选择参数也须一致。`h2`、`kcp` 等不支持的名称在解析时被拒绝。`sni` 独立生效。除 XHTTP 外，分享链接的 `alpn` 仍只为兼容而接受，不会存储。

@@ -30,14 +30,20 @@ pub(super) async fn wrap_grpc(
         .grpc_service
         .as_deref()
         .unwrap_or("GunService");
-    let scheme = if node.tls().unwrap().enabled {
-        "https"
-    } else {
-        "http"
+    let tls = node.tls().unwrap();
+    let scheme = if tls.enabled { "https" } else { "http" };
+    // A REALITY SNI names the borrowed site, not this server.
+    let host = match tls.sni.as_deref() {
+        Some(sni)
+            if tls.enabled && !sni.is_empty() && tls.effective_reality_public_key() == Ok(None) =>
+        {
+            sni
+        }
+        _ => node.host(),
     };
-    let authority = match node.host().parse::<std::net::Ipv6Addr>() {
+    let authority = match host.parse::<std::net::Ipv6Addr>() {
         Ok(address) => http::uri::Authority::try_from(format!("[{address}]"))?,
-        Err(_) => http::uri::Authority::try_from(node.host())?,
+        Err(_) => http::uri::Authority::try_from(host)?,
     };
     let uri = http::Uri::builder()
         .scheme(scheme)

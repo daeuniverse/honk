@@ -443,7 +443,7 @@ Stream-capable share links select transport with `type=` or its `network=` alias
 | --- | --- | --- |
 | Empty or `tcp` | Raw TCP | — |
 | `ws` | WebSocket | `path` → `ws_path`; `host` → `ws_host`; upgrade headers have no share-link field |
-| `grpc` | gRPC | `serviceName` or `service_name` → `grpc_service` |
+| `grpc` | gRPC | `serviceName` or `service_name` → `grpc_service`; over ordinary TLS, `:authority` is `sni` when set, otherwise the node address |
 | `xhttp` or input alias `splithttp` | XHTTP | See the H2 profile below. |
 
 Stream-selector claims from `type`, `network`, and compatible `obfs` declarations must agree, including repeated selectors. Unsupported names such as `h2` and `kcp` reject the link during parsing. `sni` is independent. Outside XHTTP, share-link `alpn` remains compatibility-only and is not stored.
