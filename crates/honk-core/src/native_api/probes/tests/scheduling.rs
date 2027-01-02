@@ -335,7 +335,7 @@ async fn a_slow_member_does_not_starve_later_members_of_the_deadline() {
 }
 
 #[tokio::test]
-async fn members_beyond_the_concurrency_bound_still_report_deadline_or_cancelled() {
+async fn members_beyond_the_concurrency_bound_report_not_started_or_cancelled() {
     let mut members = Vec::new();
     for _ in 0..honk_outbound::urltest::URLTEST_MAX_CONCURRENT {
         members.push(socks_member(true).await);
@@ -344,6 +344,8 @@ async fn members_beyond_the_concurrency_bound_still_report_deadline_or_cancelled
 
     let (state, mut plan) = group_plan(&members).await;
     let (_stop, receiver) = watch::channel(false);
+    // A paused clock cannot pass the deadline before the runtime idles, after the first wave.
+    tokio::time::pause();
     execute(
         &state,
         &mut plan,
@@ -352,12 +354,17 @@ async fn members_beyond_the_concurrency_bound_still_report_deadline_or_cancelled
     )
     .await
     .unwrap();
+    tokio::time::resume();
     assert_eq!(plan.result.results.len(), members.len());
-    assert!(
-        plan.result
-            .results
-            .iter()
-            .all(|row| row.state == "unknown" && row.error == Some("deadline"))
+    assert!(plan.result.results.iter().all(|row| row.state == "unknown"));
+    let width = honk_outbound::urltest::urltest_concurrency(&plan.context.registry);
+    let count = |reason: &str| {
+        let rows = plan.result.results.iter();
+        rows.filter(|row| row.error == Some(reason)).count()
+    };
+    assert_eq!(
+        (count("deadline"), count("not_started")),
+        (width, members.len() - width)
     );
 
     let (state, mut plan) = group_plan(&members).await;
@@ -704,6 +711,49 @@ async fn raw_attempt_timeout_bounds_an_unanswered_loopback_connect() {
     assert!(start.elapsed() >= Duration::from_millis(450));
     assert_eq!(plan.result.results[0].error, Some("deadline"));
     assert_eq!(plan.result.results[1].state, "healthy");
+}
+
+#[tokio::test]
+async fn only_a_refused_socket_is_a_refused_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    // Bound but not listening: it refuses, and no other test can take the port.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = closed.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let target = "192.0.2.1:80".parse().unwrap();
+        crate::test_support::routed_udp::front(socket, target, true).await;
+    });
+    for (server, method, reason) in [
+        (port, "tcp_connect", "connection_refused"),
+        (port, "http", "connection_refused"),
+        (proxy, "http", "probe_failed"),
+    ] {
+        let mut config = Config::default();
+        config.global.tcp_check_url = vec!["http://192.0.2.1/check".into()];
+        let leaf = node(server);
+        let id = leaf.id;
+        config.nodes.push(leaf);
+        let state = state(config).await;
+        let input = request(
+            json!({"type":"node","node_id":id}),
+            method,
+            json!(["tcp"]),
+            "ipv4",
+        );
+        let plan = capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap();
+        let mut plan = prepare(plan).await.unwrap();
+        let (_stop, receiver) = watch::channel(false);
+        execute(&state, &mut plan, Instant::now() + DEADLINE, receiver)
+            .await
+            .unwrap();
+        assert_eq!(plan.result.results[0].error, Some(reason), "{method}");
+    }
+    peer.await.unwrap();
 }
 
 #[tokio::test]
