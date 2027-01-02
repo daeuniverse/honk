@@ -162,16 +162,36 @@ impl QuicSendToken {
 /// Completes one asynchronous QUIC packet send exactly once.
 #[must_use]
 pub struct QuicSendAttempt<'a> {
-    transport: &'a dyn PacketTransport,
+    transport: AttemptOwner<'a>,
     token: QuicSendToken,
     completed: bool,
 }
 
+enum AttemptOwner<'a> {
+    Borrowed(&'a dyn PacketTransport),
+    Owned(Arc<dyn MultiTargetTransport>),
+}
+impl<'a> std::ops::Deref for AttemptOwner<'a> {
+    type Target = dyn PacketTransport + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(t) => *t,
+            Self::Owned(t) => t.as_ref(),
+        }
+    }
+}
 impl<'a> QuicSendAttempt<'a> {
+    pub fn owned(t: Arc<dyn MultiTargetTransport>) -> Self {
+        Self {
+            token: t.record_quic_send_started(),
+            transport: AttemptOwner::Owned(t),
+            completed: false,
+        }
+    }
     pub fn new(transport: &'a dyn PacketTransport) -> Self {
         Self {
             token: transport.record_quic_send_started(),
-            transport,
+            transport: AttemptOwner::Borrowed(transport),
             completed: false,
         }
     }
@@ -198,9 +218,19 @@ impl<'a> QuicSendAttempt<'a> {
     }
 }
 
+#[cfg(feature = "quic-test-support")]
+thread_local! {static CANCELLED: std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(feature = "quic-test-support")]
+impl QuicSendAttempt<'_> {
+    pub fn cancellations() -> usize {
+        CANCELLED.get()
+    }
+}
 impl Drop for QuicSendAttempt<'_> {
     fn drop(&mut self) {
         if !self.completed && self.token.is_active() {
+            #[cfg(feature = "quic-test-support")]
+            CANCELLED.set(CANCELLED.get() + 1);
             self.transport.record_quic_send_failure(self.token);
         }
     }
@@ -496,6 +526,13 @@ impl dyn AtomicDatagrams + '_ {
 /// core source scope shares across a client's destinations. Replies must carry
 /// the real peer from [`PacketTransport::recv_packet`], never a captured target.
 pub trait MultiTargetTransport: PacketTransport {
+    fn local_port(
+        self: Arc<Self>,
+        _wake: std::task::Waker,
+        _budget: super::LocalBudget,
+    ) -> Option<Box<super::LocalDatagramPort>> {
+        None
+    }
     /// Keep the echoed port of the dialed name for a hopping QUIC association's source filter.
     fn enable_dialed_domain_reply_ports(&self);
 
@@ -812,6 +849,107 @@ impl<T: ?Sized + Send + Sync + 'static> PreparedUdpTransport<T> {
         self.commit.await
     }
 }
+
+// The two session protocols share address projection, reader ownership and admission.
+macro_rules! quic_datagrams {
+    ($vis:vis $packet:ident, $state:ty, $id:ty, $name:literal, $limit:expr, $header:path, $encode:path, |$s:ident| $enabled:expr, $($addr:ident:$ty:ty),+) => {
+        pub struct $packet {
+            $vis state: Arc<crate::quic::TrackedState<$state>>,
+            $vis session_id: $id,
+            $vis packet_id: AtomicU16,
+            $vis slot: SessionSlot<UdpInbound>,
+            $vis rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
+            $vis backlog: AtomicBool,
+            $vis reply_ports: Arc<crate::proxy::addr::ReplyPorts>,
+            $vis target: SocketAddr,
+            $vis request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
+            $($vis $addr: $ty),+
+        }
+        impl Drop for $packet {
+            fn drop(&mut self) {
+                self.state.open.fetch_sub(1, Ordering::Relaxed);
+                if remove(&self.state.sessions, self.session_id, &self.slot) {
+                    self.state.conn.forget_datagram_writer(self.session_id as u32);
+                }
+                self.cleanup();
+            }
+        }
+        impl std::fmt::Debug for $packet {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($packet)).field("session_id", &self.session_id)
+                    .field("target", &self.target).finish()
+            }
+        }
+        impl $packet {
+            $vis fn session(state: Arc<crate::quic::TrackedState<$state>>, session_id: $id,
+                (slot, rx): Session<UdpInbound>, target: SocketAddr, observe: bool, $($addr: $ty),+) -> Arc<Self> {
+                let rx = ReceiveMutex::new((rx, Defragmenter::new(Self::LIMIT)));
+                Arc::new(Self {
+                    state, session_id, slot, rx, target, $($addr,)+ packet_id: AtomicU16::new(0),
+                    backlog: AtomicBool::new(false), reply_ports: Default::default(),
+                    request_observer: observe.then(crate::runtime::flow_observation::target_observer).flatten(),
+                })
+            }
+            const LIMIT: usize = $limit;
+            fn datagrams(&$s) -> bool { $enabled }
+            pub fn server_addr(&self) -> SocketAddr { self.state.conn.remote_address() }
+            fn next_packet(&self) -> u16 {
+                self.state.touch();
+                self.packet_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+            }
+        }
+        impl Codec for $packet {
+            fn submit(&self, writer: Writer<'_>, target: SocketAddr, domain: Option<&str>,
+                payloads: &[&[u8]]) -> Poll<Result<usize, BatchSendError>> {
+                self.with_address(target, domain, |addr| {
+                    self.state.udp_path().poll_applications(writer, self.session_id as u32,
+                        payloads, $header(addr), Self::LIMIT, |data, max| {
+                            $encode(self.session_id, self.next_packet(), addr, data, max).map_err(io::Error::other)
+                        })
+                })?
+            }
+        }
+        impl AtomicDatagrams for $packet {
+            fn poll_send_batch(&self, cx: &mut std::task::Context<'_>, target: SocketAddr,
+                domain: Option<&str>, payloads: &[&[u8]]) -> Poll<Result<usize, BatchSendError>> {
+                self.submit((cx.waker(), None), target, domain, payloads)
+            }
+        }
+        impl crate::proxy::MultiTargetTransport for $packet {
+            fn local_port(self: Arc<Self>, wake: std::task::Waker, budget: LocalBudget) -> Option<Box<LocalDatagramPort>> {
+                self.atomic_datagrams()?;
+                LocalDatagramPort::claim(self.clone(), self.session_id, &self.slot,
+                    (self.target_domain(), &self.reply_ports,Self::LIMIT), wake, budget)
+            }
+            fn enable_dialed_domain_reply_ports(&self) { self.reply_ports.enable() }
+            fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+                self.datagrams().then_some(self)
+            }
+            fn carrier_addr(&self) -> Option<SocketAddr> { Some(self.server_addr()) }
+            fn is_interruption(&self, _: &io::Error) -> bool { false }
+        }
+        impl PacketTransport for $packet {
+            fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> { Some(self) }
+            fn max_payload_size(&self) -> u16 { Self::LIMIT.min(65_507) as u16 }
+            fn relay_addr(&self) -> SocketAddr { self.target }
+            fn allows_full_cone_replies(&self) -> bool { true }
+            fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> { Some(self.state.udp_path()) }
+            fn send_timeout_is_congestion(&self) -> bool { self.datagrams() }
+            fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+                let (target, domain) = send.target(self.target, self.target_domain());
+                self.send_to(target, domain, send.data, send.admitted, send.current)
+            }
+            fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+                crate::quic::defrag::receive(&self.rx, &self.backlog, slots,
+                    move |addr, frag| crate::quic::bridge::project(addr, frag, self.target_domain(), self.target, &self.reply_ports),
+                    concat!($name, " packet exceeds buffer"),
+                    move || self.state.udp_path().demux_closed(concat!($name, " connection closed")))
+            }
+            fn receive_backlog(&self) -> bool { self.backlog.load(Ordering::Acquire) }
+        }
+    };
+}
+pub(super) use quic_datagrams;
 
 // TCP streams and UDP views share the generation client. Only target views
 // own request observation. A speculative UDP exit publishes at commit.

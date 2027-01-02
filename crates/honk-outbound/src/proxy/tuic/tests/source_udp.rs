@@ -1,3 +1,6 @@
+use std::sync::atomic::Ordering::Acquire;
+use tokio::time::timeout;
+const SECS: fn(u64) -> Duration = Duration::from_secs;
 use super::*;
 use crate::proxy::SharedSourceOutbound as _;
 
@@ -18,7 +21,7 @@ async fn accept_udp_wire_peer(
 
 #[tokio::test]
 async fn application_batch_prefix_under_quic_pressure() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    within(async {
         let (server, address) = testutil::server_endpoint(&[b"tuic"], true).unwrap();
         let peer = tokio::spawn(async move { accept_udp_wire_peer(&server).await });
         let mut node = test_node(address.port(), TEST_PASSWORD);
@@ -29,7 +32,7 @@ async fn application_batch_prefix_under_quic_pressure() {
                 runtime.runtime(),
                 "192.0.2.1:53".parse().unwrap(),
                 None,
-                Duration::from_secs(5),
+                SECS(5),
                 false,
                 crate::proxy::SharedSourceContext {
                     domain_id: 0,
@@ -62,8 +65,7 @@ async fn application_batch_prefix_under_quic_pressure() {
         drop(source);
         runtime.close().await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 async fn udp_wire_peer(
@@ -91,11 +93,7 @@ async fn udp_wire_peer(
                 .unwrap()
         };
         assert_eq!(&first[..2], &[5, 2]);
-        assert_eq!(
-            &first[8..10],
-            &[0, 0],
-            "first zero-length datagram must reach the wire"
-        );
+        assert_eq!(&first[8..10], &[0, 0]);
         let session = u16::from_be_bytes(first[2..4].try_into().unwrap());
         (conn, session)
     });
@@ -104,15 +102,12 @@ async fn udp_wire_peer(
             &test_node(address.port(), TEST_PASSWORD),
             target,
             domain,
-            Duration::from_secs(5),
+            SECS(5),
         )
         .await
         .unwrap();
     transport.send_packet(b"").await.unwrap();
-    let (conn, session) = tokio::time::timeout(Duration::from_secs(5), peer)
-        .await
-        .unwrap()
-        .unwrap();
+    let (conn, session) = within(peer).await.unwrap();
     (endpoint, transport, conn, session)
 }
 
@@ -189,11 +184,7 @@ async fn udp_reply_source_survives_datagram_and_stream() {
                 )
                 .await;
                 let mut buf = [0; 32];
-                let (n, source) =
-                    tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
                 assert_eq!((source, &buf[..n]), (expected_peer, payload));
             }
             assert!(transport.allows_full_cone_replies());
@@ -204,11 +195,9 @@ async fn udp_reply_source_survives_datagram_and_stream() {
                 reply_frame(session, 4, 0, 1, Some(peer), b"too long"),
             )
             .await;
-            let err =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut [0; 2]))
-                    .await
-                    .unwrap()
-                    .unwrap_err();
+            let err = within(transport.recv_packet(&mut [0; 2]))
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             transport.send_packet(b"").await.unwrap();
             let later = if datagrams {
@@ -250,7 +239,7 @@ async fn udp_reply_fragment_zero_last_preserves_source() {
             .await;
             if packet != 2 || fragment != 0 {
                 assert!(
-                    tokio::time::timeout(
+                    timeout(
                         Duration::from_millis(20),
                         transport.recv_packet(&mut [0; 32])
                     )
@@ -260,11 +249,7 @@ async fn udp_reply_fragment_zero_last_preserves_source() {
             }
         }
         let mut buf = [0; 32];
-        let (n, source) =
-            tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
         assert_eq!((source, &buf[..n]), (peer, b"headmiddletail".as_slice()));
         for (fragment, address, payload) in [
             (0, peer, b"good".as_slice()),
@@ -279,20 +264,13 @@ async fn udp_reply_fragment_zero_last_preserves_source() {
             .await;
             if fragment == 0 || address == other {
                 assert!(
-                    tokio::time::timeout(
-                        Duration::from_millis(20),
-                        transport.recv_packet(&mut buf)
-                    )
-                    .await
-                    .is_err()
+                    timeout(Duration::from_millis(20), transport.recv_packet(&mut buf))
+                        .await
+                        .is_err()
                 );
             }
         }
-        let (n, source) =
-            tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
         assert_eq!((source, &buf[..n]), (peer, b"goodtail".as_slice()));
     }
 }
@@ -323,22 +301,13 @@ async fn udp_domain_reply_requires_exact_captured_target() {
                 send_reply(&conn, datagrams, frame).await;
                 let mut buf = [0; 32];
                 if packet == 3 && domain.is_some() {
-                    let (n, source) = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        transport.recv_packet(&mut buf),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
                     assert_eq!((source, &buf[..n]), (target, b"domain".as_slice()));
                 } else {
                     assert!(
-                        tokio::time::timeout(
-                            Duration::from_millis(20),
-                            transport.recv_packet(&mut buf)
-                        )
-                        .await
-                        .is_err()
+                        timeout(Duration::from_millis(20), transport.recv_packet(&mut buf))
+                            .await
+                            .is_err()
                     );
                 }
             }
@@ -349,11 +318,7 @@ async fn udp_domain_reply_requires_exact_captured_target() {
             )
             .await;
             let mut buf = [0; 32];
-            let (n, source) =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
             assert_eq!(source, target);
             assert_eq!(&buf[..n], b"numeric");
         }
@@ -380,37 +345,28 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
     let client = handler.build_client(&node, None).await.unwrap();
     let target = "192.0.2.1:53".parse().unwrap();
     let transport = handler
-        .udp_transport_via_client(client, target, None, Duration::from_secs(5), true)
+        .udp_transport_via_client(client, target, None, SECS(5), true)
         .await
         .unwrap();
-    let (conn, _auth) = tokio::time::timeout(Duration::from_secs(5), peer)
-        .await
-        .unwrap()
-        .unwrap();
+    let (conn, _auth) = within(peer).await.unwrap();
     let admitted = AtomicBool::new(false);
     assert!(
-        tokio::time::timeout(
+        timeout(
             Duration::from_millis(100),
             transport.send_to(target, None, &[7; 1024], Some(&admitted), None)
         )
         .await
         .is_err()
     );
-    assert!(
-        admitted.load(Ordering::Acquire),
-        "accepted stream prefix is irreversible"
-    );
+    assert!(admitted.load(Acquire));
     let mut packet = conn.accept_uni().await.unwrap();
     let mut prefix = [0; 64];
-    tokio::time::timeout(Duration::from_secs(5), read_exact(&mut packet, &mut prefix))
-        .await
-        .unwrap()
-        .unwrap();
+    within(read_exact(&mut packet, &mut prefix)).await.unwrap();
     assert_eq!(&prefix[..2], &[5, 2]);
     assert_eq!(&prefix[8..10], &1024u16.to_be_bytes());
     assert_eq!(&prefix[17..], &[7; 47]);
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), conn.accept_uni())
+        timeout(Duration::from_millis(20), conn.accept_uni())
             .await
             .is_err(),
         "partial packet must not be replayed"
@@ -423,10 +379,7 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
             .await
             .is_err()
     );
-    assert!(
-        !admitted.load(Ordering::Acquire),
-        "failed stream open is not admission"
-    );
+    assert!(!admitted.load(Acquire));
 }
 
 #[tokio::test]
@@ -437,7 +390,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
         for speculative in [Some(false), Some(true), None] {
             let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let [a, b, failed] = std::array::from_fn::<_, 3, _>(|_| {
-                let events = Arc::clone(&events);
+                let events = events.clone();
                 FlowObserver::new(
                     FlowContext {
                         flow_id: uuid::Uuid::new_v4(),
@@ -473,7 +426,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                                 runtime.runtime(),
                                 target,
                                 None,
-                                Duration::from_secs(5),
+                                SECS(5),
                                 speculative,
                                 crate::proxy::SharedSourceContext {
                                     domain_id: 0,
@@ -493,13 +446,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                             .await
                             .unwrap();
                         handler
-                            .udp_transport_via_client(
-                                client,
-                                target,
-                                None,
-                                Duration::from_secs(5),
-                                true,
-                            )
+                            .udp_transport_via_client(client, target, None, SECS(5), true)
                             .await
                             .unwrap()
                             as Arc<dyn crate::proxy::MultiTargetTransport>
@@ -527,11 +474,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                 .await
                 .unwrap();
             let mut buf = [0; 32];
-            let (n, peer) =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (n, peer) = within(transport.recv_packet(&mut buf)).await.unwrap();
             assert_eq!((peer, &buf[..n]), (other, b"unobserved".as_slice()));
             if speculative.is_some() {
                 assert!(events.lock().is_empty());
@@ -543,11 +486,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                     .scope(transport.send_to(peer, None, b"observed", false, None))
                     .await
                     .unwrap();
-                let (n, source) =
-                    tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
                 assert_eq!((source, &buf[..n]), (peer, b"observed".as_slice()));
             }
             let expected: Vec<_> = speculative
@@ -560,7 +499,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
                 .client_for_runtime(&runtime.runtime())
                 .await
                 .unwrap()
-                .connection(Duration::from_secs(5))
+                .connection(SECS(5))
                 .await
                 .unwrap()
                 .0
@@ -590,7 +529,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
         let target = "192.0.2.1:53".parse().unwrap();
         let other = "192.0.2.2:5353".parse().unwrap();
         let transport = handler
-            .udp_transport_via_client(client, target, None, Duration::from_secs(5), true)
+            .udp_transport_via_client(client, target, None, SECS(5), true)
             .await
             .unwrap();
         let admitted = AtomicBool::new(false);
@@ -606,20 +545,16 @@ async fn udp_source_send_to_tracks_physical_admission() {
                 .await
                 .is_err()
         );
-        assert!(!admitted.load(Ordering::Acquire));
+        assert!(!admitted.load(Acquire));
         for payload in [b"".as_slice(), b"other target".as_slice()] {
             admitted.store(false, Ordering::Release);
             transport
                 .send_to(other, None, payload, Some(&admitted), None)
                 .await
                 .unwrap();
-            assert!(admitted.load(Ordering::Acquire));
+            assert!(admitted.load(Acquire));
             let mut buf = [0; 32];
-            let (n, source) =
-                tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (n, source) = within(transport.recv_packet(&mut buf)).await.unwrap();
             assert_eq!((source, &buf[..n]), (other, payload));
         }
         assert_eq!(transport.relay_addr(), target);
@@ -631,7 +566,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
                 .await
                 .is_err()
         );
-        assert!(!admitted.load(Ordering::Acquire));
+        assert!(!admitted.load(Acquire));
     }
 }
 
@@ -683,11 +618,7 @@ fn unique_packet_decodes_in_place() {
     frame.advance(2);
     let msg = decode_udp_message(frame).unwrap();
     let delta = region.change();
-    assert_eq!(
-        (delta.allocations, delta.reallocations),
-        (0, 0),
-        "unique TUIC datagram allocated"
-    );
+    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
     assert_eq!(msg.data.as_ptr(), payload);
     assert_eq!(msg.data.as_ref(), b"udp");
     assert_eq!(msg.addr, TuicAddr::new(peer, None).unwrap());
@@ -707,13 +638,7 @@ async fn paused_session_keeps_512_replies_without_drops() {
         .await
         .unwrap();
     let transport = handler
-        .udp_transport_via_client(
-            client,
-            "192.0.2.1:53".parse().unwrap(),
-            None,
-            Duration::from_secs(5),
-            true,
-        )
+        .udp_transport_via_client(client, "192.0.2.1:53".parse().unwrap(), None, SECS(5), true)
         .await
         .unwrap();
     testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
@@ -736,10 +661,19 @@ async fn heartbeat_cannot_dispatch_a_packet_body() {
     .await;
     let mut buf = [0; 16];
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap(),
+        within(transport.recv_packet(&mut buf)).await.unwrap(),
         (0, target)
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn qb1_direct_demux() {
+    let target = "192.0.2.1:53".parse().unwrap();
+    let (_server, udp, _peer, _) = udp_wire_peer(true, target, None).await;
+    udp.quic_path().unwrap().1.assert_datagram_reader(true);
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(SECS(5), f).await.unwrap()
 }

@@ -1,5 +1,5 @@
 #[cfg(packet_datapath)]
-use super::super::driver::proxy_source::LocalProxySource;
+use super::super::driver::proxy_source::{LocalIo, LocalProxySource};
 use super::*;
 use honk_outbound::proxy::PacketRejection;
 
@@ -141,20 +141,49 @@ impl SourcePreparation {
                             dashmap::mapref::entry::Entry::Vacant(entry) => {
                                 #[cfg(packet_datapath)]
                                 let mut local = None;
+                                #[cfg(packet_datapath)]
+                                let queue = packet_source
+                                    .as_ref()
+                                    .and_then(|p| p.tun_udp_queue(scope.client));
                                 let carrier = match transport.unwrap() {
-                                    SourceCarrier::Tokio(t) => SourceTransport::Tokio(t),
+                                    SourceCarrier::Tokio(t) => {
+                                        #[cfg(packet_datapath)]
+                                        if let Some(q) = queue
+                                            && pool.foreign_replies.packet_only()
+                                            && t.atomic_datagrams().is_some()
+                                            && t.quic_path().is_some()
+                                            && let Some(root) = &pool.memory_budget
+                                            && let Some((watch, lease)) = q.register_local(pool)
+                                            && let Some(port) = t.clone().local_port(
+                                                watch.waker(),
+                                                (root.clone(), pool.live_cap.clone()),
+                                            )
+                                        {
+                                            let Some(start) = watch.start(lease, &mut tasks) else {
+                                                port.abandon();
+                                                return Err(PacketRejection::Capacity.into());
+                                            };
+                                            pool.foreign_replies.janitor_work.notify_one();
+                                            let peer = t.carrier_addr().unwrap();
+                                            let inbox = Inbox::new(watch.waker(), peer);
+                                            let clock = port.clock.clone();
+                                            local = Some((LocalIo::Bridge(port), watch, start));
+                                            SourceTransport::Bridge(inbox, t, clock)
+                                        } else {
+                                            SourceTransport::Tokio(t)
+                                        }
+                                        #[cfg(not(packet_datapath))]
+                                        SourceTransport::Tokio(t)
+                                    }
                                     #[cfg(packet_datapath)]
                                     SourceCarrier::Native(n) => {
                                         n.check_handoff()?;
                                         let peer = n.socket().peer_addr()?;
-                                        let queue = packet_source
-                                            .as_ref()
-                                            .and_then(|p| p.tun_udp_queue(scope.client));
                                         if let Some((watch, start)) = queue
                                             .and_then(|q| q.register_source(&n, pool, &mut tasks))
                                         {
                                             let inbox = Inbox::new(watch.waker(), peer);
-                                            local = Some((n, watch, start));
+                                            local = Some((LocalIo::Native(n), watch, start));
                                             SourceTransport::Native(inbox)
                                         } else {
                                             SourceTransport::Tokio(n.into_transport()?)
@@ -174,15 +203,22 @@ impl SourcePreparation {
                                     source_permit,
                                     packet_source,
                                     evidence,
-                                )?;
+                                )
+                                .map_err(anyhow::Error::from);
                                 #[cfg(packet_datapath)]
-                                if let Some(registered) = local {
-                                    LocalProxySource::launch(registered, pool, &owner)?;
+                                let owner = owner.and_then(|owner| {
+                                    LocalProxySource::launch(&mut local, pool, &owner)?;
                                     if owner.native_peer() {
                                         pool.native_peers.fetch_add(1, Ordering::Release);
                                     }
+                                    Ok(owner)
+                                });
+                                #[cfg(packet_datapath)]
+                                if let Some((LocalIo::Bridge(port), ..)) = local {
+                                    port.abandon();
                                 }
-                                if owner.transport.tokio().is_some() {
+                                let owner = owner?;
+                                if owner.transport.runs_tokio() {
                                     let receiver = run_source_receiver(pool.clone(), owner.clone());
                                     let _task = tasks
                                         .spawn(receiver, super::super::budget::SLOT_BYTES)

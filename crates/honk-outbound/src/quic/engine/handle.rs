@@ -13,13 +13,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{
     config::QuicClientConfig,
-    core::{QuicConnStats, WaitSignal},
-    driver::{Admission, Driver, Shared, shutdown_driver},
+    core::{DatagramReader, QuicConnStats, WaitSignal},
+    driver::{Admission, Driver, Shared, TxWake, shutdown_driver},
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
     io::{DirectUdp, DriverIo, PacketTransportIo, UdpFilter},
 };
 use crate::{
     proxy::PacketTransport,
+    quic::defrag::{DATAGRAM_BATCH_SIZE, DatagramPump},
     runtime::{SharedTask, TaskOwner},
     util::SocketAdmission,
 };
@@ -37,6 +38,37 @@ impl Drop for ConnectionOwner {
 #[derive(Clone)]
 pub struct QuicConnection(Arc<ConnectionOwner>);
 
+// Own the pump before admission: even an unpolled task must close locally before disconnecting.
+struct AsyncPump(QuicConnection, Box<dyn DatagramPump>);
+
+impl Drop for AsyncPump {
+    fn drop(&mut self) {
+        let shared = self.0.shared();
+        let mut core = shared.core.lock();
+        core.reader = DatagramReader::Drained;
+        if core.close_reason().is_none() {
+            drop(core);
+            shared.close(0, b"outbound runtime closed");
+        }
+    }
+}
+
+impl AsyncPump {
+    async fn datagram_loop(mut self) {
+        while self
+            .0
+            .shared()
+            .wait_for(WaitSignal::DgramRead, |core| {
+                core.recv_datagrams(self.1.batch(), DATAGRAM_BATCH_SIZE)
+            })
+            .await
+            .is_ok()
+        {
+            self.1.dispatch_batch(0);
+        }
+    }
+}
+
 struct ConnectionCloseGuard(Option<QuicConnection>);
 impl Drop for ConnectionCloseGuard {
     fn drop(&mut self) {
@@ -53,52 +85,156 @@ impl std::fmt::Debug for QuicConnection {
             .finish()
     }
 }
-impl crate::quic::QuicPathRef<'_> {
+use crate::quic::{DatagramFrames, bridge::*};
+impl<'a> crate::quic::QuicPathRef<'a> {
+    #[cfg(feature = "quic-test-support")]
+    pub fn hold_core(self) -> impl Drop + 'a {
+        self.1.shared().core.lock()
+    }
+
+    #[cfg(feature = "quic-test-support")]
+    pub fn has_clock(self) -> bool {
+        self.1.shared().core.lock().clock.is_some()
+    }
+    #[cfg(feature = "quic-test-support")]
+    pub async fn wait_closed(self) {
+        self.1.closed().await;
+    }
     pub(crate) fn poll_applications(
         self,
-        cx: &mut Context<'_>,
+        (wake, mut local): Writer<'_>,
         session: u32,
         payloads: &[&[u8]],
         header: usize,
         application_max: usize,
-        mut encode: impl FnMut(&[u8]) -> Bytes,
+        mut encode: impl FnMut(&[u8], usize) -> io::Result<DatagramFrames>,
     ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
         use crate::proxy::{BatchSendError, PacketRejection, submit_prefix};
         let shared = self.1.shared();
-        let mut core = shared.core.lock();
-        let classify =
-            |e| BatchSendError::Io(self.0.carrier_fault.classify_io_error(io::Error::other(e)));
+        // Route authority takes locks. Never carry that sample through a blocking core acquire.
+        let epoch = local.as_ref().and_then(|s| s.3);
+        let cancelled = || BatchSendError::Io(PacketRejection::Cancelled.into());
+        if epoch.is_some_and(|check| !check()) {
+            return Poll::Ready(Err(cancelled()));
+        }
+        let mut core = if epoch.is_some() {
+            let Some(c) = shared.core.try_lock() else {
+                wake.wake_by_ref();
+                return Poll::Pending;
+            };
+            c
+        } else {
+            shared.core.lock()
+        };
+        let error = |e| BatchSendError::Io(io::Error::other(e));
         let result = (|| {
-            let max = ready!(core.datagram_limit()).map_err(classify)?;
+            if let Some((_, tx, ..)) = &mut local {
+                tx.closed = core.close_reason().is_some();
+            }
+            let max = ready!(core.datagram_limit()).map_err(error)?;
+            let mut head = true;
             submit_prefix(payloads, |data| {
                 if data.len() > application_max {
                     return Poll::Ready(Err(BatchSendError::Io(
                         PacketRejection::InvalidSize.into(),
                     )));
                 }
-                if header + data.len() > max {
+                if (!head || local.is_none()) && header + data.len() > max {
                     return Poll::Ready(Err(BatchSendError::Fragmented));
                 }
+                head = false;
                 if core.conn.is_dgram_send_queue_full() {
                     return Poll::Pending;
                 }
-                Poll::Ready(core.queue_datagram(encode(data)).map_err(classify))
+                let Some((rx, tx, live, _)) = local.as_mut() else {
+                    return core
+                        .send_datagram(&mut encode(data, max)?.as_mut_slice()[0])
+                        .map_err(error);
+                };
+                if tx.frames.is_none() {
+                    tx.frames = Some(rx.encode(data.len(), header, max, || encode(data, max))?);
+                }
+                let frames = tx.frames.as_mut().unwrap().as_mut_slice();
+                if !live() {
+                    return Poll::Ready(Err(cancelled()));
+                }
+                let tail = &mut frames[tx.cursor..];
+                let mut bytes = tx.work.1;
+                let fits = |frame: &&Bytes| {
+                    bytes += frame.len();
+                    bytes <= tx.limit.1
+                };
+                let room = tx.limit.0 - tx.work.0;
+                let cap = tail.iter().take(room).take_while(fits).count();
+                if cap == 0 {
+                    return Poll::Pending;
+                }
+                let n =
+                    ready!(core.poll_send_batch(&mut tail[..cap], &mut tx.work)).map_err(error)?;
+                tx.cursor += n;
+                tx.dirty = true;
+                if tx.cursor != frames.len() {
+                    return Poll::Pending;
+                }
+                tx.frames = None;
+                tx.cursor = 0;
+                Poll::Ready(Ok(()))
             })
         })();
-        if result.is_pending() {
-            core.waiters
-                .datagram_sessions
-                .insert(session, cx.waker().clone());
-        }
+        let retry = result.is_pending()
+            && local.as_ref().is_some_and(|s| s.1.frames.is_some())
+            && !core.conn.is_dgram_send_queue_full();
+        let old = (result.is_pending() && !retry)
+            .then(|| core.waiters.datagram_sessions.insert(session, wake.clone()));
         drop(core);
-        if matches!(result, Poll::Ready(Ok(_))) {
+        drop(old);
+        if retry {
+            wake.wake_by_ref()
+        }
+        if local.is_none() && matches!(result, Poll::Ready(Ok(_))) {
             shared.wake_tx();
         }
-        result
+        result.map_err(|e| match e {
+            BatchSendError::Io(e) => BatchSendError::Io(self.0.carrier_fault.classify_io_error(e)),
+            e => e,
+        })
     }
 }
-
 impl QuicConnection {
+    pub(crate) fn rx_seq(&self) -> u64 {
+        let c = self.shared().core.lock();
+        c.clock.as_ref().map_or(0, |clock| clock.snapshot())
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn reactor_wake(&self) -> Option<Arc<honk_io::reactor::ReactorWake>> {
+        match &self.shared().tx_wake {
+            TxWake::Reactor(w) => Some(w.clone()),
+            _ => None,
+        }
+    }
+    pub(crate) fn binding_clock(&self, b: &LocalBudget) -> Option<Arc<BindingClock>> {
+        let mut c = self.shared().core.lock();
+        if !matches!(c.reader, DatagramReader::Direct(_)) || c.close_reason().is_some() {
+            return None;
+        }
+        if c.clock.is_none() {
+            let credit =
+                honk_quota::reserve_with_cap(&b.0, b.1.as_ref(), size_of::<BindingClock>() + 16)?;
+            c.clock = Some(Arc::new(BindingClock {
+                seq: Default::default(),
+                _credit: credit,
+            }));
+        }
+        c.clock.clone()
+    }
+    pub(crate) fn abandon_clock(&self, clock: Arc<BindingClock>) {
+        let mut c = self.shared().core.lock();
+        // Serialize failed probes through the final drop. Never detach a published sequence.
+        if Arc::strong_count(&clock) == 2 && clock.snapshot() == 0 {
+            c.clock = None;
+        }
+        drop(clock);
+    }
     pub(crate) fn stable_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -324,24 +460,73 @@ impl QuicConnection {
     ) -> Result<usize, SendDatagramError> {
         let shared = self.shared();
         let n = shared
-            .wait_for(WaitSignal::DgramWrite, |core| core.poll_send_batch(frames))
+            .wait_for(WaitSignal::DgramWrite, |core| {
+                core.poll_send_batch(frames, &mut (0, 0))
+            })
             .await?;
         shared.wake_tx();
         Ok(n)
     }
 
     pub(crate) fn forget_datagram_writer(&self, session: u32) {
-        self.shared()
+        let shared = self.shared();
+        let old = shared
             .core
             .lock()
             .waiters
             .datagram_sessions
             .remove(&session);
+        drop(old);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_datagram_reader(&self, direct: bool) {
+        let c = self.shared().core.lock();
+        assert_eq!(c.waiters.datagram_tasks, usize::from(!direct));
+        assert_eq!(matches!(c.reader, DatagramReader::Direct(_)), direct);
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(super) fn abort_driver(&self) {
+        self.0.task.abort();
+    }
+
+    pub(in crate::quic) fn install_datagram_pump(&self, mut pump: Box<dyn DatagramPump>) {
+        let shared = self.shared();
+        let mut core = shared.core.lock();
+        if !matches!(core.reader, DatagramReader::Vacant) {
+            drop(core);
+            // A rejected reader may share the owner's live session table.
+            pump.disarm();
+            return;
+        }
+        if core.close_reason().is_some() {
+            core.reader = DatagramReader::Drained;
+            drop(core);
+            return shared.drain_terminal(pump.as_mut(), 0);
+        }
+        if matches!(shared.tx_wake, TxWake::Async(_)) {
+            core.reader = DatagramReader::Async;
+            #[cfg(test)]
+            {
+                core.waiters.datagram_tasks += 1;
+            }
+            drop(core);
+            let reader = AsyncPump(self.clone(), pump);
+            let _ = crate::runtime::spawn_owned(reader.datagram_loop());
+        } else {
+            core.reader = DatagramReader::Direct(Some(pump));
+            drop(core);
+            shared.wake_tx();
+        }
     }
 
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
         self.shared()
-            .wait_for(WaitSignal::DgramRead, |c| c.recv_datagram())
+            .wait_for(WaitSignal::DgramRead, |c| {
+                c.claim_raw()?;
+                c.recv_datagram()
+            })
             .await
     }
     /// Append up to `limit` queued datagrams, waiting only for the first one.
@@ -354,7 +539,10 @@ impl QuicConnection {
             return Ok(0);
         }
         self.shared()
-            .wait_for(WaitSignal::DgramRead, |c| c.recv_datagrams(out, limit))
+            .wait_for(WaitSignal::DgramRead, |c| {
+                c.claim_raw()?;
+                c.recv_datagrams(out, limit)
+            })
             .await
     }
     pub fn max_datagram_size(&self) -> Option<usize> {
@@ -419,6 +607,11 @@ impl QuicConnection {
     pub async fn closed(&self) -> ConnectionError {
         self.shared()
             .wait_for(WaitSignal::Close, |c| {
+                // The reason is already available for admission and typed receive errors,
+                // but a peer close must not overtake the last batch in the reactor.
+                if matches!(c.reader, DatagramReader::Direct(_)) {
+                    return Poll::Pending;
+                }
                 c.close_reason().cloned().map_or(Poll::Pending, Poll::Ready)
             })
             .await

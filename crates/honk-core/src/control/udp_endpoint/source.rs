@@ -213,13 +213,24 @@ enum SourceTransport {
     Tokio(Arc<dyn MultiTargetTransport>),
     #[cfg(packet_datapath)]
     Native(Inbox),
+    #[cfg(packet_datapath)]
+    Bridge(
+        Inbox,
+        Arc<dyn MultiTargetTransport>,
+        Arc<honk_outbound::proxy::BindingClock>,
+    ),
 }
 impl SourceTransport {
-    fn tokio(&self) -> Option<&dyn MultiTargetTransport> {
+    fn runs_tokio(&self) -> bool {
+        matches!(self, Self::Tokio(_))
+    }
+    fn packet(&self) -> Option<&dyn MultiTargetTransport> {
         match self {
             Self::Tokio(t) => Some(t.as_ref()),
             #[cfg(packet_datapath)]
             Self::Native(_) => None,
+            #[cfg(packet_datapath)]
+            Self::Bridge(_, t, _) => Some(t.as_ref()),
         }
     }
 }
@@ -240,7 +251,7 @@ pub(super) struct SourceOwner {
     valid_rx: AtomicBool,
     has_reply: AtomicBool,
     receive_slots: AtomicU8,
-    send_gate: tokio::sync::Mutex<()>,
+    pub(super) send_gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) binding_seq: AtomicU64,
     receive_notify: Notify,
     next_alive_report_at: AtomicI64,
@@ -265,16 +276,25 @@ impl SourceOwner {
         self.inbox().is_some() && matches!(self.scope.reply, ReplyProjection::ActualPeer)
     }
     fn tokio(&self) -> &dyn MultiTargetTransport {
-        self.transport.tokio().expect("Tokio source driver")
+        self.transport.packet().expect("Tokio source driver")
     }
     #[cfg(packet_datapath)]
     pub(super) fn inbox(&self) -> Option<&Inbox> {
         match &self.transport {
-            SourceTransport::Native(i) => Some(i),
+            SourceTransport::Native(i) | SourceTransport::Bridge(i, ..) => Some(i),
             _ => None,
         }
     }
 
+    fn advance(&self) -> u64 {
+        #[cfg(packet_datapath)]
+        if let SourceTransport::Bridge(_, _, clock) = &self.transport {
+            let seq = clock.advance();
+            self.binding_seq.fetch_max(seq, Ordering::Release);
+            return seq;
+        }
+        self.binding_seq.fetch_add(1, Ordering::Release) + 1
+    }
     fn wake(&self) {
         #[cfg(packet_datapath)]
         if let Some(i) = self.inbox() {
@@ -296,7 +316,7 @@ impl SourceOwner {
             && let Some(server_addr) = (match &self.transport {
                 SourceTransport::Tokio(t) => t.reuse_attachment(),
                 #[cfg(packet_datapath)]
-                SourceTransport::Native(i) => Some(Some(i.peer)),
+                SourceTransport::Native(i) | SourceTransport::Bridge(i, ..) => Some(Some(i.peer)),
             })
         {
             observer.publish(FlowEvent::TransportAttached {
@@ -339,7 +359,8 @@ impl SourceOwner {
                     budget,
                     pool.live_cap.as_ref(),
                     size_of::<Self>()
-                        + 2 * size_of::<usize>()
+                        + 4 * size_of::<usize>()
+                        + size_of::<tokio::sync::Mutex<()>>()
                         + MAX_ACTIVE_TRACKERS * size_of::<(Arc<OutboundTracker>, usize)>()
                         + 2 * MAX_RETIRED_REPLY_PEERS * size_of::<SocketAddr>(),
                 )
@@ -379,7 +400,7 @@ impl SourceOwner {
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
             pool: Arc::downgrade(pool),
-            send_gate: tokio::sync::Mutex::new(()),
+            send_gate: Default::default(),
             binding_seq: AtomicU64::new(0),
             alive_set,
             node_id,
@@ -398,7 +419,11 @@ impl SourceOwner {
     // Called outside the owner state lock and source map guards. Withdrawal
     // wakes the receiver, whose lease removes only this owner from the index.
     fn retire_if_drained(&self) -> bool {
-        if !self.transport.tokio().is_some_and(|t| t.budget_exhausted()) {
+        if !self
+            .transport
+            .packet()
+            .is_some_and(|t| t.budget_exhausted())
+        {
             return false;
         }
         if let Some(pool) = self.pool.upgrade() {
@@ -493,7 +518,7 @@ impl SourceOwner {
     pub(super) fn fail(&self, error: &io::Error) {
         if let Some(pool) = self.pool.upgrade() {
             let origin = match super::driver::transport_fault(
-                self.transport.tokio().map(|t| t as &dyn PacketTransport),
+                self.transport.packet().map(|t| t as &dyn PacketTransport),
                 error,
                 self.has_reply.load(Ordering::Acquire),
             ) {
@@ -591,7 +616,7 @@ impl SourceOwner {
 
     fn no_reply_origin(&self) -> FaultOrigin {
         self.transport
-            .tokio()
+            .packet()
             .and_then(|t| t.quic_stall_episode())
             .map_or(NO_REPLY_TIMEOUT, |ep| FaultOrigin::NodeFault {
                 episode: Some(ep),
@@ -672,7 +697,7 @@ impl SourceEndpoint {
         if self.id() != 0 {
             return;
         }
-        let seq = self.owner.binding_seq.fetch_add(1, Ordering::Release) + 1;
+        let seq = self.owner.advance();
         self.view.store(seq, Ordering::Relaxed);
     }
     pub(super) fn id(&self) -> u64 {
@@ -711,10 +736,11 @@ impl SourceEndpoint {
         flow_tracker: Arc<OutboundTracker>,
     ) -> Self {
         let owner = &attachment.owner;
-        let id = owner
-            .transport
-            .tokio()
-            .map_or(0, |_| owner.binding_seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = if owner.transport.runs_tokio() {
+            owner.advance()
+        } else {
+            0
+        };
         Self {
             owner: owner.clone(),
             view: AtomicU64::new(id),
@@ -792,7 +818,7 @@ impl SourceEndpoint {
         }
         if let Some((permit, tracker)) = binding.endpoint_permit.take() {
             // An old undecoded tail cannot become foreign after this binding leaves.
-            self.owner.binding_seq.fetch_add(1, Ordering::Release);
+            self.owner.advance();
             state.mark_intentional_sender(self.id());
             binding.retirement = state.retirement;
             state.untrack(&self.flow_tracker, tracker);
@@ -827,7 +853,7 @@ impl SourceEndpoint {
     }
 
     pub(super) fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
-        self.owner.transport.tokio()?.atomic_datagrams()
+        self.owner.transport.packet()?.atomic_datagrams()
     }
     pub(super) async fn lock_sender(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.owner.send_gate.lock().await
@@ -939,12 +965,12 @@ impl SourceEndpoint {
         }
         self.owner
             .transport
-            .tokio()
+            .packet()
             .map_or(TRANSPORT_SEND_TIMEOUT, |t| t.send_timeout())
     }
 
     pub(super) fn packet_transport(&self) -> Option<&dyn PacketTransport> {
-        Some(self.owner.transport.tokio()?)
+        Some(self.owner.transport.packet()?)
     }
 
     pub(super) fn fail(&self, error: &io::Error) {

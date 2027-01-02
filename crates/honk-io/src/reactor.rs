@@ -33,13 +33,31 @@ impl ReactorWake {
     pub fn wake(&self) {
         self.signal(READY);
     }
-    fn signal(&self, flag: u8) {
-        let prev = self.flags.fetch_or(flag, Ordering::AcqRel);
-        if prev & (READY | REMOVE) == 0
-            && let Some(fd) = self.owner.get().and_then(Weak::upgrade)
-        {
+    /// Publish every slot before notifying any owner. Returns the number of owners notified.
+    pub fn wake_batch<const N: usize>(batch: &[Option<Arc<Self>>; N]) -> usize {
+        let mut owners = [const { None }; N];
+        let mut n = 0;
+        for wake in batch.iter().flatten() {
+            if let Some(fd) = wake.mark(READY)
+                && !owners[..n].iter().flatten().any(|o| Arc::ptr_eq(o, &fd))
+            {
+                owners[n] = Some(fd);
+                n += 1;
+            }
+        }
+        for fd in owners.into_iter().flatten() {
             fd.wake_by_ref();
         }
+        n
+    }
+    fn signal(&self, flag: u8) {
+        if let Some(fd) = self.mark(flag) {
+            fd.wake_by_ref()
+        }
+    }
+    fn mark(&self, flag: u8) -> Option<Arc<WakeFd>> {
+        let prev = self.flags.fetch_or(flag, Ordering::AcqRel);
+        (prev & (READY | REMOVE) == 0).then(|| self.owner.get()?.upgrade())?
     }
 }
 
@@ -228,6 +246,25 @@ impl Slot {
 mod tests {
     use super::*;
     use std::{net::UdpSocket, os::fd::AsFd, time::Duration};
+    #[test]
+    fn qb2_turn_wake() {
+        let budget = MemoryBudget::new(usize::MAX);
+        let owners = [(); 4].map(|_| Poller::new(&budget, 1).unwrap());
+        let batch: [_; 16] = std::array::from_fn(|i| {
+            let slot = Arc::new(ReactorWake::default());
+            slot.owner.set(Arc::downgrade(&owners[i % 4].wake)).unwrap();
+            Some(slot)
+        });
+        assert_eq!(ReactorWake::wake_batch(&batch), 4);
+        assert!(owners.iter().all(|p| p.wake.is_pending()));
+        assert_eq!(ReactorWake::wake_batch(&batch), 0);
+        assert!(
+            batch
+                .iter()
+                .flatten()
+                .all(|s| s.flags.load(Ordering::Acquire) == READY)
+        );
+    }
     const DELAY: Duration = Duration::from_millis(2);
     type Event = io::Result<(u32, Instant)>;
     struct Probe(Arc<UdpSocket>, Arc<ReactorWake>, mpsc::Sender<Event>, u8);

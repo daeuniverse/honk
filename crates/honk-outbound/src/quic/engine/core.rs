@@ -15,6 +15,16 @@ use super::{
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
     tls::{ConnectionTickets, TicketUpdate},
 };
+use crate::quic::defrag::DatagramPump;
+
+pub(super) enum DatagramReader {
+    Vacant,
+    Raw,
+    Async,
+    // None after the reactor claims the handoff; never vacant again.
+    Direct(Option<Box<dyn DatagramPump>>),
+    Drained,
+}
 
 pub(crate) struct QuicConnCore {
     pub(super) conn: quiche::Connection<BytesBufFactory>,
@@ -31,6 +41,8 @@ pub(crate) struct QuicConnCore {
     pub(super) tickets: ConnectionTickets,
     pub(super) require_ech: bool,
     terminal: Option<ConnectionError>,
+    pub(super) clock: Option<Arc<crate::quic::bridge::BindingClock>>,
+    pub(super) reader: DatagramReader,
     pub udp: UdpIoStats,
     pmtu_drops: u64,
     last_pmtu: Option<(SocketAddr, SocketAddr, usize)>,
@@ -52,6 +64,8 @@ pub(super) enum WaitSignal {
 pub(crate) struct Waiters {
     pub(super) active: [usize; 8],
     pub(super) epoch: [u64; 8],
+    #[cfg(test)]
+    pub(super) datagram_tasks: usize,
     #[cfg(any(test, feature = "quic-test-support"))]
     pub(super) credit_held: bool,
     pub read: HashMap<u64, Waker>,
@@ -183,6 +197,8 @@ impl QuicConnCore {
             requests: Default::default(),
             waiters: Default::default(),
             terminal: None,
+            clock: None,
+            reader: DatagramReader::Vacant,
             udp: Default::default(),
             pmtu_drops: 0,
             last_pmtu: None,
@@ -423,12 +439,17 @@ impl QuicConnCore {
     pub(super) fn poll_send_batch(
         &mut self,
         frames: &mut [Bytes],
+        work: &mut (usize, usize),
     ) -> Poll<Result<usize, SendDatagramError>> {
         assert!(!frames.is_empty());
         let n = frames.len().min(crate::proxy::MAX_NATIVE_DATAGRAMS);
         for (i, frame) in frames[..n].iter_mut().enumerate() {
+            let len = frame.len();
             match self.send_datagram(frame) {
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    work.0 += 1;
+                    work.1 += len;
+                }
                 result if i == 0 => return result.map_ok(|()| 1),
                 _ => return Poll::Ready(Ok(i)),
             }
@@ -478,6 +499,15 @@ impl QuicConnCore {
         })
     }
 
+    pub(super) fn claim_raw(&mut self) -> Result<(), ConnectionError> {
+        match self.reader {
+            DatagramReader::Vacant => self.reader = DatagramReader::Raw,
+            DatagramReader::Raw => (),
+            _ => return Err(quiche::Error::InvalidState.into()),
+        }
+        Ok(())
+    }
+
     pub(crate) fn recv_datagram(&mut self) -> Poll<Result<Bytes, ConnectionError>> {
         match self.conn.dgram_recv_buf() {
             Ok(buf) => Poll::Ready(Ok(buf)),
@@ -497,15 +527,34 @@ impl QuicConnCore {
             return Poll::Ready(Ok(0));
         }
         out.push(std::task::ready!(self.recv_datagram())?);
-        let mut count = 1;
-        while count < limit {
+        Poll::Ready(Ok(1 + self.drain_datagrams(out, limit - 1, usize::MAX)))
+    }
+
+    pub(super) fn drain_datagrams(
+        &mut self,
+        out: &mut Vec<Bytes>,
+        limit: usize,
+        mut bytes: usize,
+    ) -> usize {
+        let start = out.len();
+        while out.len() - start < limit {
+            // Always admit the first frame. Only peek when a wire-sized frame could exceed the budget.
+            if bytes < u16::MAX as usize
+                && out.len() > start
+                && self
+                    .conn
+                    .dgram_recv_front_len()
+                    .is_some_and(|len| len > bytes)
+            {
+                break;
+            }
             let Ok(frame) = self.conn.dgram_recv_buf() else {
                 break;
             };
+            bytes = bytes.saturating_sub(frame.len());
             out.push(frame);
-            count += 1;
         }
-        Poll::Ready(Ok(count))
+        out.len() - start
     }
 
     pub(crate) fn on_recv_batch<'a>(

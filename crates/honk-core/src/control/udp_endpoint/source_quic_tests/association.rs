@@ -1,13 +1,69 @@
 use super::*;
 
+impl Fixture {
+    async fn send_from(&self, index: usize, bytes: &[u8], mapping: SocketAddr) {
+        self.targets[index].send_to(bytes, mapping).await.unwrap();
+    }
+
+    async fn replacement_flow(
+        &self,
+        index: usize,
+        payload: &[u8],
+    ) -> (
+        Arc<OutboundRuntimeRegistry>,
+        Arc<UdpEndpoint>,
+        UdpDriverHandle,
+    ) {
+        let replacement = Arc::new(
+            OutboundRuntimeRegistry::build(std::slice::from_ref(&self.peer.node)).unwrap(),
+        );
+        let runtime = replacement.get(&self.peer.node.id).unwrap();
+        let target = self.target(index);
+        let lease = self.reserve(ScopeId::HOST, self.client(), target, payload);
+        let attachment = self
+            .pool
+            .prepare_source(
+                ScopeId::HOST,
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
+                Arc::clone(&replacement),
+                runtime,
+                self.client(),
+                self.path,
+                None,
+                target,
+                None,
+                TEST_TIMEOUT,
+                Arc::clone(&self.alive),
+                Arc::clone(&self.stats),
+                self.family,
+                false,
+                None,
+            )
+            .await
+            .unwrap()
+            .commit(&self.pool)
+            .await
+            .unwrap();
+        let (new_runtime, mut driver) = self
+            .install(lease, attachment, self.client(), target, target)
+            .await;
+        driver.wait_first_ack().await.unwrap();
+        (replacement, new_runtime, driver)
+    }
+}
+
+fn association(p: &QuicUdpPacket) -> (u64, u32) {
+    (p.connection, p.session)
+}
+
 #[tokio::test]
 async fn quic_source_reuses_one_association_across_targets() {
     for mode in MODES {
         for ipv6 in [false, true] {
             let mut f = Fixture::new(mode, ipv6).await;
             let (a, b, c) = (f.target(0), f.target(1), f.target(2));
-            let lease_a = f.reserve(honk_datapath::ScopeId::HOST, f.client(), a, b"to-a");
-            let lease_b = f.reserve(honk_datapath::ScopeId::HOST, f.client(), b, b"to-b");
+            let lease_a = f.reserve(ScopeId::HOST, f.client(), a, b"to-a");
+            let lease_b = f.reserve(ScopeId::HOST, f.client(), b, b"to-b");
             let (pa, pb) = tokio::join!(
                 f.prepare(ScopeId::HOST, f.client(), a, None, false),
                 f.prepare(ScopeId::HOST, f.client(), b, None, false)
@@ -33,10 +89,7 @@ async fn quic_source_reuses_one_association_across_targets() {
                 (b"to-b".to_vec(), first.mapping)
             );
             // C is the first inbound packet, before either contacted target responds.
-            f.targets[2]
-                .send_to(b"never-contacted-c", first.mapping)
-                .await
-                .unwrap();
+            f.send_from(2, b"never-contacted-c", first.mapping).await;
             assert_eq!(
                 received(&f.client).await,
                 (b"never-contacted-c".to_vec(), c)
@@ -54,7 +107,7 @@ async fn quic_source_reuses_one_association_across_targets() {
             );
             assert!(
                 !f.pool.endpoints.contains_key(&EndpointKey::new(
-                    honk_datapath::ScopeId::HOST,
+                    ScopeId::HOST,
                     f.client(),
                     c,
                     None,
@@ -62,10 +115,7 @@ async fn quic_source_reuses_one_association_across_targets() {
                 "foreign replies cannot create flow authority"
             );
             for (index, payload) in [(0, b"reply-a".as_slice()), (1, b"reply-b".as_slice())] {
-                f.targets[index]
-                    .send_to(payload, first.mapping)
-                    .await
-                    .unwrap();
+                f.send_from(index, payload, first.mapping).await;
                 assert_eq!(
                     received(&f.client).await,
                     (payload.to_vec(), f.target(index))
@@ -89,14 +139,9 @@ async fn quic_source_partitions_clients_runtimes_and_rewrites() {
         let second_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = second_client.local_addr().unwrap();
         let target = f.target(0);
-        let lease = f.reserve(
-            honk_datapath::ScopeId::HOST,
-            client,
-            target,
-            b"other-client",
-        );
+        let lease = f.reserve(ScopeId::HOST, client, target, b"other-client");
         let attachment = f
-            .prepare(honk_datapath::ScopeId::HOST, client, target, None, false)
+            .prepare(ScopeId::HOST, client, target, None, false)
             .await
             .commit(&f.pool)
             .await
@@ -104,83 +149,26 @@ async fn quic_source_partitions_clients_runtimes_and_rewrites() {
         let (other, mut driver) = f.install(lease, attachment, client, target, target).await;
         driver.wait_first_ack().await.unwrap();
         let second = f.packet().await;
-        assert_ne!(
-            (first.connection, first.session),
-            (second.connection, second.session)
-        );
+        assert_ne!(association(&first), association(&second));
         assert_ne!(first.mapping, second.mapping);
-        f.targets[2]
-            .send_to(b"only-client-two", second.mapping)
-            .await
-            .unwrap();
+        f.send_from(2, b"only-client-two", second.mapping).await;
         assert_eq!(
             received(&second_client).await,
             (b"only-client-two".to_vec(), f.target(2))
         );
         no_reply(&f.client).await;
 
-        let replacement =
-            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&f.peer.node)).unwrap());
-        let runtime = replacement.get(&f.peer.node.id).unwrap();
-        let target_b = f.target(1);
-        let lease = f.reserve(
-            honk_datapath::ScopeId::HOST,
-            f.client(),
-            target_b,
-            b"other-runtime",
-        );
-        let attachment = f
-            .pool
-            .prepare_source(
-                honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
-                Arc::clone(&replacement),
-                runtime,
-                f.client(),
-                f.path,
-                None,
-                target_b,
-                None,
-                TEST_TIMEOUT,
-                Arc::clone(&f.alive),
-                Arc::clone(&f.stats),
-                f.family,
-                false,
-                None,
-            )
-            .await
-            .unwrap()
-            .commit(&f.pool)
-            .await
-            .unwrap();
-        let (new_runtime, mut driver) = f
-            .install(lease, attachment, f.client(), target_b, target_b)
-            .await;
-        driver.wait_first_ack().await.unwrap();
+        let (replacement, new_runtime, _driver) = f.replacement_flow(1, b"other-runtime").await;
         let third = f.packet().await;
-        assert_ne!(
-            (first.connection, first.session),
-            (third.connection, third.session)
-        );
+        assert_ne!(association(&first), association(&third));
         assert_ne!(first.mapping, third.mapping);
 
         let mut rewritten = Vec::new();
         for index in [3, 4] {
             let original = f.target(index);
-            let lease = f.reserve(
-                honk_datapath::ScopeId::HOST,
-                f.client(),
-                original,
-                b"rewritten",
-            );
+            let lease = f.reserve(ScopeId::HOST, f.client(), original, b"rewritten");
             let attachment = f
-                .prepare(
-                    honk_datapath::ScopeId::HOST,
-                    f.client(),
-                    target,
-                    Some(original),
-                    false,
-                )
+                .prepare(ScopeId::HOST, f.client(), target, Some(original), false)
                 .await
                 .commit(&f.pool)
                 .await
@@ -190,28 +178,14 @@ async fn quic_source_partitions_clients_runtimes_and_rewrites() {
                 .await;
             driver.wait_first_ack().await.unwrap();
             let packet = f.packet().await;
-            assert_ne!(
-                (first.connection, first.session),
-                (packet.connection, packet.session)
-            );
+            assert_ne!(association(&first), association(&packet));
             if let Some(previous) = rewritten.last() {
-                let previous: &QuicUdpPacket = previous;
-                assert_ne!(
-                    (previous.connection, previous.session),
-                    (packet.connection, packet.session)
-                );
+                assert_ne!(association(previous), association(&packet));
             }
-            f.targets[2]
-                .send_to(b"projected", packet.mapping)
-                .await
-                .unwrap();
+            f.send_from(2, b"projected", packet.mapping).await;
             assert_eq!(received(&f.client).await, (b"projected".to_vec(), original));
-            f.pool
-                .remove(honk_datapath::ScopeId::HOST, f.client(), original);
-            f.targets[2]
-                .send_to(b"no-foreign-rewrite", packet.mapping)
-                .await
-                .unwrap();
+            f.pool.remove(ScopeId::HOST, f.client(), original);
+            f.send_from(2, b"no-foreign-rewrite", packet.mapping).await;
             no_reply(&f.client).await;
             rewritten.push(packet);
             drop(endpoint);
@@ -233,66 +207,17 @@ async fn quic_source_foreign_reply_requires_vacant_live_scope() {
         f.packet().await;
         let (removed_tx, mut removed_rx) = mpsc::channel(16);
         f.pool.set_remove_sink(removed_tx);
-        let initializing = f.reserve(
-            honk_datapath::ScopeId::HOST,
-            f.client(),
-            f.target(2),
-            b"initializing",
-        );
-        f.targets[2]
-            .send_to(b"blocked-initializing", packet.mapping)
-            .await
-            .unwrap();
+        let initializing = f.reserve(ScopeId::HOST, f.client(), f.target(2), b"initializing");
+        f.send_from(2, b"blocked-initializing", packet.mapping)
+            .await;
         no_reply(&f.client).await;
         drop(initializing);
-        let replacement =
-            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&f.peer.node)).unwrap());
-        let runtime = replacement.get(&f.peer.node.id).unwrap();
         let target = f.target(3);
-        let lease = f.reserve(
-            honk_datapath::ScopeId::HOST,
-            f.client(),
-            target,
-            b"different-owner",
-        );
-        let attachment = f
-            .pool
-            .prepare_source(
-                honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
-                Arc::clone(&replacement),
-                runtime,
-                f.client(),
-                f.path,
-                None,
-                target,
-                None,
-                TEST_TIMEOUT,
-                Arc::clone(&f.alive),
-                Arc::clone(&f.stats),
-                f.family,
-                false,
-                None,
-            )
-            .await
-            .unwrap()
-            .commit(&f.pool)
-            .await
-            .unwrap();
-        let (other, mut driver) = f
-            .install(lease, attachment, f.client(), target, target)
-            .await;
-        driver.wait_first_ack().await.unwrap();
+        let (replacement, other, _driver) = f.replacement_flow(3, b"different-owner").await;
         let other_packet = f.packet().await;
-        f.targets[3]
-            .send_to(b"wrong-owner", packet.mapping)
-            .await
-            .unwrap();
+        f.send_from(3, b"wrong-owner", packet.mapping).await;
         no_reply(&f.client).await;
-        f.targets[3]
-            .send_to(b"correct-owner", other_packet.mapping)
-            .await
-            .unwrap();
+        f.send_from(3, b"correct-owner", other_packet.mapping).await;
         assert_eq!(
             received(&f.client).await,
             (b"correct-owner".to_vec(), target)
@@ -302,12 +227,8 @@ async fn quic_source_foreign_reply_requires_vacant_live_scope() {
             .await
             .unwrap();
         no_reply(&f.client).await;
-        f.pool
-            .remove(honk_datapath::ScopeId::HOST, f.client(), f.target(0));
-        f.targets[0]
-            .send_to(b"retiring", packet.mapping)
-            .await
-            .unwrap();
+        f.pool.remove(ScopeId::HOST, f.client(), f.target(0));
+        f.send_from(0, b"retiring", packet.mapping).await;
         no_reply(&f.client).await;
         drop(a);
         loop {
@@ -328,15 +249,9 @@ async fn quic_source_foreign_reply_requires_vacant_live_scope() {
                 break;
             }
         }
-        f.targets[0]
-            .send_to(b"retired", packet.mapping)
-            .await
-            .unwrap();
+        f.send_from(0, b"retired", packet.mapping).await;
         no_reply(&f.client).await;
-        f.targets[1]
-            .send_to(b"sibling-lives", packet.mapping)
-            .await
-            .unwrap();
+        f.send_from(1, b"sibling-lives", packet.mapping).await;
         assert_eq!(
             received(&f.client).await,
             (b"sibling-lives".to_vec(), f.target(1))
@@ -394,7 +309,7 @@ async fn quic_source_preparation_publishes_only_winner() {
             .expect("losing preparation did not close its detached carrier")
             .unwrap();
         let attachment = winner.commit(&f.pool).await.unwrap();
-        let lease = f.reserve(honk_datapath::ScopeId::HOST, f.client(), a, b"winner");
+        let lease = f.reserve(ScopeId::HOST, f.client(), a, b"winner");
         let (endpoint, mut driver) = f.install(lease, attachment, f.client(), a, a).await;
         driver.wait_first_ack().await.unwrap();
         let first = f.packet().await;
@@ -415,10 +330,7 @@ async fn quic_source_preparation_publishes_only_winner() {
                 .is_err(),
             "loser leaked or replayed application bytes"
         );
-        f.targets[2]
-            .send_to(b"winner-c", first.mapping)
-            .await
-            .unwrap();
+        f.send_from(2, b"winner-c", first.mapping).await;
         assert_eq!(
             received(&f.client).await,
             (b"winner-c".to_vec(), f.target(2))

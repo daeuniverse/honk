@@ -70,7 +70,19 @@ impl Buffers {
     }
 }
 
+use honk_io::reactor::ReactorWake;
+struct Doorbells([Option<Arc<ReactorWake>>; TURN]);
+impl Drop for Doorbells {
+    fn drop(&mut self) {
+        let _kicks = ReactorWake::wake_batch(&self.0);
+        #[cfg(all(test, target_os = "linux"))]
+        tests::turns::record_bells(&self.0, _kicks);
+    }
+}
 pub(super) trait ReactorFlow {
+    fn dirty(&mut self) -> Option<Arc<ReactorWake>> {
+        None
+    }
     fn service(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> bool;
     fn deadline(&self) -> Option<Instant>;
     fn recycle(&mut self, buffers: &mut Buffers);
@@ -206,9 +218,9 @@ impl Signal {
         {
             let wake = table.ready.is_empty();
             table.ready.push_back(self.index);
-            drop(table);
-            if wake {
-                q.wake.wake();
+            if wake && let Some(w) = q.wake.take() {
+                drop(table);
+                honk_outbound::proxy::notify_local(w);
             }
         }
     }
@@ -230,6 +242,12 @@ pub(super) struct Watch {
     _memory: MemoryCharge,
 }
 
+impl Watch {
+    pub(super) fn start(&self, lease: DirectRelayLease, tasks: &mut TaskRegistry) -> Option<Start> {
+        self.queue
+            .supervise(&self.signal, lease, tasks, None, || Ok(()))
+    }
+}
 impl Drop for Watch {
     fn drop(&mut self) {
         let mut table = self.queue.table.lock();
@@ -291,41 +309,40 @@ impl Queue {
             watch,
         }))
     }
+    fn source_bytes(&self) -> Option<usize> {
+        (self.backend == BackendKind::Epoll)
+            .then(driver::proxy_source::LocalProxySource::memory_bytes)
+    }
     pub(super) fn register_source(
         self: &Arc<Self>,
         candidate: &honk_outbound::proxy::NativeUdpSource,
         pool: &UdpEndpointPool,
         tasks: &mut TaskRegistry,
     ) -> Option<(Watch, Start)> {
-        if self.backend != BackendKind::Epoll {
-            return None;
-        }
-        let bytes = driver::proxy_source::LocalProxySource::memory_bytes();
+        let bytes = self.source_bytes()?;
         let (udp, tcp) = (candidate.socket(), candidate.control());
         self.watch(udp, tcp, pool, tasks, bytes, None)
     }
-    fn watch(
+    pub(super) fn register_local(
         self: &Arc<Self>,
-        socket: &std::net::UdpSocket,
-        ctrl: Option<&std::net::TcpStream>,
         pool: &UdpEndpointPool,
-        drivers: &mut TaskRegistry,
+    ) -> Option<(Watch, DirectRelayLease)> {
+        self.reserve(pool, self.source_bytes()?, 0, |_, lease| Some(lease))
+    }
+    fn reserve<T>(
+        self: &Arc<Self>,
+        pool: &UdpEndpointPool,
         bytes: usize,
-        terminal: Option<&observation::SharedTerminal>,
-    ) -> Option<(Watch, Start)> {
+        watches: usize,
+        install: impl FnOnce(&Arc<Signal>, DirectRelayLease) -> Option<T>,
+    ) -> Option<(Watch, T)> {
         let fence = self.fence.try_join_lease()?;
-        let watches = usize::from(self.backend == BackendKind::Epoll) + usize::from(ctrl.is_some());
-        let memory = reserve_with_cap(
-            &self.budget,
-            pool.live_cap.as_ref(),
-            bytes + watches * WATCH_BYTES + size_of::<[usize; 6]>(),
-        )?;
-        let signal_bytes = size_of::<Signal>() + size_of::<[usize; 2]>();
-        let signal_memory = reserve_with_cap(&self.budget, pool.live_cap.as_ref(), signal_bytes)?;
-        let (joined, wait) = oneshot::channel();
+        let reserve = |n| reserve_with_cap(&self.budget, pool.live_cap.as_ref(), n);
+        let memory = reserve(bytes + watches * WATCH_BYTES + size_of::<[usize; 6]>())?;
+        let signal_memory = reserve(size_of::<Signal>() + size_of::<[usize; 2]>())?;
         let mut table = self.table.lock();
         let &index = table.free.last().filter(|_| !table.closed)?;
-        let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
+        let buffer_credit = if watches != 0 && table.buffer_credit.is_none() {
             Some(Buffers::reserve(
                 &self.budget,
                 pool.live_cap.as_ref(),
@@ -336,8 +353,6 @@ impl Queue {
             None
         };
         let generation = table.slots[index].generation + 1;
-        let token = self.tag | (u64::from(generation) << 32) | UDP_INDEX_BIT | index as u64;
-        let events = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET) as u32;
         let signal = Arc::new(Signal {
             _memory: signal_memory,
             queue: Arc::downgrade(self),
@@ -347,19 +362,75 @@ impl Queue {
             stopped: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
         });
+        let start = install(&signal, fence)?;
+        if let Some(grant) = buffer_credit {
+            let (free, credit) = grant.allocate();
+            table.buffer_credit = Some(credit);
+            table.buffers = Some(Buffers {
+                free,
+                waiting: Vec::with_capacity(table.slots.len()),
+            });
+        }
+        table.free.pop();
+        table.slots[index].generation = generation;
+        table.slots[index].signal = Arc::downgrade(&signal);
+        self.occupied.fetch_add(1, Ordering::Release);
+        drop(table);
+        let watch = Watch {
+            queue: self.clone(),
+            signal,
+            _memory: memory,
+        };
+        Some((watch, start))
+    }
+    fn watch(
+        self: &Arc<Self>,
+        socket: &std::net::UdpSocket,
+        ctrl: Option<&std::net::TcpStream>,
+        pool: &UdpEndpointPool,
+        drivers: &mut TaskRegistry,
+        bytes: usize,
+        terminal: Option<&observation::SharedTerminal>,
+    ) -> Option<(Watch, Start)> {
+        let watches = usize::from(self.backend == BackendKind::Epoll) + usize::from(ctrl.is_some());
+        self.reserve(pool, bytes, watches, |signal, fence| {
+            let token = self.tag
+                | (u64::from(signal.generation) << 32)
+                | UDP_INDEX_BIT
+                | signal.index as u64;
+            let attach = || {
+                if self.backend == BackendKind::Epoll {
+                    let events = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET) as u32;
+                    self.epoll.add(socket.as_raw_fd(), events, token)?;
+                    let mask = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+                    if let Some(tcp) = ctrl
+                        && let Err(e) = self.epoll.add(tcp.as_raw_fd(), mask, token | UDP_CTRL_BIT)
+                    {
+                        let _ = self.epoll.delete(socket);
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            };
+            self.supervise(signal, fence, drivers, terminal, attach)
+        })
+        .inspect(|_| pool.foreign_replies.janitor_work.notify_one())
+    }
+    fn supervise(
+        &self,
+        signal: &Arc<Signal>,
+        fence: DirectRelayLease,
+        drivers: &mut TaskRegistry,
+        terminal: Option<&observation::SharedTerminal>,
+        attach: impl FnOnce() -> io::Result<()>,
+    ) -> Option<Start> {
+        let (joined, wait) = oneshot::channel();
         let control = signal.clone();
         let stop = self.fence.clone();
-        if drivers
+        drivers
             .try_spawn_scoped_with(
                 |registration| {
-                    if self.backend == BackendKind::Epoll {
-                        self.epoll.add(socket.as_raw_fd(), events, token)?;
-                        let mask = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
-                        if let Some(tcp) = ctrl && let Err(error) = self.epoll.add(tcp.as_raw_fd(), mask, token | UDP_CTRL_BIT) {
-                            let _ = self.epoll.delete(socket);
-                            return Err(error);
-                        }
-                    }
+                    attach()?;
                     let terminal = terminal.cloned();
                     Ok(async move {
                         let completed = async {
@@ -377,35 +448,11 @@ impl Queue {
                 },
                 128,
             )
-            .is_err()
-        {
-            return None;
-        }
-        pool.foreign_replies.janitor_work.notify_one();
-        if let Some(grant) = buffer_credit {
-            let (free, credit) = grant.allocate();
-            table.buffer_credit = Some(credit);
-            table.buffers = Some(Buffers {
-                free,
-                waiting: Vec::with_capacity(table.slots.len()),
-            });
-        }
-        table.free.pop();
-        table.slots[index].generation = generation;
-        table.slots[index].signal = Arc::downgrade(&signal);
-        self.occupied.fetch_add(1, Ordering::Release);
-        drop(table);
-        Some((
-            Watch {
-                queue: self.clone(),
-                signal,
-                _memory: memory,
-            },
-            Start {
-                _joined: joined,
-                _fence: fence,
-            },
-        ))
+            .ok()?;
+        Some(Start {
+            _joined: joined,
+            _fence: fence,
+        })
     }
 }
 
@@ -748,6 +795,7 @@ impl DirectUdpReactor {
         #[cfg(target_os = "linux")] mut native: Option<&mut Native>,
         mut tun_reply: Option<crate::control::netstack::TunReplyCtx<'_>>,
     ) -> bool {
+        let mut bells = Doorbells([const { None }; TURN]);
         let q = &self.queue;
         let mut table = q.table.lock();
         q.wake.take();
@@ -789,16 +837,17 @@ impl DirectUdpReactor {
             q.wake.register(cx.waker());
             return false;
         }
-        // Registration funds the buffers before a slot can enter the ready queue.
-        let buffers = self.buffers.as_mut().expect("ready Direct UDP buffers");
+        let mut empty = Buffers::default();
+        let buffers = self.buffers.as_mut().unwrap_or(&mut empty);
         let mut turn = Turn {
             now,
             ns: monotonic_nanos(),
             packets: TURN,
             bytes: TURN_BYTES,
         };
-        for _ in 0..count {
-            if turn.packets == 0 {
+        for bell in &mut bells.0[..count] {
+            // A first real socket registered while a soft flow ran. Pick up its pool next turn.
+            if turn.packets == 0 || table.buffers.is_some() {
                 break;
             }
             // Keep the next epoll slot at the front if either half-turn cannot fit a slab.
@@ -832,6 +881,9 @@ impl DirectUdpReactor {
                     .map(crate::control::netstack::TunReplyCtx::reborrow),
             };
             let running = state.service(&mut drive, &mut turn);
+            *bell = state.dirty();
+            #[cfg(all(test, target_os = "linux"))]
+            tests::turns::WORK.set((turn.packets, turn.bytes));
             senders += usize::from(drive.sent_established);
             if !running {
                 state.recycle(buffers);

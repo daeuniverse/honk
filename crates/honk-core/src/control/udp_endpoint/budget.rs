@@ -13,6 +13,7 @@ pub(super) const SLOT_BYTES: usize = RECEIVE_BYTES + size_of::<DatagramSlot>();
 const BARE_GROW_STREAK: u8 = 2;
 const BARE_SHRINK_IDLE: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
 pub(super) struct ReceiveSlots {
     slots: Vec<DatagramSlot>,
     // Drop wire storage before refunding either tier's grant.
@@ -62,7 +63,7 @@ impl ReceiveSlots {
             return self.funded_slots();
         };
         // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
-        if count != self.slots.len() || !backlog() {
+        if count != self.funded_slots() || !backlog() {
             self.grow_streak = 0;
             return self.funded_slots();
         }
@@ -72,7 +73,13 @@ impl ReceiveSlots {
                 return self.funded_slots();
             }
         }
-        let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * SLOT_BYTES) else {
+        // Empty storage means the owner already paid for decoded descriptors, not wire slabs.
+        let unit = if self.slots.is_empty() {
+            size_of::<MemoryCharge>() + 16
+        } else {
+            SLOT_BYTES
+        };
+        let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * unit) else {
             return self.funded_slots();
         };
         let credit = Arc::new(credit);
@@ -81,9 +88,11 @@ impl ReceiveSlots {
             t.receive_batch_width(next, &credit)
                 .clamp(self.slots.len(), next)
         });
-        self.slots.reserve_exact(next - self.slots.len());
-        self.slots
-            .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
+        if !self.slots.is_empty() {
+            self.slots.reserve_exact(next - self.slots.len());
+            self.slots
+                .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
+        }
         self.grants[tier] = Some(credit);
         self.grow_streak = 0;
         if bare {
@@ -102,7 +111,7 @@ impl ReceiveSlots {
         if self.grants[0].is_none() && self.grants[1].is_none() {
             return 1;
         }
-        if received == self.slots.len() && backlog() {
+        if received == self.funded_slots() && backlog() {
             self.last_full_backlog = Some(now);
             return self.funded_slots();
         }
