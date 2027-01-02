@@ -407,6 +407,49 @@ fn fragmented_dns_parser_state_does_not_capture_following_unfragmented_packets()
 }
 
 #[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn udp_header_beyond_the_ip_length_never_reaches_the_queue() {
+    isolated(|| {
+        pin_to_current_cpu();
+        let (mut backend, _, _listeners) = publish(&dns_ordering_rules());
+        backend
+            .set_datapath_flags(DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            .unwrap();
+        // The IP length that ends with the UDP header. IPv6 counts its fragment header.
+        for (source, destination, field, whole) in [
+            ("10.81.0.2:43000", "10.81.0.1:53", 16, 28u16),
+            ("[fd81::2]:43000", "[fd81::1]:53", 18, 16),
+        ] {
+            // 256 bytes are enough for the direct-access parser; 64 use the other one.
+            for split in [256, 64] {
+                let [mut frame, _] = fragment_frames(
+                    source.parse().unwrap(),
+                    destination.parse().unwrap(),
+                    &padded_query(),
+                    DSCP_ORDINARY,
+                    200,
+                    split,
+                );
+                frame[6] = 2;
+                for (length, queued) in [(whole, true), (whole - 1, false), (0, false)] {
+                    frame[field..field + 2].copy_from_slice(&length.to_be_bytes());
+                    let result = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                    assert_eq!(result.verdict, TC_ACT_OK, "{source} {split} {length}");
+                    assert_eq!(
+                        UdpDnsRoute::from_nfqueue_mark(result.mark).is_some(),
+                        queued,
+                        "{source} {split} {length}"
+                    );
+                    if !queued {
+                        assert_eq!(result.mark, CLASSIFIED_MARK);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires root, Linux 6.12+, HONK_ROUTING_TEST_OBJECT, NFQUEUE, and isolated netns support"]
 fn fragmented_dns_bad_checksum_drops_without_poisoning_the_queue() {
     isolated(|| {

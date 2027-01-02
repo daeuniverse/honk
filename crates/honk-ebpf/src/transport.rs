@@ -68,6 +68,7 @@ pub struct ParsedPacket {
     pub l4proto: u8,
     pub listener_l4proto: u8,
     pub is_fragmented: u8,
+    pub udp_cut: u8,
     pub routing_input: honk_ebpf_common::RoutingInput,
     pub route_witness: honk_ebpf_common::KernelRouteWitness,
     pub trace_id: u32,
@@ -256,6 +257,13 @@ pub fn udp_has_quic_long_header(ctx: &TcContext, link_h_len: u32, pkt: &ParsedPa
     first & 0x80 != 0
 }
 
+/// Whether the big-endian IP length, which covers `headers` bytes before the UDP
+/// header, leaves no room for that header.
+#[inline(always)]
+fn udp_cut(ip_len: [u8; 2], headers: u32) -> u8 {
+    ((u16::from_be_bytes(ip_len) as u32) < headers + mem::size_of::<UdpHdr>() as u32) as u8
+}
+
 trait ParseTransportExt {
     fn parse_fast(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long>;
     fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long>;
@@ -380,6 +388,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_MALFORMED);
                     }
                     self.listener_l4proto = IPPROTO_UDP;
+                    self.udp_cut = udp_cut(self.iph.tot_len, self.iph.ihl() as u32);
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
@@ -494,6 +503,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_MALFORMED);
                     }
                     self.listener_l4proto = IPPROTO_UDP;
+                    self.udp_cut = udp_cut(self.ipv6h.payload_len, offset - link_h_len - 40);
                 }
                 IPPROTO_ICMPV6 => {
                     ret = unsafe {
@@ -590,6 +600,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     }
                     unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
                     self.listener_l4proto = IPPROTO_UDP;
+                    self.udp_cut = udp_cut(self.iph.tot_len, self.iph.ihl() as u32);
                     return Ok(());
                 }
                 _ => return Err(PASS_UNSUPPORTED),
@@ -665,6 +676,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     }
                     unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
                     self.listener_l4proto = IPPROTO_UDP;
+                    self.udp_cut = udp_cut(self.ipv6h.payload_len, offset - link_h_len - 40);
                     return Ok(());
                 }
                 IPPROTO_ICMPV6 => {
@@ -760,6 +772,7 @@ pub fn parse_packet(ctx: &TcContext, link_h_len: u32, out: &mut ParsedPacket) ->
     out.l4proto = tctx.l4proto;
     out.listener_l4proto = tctx.listener_l4proto;
     out.is_fragmented = tctx.is_fragmented;
+    out.udp_cut = tctx.udp_cut;
     out.frag_id = tctx.frag_id;
     out.incarnation = 0;
     tctx.fill_tuples(&mut out.tuples);

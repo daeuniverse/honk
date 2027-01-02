@@ -505,6 +505,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
         return pass_through_classified(ctx);
     }
 
+    // The kernel trims the packet to its IP length. NFQUEUE would then deliver it
+    // without a UDP header, which userspace cannot tie to a held token.
+    if pkt.l4proto == IPPROTO_UDP && pkt.udp_cut != 0 {
+        return pass_through_classified(ctx);
+    }
+
     // Broadcast/multicast destinations (DHCP, mDNS, SSDP, LLMNR) must never
     // be routed, marked, or conntracked — pass through immediately.
     if crate::transport::dst_is_special(pkt, link_h_len) {

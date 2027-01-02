@@ -355,6 +355,7 @@ pub struct ParseTransportCtx {
     pub listener_l4proto: u8, // Listener protocol
     pub is_fragmented: u8,
     pub frag_id: u32, // IPv4 identification or IPv6 fragment identification, host order
+    pub udp_cut: u8,  // The IP length ends before the UDP header does
 }
 
 // Every field is counted, including explicit padding and the lock's u32 value.
