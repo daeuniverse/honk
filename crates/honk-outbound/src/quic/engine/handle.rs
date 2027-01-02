@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{
     config::QuicClientConfig,
-    core::QuicConnStats,
+    core::{QuicConnStats, WaitSignal},
     driver::{Admission, Driver, Shared, shutdown_driver},
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
     io::{DirectUdp, DriverIo, PacketTransportIo, UdpFilter},
@@ -92,7 +92,7 @@ impl crate::quic::QuicPathRef<'_> {
         }
         drop(core);
         if matches!(result, Poll::Ready(Ok(_))) {
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
         }
         result
     }
@@ -220,7 +220,11 @@ impl QuicConnection {
 
     #[cfg(feature = "quic-test-support")]
     pub fn waiting_for_bidi(&self) -> bool {
-        self.shared().core.lock().waiters.open_bidi.is_some()
+        self.shared()
+            .core
+            .lock()
+            .waiters
+            .waiting(WaitSignal::OpenBidi)
     }
 
     // Join the failed reader before another handshake starts on the same physical socket.
@@ -241,35 +245,33 @@ impl QuicConnection {
     }
 
     async fn stream(&self, bidi: bool, open: bool) -> Result<u64, ConnectionError> {
+        let signal = match (open, bidi) {
+            (true, true) => WaitSignal::OpenBidi,
+            (true, false) => WaitSignal::OpenUni,
+            (false, true) => WaitSignal::AcceptBidi,
+            (false, false) => WaitSignal::AcceptUni,
+        };
         self.shared()
-            .wait_for(
-                |w| match (open, bidi) {
-                    (true, true) => &mut w.open_bidi,
-                    (true, false) => &mut w.open_uni,
-                    (false, true) => &mut w.accept_bidi,
-                    (false, false) => &mut w.accept_uni,
-                },
-                |c| {
-                    if let Some(e) = c.close_reason() {
-                        return Poll::Ready(Err(e.clone()));
+            .wait_for(signal, |c| {
+                if let Some(e) = c.close_reason() {
+                    return Poll::Ready(Err(e.clone()));
+                }
+                if c.h3.is_some() {
+                    return Poll::Ready(Err(quiche::Error::InvalidState.into()));
+                }
+                let id = if open {
+                    c.open_stream(bidi)?
+                } else {
+                    c.accept_peer_stream(bidi)
+                };
+                if let Some(id) = id {
+                    if open || bidi {
+                        c.waiters.send_errors.insert(id, None);
                     }
-                    if c.h3.is_some() {
-                        return Poll::Ready(Err(quiche::Error::InvalidState.into()));
-                    }
-                    let id = if open {
-                        c.open_stream(bidi)?
-                    } else {
-                        c.accept_peer_stream(bidi)
-                    };
-                    if let Some(id) = id {
-                        if open || bidi {
-                            c.waiters.send_errors.insert(id, None);
-                        }
-                        return Poll::Ready(Ok(id));
-                    }
-                    Poll::Pending
-                },
-            )
+                    return Poll::Ready(Ok(id));
+                }
+                Poll::Pending
+            })
             .await
     }
 
@@ -306,7 +308,7 @@ impl QuicConnection {
         let shared = self.shared();
         let r = shared.core.lock().send_datagram(&mut frame);
         if matches!(&r, Poll::Ready(Ok(()))) {
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
         }
         !matches!(r, Poll::Ready(Err(SendDatagramError::ConnectionLost(_))))
     }
@@ -322,9 +324,9 @@ impl QuicConnection {
     ) -> Result<usize, SendDatagramError> {
         let shared = self.shared();
         let n = shared
-            .wait_for(|w| &mut w.dgram_write, |core| core.poll_send_batch(frames))
+            .wait_for(WaitSignal::DgramWrite, |core| core.poll_send_batch(frames))
             .await?;
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         Ok(n)
     }
 
@@ -339,7 +341,7 @@ impl QuicConnection {
 
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
         self.shared()
-            .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagram())
+            .wait_for(WaitSignal::DgramRead, |c| c.recv_datagram())
             .await
     }
     /// Append up to `limit` queued datagrams, waiting only for the first one.
@@ -352,7 +354,7 @@ impl QuicConnection {
             return Ok(0);
         }
         self.shared()
-            .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagrams(out, limit))
+            .wait_for(WaitSignal::DgramRead, |c| c.recv_datagrams(out, limit))
             .await
     }
     pub fn max_datagram_size(&self) -> Option<usize> {
@@ -397,7 +399,7 @@ impl QuicConnection {
         let shared = self.shared();
         shared.core.lock().conn.enable_brutal(bytes_per_sec)?;
         // The switch invalidates the pacer's pending send deadline.
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         Ok(())
     }
 
@@ -406,7 +408,7 @@ impl QuicConnection {
             .core
             .lock()
             .ensure_recv_window_lower_bound(conn_floor, stream_floor);
-        self.shared().tx_wake.notify_one();
+        self.shared().wake_tx();
     }
     pub fn close(&self, code: u64, reason: &[u8]) {
         self.shared().close(code, reason);
@@ -416,10 +418,9 @@ impl QuicConnection {
     }
     pub async fn closed(&self) -> ConnectionError {
         self.shared()
-            .wait_for(
-                |w| &mut w.close,
-                |c| c.close_reason().cloned().map_or(Poll::Pending, Poll::Ready),
-            )
+            .wait_for(WaitSignal::Close, |c| {
+                c.close_reason().cloned().map_or(Poll::Pending, Poll::Ready)
+            })
             .await
     }
     pub async fn shutdown(&self, timeout: Duration) -> bool {
@@ -517,7 +518,7 @@ impl QuicSendStream {
         match core.accept_chunks(self.id, chunks) {
             Poll::Ready(Ok(n)) => {
                 drop(core);
-                shared.tx_wake.notify_one();
+                shared.wake_tx();
                 Poll::Ready(Ok(n))
             }
             Poll::Pending => {
@@ -564,7 +565,7 @@ impl QuicSendStream {
         core.waiters.write.remove(&self.id);
         drop(core);
         drop(submit);
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         Ok(())
     }
     pub fn finish(&mut self) -> Result<(), StreamError> {
@@ -599,7 +600,7 @@ impl AsyncWrite for QuicSendStream {
         }
         drop(core);
         if matches!(result, Poll::Ready(Ok(_))) {
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
         }
         result.map_err(io::Error::from)
     }
@@ -642,7 +643,7 @@ impl QuicRecvStream {
         c.waiters.read.remove(&self.id);
         let result = c.stop_sending(self.id, code);
         drop(c);
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         result.map_err(StreamError::from_quiche)
     }
 }
@@ -669,7 +670,7 @@ impl AsyncRead for QuicRecvStream {
         drop(core);
         let (n, fin) = ready!(result).map_err(io::Error::from)?;
         buf.advance(n);
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         self.done = fin;
         Poll::Ready(Ok(()))
     }

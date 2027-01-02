@@ -239,3 +239,15 @@ pub(super) fn write(client: &mut QuicConnCore, id: u64, chunks: &mut [Bytes]) ->
         Poll::Pending => panic!("write unexpectedly blocked"),
     }
 }
+
+pub(super) fn shared_core(core: QuicConnCore) -> super::driver::Shared {
+    super::driver::Shared {
+        submit: Default::default(),
+        core: core.into(),
+        tx_wake: super::driver::TxWake::Async(Default::default()),
+        signals: Default::default(),
+        protocol_progress: Default::default(),
+        local: CLIENT,
+        remote: SERVER,
+    }
+}

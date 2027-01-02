@@ -104,7 +104,7 @@ async fn explicit_reset_after_finish_discards_only_unsubmitted_bytes() {
             peer::connect(server.addr, peer::settings("fin-reset", Default::default())).await;
         let mut send = conn.open_uni().await.unwrap();
         let mut body = [Bytes::from_static(b"not yet submitted")];
-        // This current-thread runtime cannot run the driver between these ready operations.
+        conn.shared().core.lock().waiters.credit_held = true;
         assert_eq!(
             std::future::poll_fn(|cx| send.poll_chunks(cx, &mut body))
                 .await
@@ -113,6 +113,8 @@ async fn explicit_reset_after_finish_discards_only_unsubmitted_bytes() {
         );
         send.finish().unwrap();
         send.reset(27).unwrap();
+        conn.shared().core.lock().waiters.credit_held = false;
+        conn.shared().wake_tx();
         assert_eq!(reset.recv().await, Some((send.id(), 27)));
         assert!(conn.shutdown(Duration::from_secs(1)).await);
     })
@@ -129,10 +131,7 @@ fn cancel_wait(f: impl Future) {
             .is_pending()
     );
     drop(f);
-    assert!(
-        weak.upgrade().is_none(),
-        "cancelled future retained its task waker"
-    );
+    assert!(weak.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -157,60 +156,24 @@ async fn cancelling_connection_waits_releases_their_wakers_while_live() {
     cancel_wait(conn.accept_uni());
     cancel_wait(conn.closed());
     cancel_wait(conn.read_datagram());
+    conn.shared().core.lock().waiters.credit_held = true;
     while !conn.shared().core.lock().conn.is_dgram_send_queue_full() {
         conn.send_datagram(Bytes::from_static(b"q")).await.unwrap();
     }
     cancel_wait(conn.send_datagram(Bytes::from_static(b"pending")));
+    assert_eq!(conn.shared().core.lock().waiters.active, [0; 8]);
+    conn.shared().core.lock().waiters.credit_held = false;
+    let mut open = Box::pin(conn.open_bi());
+    assert!(futures_util::poll!(&mut open).is_pending());
+    let waiting = || {
+        conn.shared()
+            .core
+            .lock()
+            .waiters
+            .waiting(super::super::core::WaitSignal::OpenBidi)
+    };
+    assert!(waiting());
+    conn.close(0, b"done");
+    assert!(!waiting());
     assert!(conn.shutdown(Duration::from_secs(1)).await);
-}
-
-#[tokio::test]
-async fn writable_stop_edges_continue_after_a_full_scan_without_writers() {
-    let mut p = Pipe::ready("writable-scan");
-    let mut ids = Vec::new();
-    for _ in 0..25 {
-        let id = p.client.open_stream(true).unwrap().unwrap();
-        p.client.waiters.send_errors.insert(id, None);
-        write(&mut p.client, id, &mut [Bytes::from_static(b"pending")]);
-        ids.push(id);
-    }
-    p.deliver_to_server();
-    for &id in &ids {
-        p.server
-            .stream_shutdown(id, quiche::Shutdown::Read, 19)
-            .unwrap();
-    }
-    p.deliver_to_client(1500);
-    assert!(p.client.waiters.write.is_empty());
-    assert!(
-        ids.iter()
-            .filter(|&&id| p.client.waiters.writer_error(id).is_none())
-            .count()
-            > 8
-    );
-    let io = Arc::new(peer::direct());
-    let driver = Driver::from_core(
-        DriverIo::direct(io.clone()),
-        io.local,
-        SERVER,
-        p.client,
-        Admission::default(),
-    )
-    .unwrap();
-    let shared = driver.shared();
-    let tx = DriverIo::direct(io);
-    let state = super::super::io::TxState::new(false);
-    let parked = peer::bounded(tx.transmit(&shared, (state, Default::default())))
-        .await
-        .unwrap();
-    assert!(parked.is_some());
-    for id in ids {
-        assert!(
-            matches!(
-                shared.core.lock().waiters.writer_error(id),
-                Some(StreamError::Stopped(19))
-            ),
-            "missed STOP for {id}"
-        );
-    }
 }

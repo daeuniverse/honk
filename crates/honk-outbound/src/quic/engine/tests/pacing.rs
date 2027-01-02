@@ -139,7 +139,7 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
                 if n == 0 {
                     break;
                 }
-                let bytes = p.batch.slab.len();
+                let bytes = p.batch.used;
                 p.client.submitted(&mut p.batch, n, bytes, 1, true);
                 for seg in &p.batch.segs {
                     p.server
@@ -237,7 +237,7 @@ fn brutal_50m_retains_wire_credit_after_late_wake() {
         (5, Some(1224)),
         "50 Mbps must pack five full segments per millisecond"
     );
-    assert_eq!(p.batch.slab.len(), 5 * 1224);
+    assert_eq!(p.batch.used, 5 * 1224);
     let release = p.client.conn.get_next_release_time().unwrap();
     // Five wire segments cost 979.2 µs at 50 Mbps, charged from the missed deadline.
     let charged = release.time(due).unwrap() - due;
@@ -253,6 +253,8 @@ fn late_wake_packs_due_segment_without_burst_token() {
         p.client.pack_tx_batch_at(&mut p.batch, p.now, 4).unwrap();
         assert_eq!(p.batch.segs.len(), 4);
         p.batch.next_seg_idx += 4;
+        p.batch.slab[p.batch.used - 1] = 0xab;
+        let last = p.batch.used - 1;
         assert!(p.client.conn.get_next_release_time().unwrap().can_burst());
         p.advance(Duration::from_micros(1200));
         p.client
@@ -263,6 +265,8 @@ fn late_wake_packs_due_segment_without_burst_token() {
             limit,
             "a due segment must join the same batch without a burst token"
         );
+        assert!(p.batch.used <= last);
+        assert_eq!(p.batch.slab[last], 0xab, "shorter batch reset the slab");
         if limit == 1 {
             let release = p.client.conn.get_next_release_time().unwrap();
             assert!(!release.can_burst() && release.time(p.now).is_none());
@@ -299,12 +303,12 @@ fn gso_batch_retains_unsubmitted_suffix_and_clamps_segment_count() {
     );
     assert!(b.segs.last().unwrap().bytes.len() <= stride);
     b.next_seg_idx += 1;
-    let suffix = b.slab[b.segs[1].bytes.start..].to_vec();
+    let suffix = b.slab[b.segs[1].bytes.start..b.used].to_vec();
     let count = b.segs.len();
     p.client.pack_tx_batch_at(&mut b, p.now, 1).unwrap();
     assert_eq!(b.next_seg_idx, 1);
     assert_eq!(b.segs.len(), count);
-    assert_eq!(b.slab[b.segs[1].bytes.start..], suffix);
+    assert_eq!(b.slab[b.segs[1].bytes.start..b.used], suffix);
 }
 
 #[test]
@@ -502,4 +506,23 @@ fn unmaterialized_writer_is_not_poisoned_before_open() {
     assert_eq!(p.client.open_stream(true), Ok(Some(0)));
     assert_eq!(write(&mut p.client, 0, &mut [Bytes::from_static(b"a")]), 1);
     assert_eq!(p.client.open_stream(false), Ok(Some(2)));
+}
+
+#[test]
+fn handshake_probe_cannot_hide_the_first_datagram() {
+    let cfg = config(tls("late-confirm", "localhost", skip()), Default::default());
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    for _ in 0..10 {
+        p.deliver_to_server();
+        if p.server.is_handshake_confirmed() {
+            break;
+        }
+        p.deliver_to_client(1500);
+    }
+    assert!(p.server.is_handshake_confirmed() && !p.client.conn.is_handshake_confirmed());
+    p.client.conn.dgram_send(b"first").unwrap();
+    p.advance(p.client.timeout().unwrap() - p.now);
+    assert!(p.client.conn.has_urgent_send());
+    p.deliver_to_server();
+    assert_eq!(p.server.dgram_recv_buf().as_deref(), Ok(&b"first"[..]));
 }
