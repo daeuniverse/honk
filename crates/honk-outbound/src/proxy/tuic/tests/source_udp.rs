@@ -718,3 +718,28 @@ async fn paused_session_keeps_512_replies_without_drops() {
         .unwrap();
     testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }
+
+#[tokio::test]
+async fn heartbeat_cannot_dispatch_a_packet_body() {
+    let target = "192.0.2.1:53".parse().unwrap();
+    let (_endpoint, transport, conn, session) = udp_wire_peer(true, target, None).await;
+    for header in [[5, 4], [4, 2], [5, 0xff]] {
+        let mut frame = reply_frame(session, 1, 0, 1, Some(target), b"wrong");
+        frame[..2].copy_from_slice(&header);
+        send_reply(&conn, true, frame).await;
+    }
+    send_reply(
+        &conn,
+        true,
+        reply_frame(session, 2, 0, 1, Some(target), b""),
+    )
+    .await;
+    let mut buf = [0; 16];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        (0, target)
+    );
+}

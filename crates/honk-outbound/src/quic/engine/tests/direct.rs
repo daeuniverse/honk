@@ -1059,3 +1059,291 @@ async fn direct_udp_transport_obeys_physical_socket_purpose() {
         .unwrap();
     assert_eq!(v6.kind(), io::ErrorKind::AddrNotAvailable);
 }
+
+#[tokio::test]
+async fn unpolled_driver_publishes_loss_before_admission() {
+    let io = direct();
+    let addr = io.local;
+    let holder = Arc::new(std::sync::OnceLock::<Arc<super::super::driver::Shared>>::new());
+    let inspect = holder.clone();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let lease = Admission {
+        token: None,
+        on_release: Some(Box::new(move || {
+            let rebound = std::net::UdpSocket::bind(addr).is_ok();
+            let lost = matches!(
+                inspect.get().unwrap().core.lock().close_reason(),
+                Some(crate::quic::ConnectionError::CarrierLost(_))
+            );
+            tx.send((rebound, lost)).unwrap();
+        })),
+    };
+    let driver = Driver::new(
+        DriverIo::direct(Arc::new(io)),
+        super::super::testutil::SERVER,
+        settings("unpolled", Default::default()),
+        lease,
+    )
+    .unwrap();
+    assert!(holder.set(driver.shared()).is_ok());
+    drop(driver.run());
+    assert_eq!(rx.try_recv().unwrap(), (true, true));
+}
+
+#[tokio::test]
+async fn earlier_deadline_after_quiet_external_wake() {
+    bounded(async {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = receiver.local_addr().unwrap();
+        let io = direct();
+        let local = io.local;
+        let mut p = direct_pipe(local, remote);
+        for _ in 0..32 {
+            p.turn();
+        }
+        let driver = Driver::from_core(
+            DriverIo::direct(Arc::new(io)),
+            local,
+            remote,
+            p.client,
+            Admission::default(),
+        )
+        .unwrap();
+        let shared = driver.shared();
+        let task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        let idle = shared.core.lock().timeout().unwrap();
+        assert!(idle > Instant::now() + Duration::from_secs(4));
+        shared.core.lock().send_ack_eliciting().unwrap();
+        shared.tx_wake.notify_one();
+        let mut buf = [0; 1500];
+        receiver.recv_from(&mut buf).await.unwrap();
+        let earlier = shared.core.lock().timeout().unwrap();
+        assert!(earlier < idle);
+        // No ACK, RX, keepalive or further external permits: PTO alone must wake TX.
+        let probe =
+            tokio::time::timeout(Duration::from_secs(4), receiver.recv_from(&mut buf)).await;
+        assert!(
+            probe.is_ok(),
+            "PTO not rearmed after quiet application send"
+        );
+        assert!(Instant::now() >= earlier);
+        shared.close(0, b"done");
+        task.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn receive_broadcasts_to_all_progress_waiters_without_self_notification() {
+    let driver = Driver::new(
+        DriverIo::direct(Arc::new(direct())),
+        super::super::testutil::SERVER,
+        settings("broadcast", Default::default()),
+        Admission::default(),
+    )
+    .unwrap();
+    let shared = driver.shared();
+    let a = shared.protocol_progress.notified();
+    let b = shared.protocol_progress.notified();
+    tokio::pin!(a, b);
+    a.as_mut().enable();
+    b.as_mut().enable();
+    shared.receive([], 0, 0, 1).unwrap();
+    assert!(futures_util::poll!(a).is_ready());
+    assert!(futures_util::poll!(b).is_ready());
+    assert!(futures_util::poll!(std::pin::pin!(shared.tx_wake.notified())).is_pending());
+}
+
+#[tokio::test]
+async fn filtered_suffix_survives_pending_and_respects_pace_and_close() {
+    struct Stamp(Arc<AtomicUsize>);
+    impl UdpFilter for Stamp {
+        fn encode(
+            &mut self,
+            peer: SocketAddr,
+            packet: &[u8],
+            wire: &mut Vec<u8>,
+        ) -> io::Result<SocketAddr> {
+            wire.push(self.0.fetch_add(1, SeqCst) as u8);
+            wire.extend_from_slice(packet);
+            Ok(peer)
+        }
+        fn decode(&mut self, _: SocketAddr, _: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            unreachable!()
+        }
+    }
+    bounded(async {
+        for close in [false, true] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote = receiver.local_addr().unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(remote).unwrap();
+            let trigger = socket.try_clone().unwrap();
+            let io = Arc::new(DirectUdp::new(socket).unwrap());
+            let p = direct_pipe(io.local, remote);
+            let driver = Driver::from_core(
+                DriverIo::direct(io.clone()),
+                io.local,
+                remote,
+                p.client,
+                Admission::default(),
+            )
+            .unwrap();
+            let shared = driver.shared();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let tx = DriverIo::direct(io.clone()).with_filter(Some(Box::new(Stamp(calls.clone()))));
+            let now = Instant::now();
+            let later = now + Duration::from_secs(30);
+            let batch = TxBatch {
+                slab: b"abc".to_vec(),
+                segs: [now, now, later]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, at)| FlatSegMeta {
+                        bytes: i..i + 1,
+                        info: quiche::SendInfo {
+                            from: io.local,
+                            to: remote,
+                            at,
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(batch.ready_prefix(later - Duration::from_nanos(1)).len(), 2);
+            assert_eq!(batch.ready_prefix(later).len(), 3);
+            io.plain_send.lock().push_back(Ok(1));
+            if close {
+                // The successful head may also produce a writable edge. Keep the tail blocked.
+                io.plain_send.lock().extend([Err(libc::EAGAIN); 8]);
+            }
+            let send = tx.transmit(&shared, (TxState::new(false), batch));
+            tokio::pin!(send);
+            let mut wire = [0; 1500];
+            if close {
+                tokio::select! {
+                    biased;
+                    _ = &mut send => panic!("retained write returned before readiness"),
+                    r = receiver.recv(&mut wire) => assert_eq!(&wire[..r.unwrap()],b"\0a"),
+                }
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    assert!(futures_util::poll!(&mut send).is_pending());
+                    assert_eq!(calls.load(SeqCst), 2);
+                }
+                io.plain_send.lock().clear();
+                shared.close(0, b"closed");
+                socket2::SockRef::from(&trigger)
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap();
+                let result = send.await;
+                assert!(!matches!(result, Ok(Some(_))));
+                assert_eq!(shared.core.lock().udp.tx.datagrams, 1);
+            } else {
+                let (_, batch, pace) = send.await.unwrap().unwrap();
+                assert_eq!(batch.next_seg_idx, 2);
+                assert_eq!(pace, Some(later));
+                assert_eq!(batch.slab, b"abc");
+                assert_eq!(calls.load(SeqCst), 2);
+                for expected in [b"\0a", b"\x01b"] {
+                    let n = receiver.recv(&mut wire).await.unwrap();
+                    assert_eq!(&wire[..n], expected);
+                }
+            }
+            assert_eq!(
+                receiver.try_recv(&mut wire).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn quiet_established_connection_sends_only_configured_heartbeats() {
+    bounded(async {
+        for interval in [Duration::ZERO, Duration::from_millis(30)] {
+            let server = Server::new(echo()).await;
+            let cfg = settings(
+                "quiet-heartbeat",
+                TransportOptions {
+                    keep_alive: Some(interval),
+                    disable_pmtud: true,
+                    ..Default::default()
+                },
+            );
+            let conn = connect(server.addr, cfg).await;
+            while !conn.stats().handshake_confirmed {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let before = conn.stats().sent_ack_eliciting;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let sent = conn.stats().sent_ack_eliciting - before;
+            if interval.is_zero() {
+                assert_eq!(sent, 0);
+            } else {
+                assert!(sent >= 2);
+            }
+            assert!(conn.shutdown(Duration::from_secs(1)).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn filtered_gro_tail_resumes_without_recharging_the_receive_call() {
+    struct Sink(Arc<AtomicUsize>);
+    impl UdpFilter for Sink {
+        fn encode(&mut self, _: SocketAddr, _: &[u8], _: &mut Vec<u8>) -> io::Result<SocketAddr> {
+            unreachable!()
+        }
+        fn decode(&mut self, _: SocketAddr, wire: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            let index = self.0.fetch_add(1, SeqCst);
+            assert_eq!(wire, [index as u8]);
+            None
+        }
+    }
+    bounded(async {
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = sender.local_addr().unwrap();
+        let io = Arc::new(direct());
+        let driver = Driver::new(
+            DriverIo::direct(io.clone()),
+            remote,
+            settings("gro-tail", Default::default()),
+            Admission::default(),
+        )
+        .unwrap();
+        let shared = driver.shared();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let rx = DriverIo::direct(io.clone()).with_filter(Some(Box::new(Sink(seen.clone()))));
+        let mut receive = std::pin::pin!(rx.receive(&shared));
+        // A plain head and a full GRO record cross the logical turn boundary by one.
+        sender.send_to(&[0], io.local).unwrap();
+        let slab: Vec<u8> = (1..=64).collect();
+        let mut gso = true;
+        let sent = honk_io::udp::BackendKind::Epoll
+            .send_segmented(&sender, &io.local.into(), &slab, 1, &mut gso)
+            .unwrap();
+        assert!(gso && sent == slab.len());
+        for expected in [64, 65] {
+            poll_fn(|cx| {
+                assert!(receive.as_mut().poll(cx).is_pending());
+                if seen.load(SeqCst) >= expected {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            let stats = shared.core.lock().udp.rx;
+            assert_eq!(
+                (stats.datagrams, stats.bytes, stats.ios),
+                (expected as u64, expected as u64, 1)
+            );
+        }
+    })
+    .await;
+}

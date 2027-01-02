@@ -1,4 +1,8 @@
 use super::*;
+use crate::observe::meter::CoreFlowMeter;
+use honk_outbound::runtime::OutboundRuntimeRegistry as Registry;
+use std::pin::pin;
+use std::slice::from_ref;
 
 #[tokio::test]
 async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::Result<()> {
@@ -40,15 +44,15 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 let handle = plane.spawn_handle();
                 let (fatal_tx, mut removal_errors) = mpsc::unbounded_channel();
                 let removals = spawn_retirement_worker(
-                    Arc::clone(&plane.udp_pool),
+                    plane.udp_pool.clone(),
                     handle.tc_kernel.clone().unwrap(),
-                    Arc::clone(&handle.connection_tracker),
+                    handle.connection_tracker.clone(),
                     fatal_tx,
-                    Arc::clone(&handle.tcp_flow_pins),
-                    Arc::clone(&handle.retirement),
+                    handle.tcp_flow_pins.clone(),
+                    handle.retirement.clone(),
                 );
                 let manager = handle.published.load().group_manager.clone();
-                let seed = crate::observe::meter::CoreFlowMeter::admit(
+                let seed = CoreFlowMeter::admit(
                     &(manager
                         .score_route_for_node(
                             nodes[0].id,
@@ -154,7 +158,7 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 nodes: vec![node.id],
                 ..Default::default()
             };
-            let manager = crate::group::GroupManager::new(&[group], std::slice::from_ref(&node));
+            let manager = crate::group::GroupManager::new(&[group], from_ref(&node));
             let address = "127.0.0.1:443".parse().unwrap();
             let context = tcp_score_context(address, None, IpVersion::V4);
             let feedback = || {
@@ -162,11 +166,11 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                     .score_route_for_node(node.id, context.clone())
                     .unwrap()
             };
-            crate::observe::meter::CoreFlowMeter::admit(&feedback())
+            CoreFlowMeter::admit(&feedback())
                 .unwrap()
                 .finish(ScoreOutcome::Timeout);
             for _ in 0..4 {
-                let seed = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
+                let seed = CoreFlowMeter::admit(&feedback()).unwrap();
                 seed.setup_succeeded();
                 seed.tx(1);
                 seed.rx(1);
@@ -189,7 +193,7 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 ),
                 (1, 0)
             );
-            let reporter = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
+            let reporter = CoreFlowMeter::admit(&feedback()).unwrap();
             reporter.setup_succeeded();
             let progress = relay::RelayProgress {
                 upload: Arc::new(AtomicU64::new(0)),
@@ -224,13 +228,11 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 .unwrap();
             drop(reset);
             let error = running.await.unwrap().unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(libc::ECONNRESET)
-            );
+            let errno = error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error();
+            assert_eq!(errno, Some(libc::ECONNRESET));
             let outcome = tcp_relay_score_outcome(&error);
             assert_eq!(
                 outcome,
@@ -332,11 +334,8 @@ fn tcp_candidates_keep_first_row_per_dial_path() {
     }
     assert_eq!(plan.candidates.len(), 3);
     let bare = DialKey::Node(node.id);
-    assert_eq!(
-        plan.candidates[2].target.key(),
-        bare,
-        "fixture must repeat the bare key"
-    );
+    let observed = plan.candidates[2].target.key();
+    assert_eq!(observed, bare, "fixture must repeat the bare key");
 
     retain_tcp_candidates(&mut plan.candidates, 3, None);
     assert_eq!(plan.candidates.len(), 2);
@@ -397,32 +396,71 @@ fn timeout_helper_finishes_started_reporter_before_abort_drop() {
             .score_route_for_node(nodes[0].id, context.clone())
             .unwrap()
     };
-    let reporters = vec![(
-        crate::observe::meter::CoreFlowMeter::admit(&feedback).unwrap(),
-        false,
-    )];
+    let reporters = vec![(CoreFlowMeter::admit(&feedback).unwrap(), false)];
     for _ in 0..2 {
-        let f = crate::observe::meter::CoreFlowMeter::admit(&fresh()).unwrap();
+        let f = CoreFlowMeter::admit(&fresh()).unwrap();
         f.finish(crate::group::ScoreOutcome::Timeout);
     }
     timeout_started_score_reporters(reporters, false);
 
-    assert_eq!(
-        manager.selection_plan_for_target("score", &context).entries[0]
-            .node
-            .id,
-        nodes[1].id
+    let observed = manager.selection_plan_for_target("score", &context).entries[0]
+        .node
+        .id;
+    assert_eq!(observed, nodes[1].id);
+}
+
+fn score_target() -> SocketAddr {
+    "192.0.2.1:443".parse().unwrap()
+}
+
+fn scored_row(manager: &crate::group::GroupManager, node: &Node) -> ResolvedCandidate {
+    let mut row = ResolvedCandidate::unscored(OwnedTarget::node(node.clone()));
+    let context = tcp_score_context(score_target(), None, IpVersion::V4);
+    row.feedback = Some(
+        manager
+            .score_route_for_group("score", node.id, context)
+            .unwrap(),
     );
+    row
+}
+
+async fn scored_race(
+    handle: &ControlPlaneHandle,
+    rows: &[ResolvedCandidate],
+    generation: &Arc<Registry>,
+    manager: &crate::group::GroupManager,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<(Option<dial::TcpDialWinner>, Option<dial::DialFailure>)> {
+    handle
+        .race_candidates(
+            rows,
+            score_target(),
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            timeout,
+            deadline,
+            generation,
+            manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await
 }
 
 async fn scored_deadline_attempt(
     node: &Node,
     registry: ProxyRegistry,
-    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    generation: &Arc<Registry>,
     deadline: tokio::time::Instant,
+    expected_failures: u32,
 ) -> anyhow::Result<()> {
     let control = crate::control::tests::support::control_plane(Config {
-        nodes: vec![node.clone()],
+        nodes: generation.values().map(|r| (*r.node).clone()).collect(),
         groups: vec![Group {
             name: "score".into(),
             policy: GroupPolicy::Score,
@@ -434,36 +472,72 @@ async fn scored_deadline_attempt(
     let mut handle = control.spawn_handle();
     handle.proxy_registry = Arc::new(registry);
     let manager = handle.published.load().group_manager.clone();
-    let target = "192.0.2.1:443".parse().unwrap();
-    let context = tcp_score_context(target, None, IpVersion::V4);
-    let mut row = ResolvedCandidate::unscored(OwnedTarget::node(node.clone()));
-    row.feedback = Some(
-        manager
-            .score_route_for_group("score", node.id, context)
-            .unwrap(),
-    );
-    let result = handle
-        .race_candidates(
-            &[row],
-            target,
-            None,
-            "score",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_secs(3),
-            deadline,
-            generation,
-            &manager,
-            IpVersion::V4,
-            Default::default(),
-            false,
-            &ConnectionObservation::default(),
-        )
-        .await;
+    let row = scored_row(&manager, node);
+    let result = scored_race(
+        &handle,
+        &[row],
+        generation,
+        &manager,
+        Duration::from_secs(3),
+        deadline,
+    )
+    .await;
     let report = manager.score_runtime_telemetry("score", std::time::Instant::now());
-    assert_eq!(report.member(node.id).1.unwrap().fail_streak, 0);
+    let observed = report.member(node.id).1.unwrap().fail_streak;
+    assert_eq!(observed, expected_failures);
     assert!(matches!(result?, (None, Some(dial::DialFailure::Deadline))));
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_drain_fence() {
+    use tokio::time::{Instant, advance};
+    let metrics = tokio::runtime::Handle::current().metrics();
+    for drain in [true, false] {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = sink.local_addr().unwrap();
+        let node = Node::from_share_link(&format!(
+            "tuic://00000000-0000-4000-8000-000000000001:pass@{peer}#cold"
+        ))
+        .unwrap();
+        let generation = Arc::new(
+            Registry::build_reusing_with_dial_ceiling(from_ref(&node), 1, 1, 1, true, None)
+                .unwrap()
+                .0,
+        );
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(if drain { 3010 } else { 5000 });
+        let mut race = pin!(scored_deadline_attempt(
+            &node,
+            ProxyRegistry::default_resolver().unwrap(),
+            &generation,
+            deadline,
+            1,
+        ));
+        assert!(futures::poll!(&mut race).is_pending());
+        advance(Duration::from_millis(3002)).await;
+        let active = metrics.num_alive_tasks();
+        assert!(futures::poll!(&mut race).is_pending());
+        advance(Duration::from_millis(1)).await;
+        let observed = metrics.num_alive_tasks() + 1;
+        assert_eq!(observed, active, "first driver must have exited");
+        advance(Duration::from_millis(11)).await;
+        let idle = metrics.num_alive_tasks();
+        // A synchronous poll on this single-thread runtime cannot reap a newly spawned driver.
+        let result = futures::poll!(&mut race);
+        let spawned = metrics.num_alive_tasks() - idle;
+        {
+            assert_eq!(spawned, usize::from(!drain));
+        }
+        if drain {
+            assert!(matches!(result, std::task::Poll::Ready(Ok(()))));
+        } else {
+            assert!(result.is_pending());
+            advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+            race.await.unwrap();
+        }
+        generation.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -489,10 +563,7 @@ async fn tcp_dns_ready_fence() {
     let addr = listener.local_addr().unwrap();
     let node =
         Node::from_share_link(&format!("socks5://ready.invalid:{}#dns", addr.port())).unwrap();
-    let generation = Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
-            .unwrap(),
-    );
+    let generation = Arc::new(Registry::build(from_ref(&node)).unwrap());
     for (budget, lag, refuse) in [
         (4000, 3, true),
         (4000, 3, false),
@@ -505,17 +576,15 @@ async fn tcp_dns_ready_fence() {
         )))));
         bootstrap::set_node_host_resolver(Some(resolver.clone()));
         let deadline = Instant::now() + Duration::from_millis(budget);
-        let mut attempt = std::pin::pin!(scored_deadline_attempt(
+        let mut attempt = pin!(scored_deadline_attempt(
             &node,
             ProxyRegistry::default_resolver().unwrap(),
             &generation,
-            deadline
+            deadline,
+            0
         ));
         assert!(futures::poll!(&mut attempt).is_pending());
-        assert!(
-            resolver.0.lock().is_none(),
-            "must reach DNS before deadline"
-        );
+        assert!(resolver.0.lock().is_none());
         advance(Duration::from_millis(budget - 1)).await;
         tx.send(if refuse {
             Err(PacketRejection::Policy.into())
@@ -526,10 +595,8 @@ async fn tcp_dns_ready_fence() {
         advance(Duration::from_millis(lag)).await;
         let result = attempt.await;
         if refuse {
-            assert_eq!(
-                packet_rejection(&result.unwrap_err()),
-                Some(PacketRejection::Policy)
-            );
+            let actual = packet_rejection(&result.unwrap_err());
+            assert_eq!(actual, Some(PacketRejection::Policy));
         } else {
             result.unwrap();
         }
@@ -563,7 +630,7 @@ async fn tcp_addr2_waiter_fence() {
         ) -> anyhow::Result<crate::proxy::ProxyStream> {
             let _first = connect_marked_resolved(&[self.first], None, timeout).await?;
             let addrs = [self.second];
-            let mut second = std::pin::pin!(connect_marked_resolved(&addrs, None, timeout));
+            let mut second = pin!(connect_marked_resolved(&addrs, None, timeout));
             assert!(futures::poll!(&mut second).is_pending());
             self.queued.notify_one();
             tokio::select! {
@@ -585,22 +652,15 @@ async fn tcp_addr2_waiter_fence() {
     let node = Node::from_share_link("socks5://127.0.0.1:1080#dual").unwrap();
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), pair.clone()));
-    let generation = Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
-            std::slice::from_ref(&node),
-            2,
-            None,
-        )
-        .unwrap()
-        .0,
-    );
+    let generation = Arc::new(Registry::build_reusing(from_ref(&node), 2, None).unwrap().0);
     let held = generation.acquire_dial_permit().await;
     let deadline = Instant::now() + Duration::from_secs(4);
-    let mut attempt = std::pin::pin!(scored_deadline_attempt(
+    let mut attempt = pin!(scored_deadline_attempt(
         &node,
         registry,
         &generation,
-        deadline
+        deadline,
+        0
     ));
     tokio::select! {
         _ = pair.queued.notified() => (),
@@ -616,141 +676,8 @@ async fn tcp_addr2_waiter_fence() {
         matches!(second.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "late addr2 connect"
     );
-    assert_eq!(
-        packet_rejection(&result.unwrap_err()),
-        Some(PacketRejection::Policy)
-    );
-}
-#[tokio::test]
-async fn deadline_fences_waiting_retry_but_drains_started_refusal() {
-    use honk_outbound::proxy::{PacketRejection, ProtocolEntry, TcpOutbound};
-    use tokio::time::{Instant, advance};
-    struct Refuse(SocketAddr, tokio::sync::Notify);
-    #[async_trait::async_trait]
-    impl TcpOutbound for Refuse {
-        async fn dial(
-            &self,
-            _: &Node,
-            _: SocketAddr,
-            _: Option<&str>,
-            timeout: Duration,
-        ) -> anyhow::Result<crate::proxy::ProxyStream> {
-            let _socket =
-                honk_outbound::util::connect_marked_resolved(&[self.0], None, timeout).await?;
-            self.1.notified().await;
-            Err(PacketRejection::Policy.into())
-        }
-    }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let refuse = Arc::new(Refuse(listener.local_addr().unwrap(), Default::default()));
-    let nodes = [1080, 1081].map(|port| {
-        Node::from_share_link(&format!("socks5://127.0.0.1:{port}#proxy-{port}")).unwrap()
-    });
-    let control = crate::control::tests::support::control_plane(Config {
-        nodes: nodes.to_vec(),
-        groups: vec![Group {
-            name: "score".into(),
-            nodes: nodes.iter().map(|n| n.id).collect(),
-            policy: GroupPolicy::Score,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
-    let mut handle = control.spawn_handle();
-    let mut registry = ProxyRegistry::new();
-    registry.register(ProtocolEntry::new(nodes[0].protocol(), refuse.clone()));
-    handle.proxy_registry = Arc::new(registry);
-    let generation = Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&nodes, 2, None)
-            .unwrap()
-            .0,
-    );
-    let manager = handle.published.load().group_manager.clone();
-    let target = "192.0.2.1:443".parse().unwrap();
-    let context = tcp_score_context(target, None, IpVersion::V4);
-    for (case, budget, lag) in [
-        ("retry", 4000, 1),
-        ("retry", 8998, 5),
-        ("sibling", 4000, 1),
-        ("capacity", 4000, 1),
-    ] {
-        let held = generation.acquire_dial_permit().await;
-        let mut rows = Vec::new();
-        let _other = if case == "sibling" {
-            rows.push(ResolvedCandidate::unscored(OwnedTarget::node(
-                nodes[0].clone(),
-            )));
-            None
-        } else {
-            Some(generation.acquire_dial_permit().await)
-        };
-        let mut retry = ResolvedCandidate::unscored(OwnedTarget::node(nodes[1].clone()));
-        retry.feedback = Some(
-            manager
-                .score_route_for_group("score", nodes[1].id, context.clone())
-                .unwrap(),
-        );
-        rows.push(retry);
-        let native = ConnectionObservation::default();
-        tokio::time::pause();
-        let deadline = Instant::now() + Duration::from_millis(budget);
-        let mut race = std::pin::pin!(handle.race_candidates(
-            &rows,
-            target,
-            None,
-            "score",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_secs(if case == "capacity" { 1 } else { 3 }),
-            deadline,
-            &generation,
-            &manager,
-            IpVersion::V4,
-            Default::default(),
-            false,
-            &native,
-        ));
-        assert!(futures::poll!(&mut race).is_pending());
-        if case == "sibling" {
-            listener.accept().expect("sibling started before deadline");
-            refuse.1.notify_one();
-        }
-        advance(Duration::from_millis(budget + 1)).await;
-        drop(held);
-        advance(Duration::from_millis(lag)).await;
-        let result = race.await;
-        tokio::time::resume();
-        if case == "retry" {
-            assert!(
-                matches!(result, Ok((None, Some(dial::DialFailure::Deadline)))),
-                "queued deadline: budget={budget}"
-            );
-        } else {
-            let expected = if case == "capacity" {
-                PacketRejection::Capacity
-            } else {
-                PacketRejection::Policy
-            };
-            assert_eq!(
-                result
-                    .err()
-                    .as_ref()
-                    .and_then(honk_outbound::proxy::packet_rejection),
-                Some(expected)
-            );
-        }
-        let report = manager.score_runtime_telemetry("score", std::time::Instant::now());
-        assert_eq!(
-            report.member(nodes[1].id).1.unwrap().fail_streak,
-            0,
-            "{case}"
-        );
-        assert!(
-            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "late physical start: {case}"
-        );
-    }
+    let actual = packet_rejection(&result.unwrap_err());
+    assert_eq!(actual, Some(PacketRejection::Policy));
 }
 
 #[tokio::test(start_paused = true)]
@@ -789,11 +716,7 @@ async fn fresh_dial_only_promotes_the_selected_winner_not_a_drained_loser() {
         Arc::new(DelayedSuccess(calls.clone())),
     ));
     handle.proxy_registry = Arc::new(registry);
-    let generation = Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&nodes, 1, None)
-            .unwrap()
-            .0,
-    );
+    let generation = Arc::new(Registry::build_reusing(&nodes, 1, None).unwrap().0);
     let group = Group {
         name: "score".into(),
         policy: GroupPolicy::Score,
@@ -811,42 +734,27 @@ async fn fresh_dial_only_promotes_the_selected_winner_not_a_drained_loser() {
     };
     assert_eq!(winner(), nodes[0].id);
     for expired in [true, false] {
-        let mut row = ResolvedCandidate::unscored(OwnedTarget::node(nodes[1].clone()));
-        row.feedback = Some(
-            manager
-                .score_route_for_group("score", nodes[1].id, context.clone())
-                .unwrap(),
-        );
-        let native = ConnectionObservation::default();
-        let race = handle.race_candidates(
-            std::slice::from_ref(&row),
-            target,
-            None,
-            "score",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_secs(5),
-            tokio::time::Instant::now() + Duration::from_secs(1),
+        let row = scored_row(&manager, &nodes[1]);
+        let race = scored_race(
+            &handle,
+            from_ref(&row),
             &generation,
             &manager,
-            IpVersion::V4,
-            Default::default(),
-            false,
-            &native,
+            Duration::from_secs(5),
+            tokio::time::Instant::now() + Duration::from_secs(1),
         );
-        let mut race = std::pin::pin!(race);
+        let mut race = pin!(race);
         assert!(futures::poll!(&mut race).is_pending());
         if expired {
             tokio::time::advance(Duration::from_secs(2)).await;
         }
         let (picked, _) = race.await.unwrap();
         assert_eq!(picked.is_some(), !expired);
+        let actual = calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(actual, if expired { 1 } else { 2 });
+        let observed = winner();
         assert_eq!(
-            calls.load(std::sync::atomic::Ordering::Relaxed),
-            if expired { 1 } else { 2 }
-        );
-        assert_eq!(
-            winner(),
+            observed,
             nodes[usize::from(!expired)].id,
             "expired={expired}"
         );

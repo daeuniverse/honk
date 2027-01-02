@@ -138,6 +138,8 @@ impl ControlPlaneHandle {
                     let per_deadline = tokio::time::Instant::now() + per_dial_timeout;
                     let mut timer = std::pin::pin!(tokio::time::sleep_until(per_deadline));
                     std::future::poll_fn(|cx| {
+                        use tokio::task::coop;
+                        let had_budget = coop::has_budget_remaining();
                         if let Poll::Ready(result) = dial.as_mut().poll(cx) {
                             return Poll::Ready(result);
                         }
@@ -148,7 +150,14 @@ impl ControlPlaneHandle {
                         {
                             return Poll::Pending;
                         }
-                        std::task::ready!(timer.as_mut().poll(cx));
+                        // Match Tokio Timeout when the dial used the last cooperative unit.
+                        if had_budget && !coop::has_budget_remaining() {
+                            std::task::ready!(
+                                std::pin::pin!(coop::unconstrained(timer.as_mut())).poll(cx)
+                            );
+                        } else {
+                            std::task::ready!(timer.as_mut().poll(cx));
+                        }
                         Poll::Ready(Err(if fenced || scope.is_waiting_for_admission() {
                             honk_outbound::proxy::PacketRejection::Capacity.into()
                         } else {

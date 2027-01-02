@@ -86,56 +86,11 @@ impl DirectUdp {
         })
     }
 
-    fn receive_prefix(
-        &self,
-        slots: &mut [Buffer],
-        limit: usize,
-        shared: &Shared,
-        calls: u64,
-        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
-    ) -> io::Result<(usize, usize)> {
-        let mut decoded: [Option<_>; MAX_RECV] = std::array::from_fn(|_| None);
-        let (mut count, mut bytes) = (0, 0);
-        let mut tail = None;
-        {
-            let mut filter = filter.map(Mutex::lock);
-            'batch: for (i, slot) in slots.iter_mut().enumerate() {
-                let source = slot.peer();
-                for (k, wire) in slot.segments_mut().enumerate() {
-                    if count == limit {
-                        tail = Some((i, k));
-                        break 'batch;
-                    }
-                    bytes += wire.len();
-                    let packet = decode(filter.as_deref_mut(), source, wire);
-                    if let Some((from, len)) = packet
-                        && from == shared.remote
-                        && len > 0
-                    {
-                        let data = wire.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
-                        decoded[count] = Some((
-                            data,
-                            quiche::RecvInfo {
-                                from,
-                                to: self.local,
-                            },
-                        ));
-                    }
-                    count += 1;
-                }
-            }
-        }
-        shared.receive(decoded.into_iter().flatten(), bytes, count, calls)?;
-        let used = match tail {
-            Some((i, k)) => {
-                for _ in 0..k {
-                    slots[i].advance();
-                }
-                i
-            }
-            None => slots.len(),
-        };
-        Ok((used, count))
+    fn segments(slots: &mut [Buffer]) -> impl Iterator<Item = (SocketAddr, &mut [u8])> + Send {
+        slots.iter_mut().flat_map(|slot| {
+            let peer = slot.peer();
+            slot.segments_mut().map(move |wire| (peer, wire))
+        })
     }
 
     async fn receive(
@@ -154,20 +109,37 @@ impl DirectUdp {
                     BackendKind::Epoll.receive(socket, &mut slots)
                 })
                 .await?;
-            let mut i = 0;
-            while i < n {
-                let (used, count) = self.receive_prefix(
-                    &mut slots[i..n],
-                    MAX_RECV - turn,
-                    shared,
-                    std::mem::take(&mut calls),
-                    filter,
-                )?;
-                i += used;
-                turn += count;
-                if turn >= MAX_RECV {
+            let mut segments = Self::segments(&mut slots[..n]).peekable();
+            loop {
+                let mut decoded: [Option<_>; MAX_RECV] = std::array::from_fn(|_| None);
+                let (mut count, mut bytes) = (0, 0);
+                {
+                    let mut codec = filter.map(Mutex::lock);
+                    for (source, wire) in segments.by_ref().take(MAX_RECV - turn) {
+                        bytes += wire.len();
+                        if let Some((from, len)) = decode(codec.as_deref_mut(), source, wire)
+                            && from == shared.remote
+                            && len > 0
+                        {
+                            let data = wire.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
+                            let info = quiche::RecvInfo {
+                                from,
+                                to: self.local,
+                            };
+                            decoded[count] = Some((data, info));
+                        }
+                        count += 1;
+                    }
+                }
+                let packets = decoded.into_iter().flatten();
+                shared.receive(packets, bytes, count, std::mem::take(&mut calls))?;
+                turn += count.max(1); // Even an entirely invalid batch pays for work.
+                if turn == MAX_RECV {
                     turn = 0;
                     tokio::task::yield_now().await;
+                }
+                if segments.peek().is_none() {
+                    break;
                 }
             }
         }
@@ -394,18 +366,11 @@ impl PacketTransportIo {
                 if n == 0 || n > max || !matches {
                     continue;
                 }
-                shared.receive(
-                    [(
-                        &mut buf[..n],
-                        quiche::RecvInfo {
-                            from: shared.remote,
-                            to: shared.local,
-                        },
-                    )],
-                    wire_len,
-                    1,
-                    1,
-                )?;
+                let info = quiche::RecvInfo {
+                    from: shared.remote,
+                    to: shared.local,
+                };
+                shared.receive([(&mut buf[..n], info)], wire_len, 1, 1)?;
             }
             tokio::task::yield_now().await;
         }
@@ -583,27 +548,25 @@ impl DriverIo {
             Carrier::Packet(io) => io.receive(shared, self.filter.as_ref()).await,
         }
     }
-    pub(super) async fn transmit(&self, shared: &Shared) -> io::Result<()> {
-        let mut state = TxState::new(shared.core.lock().gso_enabled);
-        let mut batch = TxBatch::default();
+    pub(super) async fn transmit(
+        &self,
+        shared: &Shared,
+        (mut state, mut batch): (TxState, TxBatch),
+    ) -> io::Result<Option<(TxState, TxBatch, Option<Instant>)>> {
+        let mut budget = MAX_SEND;
         // A framed carrier admits one packet asynchronously: never queue another encrypted send behind it.
-        let limit = if matches!(self.carrier, Carrier::Packet(_)) {
-            1
-        } else {
-            MAX_SEND
-        };
+        let packet = matches!(self.carrier, Carrier::Packet(_));
         loop {
             let now = Instant::now();
             let (deadline, events, terminal, closing) = {
                 let mut core = shared.core.lock();
+                let limit = if packet { 1 } else { budget };
                 let (deadline, closing) =
                     prepare_batch(&mut core, &mut batch, now, limit).map_err(io::Error::other)?;
                 let events = core.collect_events();
                 (deadline, events, stopping(&core), closing)
             };
-            if events.more_writable {
-                shared.tx_wake.notify_one();
-            }
+            let more = events.more_writable;
             events.notify();
             let n = batch.ready_prefix(now).len();
             if n != 0 {
@@ -641,27 +604,23 @@ impl DriverIo {
                                 (seg.info.to, &batch.slab[seg.bytes.clone()]),
                                 |(peer, buf)| (*peer, buf.as_slice()),
                             );
-                            let len = data.len();
                             let accepted = io.send(to, data, &mut state.first).await?;
-                            shared.core.lock().submitted(
-                                &mut batch,
-                                1,
-                                if accepted { len } else { 0 },
-                                1,
-                                false,
-                            );
+                            let bytes = if accepted { data.len() } else { 0 };
+                            shared.core.lock().submitted(&mut batch, 1, bytes, 1, false);
                         }
                     }
                 }
-                shared.timer_changed.notify_one();
+                budget = budget.saturating_sub(n);
                 tokio::task::consume_budget().await;
-                continue;
+            } else if terminal {
+                return Ok(None);
+            } else if !more {
+                return Ok(Some((state, batch, deadline)));
             }
-            if terminal {
-                return Ok(());
+            if budget == 0 || n == 0 {
+                budget = MAX_SEND;
+                tokio::task::yield_now().await;
             }
-            shared.timer_changed.notify_one();
-            tokio::select! { _ = shared.tx_wake.notified() => (), _ = super::driver::until(deadline) => () }
         }
     }
 }

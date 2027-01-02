@@ -6,8 +6,7 @@ use honk_config::node::Node;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::debug;
@@ -411,6 +410,7 @@ impl Socks5Handler {
         Ok(Socks5UdpTransport {
             socket,
             relay_ip: relay_addr.ip(),
+            full: AtomicBool::new(false),
             control,
             recv_buf: Default::default(),
             target_addr: target,
@@ -432,6 +432,7 @@ enum WireSource<'a> {
 struct Socks5UdpTransport {
     socket: UdpSocket,
     relay_ip: std::net::IpAddr,
+    full: AtomicBool,
     control: TcpStream,
     // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
     recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
@@ -543,6 +544,9 @@ impl PacketTransport for Socks5UdpTransport {
         65_507 - header as u16
     }
 
+    fn continue_receive_burst(&self) -> bool {
+        self.full.swap(false, Ordering::Relaxed)
+    }
     fn receive_backlog(&self) -> bool {
         super::datagram::backlog(&self.socket)
     }
@@ -566,7 +570,21 @@ impl PacketTransport for Socks5UdpTransport {
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        super::datagram::receive_packets(
+        use super::datagram as wire;
+        self.full.store(false, Ordering::Relaxed);
+        if let PacketSlots::Batch(slots) = slots {
+            return RecvUdpFuture::new(std::future::poll_fn(move |cx| {
+                if slots.is_empty() {
+                    return std::task::Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+                }
+                wire::poll_readable(&self.socket, cx, &|cx| self.check_control(cx), || {
+                    let n = wire::receive(&self.socket, slots, |packet| self.decode(packet))?;
+                    self.full.store(n == slots.len(), Ordering::Relaxed);
+                    Ok((n, None))
+                })
+            }));
+        }
+        wire::receive_packets(
             &self.socket,
             &self.recv_buf,
             slots,
@@ -703,6 +721,45 @@ impl PacketOutbound for Socks5Handler {
 
 #[async_trait]
 impl ProbeableOutbound for Socks5Handler {}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn socks5_continue_burst_no_peek() -> io::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let control = TcpStream::connect(listener.local_addr()?).await?;
+    let _server = listener.accept().await?;
+    let relay = UdpSocket::bind("127.0.0.1:0").await?;
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let local = socket.local_addr()?;
+    socket.connect(relay.local_addr()?).await?;
+    let t = Socks5UdpTransport {
+        socket,
+        control,
+        relay_ip: relay.local_addr()?.ip(),
+        full: AtomicBool::new(false),
+        target_addr: "192.0.2.1:53".parse().unwrap(),
+        target_domain: None,
+        reply_ports: Default::default(),
+        recv_buf: Default::default(),
+    };
+    let mut slots = [(); 2].map(|_| super::DatagramSlot::new(256));
+    let packet = [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, 42];
+    relay.send_to(&packet, local).await?;
+    assert_eq!(t.recv_packets(&mut slots).await?, 1);
+    relay.send_to(&packet, local).await?;
+    let late = t.continue_receive_burst();
+    assert_eq!(t.recv_packets(&mut slots).await?, 1);
+    assert!(!t.continue_receive_burst());
+    assert!(!late, "late packet changed a short SOCKS5 batch");
+    t.socket.try_io(tokio::io::Interest::READABLE, || Ok(()))?;
+    for _ in 0..2 {
+        relay.send_to(&packet, local).await?;
+    }
+    assert_eq!(t.recv_packets(&mut slots).await?, 2);
+    assert!(t.continue_receive_burst());
+    assert!(!t.continue_receive_burst());
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;

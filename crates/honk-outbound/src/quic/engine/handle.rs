@@ -212,7 +212,15 @@ impl QuicConnection {
     fn start(driver: Driver, owner: Option<&Arc<TaskOwner>>) -> anyhow::Result<Self> {
         let shared = driver.shared();
         let task = driver.start(owner)?;
-        Ok(Self(Arc::new(ConnectionOwner { shared, task })))
+        let connection = Self(Arc::new(ConnectionOwner { shared, task }));
+        #[cfg(feature = "quic-test-support")]
+        let _ = crate::quic::testutil::DRIVER_STARTS.try_with(|tx| tx.send(connection.clone()));
+        Ok(connection)
+    }
+
+    #[cfg(feature = "quic-test-support")]
+    pub fn waiting_for_bidi(&self) -> bool {
+        self.shared().core.lock().waiters.open_bidi.is_some()
     }
 
     // Join the failed reader before another handshake starts on the same physical socket.

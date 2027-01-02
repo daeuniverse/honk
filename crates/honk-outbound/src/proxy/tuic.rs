@@ -25,8 +25,8 @@ use tokio::{
 use tracing::debug;
 
 use crate::quic::defrag::{
-    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
-    UDP_SESSION_QUEUE_CAP, compact_payload,
+    Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch, UDP_SESSION_QUEUE_CAP,
+    compact_payload, datagram_loop,
 };
 use crate::quic::{DatagramFrames, QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
@@ -302,10 +302,12 @@ impl TuicConnState {
             path_health: Arc::clone(&path_health),
             task_scope: crate::runtime::TaskScope::capture(),
         };
-        let _ = crate::runtime::spawn_owned(Self::datagram_loop(
+        let _ = crate::runtime::spawn_owned(datagram_loop(
             conn.clone(),
-            Arc::clone(&sessions),
-            Arc::clone(&path_health),
+            sessions.clone(),
+            path_health.clone(),
+            Self::decode_datagram,
+            |_| (),
         ));
         let _ = crate::runtime::spawn_owned(Self::uni_stream_loop(
             conn.clone(),
@@ -343,40 +345,19 @@ impl TuicConnState {
 
     /// Inbound QUIC datagrams: PACKET frames are demultiplexed by session id
     /// (sing `loopMessages`, `client_packet.go:12-50`).
-    async fn datagram_loop(
-        conn: crate::quic::QuicConnection,
-        sessions: SessionMap,
-        path_health: Arc<crate::quic::QuicPathHealth>,
-    ) {
-        let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
-        let mut dispatch = SessionDispatch::default();
-        while conn
-            .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
-            .await
-            .is_ok()
-        {
-            for mut data in batch.drain(..) {
-                if data.len() < 2 || data[0] != TUIC_VERSION {
-                    continue;
-                }
-                match data[1] {
-                    CMD_PACKET => {
-                        data.advance(2);
-                        if let Ok(msg) = decode_udp_message(data)
-                            && dispatch.dispatch(&sessions, msg.session_id, msg)
-                                == DispatchOutcome::DroppedFull
-                        {
-                            path_health.record_session_rx_drop();
-                        }
-                    }
-                    CMD_HEARTBEAT => {}
-                    other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
-                }
-            }
+    fn decode_datagram(mut data: Bytes) -> Option<UdpInbound> {
+        if data.len() < 2 || data[0] != TUIC_VERSION {
+            return None;
         }
-        // Connection died: drop all session senders so bridges terminate.
-        dispatch.clear();
-        sessions.lock().clear();
+        match data[1] {
+            CMD_PACKET => {
+                data.advance(2);
+                return decode_udp_message(data).ok();
+            }
+            CMD_HEARTBEAT => (),
+            other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
+        }
+        None
     }
 
     /// Inbound uni streams carry one PACKET frame each in UDP-over-stream

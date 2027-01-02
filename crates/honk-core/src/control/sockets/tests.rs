@@ -137,20 +137,163 @@ async fn udp_receive_batch_rejects_truncated_slot_without_losing_next_packet() {
     );
     assert_eq!(batch.packet(1).unwrap().0, &[3]);
 }
-/// Test storage has the same `cmsghdr` alignment required by `recvmsg`.
-#[repr(C)]
-struct AlignedTestCmsgStorage {
-    _alignment: [libc::cmsghdr; 0],
-    bytes: [u8; 256],
-}
 
-impl AlignedTestCmsgStorage {
-    fn new() -> Self {
-        // SAFETY: all-zero bytes are a valid initial representation for this
-        // test-only raw control-message storage.
-        unsafe { std::mem::zeroed() }
+#[cfg(target_os = "linux")]
+#[test]
+fn tc_interrupted_receive_rearms_each_attempt() {
+    use std::cell::RefCell;
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Begin(usize),
+        Receive(Result<usize, i32>),
+        Finish(usize, usize),
+    }
+    use Event::*;
+    for end in [Err(libc::EAGAIN), Ok(3)] {
+        let events = RefCell::new(Vec::new());
+        let mut epoch = 1;
+        let mut sequence = [Err(libc::EINTR), end].into_iter();
+        let (result, evidence) = recv_attempts(
+            &mut epoch,
+            |epoch| {
+                events.borrow_mut().push(Begin(*epoch));
+                true
+            },
+            || {
+                let result = sequence.next().expect("unexpected retry");
+                events.borrow_mut().push(Receive(result));
+                result.map_err(io::Error::from_raw_os_error)
+            },
+            |epoch, count| {
+                events.borrow_mut().push(Finish(*epoch, count));
+                *epoch += 1;
+                Some(*epoch - 1)
+            },
+        );
+        let mut expected = vec![
+            Begin(1),
+            Receive(Err(libc::EINTR)),
+            Finish(1, 0),
+            Begin(2),
+            Receive(end),
+        ];
+        if let Ok(n) = end {
+            expected.push(Finish(2, n));
+        }
+        assert_eq!(events.into_inner(), expected);
+        assert_eq!(epoch, if end.is_ok() { 3 } else { 2 });
+        assert_eq!(evidence, end.ok().map(|_| 2));
+        let mut batch = UdpRecvBatch::new_for_test(1).unwrap();
+        let finished = batch.finish_recv(
+            result,
+            addr("127.0.0.1:53"),
+            #[cfg(feature = "legacy-tc")]
+            None,
+        );
+        match end {
+            Ok(n) => {
+                finished.unwrap();
+                assert_eq!((batch.len(), batch.limit), (n, UDP_RECV_BATCH_SIZE));
+            }
+            Err(errno) => {
+                assert_eq!(finished.unwrap_err().raw_os_error(), Some(errno));
+                assert_eq!((batch.len(), batch.limit), (0, 1));
+            }
+        }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tc_raw_meta_slot_isolation() {
+    let [rx, tx] = std::array::from_fn(|_| std::net::UdpSocket::bind("[::1]:0").unwrap());
+    let local = rx.local_addr().unwrap();
+    let peer = tx.local_addr().unwrap();
+    let mut batch = UdpRecvBatch::new_for_test(1).unwrap();
+    let send = |middle: &[u8]| {
+        for data in [b"".as_slice(), middle, b"z"] {
+            tx.send_to(data, local).unwrap();
+        }
+    };
+    let check = |batch: &UdpRecvBatch, tail, priority| {
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.packet(0).unwrap().0, b"");
+        assert_eq!(batch.packet(0).unwrap().1, peer);
+        assert_eq!(
+            batch
+                .packet(1)
+                .expect_err("bad middle slot accepted")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let (payload, source, meta) = batch.packet(2).unwrap();
+        assert_eq!(payload, b"z");
+        assert_eq!(source, tail);
+        assert_eq!(meta.packet_priority, priority);
+        assert_eq!(meta.local_addr, local);
+    };
+    send(b"xy");
+    batch.recv_now(&rx, local).unwrap();
+    assert_ne!(batch.slots[1].msg_flags & libc::MSG_TRUNC, 0);
+    check(&batch, peer, None);
+
+    // Replay the actual three records with independent malformed kernel outputs.
+    let tail = &mut batch.slots[2];
+    let ip = "fe80::a".parse::<std::net::Ipv6Addr>().unwrap();
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(ip, peer.port(), 42, 7));
+    // SAFETY: the returned IPv6 name resides in initialized native address storage.
+    let sin6 = unsafe { tail.name.view_as::<libc::sockaddr_in6>() };
+    sin6.sin6_addr.s6_addr = ip.octets();
+    sin6.sin6_scope_id = 7;
+    sin6.sin6_flowinfo = 42;
+    append_cmsg(
+        &mut tail.control,
+        &mut tail.msg_controllen,
+        libc::SOL_SOCKET,
+        libc::SO_PRIORITY,
+        &81u32.to_ne_bytes(),
+    );
+    let finish = |batch: &mut UdpRecvBatch, result| {
+        batch.finish_recv(
+            result,
+            local,
+            #[cfg(feature = "legacy-tc")]
+            None,
+        )
+    };
+    for (flags, len, control_len) in [
+        (libc::MSG_CTRUNC, 1, 0),
+        (0, 2, 0),
+        (0, 1, CMSG_CONTROL_CAPACITY + 1),
+    ] {
+        let bad = &mut batch.slots[1];
+        bad.msg_flags = flags;
+        bad.msg_len = len;
+        bad.msg_controllen = control_len;
+        finish(&mut batch, Ok(3)).unwrap();
+        check(&batch, scoped, Some(81));
+    }
+    // Reuse uncleared control bytes: the new kernel lengths alone determine validity.
+    send(b"y");
+    batch.recv_now(&rx, local).unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch.packet(1).unwrap().0, b"y");
+    for i in 0..3 {
+        let (_, source, meta) = batch.packet(i).unwrap();
+        assert_eq!(source, peer);
+        assert_eq!(meta.packet_priority, None);
+    }
+    let error = finish(&mut batch, Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    assert_eq!((batch.len(), batch.limit), (0, UDP_RECV_BATCH_SIZE));
+    assert_eq!(
+        finish(&mut batch, Ok(0)).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!((batch.len(), batch.limit), (0, 1));
+}
+
+type AlignedTestCmsgStorage = honk_io::udp::Control<CMSG_CONTROL_CAPACITY>;
 
 fn cmsg_len(data_len: usize) -> usize {
     // SAFETY: libc exposes CMSG_LEN as the platform ABI macro wrapper.
@@ -184,11 +327,7 @@ fn append_cmsg(
             .as_mut_ptr()
             .add(*used)
             .cast::<libc::cmsghdr>();
-        assert_eq!(
-            ptr as usize % std::mem::align_of::<libc::cmsghdr>(),
-            0,
-            "test cmsg header must be naturally aligned"
-        );
+        assert_eq!(ptr as usize % std::mem::align_of::<libc::cmsghdr>(), 0);
         std::ptr::write(ptr, header);
     }
     let data_start = *used + cmsg_len(0);
@@ -198,21 +337,10 @@ fn append_cmsg(
 
 #[test]
 fn udp_original_dst_cmsg_parser_walks_aligned_ipv4_multi_cmsg() {
-    let mut original: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    original.sin_family = libc::AF_INET as _;
-    original.sin_port = 4444u16.to_be();
-    original.sin_addr = libc::in_addr {
-        s_addr: u32::from(std::net::Ipv4Addr::new(203, 0, 113, 10)).to_be(),
-    };
-    let pktinfo = libc::in_pktinfo {
-        ipi_ifindex: 0,
-        ipi_spec_dst: libc::in_addr { s_addr: 0 },
-        ipi_addr: libc::in_addr {
-            s_addr: u32::from(std::net::Ipv4Addr::new(198, 51, 100, 53)).to_be(),
-        },
-    };
+    let original = ipv4_origdst([203, 0, 113, 10], 4444);
+    let pktinfo = ipv4_pktinfo([198, 51, 100, 53]);
     let packet_mark = 0x1234_5678u32;
-    let mut storage = AlignedTestCmsgStorage::new();
+    let mut storage = AlignedTestCmsgStorage::default();
     let mut used = 0;
     append_cmsg(
         &mut storage,
@@ -264,7 +392,7 @@ fn udp_original_dst_cmsg_parser_walks_aligned_ipv6_multi_cmsg() {
         },
         ipi6_ifindex: 7,
     };
-    let mut storage = AlignedTestCmsgStorage::new();
+    let mut storage = AlignedTestCmsgStorage::default();
     let mut used = 0;
     append_cmsg(
         &mut storage,
@@ -296,14 +424,8 @@ fn udp_original_dst_cmsg_parser_walks_aligned_ipv6_multi_cmsg() {
 
 #[test]
 fn udp_original_dst_cmsg_parser_uses_only_returned_control_length() {
-    let pktinfo = libc::in_pktinfo {
-        ipi_ifindex: 0,
-        ipi_spec_dst: libc::in_addr { s_addr: 0 },
-        ipi_addr: libc::in_addr {
-            s_addr: u32::from(std::net::Ipv4Addr::new(198, 51, 100, 53)).to_be(),
-        },
-    };
-    let mut storage = AlignedTestCmsgStorage::new();
+    let pktinfo = ipv4_pktinfo([198, 51, 100, 53]);
+    let mut storage = AlignedTestCmsgStorage::default();
     let mut used = 0;
     append_cmsg(
         &mut storage,
@@ -341,7 +463,7 @@ fn udp_original_dst_cmsg_parser_uses_only_returned_control_length() {
 
 #[test]
 fn udp_original_dst_cmsg_parser_fails_closed_on_truncation_or_ctrunc() {
-    let mut storage = AlignedTestCmsgStorage::new();
+    let mut storage = AlignedTestCmsgStorage::default();
     let mut used = 0;
     append_cmsg(
         &mut storage,
@@ -379,173 +501,56 @@ fn ipv4_pktinfo(ip: [u8; 4]) -> libc::in_pktinfo {
 }
 
 #[test]
-fn udp_original_dst_cmsg_parser_requires_exact_recognized_payload_length() {
+fn recognized_cmsgs_require_a_single_exact_length_record() {
+    use libc::{IP_ORIGDSTADDR, IP_PKTINFO, IPPROTO_IP, SO_MARK, SOL_SOCKET};
     let original = ipv4_origdst([203, 0, 113, 10], 4444);
-    let mut oversized = bytes_of(&original).to_vec();
-    oversized.push(0xab);
-
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        &oversized,
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    let pktinfo = ipv4_pktinfo([198, 51, 100, 53]);
-    let mut oversized_pkt = bytes_of(&pktinfo).to_vec();
-    oversized_pkt.extend_from_slice(&[0xde, 0xad]);
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_PKTINFO,
-        &oversized_pkt,
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn udp_original_dst_cmsg_parser_rejects_duplicate_recognized_records() {
-    // Equal ORIGDST values are still ambiguous provenance.
-    let original = ipv4_origdst([203, 0, 113, 10], 4444);
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&original),
-    );
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&original),
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    // Conflicting ORIGDST values fail closed.
     let other = ipv4_origdst([198, 51, 100, 10], 53);
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&original),
-    );
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&other),
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    // Unspecified followed by a valid ORIGDST is still a duplicate.
-    let unspecified = ipv4_origdst([0, 0, 0, 0], 53);
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&unspecified),
-    );
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_ORIGDSTADDR,
-        bytes_of(&original),
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    // Duplicate PKTINFO (equal values) is also rejected.
+    let unspecified = ipv4_origdst([0; 4], 53);
     let pktinfo = ipv4_pktinfo([198, 51, 100, 53]);
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_PKTINFO,
-        bytes_of(&pktinfo),
-    );
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::IPPROTO_IP,
-        libc::IP_PKTINFO,
-        bytes_of(&pktinfo),
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn udp_packet_mark_cmsg_requires_one_native_u32() {
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::SOL_SOCKET,
-        libc::SO_MARK,
-        &[1, 2, 3],
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    append_cmsg(
-        &mut storage,
-        &mut used,
-        libc::SOL_SOCKET,
-        libc::SO_MARK,
-        &[1, 2, 3, 4, 5],
-    );
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-
-    let packet_mark = 0x1234_5678u32;
-    let mut storage = AlignedTestCmsgStorage::new();
-    let mut used = 0;
-    for _ in 0..2 {
-        append_cmsg(
-            &mut storage,
-            &mut used,
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            bytes_of(&packet_mark),
+    let mark = 0x1234_5678u32;
+    let dst = bytes_of(&original);
+    let info = bytes_of(&pktinfo);
+    let mark = bytes_of(&mark);
+    let mut oversized = dst.to_vec();
+    oversized.push(0xab);
+    let mut oversized_pkt = info.to_vec();
+    oversized_pkt.extend_from_slice(&[0xde, 0xad]);
+    // Equal, conflicting and unspecified+valid duplicates all have ambiguous provenance.
+    for (level, kind, first, second) in [
+        (IPPROTO_IP, IP_ORIGDSTADDR, oversized.as_slice(), None),
+        (IPPROTO_IP, IP_PKTINFO, &oversized_pkt, None),
+        (SOL_SOCKET, SO_MARK, &[1, 2, 3], None),
+        (SOL_SOCKET, SO_MARK, &[1, 2, 3, 4, 5], None),
+        (IPPROTO_IP, IP_ORIGDSTADDR, dst, Some(dst)),
+        (IPPROTO_IP, IP_ORIGDSTADDR, dst, Some(bytes_of(&other))),
+        (
+            IPPROTO_IP,
+            IP_ORIGDSTADDR,
+            bytes_of(&unspecified),
+            Some(dst),
+        ),
+        (IPPROTO_IP, IP_PKTINFO, info, Some(info)),
+        (SOL_SOCKET, SO_MARK, mark, Some(mark)),
+    ] {
+        let mut storage = AlignedTestCmsgStorage::default();
+        let mut used = 0;
+        for data in std::iter::once(first).chain(second) {
+            append_cmsg(&mut storage, &mut used, level, kind, data);
+        }
+        let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData,
+            "cmsg {level}/{kind}"
         );
     }
-    let error = parse_cmsg_control(&storage.bytes[..used], 0, addr("0.0.0.0:0")).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
 fn udp_original_dst_cmsg_parser_skips_unknown_cmsg_with_padding() {
     let original = ipv4_origdst([203, 0, 113, 10], 4444);
     let pktinfo = ipv4_pktinfo([198, 51, 100, 53]);
-    let mut storage = AlignedTestCmsgStorage::new();
+    let mut storage = AlignedTestCmsgStorage::default();
     let mut used = 0;
     // Unknown record with a non-aligned-looking payload still consumes CMSG_SPACE.
     append_cmsg(
@@ -600,7 +605,7 @@ fn optional_priority_cmsg_cannot_reject_or_relabel_packet_marks() {
         ),
         (vec![vec![], 42u32.to_ne_bytes().to_vec()], None),
     ] {
-        let mut storage = AlignedTestCmsgStorage::new();
+        let mut storage = AlignedTestCmsgStorage::default();
         let mut used = 0;
         append_cmsg(
             &mut storage,
@@ -688,7 +693,7 @@ fn netns_udp_receive_trace_preserves_batch_slots_and_lifetime() -> anyhow::Resul
                             };
                             sender.send_to(&bytes[..size], &local.into())?;
                         }
-                        batch.recv_now(receiver.as_raw_fd(), local)?;
+                        batch.recv_now(&receiver, local)?;
                         assert_eq!(batch.len(), 8);
                         for index in 0..8 {
                             if index == 3 {
@@ -711,15 +716,12 @@ fn netns_udp_receive_trace_preserves_batch_slots_and_lifetime() -> anyhow::Resul
                             );
                         }
                         assert_eq!(
-                            batch
-                                .recv_now(receiver.as_raw_fd(), local)
-                                .unwrap_err()
-                                .kind(),
+                            batch.recv_now(&receiver, local).unwrap_err().kind(),
                             io::ErrorKind::WouldBlock
                         );
                         sender.set_priority(555)?;
                         sender.send_to(b"x", &local.into())?;
-                        batch.recv_now(receiver.as_raw_fd(), local)?;
+                        batch.recv_now(&receiver, local)?;
                         assert_eq!(batch.packet(0).unwrap().2.packet_priority, Some(555));
                         drop(batch);
                         if !native {

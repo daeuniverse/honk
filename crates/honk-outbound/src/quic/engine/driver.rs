@@ -1,5 +1,5 @@
 use std::{
-    future::pending,
+    future::poll_fn,
     io,
     net::SocketAddr,
     pin::pin,
@@ -9,13 +9,13 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time};
 
 use super::{
     config::QuicClientConfig,
     core::{QuicConnCore, WaitSignal, Waiters},
     error::ConnectionError,
-    io::DriverIo,
+    io::{DriverIo, TxState},
 };
 use crate::{
     runtime::{SharedTask, TaskOwner, spawn_joinable},
@@ -27,7 +27,6 @@ pub(super) struct Shared {
     pub(super) submit: Mutex<()>,
     pub core: Mutex<QuicConnCore>,
     pub tx_wake: Notify,
-    pub timer_changed: Notify,
     pub protocol_progress: Notify,
     pub remote: SocketAddr,
     pub local: SocketAddr,
@@ -50,20 +49,11 @@ impl Shared {
             let h3 = core.pump_h3();
             let events = core.collect_events();
             // quiche has queued its own close frame on a protocol error; let TX flush it.
-            let result = result.or_else(|e| {
-                if core.close_reason().is_some() {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            });
-            (events, h3, result)
+            (events, h3, core.close_reason().map_or(result, |_| Ok(())))
         };
         h3.notify();
         events.notify();
         self.protocol_progress.notify_waiters();
-        self.tx_wake.notify_one();
-        self.timer_changed.notify_one();
         result.map_err(io::Error::other)
     }
 
@@ -75,7 +65,6 @@ impl Shared {
         events.notify();
         self.protocol_progress.notify_waiters();
         self.tx_wake.notify_one();
-        self.timer_changed.notify_one();
     }
 
     pub(super) async fn wait_for<T>(
@@ -116,10 +105,11 @@ impl Shared {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => pending().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -217,7 +207,6 @@ impl Driver {
             submit: Mutex::new(()),
             core: Mutex::new(core),
             tx_wake: Notify::new(),
-            timer_changed: Notify::new(),
             protocol_progress: Notify::new(),
             local,
             remote,
@@ -261,43 +250,92 @@ impl Driver {
         let shared = &self.exit.shared;
         // Each direction borrows its buffer for the entire carrier operation, even across timer turns.
         let mut receive = pin!(self.io.receive(shared));
-        let mut transmit = pin!(self.io.transmit(shared));
-        let interval = shared
-            .core
-            .lock()
-            .config
-            .keep_alive
-            .filter(|d| !d.is_zero());
+        let (state, interval) = {
+            let core = shared.core.lock();
+            (
+                TxState::new(core.gso_enabled),
+                core.config.keep_alive.filter(|d| !d.is_zero()),
+            )
+        };
+        let mut transmit = pin!(self.io.transmit(shared, (state, Default::default())));
+        let mut wake = pin!(shared.tx_wake.notified());
+        let mut timer = pin!(None::<time::Sleep>);
         let mut heartbeat = interval.map(|d| Instant::now() + d);
         let mut grace = None;
-        loop {
-            let timeout = {
-                let core = shared.core.lock();
-                if core.close_reason().is_some() {
-                    grace.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+        let mut tx_first = false;
+        poll_fn(|cx| {
+            // Register before inspecting the core. Bound permit churn to one rearm per turn.
+            if wake.as_mut().poll(cx).is_ready() {
+                wake.set(shared.tx_wake.notified());
+                if wake.as_mut().poll(cx).is_ready() {
+                    wake.set(shared.tx_wake.notified());
+                    cx.waker().wake_by_ref();
                 }
-                core.timeout()
-            };
-            tokio::select! {
-                r = &mut receive => return r,
-                r = &mut transmit => return r,
-                _ = shared.timer_changed.notified() => (),
-                _ = until(timeout) => {
-                    let events = shared.core.lock().on_timeout_at(Instant::now());
-                    events.notify();
-                    shared.tx_wake.notify_one();
-                    shared.protocol_progress.notify_waiters();
-                },
-                _ = until(heartbeat) => {
-                    let mut core = shared.core.lock();
-                    if core.conn.is_established() && core.close_reason().is_none() { let _ = core.send_ack_eliciting(); }
-                    drop(core);
-                    shared.tx_wake.notify_one();
-                    heartbeat = interval.map(|d| Instant::now() + d);
-                },
-                _ = until(grace) => return Ok(()),
             }
-        }
+            if !tx_first && let Poll::Ready(result) = receive.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            let now = Instant::now();
+            if grace.is_some_and(|at| at <= now) {
+                return Poll::Ready(Ok(()));
+            }
+            let mut core = shared.core.lock();
+            let due = core.timeout().is_some_and(|t| t <= now);
+            let events = due.then(|| core.on_timeout_at(now));
+            if heartbeat.is_some_and(|at| at <= now) {
+                if core.conn.is_established() && core.close_reason().is_none() {
+                    let _ = core.send_ack_eliciting();
+                }
+                heartbeat = interval.map(|d| now + d);
+            }
+            drop(core);
+            if let Some(events) = events {
+                events.notify();
+                shared.protocol_progress.notify_waiters();
+            }
+            let tx = transmit.as_mut().poll(cx)?;
+            if tx_first {
+                if let Poll::Ready(result) = receive.as_mut().poll(cx) {
+                    return Poll::Ready(result);
+                }
+                // RX may have queued output after TX parked, without another I/O edge.
+                if tx.is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+            }
+            // Nested futures can restore the task budget on Pending. Alternate first
+            // poll on existing wakes while a write is in flight, not when parked.
+            tx_first = !tx_first && tx.is_pending();
+            let pace = match tx {
+                Poll::Pending => None,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some((state, batch, pace))) => {
+                    transmit.set(self.io.transmit(shared, (state, batch)));
+                    pace
+                }
+            };
+            // Packing can move the PTO even when the carrier write is still pending.
+            let core = shared.core.lock();
+            if core.close_reason().is_some() {
+                grace.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            }
+            let deadlines = [core.timeout(), pace, heartbeat, grace];
+            drop(core);
+            if let Some(at) = deadlines.into_iter().flatten().min().map(Into::into) {
+                match timer.as_mut().as_pin_mut() {
+                    None => timer.set(Some(time::sleep_until(at))),
+                    Some(mut sleep) if sleep.deadline() != at => sleep.as_mut().reset(at),
+                    _ => (),
+                }
+                if timer.as_mut().as_pin_mut().unwrap().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+            } else {
+                timer.set(None);
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 

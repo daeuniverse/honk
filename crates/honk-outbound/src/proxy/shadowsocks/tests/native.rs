@@ -561,6 +561,11 @@ async fn segmented_batch_preserves_ids_replay_and_unread_tail() {
             assert!(w.transport.receive_backlog(), "turn {turn}");
             if gro && gso {
                 assert!(w.exact.gro.pending(), "tail must be in transport custody");
+                assert!(w.transport.continue_receive_burst());
+                assert!(
+                    w.transport.continue_receive_burst(),
+                    "GRO tail survives the full hint"
+                );
             }
         }
         let mut last = [0];
@@ -626,5 +631,34 @@ async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
     }
     w.remote.send_to(b"bad", from).await.unwrap();
     assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.transport.continue_receive_burst());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ss_continue_burst_no_peek() {
+    let (method, key) = METHODS_2022[0];
+    let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
+    let (_, from) = w.start(&Peer2022::new(method)).await;
+    let mut slots = [(); 2].map(|_| DatagramSlot::new(256));
+    w.remote.send_to(b"bad", from).await.unwrap();
+    assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.exact.gro.pending());
+    w.remote.send_to(b"late", from).await.unwrap();
+    let late = w.transport.continue_receive_burst();
+    assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.transport.continue_receive_burst());
+    assert!(!late, "late packet changed a short SS batch");
+    assert!(
+        w.exact
+            .socket
+            .try_io(tokio::io::Interest::READABLE, || Ok(()))
+            .is_ok()
+    );
+    for _ in 0..2 {
+        w.remote.send_to(b"bad", from).await.unwrap();
+    }
+    assert_eq!(w.receive(&mut slots).await, 2);
+    assert!(w.transport.continue_receive_burst());
     assert!(!w.transport.continue_receive_burst());
 }

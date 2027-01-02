@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,36 @@ impl<K: Copy + Eq + std::hash::Hash, M> SessionDispatch<K, M> {
     pub(crate) fn clear(&mut self) {
         self.cached = None;
     }
+}
+
+type SessionMap<K, A> = Arc<Mutex<HashMap<K, mpsc::Sender<Inbound<K, A>>>>>;
+
+pub(crate) async fn datagram_loop<K: Copy + Eq + std::hash::Hash, A>(
+    conn: super::QuicConnection,
+    sessions: SessionMap<K, A>,
+    path_health: Arc<super::QuicPathHealth>,
+    mut decode: impl FnMut(Bytes) -> Option<Inbound<K, A>>,
+    unknown: impl Fn(K),
+) {
+    let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
+    let mut dispatch = SessionDispatch::default();
+    while conn
+        .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
+        .await
+        .is_ok()
+    {
+        for msg in batch.drain(..).filter_map(&mut decode) {
+            let id = msg.session_id;
+            match dispatch.dispatch(&sessions, id, msg) {
+                DispatchOutcome::Delivered => (),
+                DispatchOutcome::DroppedFull => path_health.record_session_rx_drop(),
+                DispatchOutcome::UnknownSession => unknown(id),
+            }
+        }
+    }
+    // Drain queued frames before disconnecting bridges, including the cached sender.
+    dispatch.clear();
+    sessions.lock().clear();
 }
 
 const DEFRAG_MAX_PENDING: usize = 64;
@@ -325,6 +356,116 @@ impl Defragmenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::quic::{QuicConnection, QuicPathHealth, quic_stats_snapshot, testutil};
+
+    async fn wire_pair() -> (testutil::ServerEndpoint, QuicConnection, QuicConnection) {
+        let config = testutil::server_config(&[b"h3"], true).unwrap();
+        let client = config.trusted_client("localhost", 0).unwrap();
+        let endpoint =
+            testutil::ServerEndpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = endpoint.local_addr().unwrap();
+        let (conn, peer) = tokio::join!(
+            QuicConnection::connect_marked(remote, client, None, None),
+            async { endpoint.accept().await.unwrap().await.unwrap() }
+        );
+        (endpoint, conn.unwrap(), peer)
+    }
+
+    fn frame(bytes: Bytes) -> Option<Inbound<u8, ()>> {
+        Some(Inbound {
+            session_id: bytes[0],
+            packet_id: bytes[1].into(),
+            frag_id: 0,
+            frag_total: 1,
+            addr: (),
+            data: bytes,
+        })
+    }
+
+    #[tokio::test]
+    async fn full_and_unknown_do_not_block_a_sibling() {
+        if crate::bootstrap::run_global_test_in_child(
+            "quic::defrag::tests::full_and_unknown_do_not_block_a_sibling",
+        ) {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_server, conn, peer) = wire_pair().await;
+            let (a, mut full) = mpsc::channel(1);
+            let (b, mut sibling) = mpsc::channel(1);
+            a.try_send(frame(Bytes::from_static(&[1, 0])).unwrap())
+                .unwrap();
+            let sessions = Arc::new(Mutex::new(HashMap::from([(1, a), (2, b)])));
+            let health = QuicPathHealth::new(&conn);
+            let (tx, mut unknown) = mpsc::unbounded_channel();
+            let task = tokio::spawn(datagram_loop(
+                conn.clone(),
+                sessions,
+                health.clone(),
+                frame,
+                move |id| tx.send(id).unwrap(),
+            ));
+            for (id, enabled, expected) in [(1, false, 0), (1, true, 1), (3, true, 0)] {
+                if enabled {
+                    health.enable_telemetry();
+                }
+                let before = quic_stats_snapshot().session_rx_drops;
+                for key in [id, 2] {
+                    peer.send_datagram(vec![key, id].into()).await.unwrap();
+                }
+                assert_eq!(sibling.recv().await.unwrap().packet_id, u16::from(id));
+                assert_eq!(
+                    quic_stats_snapshot().session_rx_drops - before,
+                    expected,
+                    "id={id}, enabled={enabled}"
+                );
+            }
+            assert_eq!(unknown.try_recv().unwrap(), 3);
+            assert!(unknown.try_recv().is_err());
+            assert_eq!(full.try_recv().unwrap().packet_id, 0);
+            conn.close(0, b"done");
+            task.await.unwrap();
+        })
+        .await
+        .expect("session dispatch blocked");
+    }
+
+    #[tokio::test]
+    async fn dispatch_drains_then_disconnects() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_server, conn, peer) = wire_pair().await;
+            let count = DATAGRAM_BATCH_SIZE + 1;
+            let (a, mut hot) = mpsc::channel(count);
+            let (b, mut cold) = mpsc::channel(1);
+            let sessions = Arc::new(Mutex::new(HashMap::from([(1, a), (2, b)])));
+            let health = QuicPathHealth::new(&conn);
+            for i in 0..count {
+                peer.send_datagram(vec![1, i as u8].into()).await.unwrap();
+            }
+            while conn.stats().dgram_recv < count as u64 {
+                tokio::task::yield_now().await;
+            }
+            conn.close(0, b"terminal with backlog");
+            assert!(conn.close_reason().is_some());
+            datagram_loop(conn, sessions.clone(), health, frame, |_| {
+                panic!("unexpected session")
+            })
+            .await;
+            for i in 0..count {
+                assert_eq!(hot.try_recv().unwrap().packet_id, i as u16);
+            }
+            assert!(sessions.lock().is_empty());
+            for result in [hot.try_recv(), cold.try_recv()] {
+                assert!(matches!(
+                    result,
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ));
+            }
+        })
+        .await
+        .expect("queued datagrams not drained");
+    }
 
     const PEER: SocketAddr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53);

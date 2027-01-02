@@ -163,3 +163,54 @@ async fn cancelling_connection_waits_releases_their_wakers_while_live() {
     cancel_wait(conn.send_datagram(Bytes::from_static(b"pending")));
     assert!(conn.shutdown(Duration::from_secs(1)).await);
 }
+
+#[tokio::test]
+async fn writable_stop_edges_continue_after_a_full_scan_without_writers() {
+    let mut p = Pipe::ready("writable-scan");
+    let mut ids = Vec::new();
+    for _ in 0..25 {
+        let id = p.client.open_stream(true).unwrap().unwrap();
+        p.client.waiters.send_errors.insert(id, None);
+        write(&mut p.client, id, &mut [Bytes::from_static(b"pending")]);
+        ids.push(id);
+    }
+    p.deliver_to_server();
+    for &id in &ids {
+        p.server
+            .stream_shutdown(id, quiche::Shutdown::Read, 19)
+            .unwrap();
+    }
+    p.deliver_to_client(1500);
+    assert!(p.client.waiters.write.is_empty());
+    assert!(
+        ids.iter()
+            .filter(|&&id| p.client.waiters.writer_error(id).is_none())
+            .count()
+            > 8
+    );
+    let io = Arc::new(peer::direct());
+    let driver = Driver::from_core(
+        DriverIo::direct(io.clone()),
+        io.local,
+        SERVER,
+        p.client,
+        Admission::default(),
+    )
+    .unwrap();
+    let shared = driver.shared();
+    let tx = DriverIo::direct(io);
+    let state = super::super::io::TxState::new(false);
+    let parked = peer::bounded(tx.transmit(&shared, (state, Default::default())))
+        .await
+        .unwrap();
+    assert!(parked.is_some());
+    for id in ids {
+        assert!(
+            matches!(
+                shared.core.lock().waiters.writer_error(id),
+                Some(StreamError::Stopped(19))
+            ),
+            "missed STOP for {id}"
+        );
+    }
+}
