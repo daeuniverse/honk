@@ -21,7 +21,7 @@ mod doq;
 mod feedback;
 pub(crate) use feedback::AttemptFeedback;
 pub use feedback::SpeculativeSettlement;
-pub(crate) use retry::{ProtocolRetry, score_failure};
+pub(crate) use retry::{ProtocolRetry, TransportPass, score_failure};
 mod framing;
 mod idle_pool;
 mod lifecycle;

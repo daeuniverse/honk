@@ -11,7 +11,7 @@ use super::UpstreamPool;
 use super::entries::UpstreamEntry;
 use crate::dns::transport::{
     DialContext, Doh3Client, DohClient, DoqClient, DotPool, LifecycleSlot, ProxyDial,
-    RouteExchange, TcpPool,
+    RouteExchange, TcpPool, TransportPass,
 };
 
 impl super::DnsIdleResources {
@@ -194,7 +194,7 @@ impl PooledTransport {
         query: crate::dns::transport::WireQuery<'_>,
         feedback: Option<AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
-        retry: bool,
+        pass: TransportPass,
     ) -> anyhow::Result<Vec<u8>> {
         let (upstream, carrier) = match self {
             Self::Tcp(_) => ("tcp", "tcp"),
@@ -204,10 +204,10 @@ impl PooledTransport {
             Self::Doh3(_) => ("doh3", "udp"),
         };
         crate::observe::flows::dns::transport(upstream, carrier);
-        let retry = Some(retry);
+        let retry = Some(pass != TransportPass::First);
         match self {
-            Self::Tcp(t) => t.exchange_routed(query, feedback, route, retry).await,
-            Self::Dot(t) => t.exchange_routed(query, feedback, route, retry).await,
+            Self::Tcp(t) => t.exchange_routed(query, feedback, route, Some(pass)).await,
+            Self::Dot(t) => t.exchange_routed(query, feedback, route, Some(pass)).await,
             Self::Doh(t) => t.exchange_routed(query, feedback, route, retry).await,
             Self::Doq(t) => t.exchange_routed(query, feedback, route, retry).await,
             Self::Doh3(t) => t.exchange_routed(query, feedback, route, retry).await,

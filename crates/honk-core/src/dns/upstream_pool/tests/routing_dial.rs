@@ -455,6 +455,96 @@ async fn fallback_hedge_refused_during_tls_setup_does_not_count_as_a_dns_send() 
     )));
 }
 
+#[tokio::test(start_paused = true)]
+async fn dns_score_retry_switches_leaf_within_deadline() {
+    use crate::dns::transport::{read_length_prefixed_into as read_frame, write_length_prefixed};
+    use honk_outbound::group::{ScoreOutcome, SelectionNetwork::Tcp};
+    use honk_outbound::proxy::{NodeFailure, ProtocolEntry, ProxyStream, TcpOutbound};
+
+    struct Dialer {
+        blackhole: bool,
+        calls: parking_lot::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl TcpOutbound for Dialer {
+        async fn dial(
+            &self,
+            node: &Node,
+            target: std::net::SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            self.calls.lock().push(node.name.clone());
+            if self.blackhole {
+                return std::future::pending().await;
+            }
+            if node.name == "a" {
+                return Err(NodeFailure(anyhow::anyhow!("carrier lost")).into());
+            }
+            let (client, mut peer) = tokio::io::duplex(512);
+            tokio::spawn(async move {
+                let mut wire = Vec::new();
+                read_frame(&mut peer, &mut wire, None).await.unwrap();
+                let reply = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+                write_length_prefixed(&mut peer, &reply).await.unwrap();
+            });
+            Ok(ProxyStream::new(Box::new(client), target, None))
+        }
+    }
+
+    let (query, reply) = (mock_dns_query(37), mock_dns_response(37));
+    for blackhole in [false, true] {
+        let nodes = ["socks5://127.0.0.1:1080#a", "socks5://127.0.0.1:1081#b"]
+            .map(|uri| Node::from_share_link(uri).unwrap());
+        let calls = Default::default();
+        let dialer = Arc::new(Dialer { blackhole, calls });
+        let mut registry = ProxyRegistry::new();
+        registry.register(ProtocolEntry::new(nodes[0].protocol(), dialer.clone()));
+        let [a, b] = nodes.each_ref().map(|n| n.id);
+        let groups = [test_group("g", GroupPolicy::Score, vec![a, b])];
+        let gm = Arc::new(GroupManager::new(&groups, &nodes));
+        let mut dns = make_upstream("dns", "192.0.2.53:53", DnsProtocol::Tcp);
+        dns.outbound = Some("g".into());
+        let proxy = Some(Arc::new(registry));
+        let pool = UpstreamPool::new_with_proxy(&[dns], proxy, nodes.into(), groups.into())
+            .unwrap()
+            .with_group_manager_snapshot(gm.clone())
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1));
+
+        let ctx = routing::target_context(&pool.entries["dns"], "192.0.2.53:53".parse().unwrap());
+        gm.selection_plan_for_target("g", &ctx);
+        let at = std::time::Instant::now();
+        // Trip b first so a remains incumbent on tied backoff deadlines.
+        for id in [b, a].repeat(3) {
+            let route = gm.score_route_for_group("g", id, ctx.clone()).unwrap();
+            let flow = route.admit(at).unwrap();
+            flow.finish(ScoreOutcome::NodeFailure, false, false, at);
+        }
+        let selected = || gm.score_verification_for_network("g", Tcp).unwrap().0;
+        let switches = || gm.score_reason_snapshot()[0].tcp.ordinary_switch;
+        let before = switches();
+        assert_eq!(selected(), None);
+        let starts = gm.score_state().root_business_starts();
+        let start = tokio::time::Instant::now();
+        let result = pool.query("dns", &query).await;
+        assert_eq!(gm.score_state().root_business_starts() - starts, 1);
+        if blackhole {
+            assert!(result.is_err());
+            assert_eq!(dialer.calls.lock().len(), 1);
+            assert_eq!(start.elapsed(), pool.dns_dial_timeout);
+        } else {
+            assert_eq!(result.unwrap(), reply);
+            assert_eq!(*dialer.calls.lock(), ["a", "b"]);
+            assert_eq!(selected(), None);
+            assert_eq!(pool.query("dns", &query).await.unwrap(), reply);
+            assert_eq!(*dialer.calls.lock(), ["a", "b", "b"]);
+            assert_eq!(selected().as_deref(), Some("b"));
+            assert_eq!(switches(), before + 1);
+        }
+        pool.close().await;
+    }
+}
+
 #[tokio::test]
 async fn speculative_dns_reply_is_business_only_after_promotion() {
     use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
