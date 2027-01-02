@@ -178,3 +178,75 @@ fn warmed_io_uring_batch_round_trips_without_allocating() {
     assert_eq!(budget.used(), 0);
     println!("HOST_URING_ALLOC_FREE_EXECUTED");
 }
+
+fn warmed<T>(mut turn: impl FnMut() -> *const T) {
+    let original = turn();
+    COUNT.set(Some(0));
+    for _ in 0..64 {
+        assert_eq!(turn(), original);
+    }
+    assert_eq!(COUNT.replace(None), Some(0));
+}
+#[test]
+fn warmed_connected_vectors_borrow_wire_slots() {
+    let io = BackendKind::Epoll;
+    let [a, b] = std::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+    a.connect(b.local_addr().unwrap()).unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+    let mut slots = [[0; 4]; 4];
+    let turn = || {
+        assert_eq!(
+            io.send_connected(&a, 2, |_| [b"ab".as_slice(), b"cd".as_slice()])
+                .unwrap(),
+            2
+        );
+        assert_eq!(io.send_connected(&a, 2, |_| [b"xy".as_slice()]).unwrap(), 2);
+        let mut lengths = [None; 4];
+        assert_eq!(
+            io.receive_connected(&b, slots.iter_mut().map(|s| &mut s[..]), &mut lengths)
+                .unwrap(),
+            4
+        );
+        assert_eq!(lengths, [Some(4), Some(4), Some(2), Some(2)]);
+        assert_eq!(&slots[1], b"abcd");
+        assert_eq!(&slots[3][..2], b"xy");
+        slots.as_ptr()
+    };
+    warmed(turn);
+}
+
+#[test]
+fn warmed_raw_records_and_source_selection_borrow_storage() {
+    use honk_io::udp::{RecvRecord, recv_records, sendmsg_with_src};
+
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let dst = rx.local_addr().unwrap();
+    let src = std::net::SocketAddr::from(([127, 0, 0, 2], tx.local_addr().unwrap().port()));
+    BackendKind::Epoll.enable_packet_info(&rx).unwrap();
+    let mut slots = [RecvRecord::<128>::new(8), RecvRecord::new(8)];
+    let turn = || {
+        for data in [b"probe".as_slice(), b""] {
+            assert_eq!(
+                sendmsg_with_src(&tx, data, src.ip(), 0, dst).unwrap(),
+                data.len()
+            );
+        }
+        let received = loop {
+            match recv_records(&rx, &mut slots, 2) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(received, 2);
+        assert_eq!(slots[0].msg_len, 5);
+        assert_eq!(&slots[0].data[..5], b"probe");
+        assert_eq!(slots[1].msg_len, 0);
+        for slot in &mut slots {
+            assert_eq!(slot.source(), Some(src));
+            assert!(slot.msg_controllen > 0);
+        }
+        slots[0].data.as_ptr()
+    };
+    warmed(turn);
+}

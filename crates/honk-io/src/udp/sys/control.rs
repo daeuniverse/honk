@@ -1,10 +1,11 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+/// Ancillary bytes aligned for a native `cmsghdr` at offset zero.
 #[repr(C)]
-pub(in crate::udp) struct Control<const N: usize> {
+pub struct Control<const N: usize> {
     align: [libc::cmsghdr; 0],
-    pub(in crate::udp) bytes: [u8; N],
+    pub bytes: [u8; N],
 }
 
 impl<const N: usize> Default for Control<N> {
@@ -212,6 +213,84 @@ pub(in crate::udp) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_control_clears_reused_receive_header() {
+        // SAFETY: a zero header denotes an empty message with no pointers.
+        let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        let mut iov = vector(&[]);
+        let mut data = [0; 8];
+        let mut addr = SockAddrStorage::zeroed();
+        let mut control = Control::<32>::default();
+        prepare_record(&mut msg, &mut iov, &mut data, &mut addr, &mut control.bytes);
+        assert!(!msg.msg_hdr.msg_control.is_null());
+        assert_eq!(msg.msg_hdr.msg_controllen, 32);
+        prepare_record(&mut msg, &mut iov, &mut data, &mut addr, &mut []);
+        assert_eq!(msg.msg_hdr.msg_controllen, 0);
+        assert!(msg.msg_hdr.msg_control.is_null());
+    }
+
+    #[test]
+    fn source_only_encodes_one_native_pktinfo_record() {
+        let v4 = Ipv4Addr::new(127, 0, 0, 2);
+        for ip in [
+            IpAddr::V4(v4),
+            v4.to_ipv6_mapped().into(),
+            Ipv6Addr::LOCALHOST.into(),
+        ] {
+            let mut meta = UdpTxMeta::new(SocketAddr::new(ip, 9).into());
+            meta.local_ip = Some(ip);
+            meta.ifindex = 17;
+            let mut c = Control::default();
+            let n = encode(&meta, &mut c).unwrap();
+            let (level, kind, size) = if ip.to_canonical().is_ipv4() {
+                (
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    size_of::<libc::in_pktinfo>(),
+                )
+            } else {
+                (
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_PKTINFO,
+                    size_of::<libc::in6_pktinfo>(),
+                )
+            };
+            // SAFETY: Control is aligned, and the exact single record extent and
+            // header are checked before interpreting its unaligned integer fields.
+            unsafe {
+                assert_eq!(n, libc::CMSG_SPACE(size as _) as usize);
+                let h = c.bytes.as_ptr().cast::<libc::cmsghdr>();
+                assert_eq!(((*h).cmsg_level, (*h).cmsg_type), (level, kind));
+                #[cfg(target_env = "musl")]
+                let len = (*h).cmsg_len as usize;
+                #[cfg(not(target_env = "musl"))]
+                let len = (*h).cmsg_len;
+                assert_eq!(len, libc::CMSG_LEN(size as _) as usize);
+                if level == libc::IPPROTO_IP {
+                    let i = libc::CMSG_DATA(h)
+                        .cast::<libc::in_pktinfo>()
+                        .read_unaligned();
+                    assert_eq!(i.ipi_ifindex, 17);
+                    assert_eq!(i.ipi_spec_dst.s_addr.to_ne_bytes(), v4.octets());
+                    assert_eq!(i.ipi_addr.s_addr, 0);
+                } else {
+                    let i = libc::CMSG_DATA(h)
+                        .cast::<libc::in6_pktinfo>()
+                        .read_unaligned();
+                    assert_eq!(i.ipi6_ifindex, 17);
+                    assert_eq!(i.ipi6_addr.s6_addr, Ipv6Addr::LOCALHOST.octets());
+                }
+            }
+            if level == libc::IPPROTO_IP || cfg!(target_os = "android") {
+                meta.ifindex = u32::MAX;
+                assert_eq!(
+                    encode(&meta, &mut c).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+        }
+    }
 
     #[test]
     fn reused_ecn_and_segment_records_match_fresh_control_bytes() {

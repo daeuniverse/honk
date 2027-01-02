@@ -157,6 +157,8 @@ mod sys;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND, ReceiveBatch};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use sys::{RecvRecord, control::Control, recv_records, sendmsg_with_src};
 
 #[cfg(test)]
 mod tests {

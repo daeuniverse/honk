@@ -16,39 +16,12 @@ pub(super) fn send<'a, const N: usize>(
     count: usize,
     parts: impl Fn(usize) -> [&'a [u8]; N],
 ) -> io::Result<usize> {
-    debug_assert!(count != 0);
+    if count == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if count > 1 {
-        use std::os::fd::AsRawFd;
-        let len = count.min(CAP);
-        // SAFETY: zero is an empty message. Linux sees only the initialized prefix.
-        let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
-        let mut iov = [[libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; N]; CAP];
-        for (i, (msg, row)) in msgs[..len].iter_mut().zip(&mut iov).enumerate() {
-            *row = parts(i).map(|part| libc::iovec {
-                iov_base: part.as_ptr().cast_mut().cast(),
-                iov_len: part.len(),
-            });
-            msg.msg_hdr.msg_iov = row.as_mut_ptr();
-            msg.msg_hdr.msg_iovlen = N as _;
-        }
-        // SAFETY: socket, descriptors and all borrowed parts stay live through the syscall.
-        let n = crate::util::datagram_syscall(|| unsafe {
-            libc::sendmmsg(
-                socket.as_raw_fd(),
-                msgs.as_mut_ptr(),
-                len as _,
-                (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as _,
-            ) as isize
-        })?;
-        return if n == 0 {
-            Err(io::ErrorKind::WriteZero.into())
-        } else {
-            Ok(n)
-        };
+        return honk_io::udp::BackendKind::Epoll.send_connected(socket, count.min(CAP), parts);
     }
     let iov = parts(0).map(IoSlice::new);
     let sent = retry_interrupted(|| SockRef::from(socket).send_vectored(&iov))?;
@@ -73,45 +46,15 @@ pub(super) fn receive(
 ) -> io::Result<usize> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if slots.len() > 1 {
-        use std::os::fd::AsRawFd;
-        let len = slots.len().min(CAP);
-        // SAFETY: each initialized descriptor borrows a distinct writable wire slot.
-        let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
-        let mut iov = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; CAP];
-        for ((msg, vec), slot) in msgs[..len].iter_mut().zip(&mut iov).zip(&mut *slots) {
-            *vec = libc::iovec {
-                iov_base: slot.wire.as_mut_ptr().cast(),
-                iov_len: slot.wire.len(),
-            };
-            msg.msg_hdr.msg_iov = vec;
-            msg.msg_hdr.msg_iovlen = 1;
-        }
-        // SAFETY: all pointers remain valid until recvmmsg returns; no timeout or control buffers.
-        let n = crate::util::datagram_syscall(|| unsafe {
-            libc::recvmmsg(
-                socket.as_raw_fd(),
-                msgs.as_mut_ptr(),
-                len as _,
-                libc::MSG_DONTWAIT as _,
-                std::ptr::null_mut(),
-            ) as isize
-        })?;
-        if n == 0 {
-            return Err(io::Error::other("empty nonblocking recvmmsg result"));
-        }
-        for (slot, msg) in slots.iter_mut().zip(&msgs[..n]) {
-            slot.packet = if msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-                Ok(None)
-            } else {
-                decode(&mut slot.wire[..msg.msg_len as usize])
-            };
+        let mut lengths = [None; CAP];
+        let wires = slots.iter_mut().map(|s| s.wire.as_mut());
+        let n = honk_io::udp::BackendKind::Epoll.receive_connected(socket, wires, &mut lengths)?;
+        for (slot, len) in slots[..n].iter_mut().zip(lengths) {
+            slot.packet = len.map_or(Ok(None), |n| decode(&mut slot.wire[..n]));
         }
         return Ok(n);
     }
-    let slot = &mut slots[0];
+    let slot = slots.first_mut().ok_or(io::ErrorKind::InvalidInput)?;
     slot.packet = match recv_one(socket, &mut slot.wire)? {
         Some(n) => decode(&mut slot.wire[..n]),
         None => Ok(None),

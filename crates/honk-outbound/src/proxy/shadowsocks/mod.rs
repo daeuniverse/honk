@@ -740,7 +740,7 @@ impl PacketTransport for SsUdpTransport {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn continue_receive_burst(&self) -> bool {
-        self.gro.take_full() || self.receive_backlog()
+        self.gro.take_full() || self.gro.pending()
     }
 
     fn receive_backlog(&self) -> bool {

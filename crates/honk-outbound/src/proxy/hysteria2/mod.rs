@@ -58,10 +58,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::{
-    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
-    UDP_SESSION_QUEUE_CAP,
-};
+use crate::quic::defrag::{Defragmenter, ReceiveMutex, UDP_SESSION_QUEUE_CAP, datagram_loop};
 use crate::quic::{
     QuicClient, QuicConnState, QuicConnection, QuicSendStream, TrackedState, now_secs,
 };
@@ -154,40 +151,19 @@ impl Hy2ConnState {
         if !udp_disabled {
             // Inbound QUIC datagrams demultiplexed by session id
             // (`client_packet.go:5-19`).
-            let recv_conn = conn.clone();
-            let recv_sessions = Arc::clone(&sessions);
-            let recv_health = Arc::clone(&path_health);
-            let _ = crate::runtime::spawn_owned(async move {
-                let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
-                let mut addr_cache = AddrCache::default();
-                let mut dispatch = SessionDispatch::default();
-                while recv_conn
-                    .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
-                    .await
-                    .is_ok()
-                {
-                    for data in batch.drain(..) {
-                        let Some(msg) = decode_udp_message_cached(data, Some(&mut addr_cache))
-                        else {
-                            continue;
-                        };
-                        let session_id = msg.session_id;
-                        match dispatch.dispatch(&recv_sessions, session_id, msg) {
-                            DispatchOutcome::Delivered => (),
-                            DispatchOutcome::DroppedFull => recv_health.record_session_rx_drop(),
-                            DispatchOutcome::UnknownSession => debug!(
-                                session_id,
-                                "Hysteria2 UDP: datagram for unknown session dropped"
-                            ),
-                        }
-                    }
-                }
-                // Connection died: drop all session senders so bridges end.
-                dispatch.clear();
-                recv_sessions.lock().clear();
-            });
-        }
-        if !udp_disabled {
+            let mut addr_cache = AddrCache::default();
+            let _ = crate::runtime::spawn_owned(datagram_loop(
+                conn.clone(),
+                sessions,
+                path_health.clone(),
+                move |data| decode_udp_message_cached(data, Some(&mut addr_cache)),
+                |session_id| {
+                    debug!(
+                        session_id,
+                        "Hysteria2 UDP: datagram for unknown session dropped"
+                    )
+                },
+            ));
             crate::quic::spawn_quic_path_watchdog(conn, path_health);
         }
         crate::quic::spawn_conn_reaper(

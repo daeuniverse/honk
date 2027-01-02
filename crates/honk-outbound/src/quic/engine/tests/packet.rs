@@ -47,6 +47,7 @@ struct Carrier {
     pause_write: Mutex<Option<Arc<WritePause>>>,
     oversized: AtomicBool,
     hang: AtomicBool,
+    write_timeout: Duration,
     full_cone: bool,
     foreign_source: bool,
     caller: Option<Option<tokio::task::Id>>,
@@ -81,6 +82,7 @@ impl Carrier {
             pause_write: Default::default(),
             oversized: false.into(),
             hang: false.into(),
+            write_timeout: Duration::from_secs(2),
             full_cone: false,
             foreign_source: false,
             caller: None,
@@ -184,7 +186,7 @@ impl PacketTransport for Carrier {
         if self.hang.load(SeqCst) {
             Duration::ZERO
         } else {
-            Duration::from_secs(2)
+            self.write_timeout
         }
     }
     fn send_timeout_is_congestion(&self) -> bool {
@@ -269,7 +271,6 @@ async fn pending_packet_operations_survive_timer_and_wake_turns() {
             drop(send);
             let churn = async {
                 for _ in 0..8 {
-                    conn.shared().timer_changed.notify_one();
                     conn.shared().tx_wake.notify_one();
                     tokio::task::yield_now().await;
                 }
@@ -672,4 +673,452 @@ async fn only_full_cone_carriers_can_project_foreign_reply_sources() {
         }
     })
     .await;
+}
+
+async fn paused_handshake() -> (
+    super::super::driver::Driver,
+    Arc<Carrier>,
+    Arc<WritePause>,
+    UdpSocket,
+) {
+    use super::super::{
+        driver::{Admission, Driver},
+        io::{DriverIo, PacketTransportIo},
+    };
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = silent.local_addr().unwrap();
+    let mut io = Carrier::new(remote).await;
+    Arc::get_mut(&mut io).unwrap().write_timeout = Duration::from_secs(10);
+    let pause = Arc::new(WritePause::default());
+    *io.pause_write.lock() = Some(pause.clone());
+    let driver = Driver::new(
+        DriverIo::packet(PacketTransportIo::new(io.clone(), remote, false).unwrap()),
+        remote,
+        settings("pending-handshake", Default::default()),
+        Admission::default(),
+    )
+    .unwrap();
+    (driver, io, pause, silent)
+}
+
+#[tokio::test]
+async fn packet_io_survives_real_timer_turns() {
+    bounded(async {
+        let (driver, io, pause, _peer) = paused_handshake().await;
+        let shared = driver.shared();
+        io.strict.store(true, SeqCst);
+        let task = tokio::spawn(driver.run());
+        pause.entered.notified().await;
+        let deadline = shared.core.lock().timeout().unwrap();
+        let a = shared.protocol_progress.notified();
+        let b = shared.protocol_progress.notified();
+        tokio::pin!(a, b);
+        a.as_mut().enable();
+        b.as_mut().enable();
+        tokio::join!(a, b);
+        assert!(std::time::Instant::now() >= deadline);
+        assert!(!task.is_finished());
+        assert_eq!(io.cancelled.load(SeqCst), 0);
+        assert_eq!(io.confirmed.load(SeqCst), 1);
+        assert_eq!(io.ordinary.load(SeqCst), 0);
+        assert_eq!(io.successes.load(SeqCst), 0);
+        shared.close(0, b"done");
+        tokio::task::yield_now().await;
+        assert_eq!(io.cancelled.load(SeqCst), 0);
+        io.strict.store(false, SeqCst);
+        pause.resume.notify_one();
+        pause.finished.notified().await;
+        task.await.unwrap();
+        assert_eq!(io.confirmed.load(SeqCst), 1);
+        assert_eq!(io.successes.load(SeqCst), 1 + io.ordinary.load(SeqCst));
+        assert_eq!(io.timeouts.load(SeqCst) + io.failures.load(SeqCst), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn external_wake_churn_does_not_extend_close_grace() {
+    let (driver, io, pause, _peer) = paused_handshake().await;
+    let shared = driver.shared();
+    let mut task = tokio::spawn(driver.run());
+    bounded(pause.entered.notified()).await;
+    let start = std::time::Instant::now();
+    shared.close(0, b"closing");
+    let churn = async {
+        loop {
+            shared.tx_wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut task => r.unwrap(),
+        _ = churn => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("wake churn extended grace"),
+    }
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(io.confirmed.load(SeqCst), 1);
+    assert_eq!(io.timeouts.load(SeqCst), 0);
+    assert_eq!(io.failures.load(SeqCst), 1);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Load {
+    #[default]
+    Receive,
+    Send,
+    Copy(CopySource),
+    Handover,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CopySource {
+    Slice(usize),
+    Buffered,
+    Cooperative,
+    Delayed,
+}
+
+impl CopySource {
+    fn remaining(self) -> usize {
+        match self {
+            Self::Slice(remaining) => remaining,
+            Self::Buffered => 1,
+            Self::Cooperative => 2,
+            Self::Delayed => unreachable!("no RX load during real IO wait"),
+        }
+    }
+}
+
+// Each direction has an uncontended lock. Sharing one would let its waiter queue
+// throttle the busy direction and hide exhaustion of the task's cooperative budget.
+#[derive(Debug, Default)]
+struct BusyCarrier {
+    load: Load,
+    rx: tokio::sync::Mutex<()>,
+    tx: tokio::sync::Mutex<()>,
+    ready: Notify,
+    batch_started: Notify,
+    copy_polls: AtomicUsize,
+    rx_packets: AtomicUsize,
+    tx_work: AtomicUsize,
+    progress: AtomicUsize,
+    confirmed: AtomicUsize,
+    successes: AtomicUsize,
+    timeouts: AtomicUsize,
+    pipe: Mutex<Option<(Vec<u8>, tokio::io::DuplexStream)>>,
+}
+
+impl BusyCarrier {
+    const LIMIT: usize = 8192;
+    const TURN: usize = 32;
+
+    async fn start_probe(&self) {
+        self.ready.notify_one();
+        if matches!(self.load, Load::Send) {
+            tokio::task::yield_now().await;
+        } else {
+            // Even a TX-first setup poll must not finish before the first RX burst.
+            self.batch_started.notified().await;
+        }
+    }
+
+    async fn copy_frame(&self, source: CopySource, mut data: &[u8]) -> io::Result<()> {
+        use tokio::io::{AsyncWriteExt, BufReader, copy_buf, duplex};
+        let (mut out, peer) = duplex(data.len());
+        *self.pipe.lock() = Some((data.to_vec(), peer));
+        match source {
+            CopySource::Slice(_) => {
+                self.start_probe().await;
+                copy_buf(&mut data, &mut out).await?;
+            }
+            CopySource::Cooperative => {
+                self.start_probe().await;
+                tokio::task::coop::cooperative(copy_buf(&mut data, &mut out)).await?;
+            }
+            CopySource::Buffered | CopySource::Delayed => {
+                let (mut stage, input) = duplex(data.len());
+                let mut reader = BufReader::new(input);
+                if matches!(source, CopySource::Buffered) {
+                    // Fill and close before releasing RX: the first read is already ready.
+                    stage.write_all(data).await?;
+                    drop(stage);
+                    self.start_probe().await;
+                } else {
+                    let frame = data.to_vec();
+                    tokio::spawn(async move {
+                        // Leave the pipe empty across scheduling turns without a wall-clock delay.
+                        for _ in 0..Self::TURN {
+                            tokio::task::yield_now().await;
+                        }
+                        stage.write_all(&frame).await.unwrap();
+                    });
+                }
+                let mut copy = std::pin::pin!(copy_buf(&mut reader, &mut out));
+                poll_fn(|cx| {
+                    self.copy_polls.fetch_add(1, SeqCst);
+                    copy.as_mut().poll(cx)
+                })
+                .await?;
+            }
+        }
+        self.progressed(&self.rx_packets);
+        Ok(())
+    }
+
+    fn progressed(&self, work: &AtomicUsize) {
+        // Zero means the probe never completed, not instant progress.
+        self.progress.store(work.load(SeqCst) + 1, SeqCst);
+    }
+}
+
+impl PacketTransport for BusyCarrier {
+    fn relay_addr(&self) -> SocketAddr {
+        super::super::testutil::SERVER
+    }
+    fn record_quic_send_started(&self) -> QuicSendToken {
+        QuicSendToken::new(0, 0, 0)
+    }
+    fn record_quic_send_success(&self, _: QuicSendToken) {
+        self.successes.fetch_add(1, SeqCst);
+        if matches!(self.load, Load::Copy(CopySource::Delayed)) {
+            self.ready.notify_one();
+        }
+    }
+    fn record_quic_send_timeout(&self, _: QuicSendToken) {
+        self.timeouts.fetch_add(1, SeqCst);
+    }
+
+    fn receive<'a>(
+        &'a self,
+        mut slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move {
+            let i = self.rx_packets.load(SeqCst);
+            match self.load {
+                Load::Send => self.start_probe().await,
+                Load::Handover if i == Self::TURN => (),
+                Load::Copy(CopySource::Delayed) => {
+                    self.ready.notified().await;
+                    return Err(io::Error::other("delayed frame sent"));
+                }
+                Load::Copy(_) if self.successes.load(SeqCst) != 0 => {
+                    return Err(io::Error::other("frame sent"));
+                }
+                Load::Receive if i == Self::LIMIT => return std::future::pending().await,
+                _ => {
+                    if i == 0 {
+                        self.ready.notified().await;
+                        tokio::task::yield_now().await;
+                        self.batch_started.notify_one();
+                    }
+                    // Four acquisitions per packet use the entire task budget. Leave
+                    // one permit per selected packet to exercise nested IO polls.
+                    let discount = matches!(self.load, Load::Copy(source) if i % Self::TURN < source.remaining());
+                    for _ in 0..(4 - usize::from(discount)) {
+                        drop(self.rx.lock().await);
+                    }
+                    self.rx_packets.fetch_add(1, SeqCst);
+                    return Ok(slots.filled((0, self.relay_addr())));
+                }
+            }
+            drop(self.rx.lock().await);
+            self.progressed(&self.tx_work);
+            Err(io::Error::other("probe acquired RX lock"))
+        })
+    }
+
+    fn start_send<'a>(
+        &'a self,
+        send: crate::proxy::PacketSend<'a>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        crate::proxy::SendUdpFuture::stateful(async move {
+            // A handshake flight may have more packets. Only the confirmed head
+            // enters the test pipe; wait for RX to terminate the connection.
+            if !send.confirmed {
+                assert_eq!(self.successes.load(SeqCst), 1);
+                return std::future::pending().await;
+            }
+            self.confirmed.fetch_add(1, SeqCst);
+            match self.load {
+                Load::Receive => {
+                    self.start_probe().await;
+                    drop(self.tx.lock().await);
+                    self.progressed(&self.rx_packets);
+                    return Err(io::Error::other("probe acquired TX lock"));
+                }
+                Load::Copy(source) => return self.copy_frame(source, send.data).await,
+                Load::Handover => self.start_probe().await,
+                Load::Send => self.ready.notified().await,
+            }
+            // Model a framed carrier draining queued work inside one pinned write.
+            for _ in 0..Self::LIMIT {
+                for _ in 0..4 {
+                    drop(self.tx.lock().await);
+                }
+                self.tx_work.fetch_add(1, SeqCst);
+            }
+            std::future::pending().await
+        })
+    }
+}
+
+async fn check_independent_progress(load: Load) -> usize {
+    let carrier = Arc::new(BusyCarrier {
+        load,
+        ..Default::default()
+    });
+    let result = bounded(QuicConnection::connect_packet_transport(
+        carrier.clone(),
+        carrier.relay_addr(),
+        settings("independent-progress", Default::default()),
+        false,
+        None,
+    ))
+    .await;
+    assert!(result.is_err());
+    assert_eq!(carrier.confirmed.load(SeqCst), 1, "first write restarted");
+    if let Load::Copy(source) = load {
+        use tokio::io::AsyncReadExt;
+        let (frame, mut peer) = carrier.pipe.lock().take().unwrap();
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        let timeouts = carrier.timeouts.load(SeqCst);
+        eprintln!(
+            "{load:?}: wire={}/{} timeout={timeouts}",
+            wire.len(),
+            frame.len()
+        );
+        assert!(!frame.is_empty());
+        assert_eq!(timeouts, 0, "empty duplex write timed out");
+        assert_eq!(wire, frame);
+        assert_eq!(carrier.successes.load(SeqCst), 1);
+        let polls = carrier.copy_polls.load(SeqCst);
+        if matches!(source, CopySource::Delayed) {
+            eprintln!("empty pipe copy polls: {polls}");
+            assert_eq!(polls, 2, "expected one empty read and one after supply");
+        } else {
+            assert!(carrier.rx_packets.load(SeqCst) >= BusyCarrier::TURN);
+        }
+    }
+    let work = carrier
+        .progress
+        .load(SeqCst)
+        .checked_sub(1)
+        .expect("probe never completed");
+    eprintln!("{load:?}: probe completed after {work} units");
+    // Only the initially busy sender can spend both the rest of RX's setup
+    // turn (the probe yields) and one fresh turn before RX takes priority.
+    let turns = if matches!(load, Load::Send) { 2 } else { 1 };
+    assert!(
+        work <= turns * BusyCarrier::TURN,
+        "busy direction monopolized the driver for {work} units"
+    );
+    work
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saturated_receive_allows_independent_send() {
+    check_independent_progress(Load::Receive).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saturated_send_allows_independent_receive() {
+    check_independent_progress(Load::Send).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partial_receive_budget_allows_complete_duplex_write() {
+    for remaining in [1, 0, 2] {
+        check_independent_progress(Load::Copy(CopySource::Slice(remaining))).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restored_budget_allows_preloaded_buffered_copy() {
+    check_independent_progress(Load::Copy(CopySource::Buffered)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restored_budget_allows_cooperative_slice_copy() {
+    check_independent_progress(Load::Copy(CopySource::Cooperative)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn empty_input_waits_for_external_data_without_spinning() {
+    assert_eq!(
+        check_independent_progress(Load::Copy(CopySource::Delayed)).await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saturated_write_hands_priority_back_to_receive() {
+    let tx_work = check_independent_progress(Load::Handover).await;
+    assert!(
+        tx_work > 0,
+        "TX never took its turn after RX exhausted the budget"
+    );
+}
+
+#[tokio::test]
+async fn pace_alone_restarts_a_parked_write() {
+    use super::super::{
+        config::QuicCongestion,
+        driver::{Admission, Driver},
+        io::{DriverIo, PacketTransportIo},
+        testutil::{CLIENT, Peer, Pipe, SERVER},
+    };
+    let cfg = settings(
+        "pace-only",
+        TransportOptions {
+            congestion: QuicCongestion::Brutal(50_000_000),
+            disable_pmtud: true,
+            ..Default::default()
+        },
+    );
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    p.handshake().unwrap();
+    for _ in 0..32 {
+        p.turn();
+    }
+    // Precharge a burst on the explicit core clock, leaving a future release
+    // and no pending ACKs. The live driver gets neither RX nor an external wake.
+    p.advance(Duration::from_millis(250));
+    p.client
+        .conn
+        .stream_send(0, &[0; 16 * 1024], false)
+        .unwrap();
+    p.deliver_to_server();
+    p.deliver_to_client(1500);
+    p.deliver_to_server();
+    let now = std::time::Instant::now();
+    let at = p
+        .client
+        .pack_tx_batch_at(&mut p.batch, now, 1)
+        .unwrap()
+        .unwrap();
+    assert!(p.batch.segs.is_empty() && at > now);
+    assert!(
+        p.client
+            .timeout()
+            .is_none_or(|pto| pto > at + Duration::from_secs(1))
+    );
+    let io = Carrier::new(SERVER).await;
+    let pause = Arc::new(WritePause::default());
+    *io.pause_write.lock() = Some(pause.clone());
+    let carrier = DriverIo::packet(PacketTransportIo::new(io, SERVER, false).unwrap());
+    let driver =
+        Driver::from_core(carrier, CLIENT, SERVER, p.client, Admission::default()).unwrap();
+    let task = tokio::spawn(driver.run());
+    let sent = tokio::time::timeout_at(
+        (at + Duration::from_secs(1)).into(),
+        pause.entered.notified(),
+    )
+    .await;
+    task.abort();
+    assert!(sent.is_ok(), "no send after the isolated pacing deadline");
+    assert!(
+        std::time::Instant::now() >= at,
+        "sent before pacing admission"
+    );
 }

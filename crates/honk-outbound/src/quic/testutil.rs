@@ -7,6 +7,10 @@ pub use super::engine::test_support::DatagramQueue;
 pub use early::{EarlyDataServer, EarlyFlight};
 pub use quiche::h3::qpack::Decoder as QpackDecoder;
 
+tokio::task_local! {
+    pub static DRIVER_STARTS: tokio::sync::mpsc::UnboundedSender<super::QuicConnection>;
+}
+
 pub fn exporter_token(
     connection: &super::QuicConnection,
     label: &[u8],

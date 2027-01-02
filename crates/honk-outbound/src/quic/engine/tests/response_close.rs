@@ -69,7 +69,6 @@ fn complete_response_precedes_peer_close_in_the_same_receive_batch() {
         submit: Default::default(),
         core: parking_lot::Mutex::new(p.client),
         tx_wake: Default::default(),
-        timer_changed: Default::default(),
         protocol_progress: Default::default(),
         remote: SERVER,
         local: CLIENT,
