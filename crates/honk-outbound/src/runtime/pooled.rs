@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{CapturedDialAdmission, NodeRuntime, ProtocolRuntime, WarmRetention};
+use super::{CapturedDialAdmission, NodeRuntime, Ordering, ProtocolRuntime, WarmRetention};
 
 macro_rules! protocol_pool {
     ($slot:expr, $v:ident => $vless:expr, $($rest:tt)*) => {
@@ -211,8 +211,9 @@ impl NodeRuntime {
         if let Some(owner) = &self.task_owner {
             owner.abort();
         }
-        for runtime in self.owned_runtimes() {
-            runtime.shutdown_pools();
+        for node in self.owned_runtimes() {
+            node.transport_quality.closed.store(true, Ordering::Release);
+            node.shutdown_pools();
         }
     }
 
@@ -221,6 +222,10 @@ impl NodeRuntime {
     /// (connection + endpoint driver). Terminal for the runtime; idempotent.
     pub async fn close(&self) {
         self.request_close();
+        self.finish_close().await;
+    }
+
+    pub(super) async fn finish_close(&self) {
         for runtime in self.owned_runtimes() {
             match &runtime.runtime {
                 ProtocolRuntime::AnyTls(runtime) => runtime.tls.close(),
