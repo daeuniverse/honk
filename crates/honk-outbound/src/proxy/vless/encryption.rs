@@ -476,7 +476,10 @@ fn parse_padding(parts: &[&str]) -> anyhow::Result<(Vec<PaddingSpec>, Vec<Paddin
         }
     }
     anyhow::ensure!(
-        lengths.iter().map(|spec| spec.max).sum::<usize>() <= 65_553,
+        lengths
+            .iter()
+            .try_fold(0usize, |total, spec| total.checked_add(spec.max))
+            .is_some_and(|total| total <= 65_553),
         "total VLESS Encryption padding exceeds 65553 bytes"
     );
     Ok((lengths, gaps))

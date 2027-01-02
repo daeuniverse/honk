@@ -68,6 +68,15 @@ fn rejects_missing_or_malformed_keys_and_padding() {
     assert!(ClientConfig::parse("mlkem768x25519plus.native.1rtt.not-a-key").is_err());
     let key = URL_SAFE_NO_PAD.encode([7u8; 32]);
     assert!(ClientConfig::parse(&format!("mlkem768x25519plus.native.1rtt.50-1-2.{key}")).is_err());
+    for (padding, accepted) in [
+        ("100-35-65553".to_owned(), true),
+        ("100-35-65554".to_owned(), false),
+        (format!("100-35-35.0-0-0.0-0-{}", usize::MAX), false),
+    ] {
+        let parsed =
+            ClientConfig::parse(&format!("mlkem768x25519plus.native.1rtt.{padding}.{key}"));
+        assert_eq!(parsed.is_ok(), accepted, "{padding}");
+    }
 }
 
 #[test]
