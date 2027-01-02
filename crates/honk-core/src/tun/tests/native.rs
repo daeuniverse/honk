@@ -366,14 +366,14 @@ async fn native_tun_worker_advances_acks_and_timers_under_outbound_tokio_stall()
     }
     let next = ack.wrapping_add(9);
     queue.tcp(dst, 102, next, tcp::ACK, &[]);
+    // Hold the only Tokio worker until `release` drops, also when an assertion fails.
     let (signal, wait) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
     let stall = tokio::spawn(async move {
-        let start = Instant::now();
-        signal.send(start).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        start.elapsed()
+        signal.send(()).unwrap();
+        let _ = held.recv();
     });
-    let start = wait.recv_timeout(TIMEOUT).unwrap();
+    wait.recv_timeout(TIMEOUT).unwrap();
     queue.tcp(dst, 102, next, tcp::ACK, b"b");
     upstream.read_exact(&mut first).unwrap();
     assert_eq!(first, *b"b");
@@ -386,33 +386,10 @@ async fn native_tun_worker_advances_acks_and_timers_under_outbound_tokio_stall()
             break;
         }
     }
-    let elapsed = start.elapsed();
-    let stalled = stall.await.unwrap();
-    println!("outbound stall={stalled:?}, Direct round trip with ACK={elapsed:?}");
-    assert!(stalled >= Duration::from_millis(10));
-    assert!(
-        elapsed < Duration::from_millis(2),
-        "Direct ACK stalled {elapsed:?}"
-    );
-    // With no SACK and a loopback RTT the timer is the 200 ms minimum RTO.
-    // Straddle its expiry with another stall; no ingress may rescue the driver.
-    let due = start + elapsed + Duration::from_millis(200);
-    std::thread::sleep((due - Duration::from_millis(5)).saturating_duration_since(Instant::now()));
-    let stall = tokio::spawn(async {
-        let from = Instant::now();
-        std::thread::sleep(Duration::from_millis(10));
-        (from, Instant::now())
-    });
+    // Only the retransmission timer can send next: no ingress rescues the driver.
     let (rtx, data) = queue.receive();
-    let received = Instant::now();
-    let (from, until) = stall.await.unwrap();
-    assert!(from < due && until > due, "stall missed the RTO");
-    let lateness = received.saturating_duration_since(due);
-    println!(
-        "RTO stall={:?}, retransmit lateness={lateness:?}",
-        until - from
-    );
-    assert!(lateness < Duration::from_millis(2) && received < until);
+    drop(release);
+    stall.await.unwrap();
     assert_eq!(rtx.seq, next);
     assert_eq!(data, b"probe");
     drop(upstream);
