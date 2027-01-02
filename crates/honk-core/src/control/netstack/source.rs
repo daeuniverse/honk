@@ -857,6 +857,15 @@ impl SourceWork {
             .get()
             .is_some_and(|local| !local.physical)
     }
+    pub(in crate::control) fn tun_udp_queue(
+        &self,
+        client: SocketAddr,
+    ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
+        if self.scope.0.local.get()?.physical {
+            return None;
+        }
+        self.udp_queue(client)
+    }
     pub(in crate::control) fn udp_queue(
         &self,
         client: SocketAddr,

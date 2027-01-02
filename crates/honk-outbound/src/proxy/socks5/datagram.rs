@@ -1,7 +1,5 @@
 use super::*;
-use crate::proxy::datagram as wire;
-use std::task::{Context, Poll, ready};
-use tokio::io::Interest;
+use std::task::{Context, Poll};
 
 impl Socks5UdpTransport {
     pub(super) fn check_control(&self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -11,60 +9,59 @@ impl Socks5UdpTransport {
                 Poll::Pending => return Ok(()),
                 Poll::Ready(r) => r?,
             }
-            match self.control.try_read(&mut [0]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "SOCKS5 UDP control connection closed",
-                    ));
-                }
-                Ok(_) => {
-                    return Err(Self::invalid_packet(
-                        "SOCKS5 UDP control connection sent unexpected data",
-                    ));
-                }
+            match check_control(self.control.try_read(&mut [0])) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e),
+                result => return result,
             }
         }
     }
-    fn with_header<T>(
+}
+pub(in crate::proxy) fn check_control(result: io::Result<usize>) -> io::Result<()> {
+    match result? {
+        0 => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "SOCKS5 UDP control connection closed",
+        )),
+        _ => Err(Socks5UdpCodec::invalid_packet(
+            "SOCKS5 UDP control connection sent unexpected data",
+        )),
+    }
+}
+impl Socks5UdpCodec {
+    pub(in crate::proxy) fn send(
         &self,
+        socket: &wire::Raw,
         target: SocketAddr,
         domain: Option<&str>,
-        send: impl FnOnce(&[u8]) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let port = target.port().to_be_bytes();
-        if let Some(name) = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain) {
-            let len = u8::try_from(name.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SOCKS5 UDP domain exceeds 255 bytes",
-                )
-            })?;
-            let mut h = [0; 262];
-            h[3] = ATYP_DOMAIN;
-            h[4] = len;
-            let end = 5 + name.len();
-            h[5..end].copy_from_slice(name.as_bytes());
-            h[end..end + 2].copy_from_slice(&port);
-            return send(&h[..end + 2]);
+        payloads: &[&[u8]],
+    ) -> io::Result<usize> {
+        use crate::proxy::addr::{MAX_SOCKS_ADDR_LEN, dialed_name, encode_socks_addr};
+        let mut h = [0; 3 + MAX_SOCKS_ADDR_LEN];
+        let domain = dialed_name(self.target_domain.as_deref(), domain);
+        let n = encode_socks_addr(target, domain, h.last_chunk_mut().unwrap())?;
+        let header = &h[..3 + n];
+        let annotate = |e| crate::socket_error::PhysicalSocketError::annotate(self.relay.ip(), e);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if payloads.len() > 1 && !self.gso_refused.load(Ordering::Relaxed) {
+            let stride = header.len() + payloads[0].len();
+            let count = payloads
+                .iter()
+                .take((65_507 / stride).min(honk_io::udp::MAX_GSO_SEGMENTS))
+                .take_while(|p| p.len() == payloads[0].len())
+                .count();
+            if count > 1 {
+                return wire::TX_WIRE.with_borrow_mut(|buf| {
+                    buf.clear();
+                    for p in &payloads[..count] {
+                        buf.extend_from_slice(header);
+                        buf.extend_from_slice(p);
+                    }
+                    wire::segmented(socket, self.relay, buf, stride, &self.gso_refused)
+                        .map_err(annotate)
+                });
+            }
         }
-        let mut h = [0; 22];
-        let end = match target {
-            SocketAddr::V4(addr) => {
-                h[3] = ATYP_IPV4;
-                h[4..8].copy_from_slice(&addr.ip().octets());
-                8
-            }
-            SocketAddr::V6(addr) => {
-                h[3] = ATYP_IPV6;
-                h[4..20].copy_from_slice(&addr.ip().octets());
-                20
-            }
-        };
-        h[end..end + 2].copy_from_slice(&port);
-        send(&h[..end + 2])
+        wire::send(socket, payloads.len(), |i| [header, payloads[i]]).map_err(annotate)
     }
 }
 impl AtomicDatagrams for Socks5UdpTransport {
@@ -76,22 +73,8 @@ impl AtomicDatagrams for Socks5UdpTransport {
         payloads: &[&[u8]],
     ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
         assert!(!payloads.is_empty());
-        loop {
-            ready!(self.socket.poll_send_ready(cx))?;
-            match self.with_header(target, domain, |header| {
-                self.socket.try_io(Interest::WRITABLE, || {
-                    wire::send(&self.socket, payloads.len(), |i| [header, payloads[i]]).map_err(
-                        |e| crate::socket_error::PhysicalSocketError::annotate(self.relay_ip, e),
-                    )
-                })
-            }) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => {
-                    return Poll::Ready(
-                        result.map_err(|e| crate::proxy::send_size_refusal(e).into()),
-                    );
-                }
-            }
-        }
+        wire::poll_send(&self.socket, cx, |socket| {
+            self.codec.send(socket, target, domain, payloads)
+        })
     }
 }

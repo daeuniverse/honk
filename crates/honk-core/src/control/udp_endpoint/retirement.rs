@@ -590,6 +590,10 @@ impl UdpEndpointPool {
                 if let EndpointEntry::Retiring { io: Some(io), .. } = occupied.get() {
                     io.close.finish(true);
                 }
+                #[cfg(packet_datapath)]
+                if self.native_peers.load(Ordering::Acquire) != 0 {
+                    self.fence_replies(key);
+                }
                 Some(occupied.remove())
             }
             _ => None,

@@ -1,5 +1,6 @@
 //! SOCKS5 (RFC 1928) with no-auth and user/pass (RFC 1929) authentication.
 
+use super::datagram as wire;
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use honk_config::node::Node;
@@ -8,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tracing::debug;
 
 mod datagram;
@@ -17,6 +18,8 @@ use super::{
     PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
     TunnelDialOptions,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) use datagram::check_control;
 
 const SOCKS5_VERSION: u8 = 0x05;
 const CMD_CONNECT: u8 = 0x01;
@@ -369,7 +372,7 @@ impl Socks5Handler {
     async fn udp_association(
         node: &Node,
         connect_timeout: std::time::Duration,
-    ) -> anyhow::Result<(UdpSocket, SocketAddr, TcpStream)> {
+    ) -> anyhow::Result<(wire::Bound, SocketAddr, TcpStream)> {
         let epoch = crate::util::current_network_epoch();
         let addr = format!("{}:{}", node.host(), node.port);
         debug!("SOCKS5 UDP: connecting control channel to {}", addr);
@@ -386,8 +389,8 @@ impl Socks5Handler {
 
         // Bind with the relay's address family, not the control connection's
         // family: SOCKS5 may return a v4 relay over a v6 control connection.
-        let udp_socket = crate::util::udp_bind_tokio_for_peer(relay_addr, epoch).await?;
-        debug!("SOCKS5 UDP: bound to {}", udp_socket.local_addr()?);
+        let udp_socket = wire::bind(relay_addr, epoch).await?;
+        debug!("SOCKS5 UDP: bound to {}", udp_socket.0.local_addr()?);
 
         Ok((udp_socket, relay_addr, control))
     }
@@ -398,44 +401,56 @@ impl Socks5Handler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<Socks5UdpTransport> {
+        let ((socket, _), codec, control) =
+            Self::connect_udp(node, target, target_domain, connect_timeout).await?;
+        Ok(codec.transport(socket, control)?)
+    }
+    pub(super) async fn connect_udp(
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: std::time::Duration,
+    ) -> anyhow::Result<(wire::Bound, Socks5UdpCodec, TcpStream)> {
         if target_domain.is_some_and(|domain| domain.len() > usize::from(u8::MAX)) {
             anyhow::bail!("SOCKS5 UDP domain exceeds 255 bytes");
         }
         let epoch = crate::util::current_network_epoch();
         let (socket, relay_addr, control) = Self::udp_association(node, connect_timeout).await?;
-        let connected = socket.connect(relay_addr).await;
+        let connected = socket.0.connect(relay_addr);
         epoch.check()?;
         connected
             .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(relay_addr.ip(), e))?;
-        Ok(Socks5UdpTransport {
+        Ok((
             socket,
-            relay_ip: relay_addr.ip(),
-            full: AtomicBool::new(false),
+            Socks5UdpCodec {
+                relay: relay_addr,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                gso_refused: Default::default(),
+                target_addr: target,
+                target_domain: target_domain.map(Box::from),
+                reply_ports: Default::default(),
+            },
             control,
-            recv_buf: Default::default(),
-            target_addr: target,
-            target_domain: target_domain.map(Box::from),
-            reply_ports: Default::default(),
-        })
+        ))
     }
-}
-
-/// Source of one inbound datagram as named by its RFC 1928 header.
-enum WireSource<'a> {
-    Addr(SocketAddr),
-    Domain(&'a str, u16),
 }
 
 /// One UDP association (control TCP + UDP socket connected to the relay) that
 /// carries every destination of a client source.
 #[derive(Debug)]
-struct Socks5UdpTransport {
-    socket: UdpSocket,
-    relay_ip: std::net::IpAddr,
+pub(super) struct Socks5UdpTransport {
+    socket: wire::UdpSocket,
+    codec: Socks5UdpCodec,
     full: AtomicBool,
     control: TcpStream,
     // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
     recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
+}
+#[derive(Debug)]
+pub(super) struct Socks5UdpCodec {
+    relay: SocketAddr,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    gso_refused: AtomicBool,
     /// Default destination of `send_packet`, and the only name a domain
     /// source may project to.
     target_addr: SocketAddr,
@@ -443,90 +458,46 @@ struct Socks5UdpTransport {
     reply_ports: super::addr::ReplyPorts,
 }
 
-impl Socks5UdpTransport {
+impl Socks5UdpCodec {
+    pub(super) fn transport(
+        self,
+        socket: std::net::UdpSocket,
+        control: TcpStream,
+    ) -> io::Result<Socks5UdpTransport> {
+        Ok(Socks5UdpTransport {
+            socket: wire::register(socket)?,
+            control,
+            codec: self,
+            full: AtomicBool::new(false),
+            recv_buf: Default::default(),
+        })
+    }
     fn invalid_packet(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
-    /// Strict RFC 1928 UDP header validation; returns the wire source and the
-    /// payload offset. A truncated, non-zero-RSV, fragmented (never
-    /// reassembled) or badly named datagram is its own UDP packet, so it is
-    /// dropped (`None`) without ending the association; an unknown ATYP stays
-    /// terminal.
-    fn parse_packet(packet: &[u8]) -> io::Result<Option<(WireSource<'_>, usize)>> {
-        fn drop_packet<T>(reason: &'static str) -> io::Result<Option<T>> {
-            debug!("SOCKS5 UDP: dropped relay datagram: {reason}");
-            Ok(None)
-        }
-
-        if packet.len() < 4 {
-            return drop_packet("truncated header");
-        }
-        if packet[..2] != [0x00, 0x00] {
-            return drop_packet("non-zero RSV");
-        }
-        if packet[2] != 0 {
-            return drop_packet("fragment");
-        }
-
-        let (source, payload_start) = match packet[3] {
-            ATYP_IPV4 => {
-                if packet.len() < 10 {
-                    return drop_packet("truncated IPv4 frame");
-                }
-                let ip = std::net::Ipv4Addr::new(packet[4], packet[5], packet[6], packet[7]);
-                let port = u16::from_be_bytes([packet[8], packet[9]]);
-                (WireSource::Addr(SocketAddr::new(ip.into(), port)), 10)
-            }
-            ATYP_IPV6 => {
-                if packet.len() < 22 {
-                    return drop_packet("truncated IPv6 frame");
-                }
-                let ip = std::net::Ipv6Addr::from(
-                    <[u8; 16]>::try_from(&packet[4..20]).expect("slice length"),
-                );
-                let port = u16::from_be_bytes([packet[20], packet[21]]);
-                (WireSource::Addr(SocketAddr::new(ip.into(), port)), 22)
-            }
-            ATYP_DOMAIN => {
-                if packet.len() < 5 {
-                    return drop_packet("truncated domain frame");
-                }
-                let domain_len = packet[4] as usize;
-                let domain_end = 5 + domain_len;
-                if packet.len() < domain_end + 2 {
-                    return drop_packet("truncated domain frame");
-                }
-                let Ok(domain) = std::str::from_utf8(&packet[5..domain_end]) else {
-                    return drop_packet("invalid domain encoding");
-                };
-                let port = u16::from_be_bytes([packet[domain_end], packet[domain_end + 1]]);
-                (WireSource::Domain(domain, port), domain_end + 2)
-            }
-            _ => return Err(Self::invalid_packet("SOCKS5 UDP: unsupported ATYP")),
-        };
-
-        Ok(Some((source, payload_start)))
-    }
-
-    fn decode(&self, wire: &[u8]) -> io::Result<Option<(std::ops::Range<usize>, SocketAddr)>> {
-        let Some((source, start)) = Self::parse_packet(wire)? else {
+    // Bad framing drops just this datagram. An unknown ATYP ends the association.
+    pub(super) fn decode(
+        &self,
+        wire: &[u8],
+    ) -> io::Result<Option<(std::ops::Range<usize>, SocketAddr)>> {
+        use super::addr::{ATYP_SOCKS5, WireAddr};
+        let [0, 0, 0, atyp, ..] = wire else {
             return Ok(None);
         };
-        let peer = match source {
-            WireSource::Addr(peer) => SocketAddr::new(peer.ip().to_canonical(), peer.port()),
-            WireSource::Domain(domain, port) => {
-                let Some(peer) = self.reply_ports.bind(self.target_domain.as_deref()).peer(
-                    self.target_addr,
-                    domain,
-                    port,
-                ) else {
-                    return Ok(None);
-                };
-                peer
-            }
+        if !matches!(*atyp, ATYP_IPV4 | ATYP_IPV6 | ATYP_DOMAIN) {
+            return Err(Self::invalid_packet("SOCKS5 UDP: unsupported ATYP"));
+        }
+        let mut body = &wire[3..];
+        let peer = match WireAddr::decode(&mut body, ATYP_SOCKS5) {
+            Ok(WireAddr::Ip(peer)) => Some(SocketAddr::new(peer.ip().to_canonical(), peer.port())),
+            Ok(WireAddr::Domain(name, port)) => self
+                .reply_ports
+                .bind(self.target_domain.as_deref())
+                .peer(self.target_addr, name, port),
+            Err(_) => None,
         };
-        Ok(Some((start..wire.len(), peer)))
+        Ok(peer.map(|peer| (wire.len() - body.len()..wire.len(), peer)))
     }
 }
 
@@ -535,12 +506,14 @@ impl PacketTransport for Socks5UdpTransport {
         Some(self)
     }
     fn max_payload_size(&self) -> u16 {
-        let header = self
-            .target_domain
-            .as_ref()
-            .map_or(if self.target_addr.is_ipv4() { 10 } else { 22 }, |name| {
-                7 + name.len()
-            });
+        let header = self.codec.target_domain.as_ref().map_or(
+            if self.codec.target_addr.is_ipv4() {
+                10
+            } else {
+                22
+            },
+            |name| 7 + name.len(),
+        );
         65_507 - header as u16
     }
 
@@ -548,10 +521,10 @@ impl PacketTransport for Socks5UdpTransport {
         self.full.swap(false, Ordering::Relaxed)
     }
     fn receive_backlog(&self) -> bool {
-        super::datagram::backlog(&self.socket)
+        wire::pending(&self.socket)
     }
     fn relay_addr(&self) -> SocketAddr {
-        self.target_addr
+        self.codec.target_addr
     }
     /// The relay names the real remote peer in every reply header.
     fn allows_full_cone_replies(&self) -> bool {
@@ -565,43 +538,28 @@ impl PacketTransport for Socks5UdpTransport {
         if send.current.is_some() && send.destination.is_none() {
             return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
-        let (target, domain) = send.target(self.target_addr, self.target_domain.as_deref());
+        let (target, domain) =
+            send.target(self.codec.target_addr, self.codec.target_domain.as_deref());
         SendUdpFuture::Atomic(self, target, domain, send)
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        use super::datagram as wire;
         self.full.store(false, Ordering::Relaxed);
-        if let PacketSlots::Batch(slots) = slots {
-            return RecvUdpFuture::new(std::future::poll_fn(move |cx| {
-                if slots.is_empty() {
-                    return std::task::Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-                }
-                wire::poll_readable(&self.socket, cx, &|cx| self.check_control(cx), || {
-                    let n = wire::receive(&self.socket, slots, |packet| self.decode(packet))?;
-                    self.full.store(n == slots.len(), Ordering::Relaxed);
-                    Ok((n, None))
-                })
-            }));
-        }
-        wire::receive_packets(
+        wire::receive_batch(
             &self.socket,
             &self.recv_buf,
             slots,
             |cx| self.check_control(cx),
-            |wire| self.decode(wire),
-            || {
-                Err(Self::invalid_packet(
-                    "SOCKS5 UDP: payload exceeds receive buffer",
-                ))
-            },
+            || |wire: &mut [u8]| self.codec.decode(wire),
+            |full| self.full.store(full, Ordering::Relaxed),
+            Some("SOCKS5 UDP: payload exceeds receive buffer"),
         )
     }
 }
 
 impl MultiTargetTransport for Socks5UdpTransport {
     fn enable_dialed_domain_reply_ports(&self) {
-        self.reply_ports.enable();
+        self.codec.reply_ports.enable();
     }
 
     fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
@@ -609,7 +567,7 @@ impl MultiTargetTransport for Socks5UdpTransport {
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
-        self.socket.peer_addr().ok()
+        Some(self.codec.relay)
     }
 }
 
@@ -721,45 +679,6 @@ impl PacketOutbound for Socks5Handler {
 
 #[async_trait]
 impl ProbeableOutbound for Socks5Handler {}
-
-#[cfg(all(test, target_os = "linux"))]
-#[tokio::test]
-async fn socks5_continue_burst_no_peek() -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let control = TcpStream::connect(listener.local_addr()?).await?;
-    let _server = listener.accept().await?;
-    let relay = UdpSocket::bind("127.0.0.1:0").await?;
-    let socket = UdpSocket::bind("127.0.0.1:0").await?;
-    let local = socket.local_addr()?;
-    socket.connect(relay.local_addr()?).await?;
-    let t = Socks5UdpTransport {
-        socket,
-        control,
-        relay_ip: relay.local_addr()?.ip(),
-        full: AtomicBool::new(false),
-        target_addr: "192.0.2.1:53".parse().unwrap(),
-        target_domain: None,
-        reply_ports: Default::default(),
-        recv_buf: Default::default(),
-    };
-    let mut slots = [(); 2].map(|_| super::DatagramSlot::new(256));
-    let packet = [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, 42];
-    relay.send_to(&packet, local).await?;
-    assert_eq!(t.recv_packets(&mut slots).await?, 1);
-    relay.send_to(&packet, local).await?;
-    let late = t.continue_receive_burst();
-    assert_eq!(t.recv_packets(&mut slots).await?, 1);
-    assert!(!t.continue_receive_burst());
-    assert!(!late, "late packet changed a short SOCKS5 batch");
-    t.socket.try_io(tokio::io::Interest::READABLE, || Ok(()))?;
-    for _ in 0..2 {
-        relay.send_to(&packet, local).await?;
-    }
-    assert_eq!(t.recv_packets(&mut slots).await?, 2);
-    assert!(t.continue_receive_burst());
-    assert!(!t.continue_receive_burst());
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests;

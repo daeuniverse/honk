@@ -130,9 +130,9 @@ impl SsExit {
             *step = (size, padding);
         }
         // The native carrier already deducted its fixed header from limit.
-        let padding = self.entry.as_ref().map_or(0, |io| match io.crypto {
+        let padding = self.entry.as_ref().map_or(0, |io| match io.codec.crypto {
             SsUdpCrypto::Legacy(_) => 0,
-            SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(io.target.port(), size),
+            SsUdpCrypto::V2022(_) => Ss2022UdpSession::padding_len(io.codec.target.port(), size),
         });
         if size + padding > limit {
             return Ok(None);
@@ -187,22 +187,11 @@ impl Chained {
         self.carrier.multi_target()
     }
 
-    async fn read(&self, mut slots: PacketSlots<'_>) -> io::Result<ReceivedBatch> {
-        // Only the stock connected sockets keep all receive state across Pending
-        // in the socket or GRO queue. Stream decoders need one pinned operation.
-        if self.native_udp {
-            std::future::poll_fn(|cx| {
-                let slots = match &mut slots {
-                    PacketSlots::One(out) => PacketSlots::One(out),
-                    PacketSlots::Batch(batch) => PacketSlots::Batch(batch),
-                };
-                std::pin::pin!(self.carrier.receive(slots)).poll(cx)
-            })
+    async fn read(&self, slots: PacketSlots<'_>) -> io::Result<ReceivedBatch> {
+        // Even a native carrier owns its AsyncFd readiness waiter across Pending.
+        Box::pin(self.carrier.receive(slots))
             .await
-        } else {
-            Box::pin(self.carrier.receive(slots)).await
-        }
-        .map_err(|e| HopIoFailure::io(self.index, e, true))
+            .map_err(|e| HopIoFailure::io(self.index, e, true))
     }
 }
 

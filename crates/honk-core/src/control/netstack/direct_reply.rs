@@ -37,6 +37,27 @@ impl ReplyProgress {
     }
 }
 
+impl TunReplyCtx<'_> {
+    pub(in crate::control) fn send_cpu_batch(
+        &mut self,
+        sender: &DatagramSender,
+        client: SocketAddr,
+        packets: &[&[u8]],
+        waker: &Waker,
+    ) -> ReplyProgress {
+        let mut sent = BatchSend::default();
+        let result = sender.send_cpu_batch(self.scope, self.inner, packets, client, &mut sent);
+        if matches!(result, Ok(false)) && !self.waiters.iter().any(|w| w.will_wake(waker)) {
+            // At most one live signal per UDP slot. Recycle stale waiters on a full turnover.
+            if self.waiters.len() == self.waiters.capacity() {
+                self.waiters.remove(0).wake();
+            }
+            self.waiters.push(waker.clone());
+        }
+        ReplyProgress::published(sent, result.err())
+    }
+}
+
 impl DirectReplySink {
     pub(in crate::control) fn new(
         sender: &DatagramSender,
@@ -75,24 +96,7 @@ impl DirectReplySink {
             if !shared.physical
                 && let Some(tun) = tun_reply.filter(|t| self.scope.same_owner(t.scope))
             {
-                let mut sent = BatchSend::default();
-                let result = self.sender.send_cpu_batch(
-                    tun.scope,
-                    tun.inner,
-                    packets,
-                    self.client,
-                    &mut sent,
-                );
-                if matches!(result, Ok(false))
-                    && !tun.waiters.iter().any(|w| w.will_wake(cx.waker()))
-                {
-                    // At most one live signal per Direct slot. Recycle stale waiters on a full turnover.
-                    if tun.waiters.len() == tun.waiters.capacity() {
-                        tun.waiters.remove(0).wake();
-                    }
-                    tun.waiters.push(cx.waker().clone());
-                }
-                return ReplyProgress::published(sent, result.err());
+                return tun.send_cpu_batch(&self.sender, self.client, packets, cx.waker());
             }
             #[cfg(target_os = "linux")]
             return self

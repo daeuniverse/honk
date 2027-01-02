@@ -738,7 +738,7 @@ impl ProxyRegistry {
         Ok((runtime, packet))
     }
 
-    fn packet_for_runtime<'a>(
+    pub(super) fn packet_for_runtime<'a>(
         runtime: &crate::runtime::NodeRuntime,
         entry: &'a RegisteredProtocol,
         target_port: u16,

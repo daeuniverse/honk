@@ -1,4 +1,4 @@
-//! The device owner drives private Direct UDP; producers only register and enqueue.
+//! The device owner drives UDP sockets; producers only register and enqueue.
 
 #[cfg(target_os = "linux")]
 mod ring;
@@ -16,7 +16,6 @@ use honk_io::udp::{BatchGrant, Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN}
 use honk_io::{BackendKind, OwnerKind};
 use honk_outbound::proxy::direct::DirectUdpCandidate;
 use honk_quota::{MemoryBudget, MemoryReservation};
-use std::borrow::BorrowMut;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::sync::Weak;
@@ -24,6 +23,9 @@ use std::sync::atomic::AtomicU8;
 use std::task::{Context, Wake, Waker};
 
 pub(crate) const UDP_INDEX_BIT: u64 = 1 << 31;
+const UDP_CTRL_BIT: u64 = 1 << 29;
+pub(super) const CTRL: u8 = 4;
+const ERROR: u8 = 8;
 const TURN_BYTES: usize = 256 << 10;
 pub(super) const READ: u8 = 1;
 pub(super) const WRITE: u8 = 2;
@@ -35,6 +37,7 @@ pub(super) struct Turn {
     pub bytes: usize,
 }
 
+#[derive(Default)]
 pub(super) struct Buffers {
     pub free: Vec<Buffer>,
     pub waiting: Vec<Waker>,
@@ -67,13 +70,23 @@ impl Buffers {
     }
 }
 
+pub(super) trait ReactorFlow {
+    fn service(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> bool;
+    fn deadline(&self) -> Option<Instant>;
+    fn recycle(&mut self, buffers: &mut Buffers);
+    fn cancel(&mut self);
+    #[cfg(target_os = "linux")]
+    fn direct_mut(&mut self) -> &mut DirectUdpFlow {
+        unreachable!("only Direct flows use the ring")
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     generation: u32,
     signal: Weak<Signal>,
     // Keep the transitive endpoint/pool graph out of callers' Send proofs.
-    // The queue borrows the concrete state once per turn, not once per datagram.
-    flow: Option<Box<dyn BorrowMut<DirectUdpFlow> + Send>>,
+    flow: Option<Box<dyn ReactorFlow + Send>>,
     deadline: Option<Instant>,
     queued: bool,
 }
@@ -155,16 +168,32 @@ pub(crate) struct DirectUdpReactor {
     deadline: Option<Instant>,
 }
 
-struct Signal {
+pub(super) struct Signal {
     queue: Weak<Queue>,
     index: usize,
     generation: u32,
     interest: AtomicU8,
     stopped: AtomicBool,
     aborted: AtomicBool,
+    // Bulk credit can retain a Waker after the watch and its slot are recycled.
+    _memory: MemoryCharge,
 }
 
 impl Signal {
+    pub(super) fn install(
+        &self,
+        flow: impl FnOnce() -> Box<dyn ReactorFlow + Send>,
+    ) -> io::Result<()> {
+        let queue = self.queue.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut table = queue.table.lock();
+        if table.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        table.slots[self.index].flow = Some(flow());
+        drop(table);
+        self.schedule();
+        Ok(())
+    }
     fn schedule(&self) {
         let Some(q) = self.queue.upgrade() else {
             return;
@@ -195,9 +224,9 @@ impl Wake for Signal {
     }
 }
 
-struct Watch {
+pub(super) struct Watch {
     queue: Arc<Queue>,
-    signal: Arc<Signal>,
+    pub(super) signal: Arc<Signal>,
     _memory: MemoryCharge,
 }
 
@@ -228,7 +257,7 @@ pub(in crate::control) struct Socket {
     candidate: DirectUdpCandidate,
     destination: socket2::SockAddr,
     start: Mutex<Option<Start>>,
-    watch: Watch,
+    pub(super) watch: Watch,
 }
 
 impl Queue {
@@ -236,52 +265,73 @@ impl Queue {
         self: &Arc<Self>,
         candidate: DirectUdpCandidate,
         pool: &UdpEndpointPool,
-        _terminal: Option<&observation::SharedTerminal>,
+        terminal: Option<&observation::SharedTerminal>,
     ) -> Result<Arc<Socket>, DirectUdpCandidate> {
         #[cfg(all(test, feature = "embedded", target_os = "linux"))]
         if crate::control::packet_endpoint::tests::udp::unreachable::reject_registration(&candidate)
         {
             return Err(candidate);
         }
-        let Some(fence) = self.fence.try_join_lease() else {
-            return Err(candidate);
-        };
-        let Some(memory) = reserve_with_cap(
-            &self.budget,
-            pool.live_cap.as_ref(),
-            DirectUdpFlow::memory_bytes(usize::from(self.rx_buffers))
-                + size_of::<Socket>()
-                + size_of::<Signal>()
-                + if self.backend == BackendKind::Epoll {
-                    WATCH_BYTES
-                } else {
-                    0
-                }
-                + size_of::<[usize; 8]>(),
-        ) else {
-            return Err(candidate);
-        };
-        let (joined, wait) = oneshot::channel();
         let mut drivers = pool.drivers.lock();
         while let Some(result) = drivers.try_join_next() {
             if let Err(error) = result {
                 tracing::debug!(%error, "UDP driver join failed");
             }
         }
-        let mut table = self.table.lock();
-        let Some(&index) = table.free.last().filter(|_| !table.closed) else {
+        let bytes = DirectUdpFlow::memory_bytes(usize::from(self.rx_buffers)) + size_of::<Socket>();
+        let udp = candidate.socket();
+        let registered = self.watch(udp, None, pool, &mut drivers, bytes, terminal);
+        let Some((watch, start)) = registered else {
             return Err(candidate);
         };
+        Ok(Arc::new(Socket {
+            destination: candidate.target().into(),
+            candidate,
+            start: Mutex::new(Some(start)),
+            watch,
+        }))
+    }
+    pub(super) fn register_source(
+        self: &Arc<Self>,
+        candidate: &honk_outbound::proxy::NativeUdpSource,
+        pool: &UdpEndpointPool,
+        tasks: &mut TaskRegistry,
+    ) -> Option<(Watch, Start)> {
+        if self.backend != BackendKind::Epoll {
+            return None;
+        }
+        let bytes = driver::proxy_source::LocalProxySource::memory_bytes();
+        let (udp, tcp) = (candidate.socket(), candidate.control());
+        self.watch(udp, tcp, pool, tasks, bytes, None)
+    }
+    fn watch(
+        self: &Arc<Self>,
+        socket: &std::net::UdpSocket,
+        ctrl: Option<&std::net::TcpStream>,
+        pool: &UdpEndpointPool,
+        drivers: &mut TaskRegistry,
+        bytes: usize,
+        terminal: Option<&observation::SharedTerminal>,
+    ) -> Option<(Watch, Start)> {
+        let fence = self.fence.try_join_lease()?;
+        let watches = usize::from(self.backend == BackendKind::Epoll) + usize::from(ctrl.is_some());
+        let memory = reserve_with_cap(
+            &self.budget,
+            pool.live_cap.as_ref(),
+            bytes + watches * WATCH_BYTES + size_of::<[usize; 6]>(),
+        )?;
+        let signal_bytes = size_of::<Signal>() + size_of::<[usize; 2]>();
+        let signal_memory = reserve_with_cap(&self.budget, pool.live_cap.as_ref(), signal_bytes)?;
+        let (joined, wait) = oneshot::channel();
+        let mut table = self.table.lock();
+        let &index = table.free.last().filter(|_| !table.closed)?;
         let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
-            let Some(grant) = Buffers::reserve(
+            Some(Buffers::reserve(
                 &self.budget,
                 pool.live_cap.as_ref(),
                 table.slots.len(),
                 pool.bare_idle.is_some(),
-            ) else {
-                return Err(candidate);
-            };
-            Some(grant)
+            )?)
         } else {
             None
         };
@@ -289,6 +339,7 @@ impl Queue {
         let token = self.tag | (u64::from(generation) << 32) | UDP_INDEX_BIT | index as u64;
         let events = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET) as u32;
         let signal = Arc::new(Signal {
+            _memory: signal_memory,
             queue: Arc::downgrade(self),
             index,
             generation,
@@ -302,9 +353,14 @@ impl Queue {
             .try_spawn_scoped_with(
                 |registration| {
                     if self.backend == BackendKind::Epoll {
-                        self.epoll.add(candidate.socket().as_raw_fd(), events, token)?;
+                        self.epoll.add(socket.as_raw_fd(), events, token)?;
+                        let mask = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
+                        if let Some(tcp) = ctrl && let Err(error) = self.epoll.add(tcp.as_raw_fd(), mask, token | UDP_CTRL_BIT) {
+                            let _ = self.epoll.delete(socket);
+                            return Err(error);
+                        }
                     }
-                    let terminal = _terminal.cloned();
+                    let terminal = terminal.cloned();
                     Ok(async move {
                         let completed = async {
                             super::observation::observe_packet_drops(terminal.as_ref(), std::pin::pin!(async { let _ = wait.await; })).await;
@@ -323,9 +379,8 @@ impl Queue {
             )
             .is_err()
         {
-            return Err(candidate);
+            return None;
         }
-        drop(drivers);
         pool.foreign_replies.janitor_work.notify_one();
         if let Some(grant) = buffer_credit {
             let (free, credit) = grant.allocate();
@@ -340,19 +395,17 @@ impl Queue {
         table.slots[index].signal = Arc::downgrade(&signal);
         self.occupied.fetch_add(1, Ordering::Release);
         drop(table);
-        Ok(Arc::new(Socket {
-            destination: candidate.target().into(),
-            candidate,
-            start: Mutex::new(Some(Start {
-                _joined: joined,
-                _fence: fence,
-            })),
-            watch: Watch {
+        Some((
+            Watch {
                 queue: self.clone(),
                 signal,
                 _memory: memory,
             },
-        }))
+            Start {
+                _joined: joined,
+                _fence: fence,
+            },
+        ))
     }
 }
 
@@ -388,21 +441,57 @@ impl Socket {
             .backend
             .receive(self.candidate.socket(), buffers)
     }
+}
+impl Watch {
+    pub(super) fn waker(&self) -> Waker {
+        Waker::from(self.signal.clone())
+    }
+    pub(super) fn prefetch(
+        &self,
+        buffers: &mut Buffers,
+        turn: &mut Turn,
+        retry: &mut Option<Instant>,
+        rx: &mut VecDeque<Buffer>,
+        receive: impl FnOnce(&mut [Buffer]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let count = buffers.free.len().min(turn.packets);
+        if count == 0 {
+            let waker = self.waker();
+            if !buffers.waiting.iter().any(|w| w.will_wake(&waker)) {
+                buffers.waiting.push(waker);
+            }
+            return Ok(());
+        }
+        let at = buffers.free.len() - count;
+        let n = match receive(&mut buffers.free[at..]) {
+            Ok(n) => n,
+            Err(e) => {
+                turn.packets -= 1;
+                *retry = self.retry(e, READ, turn.now)?;
+                return Ok(());
+            }
+        };
+        rx.extend(buffers.free.drain(at..at + n));
+        if n > 0 && n < count && !self.interested(ERROR) {
+            self.signal.interest.fetch_and(!READ, Ordering::Relaxed);
+        }
+        Ok(())
+    }
 
     pub(super) fn interested(&self, mask: u8) -> bool {
-        self.watch.signal.interest.load(Ordering::Relaxed) & mask != 0
+        self.signal.interest.load(Ordering::Relaxed) & mask != 0
     }
 
     pub(super) fn stopped(&self) -> bool {
-        self.watch.signal.stopped.load(Ordering::Acquire)
+        self.signal.stopped.load(Ordering::Acquire)
     }
 
     pub(super) fn aborted(&self) -> bool {
-        self.watch.signal.aborted.load(Ordering::Acquire)
+        self.signal.aborted.load(Ordering::Acquire)
     }
 
     pub(super) fn wake(&self) {
-        self.watch.signal.schedule();
+        self.signal.schedule();
     }
 
     pub(super) fn retry(
@@ -413,15 +502,15 @@ impl Socket {
     ) -> io::Result<Option<Instant>> {
         match error.kind() {
             #[cfg(target_os = "linux")]
-            io::ErrorKind::WouldBlock if self.watch.queue.backend == BackendKind::IoUring => {
+            io::ErrorKind::WouldBlock if self.queue.backend == BackendKind::IoUring => {
                 // No per-socket writable edge exists for this owner.
                 Ok(Some(now + Duration::from_millis(1)))
             }
             io::ErrorKind::WouldBlock => {
-                self.watch
-                    .signal
-                    .interest
-                    .fetch_and(!mask, Ordering::Relaxed);
+                self.signal.interest.fetch_and(
+                    !(if mask == READ { mask | ERROR } else { mask }),
+                    Ordering::Relaxed,
+                );
                 Ok(None)
             }
             io::ErrorKind::Interrupted => {
@@ -434,7 +523,8 @@ impl Socket {
             _ => Err(error),
         }
     }
-
+}
+impl Socket {
     pub(super) fn launch(self: &Arc<Self>, launch: DriverLaunch) -> io::Result<()> {
         let start = self
             .start
@@ -444,22 +534,9 @@ impl Socket {
         // A rejected registration may still hand its FD to a recv_from-only driver.
         let _ = self.watch.queue.backend.enable_gro(self.candidate.socket());
         let signal = &self.watch.signal;
-        let flow = Box::new(DirectUdpFlow::new(
-            launch,
-            self.clone(),
-            start,
-            signal.index,
-            Waker::from(signal.clone()),
-            usize::from(self.watch.queue.rx_buffers),
-        )?);
-        let mut table = self.watch.queue.table.lock();
-        if table.closed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        table.slots[signal.index].flow = Some(flow);
-        drop(table);
-        signal.schedule();
-        Ok(())
+        let buffers = usize::from(self.watch.queue.rx_buffers);
+        let flow = DirectUdpFlow::new(launch, self.clone(), start, signal.index, buffers)?;
+        signal.install(|| Box::new(flow))
     }
 }
 
@@ -603,6 +680,8 @@ impl DirectUdpReactor {
             n.0.with(|r| r.readable = true);
             return;
         }
+        let ctrl = token & UDP_CTRL_BIT != 0;
+        let token = token & !UDP_CTRL_BIT;
         let index = (token as u32 & !(UDP_INDEX_BIT as u32)) as usize;
         let signal = {
             let table = self.queue.table.lock();
@@ -618,14 +697,13 @@ impl DirectUdpReactor {
         };
         if let Some(signal) = signal {
             let error = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
-            let mask = if events & (libc::EPOLLIN as u32 | error) != 0 {
-                READ
+            let mask = if ctrl {
+                CTRL
+            } else if events & error != 0 {
+                READ | WRITE | ERROR
             } else {
-                0
-            } | if events & (libc::EPOLLOUT as u32 | error) != 0 {
-                WRITE
-            } else {
-                0
+                (u8::from(events & libc::EPOLLIN as u32 != 0) * READ)
+                    | (u8::from(events & libc::EPOLLOUT as u32 != 0) * WRITE)
             };
             signal.interest.fetch_or(mask, Ordering::Relaxed);
             signal.schedule();
@@ -723,7 +801,10 @@ impl DirectUdpReactor {
             if turn.packets == 0 {
                 break;
             }
-            let defer = turn.packets <= tail && senders >= min_senders;
+            // Keep the next epoll slot at the front if either half-turn cannot fit a slab.
+            let defer = (turn.packets <= tail && senders >= min_senders)
+                || (q.backend == BackendKind::Epoll
+                    && (turn.packets < 2 || turn.bytes < 2 * budget::RECEIVE_BYTES));
             // Settlement would discard replies that borrowed the resident reserve.
             #[cfg(target_os = "linux")]
             let defer = defer && native.as_deref().is_none_or(|r| r.rx_excess(buffers) == 0);
@@ -739,7 +820,7 @@ impl DirectUdpReactor {
                 continue;
             };
             drop(table);
-            let state = flow.as_mut().borrow_mut();
+            let state = flow.as_mut();
             let mut drive = Drive {
                 sent_established: false,
                 counts,
@@ -757,7 +838,7 @@ impl DirectUdpReactor {
             }
             #[cfg(target_os = "linux")]
             if running && let Some(r) = native.as_deref_mut() {
-                r.settle_rx(i, state, buffers);
+                r.settle_rx(i, state.direct_mut(), buffers);
             }
             #[cfg(target_os = "linux")]
             let retained = !running && native.as_deref_mut().is_some_and(|r| r.retain(i));
@@ -807,7 +888,7 @@ impl Drop for DirectUdpReactor {
         for i in 0..slots {
             let flow = q.table.lock().slots[i].flow.take();
             if let Some(mut flow) = flow {
-                flow.as_mut().borrow_mut().cancel();
+                flow.cancel();
             }
         }
     }

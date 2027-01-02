@@ -278,6 +278,11 @@ enum DeliveryState {
 
 struct Delivery(Arc<UdpEndpoint>);
 
+#[cfg(test)]
+thread_local! {
+    static RUN_EVENTS: [std::cell::Cell<usize>; 3] = Default::default();
+}
+
 impl Drop for Delivery {
     fn drop(&mut self) {
         *self.0.send_gate.lock() = DeliveryState::Idle;
@@ -286,6 +291,8 @@ impl Drop for Delivery {
 
 impl UdpEndpoint {
     fn begin_delivery(self: &Arc<Self>) -> io::Result<Delivery> {
+        #[cfg(test)]
+        RUN_EVENTS.with(|e| e[0].set(e[0].get() + 1));
         let mut state = self.send_gate.lock();
         if *state != DeliveryState::Idle || self.dead.load(Ordering::Acquire) {
             return Err(retired_send(self.packet_source(), "UDP reply retired"));
@@ -675,7 +682,7 @@ impl UdpEndpoint {
             #[cfg(packet_datapath)]
             EndpointTransport::Direct(socket) => {
                 self.dead.store(true, Ordering::Release);
-                socket.wake();
+                socket.watch.wake();
             }
             _ => self.dead.store(true, Ordering::Release),
         }
@@ -729,7 +736,7 @@ impl UdpEndpoint {
     fn packet_transport(&self) -> Option<&dyn honk_outbound::proxy::PacketTransport> {
         match &self.transport {
             EndpointTransport::Flow(transport) => Some(transport.as_ref()),
-            EndpointTransport::Source(source) => Some(source.packet_transport()),
+            EndpointTransport::Source(source) => source.packet_transport(),
             #[cfg(packet_datapath)]
             EndpointTransport::Direct(_) => None,
         }
@@ -837,7 +844,9 @@ impl UdpEndpoint {
     fn source_uplink_stall(&self) -> Option<&UplinkStall> {
         match &self.transport {
             EndpointTransport::Source(source)
-                if source.packet_transport().quic_path().is_none() =>
+                if source
+                    .packet_transport()
+                    .is_none_or(|t| t.quic_path().is_none()) =>
             {
                 Some(source.uplink_stall())
             }
@@ -876,11 +885,14 @@ impl UdpEndpoint {
         }
     }
 
+    fn source_view(&self) -> &source::SourceEndpoint {
+        let EndpointTransport::Source(view) = &self.transport else {
+            unreachable!("not a UDP source")
+        };
+        view
+    }
     fn source_reply_socket(&self) -> &Arc<ReplySocket> {
-        match &self.transport {
-            EndpointTransport::Source(source) => source.reply_socket(),
-            _ => panic!("private UDP endpoint has no source reply lease"),
-        }
+        self.source_view().reply_socket()
     }
 
     fn record_source_reply(&self, len: u64) {
@@ -1105,6 +1117,8 @@ pub struct UdpEndpointPool {
     sources: DashMap<SourceScope, Arc<SourceOwner>>,
     source_slots: Arc<Semaphore>,
     next_source_owner: AtomicU64,
+    #[cfg(packet_datapath)]
+    native_peers: std::sync::atomic::AtomicU32,
     source_tasks: Mutex<TaskRegistry>,
     source_changed: Notify,
     /// Linearizes finalized-node binding against node-death scans. Without
@@ -1227,6 +1241,8 @@ impl UdpEndpointPool {
             },
             source_slots: Arc::new(Semaphore::new(capacity_limit)),
             next_source_owner: AtomicU64::new(1),
+            #[cfg(packet_datapath)]
+            native_peers: Default::default(),
             source_tasks: Mutex::new(source_tasks),
             source_changed: Notify::new(),
             node_binding_gate: Mutex::new(()),

@@ -23,6 +23,42 @@ pub(crate) const ATYP_IPV4: u8 = 0x01;
 pub(crate) const ATYP_DOMAIN: u8 = 0x03;
 pub(crate) const ATYP_IPV6: u8 = 0x04;
 
+pub(super) const MAX_SOCKS_ADDR_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
+
+/// Encode a SOCKS address on the stack, without allocating for a domain.
+pub(super) fn encode_socks_addr(
+    target: SocketAddr,
+    domain: Option<&str>,
+    out: &mut [u8; MAX_SOCKS_ADDR_LEN],
+) -> io::Result<usize> {
+    let end = match (domain, target) {
+        (Some(name), _) => {
+            if name.is_empty() || name.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "proxy target domain must contain 1..=255 bytes",
+                ));
+            }
+            out[0] = ATYP_DOMAIN;
+            out[1] = name.len() as u8;
+            out[2..2 + name.len()].copy_from_slice(name.as_bytes());
+            2 + name.len()
+        }
+        (None, SocketAddr::V4(addr)) => {
+            out[0] = ATYP_IPV4;
+            out[1..5].copy_from_slice(&addr.ip().octets());
+            5
+        }
+        (None, SocketAddr::V6(addr)) => {
+            out[0] = ATYP_IPV6;
+            out[1..17].copy_from_slice(&addr.ip().octets());
+            17
+        }
+    };
+    out[end..end + 2].copy_from_slice(&target.port().to_be_bytes());
+    Ok(end + 2)
+}
+
 /// The ATYP numbering of a protocol variant. The address layout (address
 /// bytes followed by a 2-byte big-endian port) is identical across
 /// protocols; only the type bytes differ.

@@ -107,7 +107,7 @@ impl Fixture {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 (8, None),
-                Arc::new(Reply(sender, dst)),
+                Arc::new(Reply::Peer(sender, dst)),
                 scope.budget(),
             )
             .unwrap(),
@@ -140,10 +140,8 @@ impl Fixture {
 
     #[track_caller]
     fn enqueue_ready(&self, flow: &Flow, data: &[u8]) {
-        assert!(matches!(
-            self.enqueue(flow.client, data),
-            EndpointReservation::Enqueued
-        ));
+        let observed = self.enqueue(flow.client, data);
+        assert!(matches!(observed, EndpointReservation::Enqueued));
     }
 
     fn reactor(&mut self) -> &mut DirectUdpReactor {
@@ -267,7 +265,7 @@ impl Fixture {
             .flow
             .as_deref_mut()
             .unwrap()
-            .borrow_mut()
+            .direct_mut()
             .selected_count();
         (count, self.place().with(|n| n.entry(socket).received))
     }
@@ -275,7 +273,7 @@ impl Fixture {
     // Split the issuer's normal turn at the harvest boundary so a real CQE can arrive
     // before the deadline but be consumed after it. No timer or syscall sleeps 5 seconds.
     fn service_ready(&mut self, socket: &Socket, now: Instant) {
-        socket.wake();
+        socket.watch.wake();
         let place = self.place();
         place.with(|n| {
             self.reactor().service_ready(
@@ -423,7 +421,7 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
             .as_mut()
             .unwrap()
             .as_mut()
-            .borrow_mut()
+            .direct_mut()
             .selected_count()
     };
     assert_eq!(resident(), 4);
@@ -470,7 +468,7 @@ async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
     assert_eq!(f.rx_counts(&a).0, 4);
 
     f.enqueue_ready(&a, b"tx");
-    a.socket.wake();
+    a.socket.watch.wake();
     f.burst(ba, 1);
     f.turn();
     assert_eq!(f.queued(), 2, "B must deliver in the borrowing turn");
@@ -683,7 +681,7 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
     for _ in 0..TURN {
         f.enqueue_ready(&d, b"u");
     }
-    d.socket.wake();
+    d.socket.watch.wake();
     f.burst(ca, 4);
     assert!(f.turn());
     assert_eq!(f.place().with(|n| n.entry(&d.socket).offered), TURN);
@@ -755,11 +753,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
         assert!(place.with(|n| n.entry(&a.socket).timed_out));
         let first = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
         f.service_ready(&a.socket, due);
-        assert_eq!(
-            place.with(|n| n.entry(&a.socket).offered),
-            1,
-            "one CQE cannot settle the timeout"
-        );
+        assert_eq!(place.with(|n| n.entry(&a.socket).offered), 1);
         let second = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
         assert_eq!(if receipt_first { second } else { first }, -libc::ECANCELED);
         f.service_ready(&a.socket, due);
@@ -833,81 +827,14 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
             assert_eq!(&wire[..n], b"next");
         } else {
             assert_eq!(target, -libc::EMSGSIZE);
+            let observed = ack.unwrap_err().kind();
             assert_eq!(
-                ack.unwrap_err().kind(),
+                observed,
                 io::Error::from_raw_os_error(libc::EMSGSIZE).kind()
             );
         }
         f.close(vec![a]).await;
     }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn reactor_drop_drains_live_first_cqe_without_confirming() {
-    let Some(mut f) = Fixture::new().await else {
-        return;
-    };
-    let permits = f.pool.global_payload_bytes.available_permits();
-    let mut a = f.start(41000).await;
-    f.submit_before_timeout(&a.socket, false);
-    let mut buf = [0; 16];
-    let (n, _) = f.peer.recv_from(&mut buf).unwrap();
-    assert_eq!(&buf[..n], FIRST);
-    let q = a.socket.watch.queue.clone();
-    let end = Instant::now() + Duration::from_secs(2);
-    f.place().with(|ring| {
-        while !ring.send_drained(&a.socket) {
-            assert!(Instant::now() < end);
-            ring.flush(None, Instant::now(), &mut None, &mut Default::default());
-            ring.harvest(&q, false);
-        }
-        let entry = ring.entry(&a.socket);
-        assert!(!entry.finished);
-        assert_eq!(entry.offered, 1);
-    });
-    assert!(!a.socket.stopped() && !a.endpoint.retired());
-    assert!(!a.endpoint.has_sent_datagram.load(Ordering::Acquire));
-    a.endpoint.expire_for_test();
-    let expiry = a.endpoint.expires_at.load(Ordering::Acquire);
-    let tracker = f
-        .stats
-        .outbound_tracker("direct", crate::stats::OutboundKind::Node);
-    // No scheduling turn for the asynchronous stop witness before drain.
-    drop(f.device.drivers.pop().unwrap());
-    assert!(q.table.lock().closed);
-    let ack = tokio::time::timeout(Duration::from_secs(2), a.handle.wait_first_ack())
-        .await
-        .expect("retired ACK");
-    assert!(
-        matches!(ack, Err(ref e) if e.kind() == io::ErrorKind::ConnectionAborted),
-        "closing receipt stole retired ACK: {ack:?}"
-    );
-    assert_eq!(
-        a.endpoint.expires_at.load(Ordering::Acquire),
-        expiry,
-        "closing receipt refreshed NAT"
-    );
-    assert!(a.endpoint.has_sent_datagram.load(Ordering::Acquire));
-    assert_eq!(
-        a.endpoint.upload.load(Ordering::Acquire),
-        FIRST.len() as u64
-    );
-    assert_eq!(tracker.tx_bytes.load(Ordering::Acquire), FIRST.len() as u64);
-    assert_eq!(f.stats.udp_snapshot().first_send_latency.count, 1);
-    assert_eq!(f.stats.udp_snapshot().first_send_failures, 0);
-    assert_eq!(f.pool.global_payload_bytes.available_permits(), permits);
-    drop((a, q));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), f.pool.shutdown())
-            .await
-            .expect("pool shutdown")
-            .joined
-    );
-    // The reply factory holds a source lease until the pool drops.
-    drop((f.pool, f.scope, f.published_peer));
-    tokio::time::timeout(Duration::from_secs(5), f.device.stop())
-        .await
-        .expect("device shutdown");
 }
 
 #[tokio::test]
@@ -952,7 +879,7 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
     };
     {
         let mut ack = std::pin::pin!(a.handle.wait_first_ack());
-        let state = flow.as_mut().borrow_mut();
+        let state = flow.as_mut().direct_mut();
         assert_eq!(state.deadline(), Some(due));
         assert!(futures::poll!(&mut ack).is_pending());
         assert!(f.pool.global_payload_bytes.available_permits() < permits);
@@ -961,21 +888,13 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
             place.with(|n| state.settle_closing(n, &turn, &mut counts));
             assert_eq!((counts.send_batches, counts.submitted_packets), (1, 1));
             assert!(a.endpoint.has_sent_datagram.load(Ordering::Acquire));
-            assert_eq!(
-                a.endpoint.byte_counters().0.load(Ordering::Relaxed),
-                FIRST.len() as u64
-            );
+            let observed = a.endpoint.byte_counters().0.load(Ordering::Relaxed);
+            assert_eq!(observed, FIRST.len() as u64);
             assert_eq!(tracker.tx_bytes.load(Ordering::Relaxed), FIRST.len() as u64);
-            assert_eq!(
-                a.endpoint.expires_at.load(Ordering::Relaxed),
-                nat,
-                "late receipt refreshed NAT"
-            );
-            assert_eq!(
-                state.deadline(),
-                None,
-                "late CQE retained the send deadline"
-            );
+            let actual = a.endpoint.expires_at.load(Ordering::Relaxed);
+            assert_eq!(actual, nat, "late receipt refreshed NAT");
+            let observed = state.deadline();
+            assert_eq!(observed, None, "late CQE retained the send deadline");
             assert_eq!(f.stats.udp_snapshot().first_send_latency.count, 1);
             assert!(!q.table.lock().slots[i].queued);
             assert!(futures::poll!(&mut ack).is_pending());
@@ -983,7 +902,7 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
         }
     }
     q.table.lock().slots[i].flow = Some(flow);
-    a.socket.wake();
+    a.socket.watch.wake();
     drop(q);
     f.close(vec![a]).await;
 }

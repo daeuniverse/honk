@@ -40,7 +40,7 @@ impl<'a> SourceBurst<'a> {
         Some(Self {
             view,
             io,
-            quic: view.packet_transport().quic_path().is_some(),
+            quic: view.owner.tokio().quic_path().is_some(),
             refresh_on_send: pool.bare_idle.is_none(),
             packets: VecDeque::with_capacity(CAP),
             _credit: credit,
@@ -86,7 +86,7 @@ impl<'a> SourceBurst<'a> {
         }
         let started = endpoint.record_send_start().then(Instant::now);
         if self.quic {
-            attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.packet_transport()));
+            attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.owner.tokio()));
         }
         let n = match std::task::ready!(self.io.poll_send_batch(
             cx,

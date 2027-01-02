@@ -1,9 +1,13 @@
 use super::*;
+#[cfg(packet_datapath)]
+use crate::control::netstack::TunReplyCtx;
 #[cfg(target_os = "linux")]
 use crate::control::netstack::direct_reply::{
     PROXY_REPLY_PIPELINE, PhysicalReplyPipeline, ReplyDelivery, ReplyProgress,
 };
 use std::task::Poll;
+#[cfg(packet_datapath)]
+use std::task::Waker;
 use tokio::time::Instant as ReplyTime;
 
 pub(in crate::control::udp_endpoint) enum SourceReplyTarget<T = Arc<UdpEndpoint>> {
@@ -37,6 +41,27 @@ impl SourceScope {
 }
 
 impl UdpEndpointPool {
+    // A receiver may have prefetched while this tombstone (or another owner)
+    // occupied the key. Invalidate before the shard admits foreign replies.
+    #[cfg(packet_datapath)]
+    pub(in crate::control::udp_endpoint) fn fence_replies(&self, key: EndpointKey) {
+        let peer = SocketAddr::new(key.dst_ip(), key.dst_port);
+        for owner in self.sources.iter() {
+            if owner.native_peer() && owner.scope.reply_key(peer) == key {
+                owner.binding_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn foreign_socket(
+        &self,
+        owner: &SourceOwner,
+        peer: SocketAddr,
+    ) -> io::Result<Arc<ReplySocket>> {
+        self.foreign_replies
+            .get(owner.scope.domain, peer, owner.packet_source.as_ref())
+    }
+
     /// One lookup admits a synchronous run to a live, attached view. After suspension,
     /// the remaining suffix must revalidate against that same endpoint.
     pub(in crate::control::udp_endpoint) fn classify_source_reply(
@@ -225,6 +250,8 @@ fn delivery_failed(endpoint: &UdpEndpoint, error: &io::Error) -> bool {
     if is_auxiliary_retirement(error) {
         return false;
     }
+    #[cfg(test)]
+    RUN_EVENTS.with(|e| e[1].set(e[1].get() + 1));
     endpoint.drop_reply("client_delivery_failed", "client_send_failed");
     debug!(%error, "UDP source reply delivery failed");
     true
@@ -606,11 +633,7 @@ pub(super) async fn deliver_source_reply_batch(
             if peer.is_ipv4() != owner.scope.client.is_ipv4() {
                 return SourceReplyDisposition::Drop;
             }
-            let socket = match pool.foreign_replies.get(
-                owner.scope.domain,
-                peer,
-                owner.packet_source.as_ref(),
-            ) {
+            let socket = match pool.foreign_socket(owner, peer) {
                 Ok(socket) => socket,
                 Err(error) if is_auxiliary_retirement(&error) => {
                     return SourceReplyDisposition::Drop;
@@ -644,5 +667,141 @@ pub(super) async fn deliver_source_reply_batch(
             disposition
         }
         SourceReplyTarget::Drop => SourceReplyDisposition::Drop,
+    }
+}
+
+#[cfg(packet_datapath)]
+pub(in crate::control::udp_endpoint) type ReplyId = SourceReplyTarget<u64>;
+impl UdpEndpointPool {
+    pub(in crate::control::udp_endpoint) fn reply_id<T>(
+        &self,
+        owner: &SourceOwner,
+        peer: SocketAddr,
+        rx_seq: u64,
+        identity: impl FnOnce(&Arc<UdpEndpoint>) -> T,
+    ) -> SourceReplyTarget<T> {
+        use SourceReplyTarget::*;
+        match self.classify_source_reply(owner, peer) {
+            Flow(ep) if ep.source_view().id() <= rx_seq => {
+                owner.valid_rx.store(true, Ordering::Release);
+                ep.reply_received();
+                Flow(identity(&ep))
+            }
+            Foreign if owner.binding_seq.load(Ordering::Acquire) <= rx_seq => Foreign,
+            _ => Drop,
+        }
+    }
+}
+
+#[cfg(packet_datapath)]
+pub(in crate::control::udp_endpoint) struct DeliveryRun {
+    pub deadline: Instant,
+    pub remaining: usize,
+    guard: Option<Delivery>,
+}
+
+#[cfg(packet_datapath)]
+impl SourceReplyLease {
+    pub(in crate::control::udp_endpoint) fn discard_run(
+        &self,
+        peer: SocketAddr,
+        target: &ReplyId,
+        timed_out: bool,
+    ) -> bool {
+        use SourceReplyTarget::*;
+        let (pool, owner) = (&self.pool, &self.owner);
+        match (target, pool.classify_source_reply(owner, peer)) {
+            (Flow(id), Flow(ep)) if *id == ep.source_view().id() => {
+                if !timed_out {
+                    return false;
+                }
+                delivery_failed(&ep, &io::ErrorKind::TimedOut.into());
+            }
+            (Foreign, Foreign) if timed_out => (),
+            (Foreign, Foreign) => return false,
+            _ => return true,
+        }
+        owner.note_reply();
+        true
+    }
+    pub(in crate::control::udp_endpoint) fn publish(
+        &self,
+        peer: SocketAddr,
+        target: &ReplyId,
+        parts: &[&[u8]],
+        (tun, waker): (&mut TunReplyCtx<'_>, &Waker),
+        pending: &mut Option<DeliveryRun>,
+        now: Instant,
+    ) -> (usize, bool) {
+        use SourceReplyTarget::*;
+        let (owner, pool) = (&self.owner, &self.pool);
+        let client = owner.scope.client;
+        // Only the head run can own a delivery. Never pin a different view behind it.
+        let mut run = pending.take().unwrap_or(DeliveryRun {
+            deadline: now + TRANSPORT_SEND_TIMEOUT,
+            remaining: parts.len(),
+            guard: None,
+        });
+        let skip = (parts.len(), false);
+        let mismatch = owner.scope.reply.source(peer).is_ipv4() != client.is_ipv4();
+        let (_foreign, socket);
+        let current = pool.classify_source_reply(owner, peer);
+        let (reply, endpoint) = match (target, &current) {
+            (Flow(id), Flow(ep)) if *id == ep.source_view().id() => {
+                if mismatch {
+                    ep.drop_reply("reply_family_mismatch", "reply_family_mismatch");
+                    return skip;
+                }
+                if pool.bare_idle.is_some() && run.guard.is_none() {
+                    let Ok(d) = ep.begin_delivery() else {
+                        return skip;
+                    };
+                    run.guard = Some(d);
+                }
+                (ep.source_reply_socket(), Some(ep))
+            }
+            (Foreign, Foreign) if !mismatch => {
+                socket = match pool.foreign_socket(owner, peer) {
+                    Ok(s) => s,
+                    Err(e) if is_auxiliary_retirement(&e) => return skip,
+                    Err(_) => {
+                        owner.note_reply();
+                        return (1, true);
+                    }
+                };
+                let Some(g) = pool.admit_foreign_source_reply(owner, peer) else {
+                    return skip;
+                };
+                _foreign = g;
+                (&socket, None)
+            }
+            _ => return skip,
+        };
+        let ReplySocketFd::Packet(sender) = &reply.socket else {
+            return skip;
+        };
+        let batch = tun.send_cpu_batch(sender, client, parts, waker);
+        let n = batch.accepted;
+        if n != 0 {
+            let bytes = parts[..n].iter().map(|p| p.len()).sum();
+            if let Some(ep) = endpoint {
+                record_delivered(ep, n, bytes);
+            } else {
+                if let Some(tracker) = owner.state.lock().foreign_tracker() {
+                    tracker.add_bytes(0, bytes as u64);
+                }
+                owner.report_available(monotonic_nanos());
+            }
+        }
+        if let Some(e) = &batch.error {
+            if let Some(ep) = endpoint {
+                delivery_failed(ep, e);
+            }
+            owner.note_reply();
+            return (parts.len(), true);
+        }
+        run.remaining -= n;
+        *pending = (run.remaining != 0).then_some(run);
+        (n, n != 0)
     }
 }

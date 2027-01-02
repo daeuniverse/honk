@@ -166,30 +166,28 @@ impl ControlPlaneHandle {
                     } else {
                         evidence.clone()
                     };
-                    return udp_pool
-                        .prepare_source(
-                            scope,
-                            registry,
-                            generation,
-                            runtime,
-                            client_addr,
-                            path,
-                            target_is_domain.then_some(original_dst),
-                            original_dst,
-                            domain,
-                            connect_timeout,
-                            Arc::clone(&self.alive_set),
-                            Arc::clone(stats),
-                            scheduler_ipver,
-                            cold,
-                            packet_source.clone(),
-                        )
-                        .await
-                        .map(|source| {
-                            PreparedEndpointTransport::Source(
-                                source.with_evidence(creator_evidence),
-                            )
-                        });
+                    // Keep the protocol handshake state out of the enclosing candidate race.
+                    return Box::pin(udp_pool.prepare_source(
+                        scope,
+                        registry,
+                        generation,
+                        runtime,
+                        client_addr,
+                        path,
+                        target_is_domain.then_some(original_dst),
+                        original_dst,
+                        domain,
+                        connect_timeout,
+                        Arc::clone(&self.alive_set),
+                        Arc::clone(stats),
+                        scheduler_ipver,
+                        cold,
+                        packet_source.clone(),
+                    ))
+                    .await
+                    .map(|source| {
+                        PreparedEndpointTransport::Source(source.with_evidence(creator_evidence))
+                    });
                 }
                 #[cfg(packet_datapath)]
                 if plain_numeric

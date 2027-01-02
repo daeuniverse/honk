@@ -22,6 +22,11 @@ pub(super) struct ForeignReplySockets {
 }
 
 impl ForeignReplySockets {
+    #[cfg(packet_datapath)]
+    pub(super) fn packet_only(&self) -> bool {
+        !self.factory.uses_fd()
+    }
+
     pub(super) fn new(capacity_limit: usize, factory: Arc<dyn UdpReplySocketFactory>) -> Self {
         Self {
             factory,
