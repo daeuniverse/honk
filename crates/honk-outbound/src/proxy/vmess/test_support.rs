@@ -1,6 +1,7 @@
 use super::Session;
 use super::{AsyncReadWrite, BodyChunks, CHUNK_MAX_LEN, GCM_TAG_LEN, VmessStream};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use futures_util::FutureExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 pub(super) fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -38,7 +39,8 @@ impl UploadPeer {
     pub(in crate::proxy) fn start(carrier: Box<dyn AsyncReadWrite>) -> (impl AsyncReadWrite, Self) {
         let session = fixed_session();
         let peer = Self(BodyChunks::new(&session.req_key, &session.req_iv).unwrap());
-        let stream = VmessStream::start(carrier, Self::header(), session).unwrap();
+        let mut stream = VmessStream::start(carrier, Self::header(), session).unwrap();
+        stream.flush().now_or_never().unwrap().unwrap();
         (stream, peer)
     }
 
@@ -50,5 +52,28 @@ impl UploadPeer {
         wire.read_exact(&mut len).await.unwrap();
         let length = self.0.decode_len(len) as usize;
         self.0.open_chunk(wire, length).await.unwrap()
+    }
+}
+
+impl BodyChunks {
+    pub(super) fn seal_chunk(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut wire = vec![0; 2];
+        wire.extend_from_slice(data);
+        self.seal(&mut wire)?;
+        Ok(wire)
+    }
+    pub(super) fn decode_len(&mut self, encoded: [u8; 2]) -> u16 {
+        self.size.decode_len(encoded)
+    }
+    pub(super) async fn open_chunk(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        len: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data).await?;
+        self.open(&mut data)?;
+        data.truncate(len - GCM_TAG_LEN);
+        Ok(data)
     }
 }

@@ -3,6 +3,7 @@ use super::*;
 use futures_util::FutureExt;
 use std::io;
 use std::sync::atomic::Ordering;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Byte-level regression vectors produced by running the actual
 // Xray-core/sing-vmess Go code (aead/kdf.go, aead/authid.go,
@@ -93,19 +94,113 @@ async fn test_response_decode_vectors() {
     wire.extend_from_slice(&hex(RCHUNK0));
     wire.extend_from_slice(&hex(RCHUNK1));
 
-    let mut cursor: &[u8] = &wire;
-    read_response_header(&mut cursor, &session).await.unwrap();
-
-    let mut body = BodyChunks::new(&session.resp_key, &session.resp_iv).unwrap();
     let mut out = Vec::new();
-    for _ in 0..2 {
-        let mut len_buf = [0u8; 2];
-        cursor.read_exact(&mut len_buf).await.unwrap();
-        let chunk_len = body.decode_len(len_buf) as usize;
-        out.extend(body.open_chunk(&mut cursor, chunk_len).await.unwrap());
-    }
+    response_stream(wire, session)
+        .read_to_end(&mut out)
+        .await
+        .unwrap();
     assert_eq!(out, b"HTTP/1.1 200 OKHTTP/1.1 200 OK");
-    assert!(cursor.is_empty());
+}
+
+fn response_stream(wire: Vec<u8>, session: Session) -> VmessStream {
+    let carrier = tokio::io::join(io::Cursor::new(wire), tokio::io::sink());
+    VmessStream::start(Box::new(carrier), vec![1], session).unwrap()
+}
+
+#[tokio::test]
+async fn shared_wake_header_survives_writer_cancellation() {
+    let (mut peer, tx) = tokio::io::simplex(1);
+    let reply = hex(&format!("{RESP_HEADER_WIRE}{RCHUNK0}"));
+    let carrier = tokio::io::join(io::Cursor::new(reply), tx);
+    let stream = VmessStream::start(Box::new(carrier), vec![1, 2], fixed_session()).unwrap();
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (count, waker) = crate::test_support::counting_waker();
+    let mut read = std::pin::pin!(rd.read_u8());
+    let mut cx = Context::from_waker(&waker);
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(wr.flush().now_or_never().is_none());
+    drop(wr);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.read_u8().await.unwrap(), 1);
+    assert!(count.load(Ordering::SeqCst) > 0, "reader stranded");
+    assert_eq!(read.now_or_never().unwrap().unwrap(), b'H');
+}
+
+#[tokio::test]
+async fn shared_wake_verify_survives_reader_cancellation() {
+    let (rx, mut peer) = tokio::io::simplex(128);
+    let carrier = tokio::io::join(rx, tokio::io::sink());
+    let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
+    s.flush().await.unwrap();
+    let mut body = BodyChunks::new(&s.session.resp_key, &s.session.resp_iv).unwrap();
+    let tag = body.seal_chunk(&[]).unwrap();
+    peer.write_all(&hex(RESP_HEADER_WIRE)).await.unwrap();
+    peer.write_all(&tag[..2]).await.unwrap();
+    s.upload = Upload::Verify;
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let (count, waker) = crate::test_support::counting_waker();
+    let mut close = std::pin::pin!(wr.shutdown());
+    let mut cx = Context::from_waker(&waker);
+    assert!(close.as_mut().poll(&mut cx).is_pending());
+    assert!(rd.read_u8().now_or_never().is_none());
+    drop(rd);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    peer.write_all(&tag[2..]).await.unwrap();
+    assert!(count.load(Ordering::SeqCst) > 0, "shutdown stranded");
+    close.now_or_never().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn terminal_wake_shutdown_error_reaches_parked_reader() {
+    let (rx, mut peer) = tokio::io::simplex(8);
+    let carrier = tokio::io::join(rx, io::Cursor::new(vec![0u8; 1].into_boxed_slice()));
+    let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
+    s.flush().await.unwrap();
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let (count, waker) = crate::test_support::counting_waker();
+    let mut read = std::pin::pin!(rd.read_u8());
+    let mut cx = Context::from_waker(&waker);
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let kind = wr.shutdown().await.unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::WriteZero);
+    drop(wr);
+    assert!(count.load(Ordering::SeqCst) > 0, "reader stranded");
+    peer.write_u8(1).await.unwrap();
+    assert_eq!(read.await.unwrap_err().kind(), kind);
+}
+
+#[tokio::test]
+async fn terminal_wake_read_error_reaches_parked_flush() {
+    let (_peer, tx) = tokio::io::simplex(1);
+    let carrier = tokio::io::join(io::Cursor::new(vec![0; 18]), tokio::io::BufWriter::new(tx));
+    let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
+    s.write_all(b"x").await.unwrap();
+    assert!(s.wire.capacity() >= CHUNK_MAX_LEN);
+    assert!(s.flush().now_or_never().is_none());
+    assert_eq!(s.wire.capacity(), 0);
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let (count, waker) = crate::test_support::counting_waker();
+    let mut flush = std::pin::pin!(wr.flush());
+    let mut cx = Context::from_waker(&waker);
+    assert!(flush.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let kind = rd.read_u8().await.unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::InvalidData);
+    drop(rd);
+    assert!(count.load(Ordering::SeqCst) > 0, "flush stranded");
+    assert_eq!(flush.await.unwrap_err().kind(), kind);
+}
+
+#[tokio::test]
+async fn shutdown_seal_failure_is_sticky() {
+    let mut s = response_stream(vec![], fixed_session());
+    s.flush().await.unwrap();
+    s.request.next = None;
+    s.received = 1;
+    let error = s.shutdown().await.unwrap_err();
+    assert!(s.wire.is_empty() && s.received == 0);
+    assert_eq!(s.flush().await.unwrap_err().kind(), error.kind());
 }
 
 /// The same wire bytes with a tampered response-header byte must fail
@@ -117,23 +212,20 @@ async fn test_response_header_mismatch_fails() {
         ..fixed_session()
     };
     let wire = hex(RESP_HEADER_WIRE);
-    let mut cursor: &[u8] = &wire;
-    assert!(read_response_header(&mut cursor, &session).await.is_err());
+    assert!(response_stream(wire, session).read_u8().await.is_err());
 }
 
 #[tokio::test]
 async fn a_truncated_vmess_response_does_not_identify_a_tunneled_group_hop() {
     let complete = hex(RESP_HEADER_WIRE);
     for routed_carrier in [false, true] {
-        let session = Session {
-            ambiguous_header_io: routed_carrier,
-            ..fixed_session()
-        };
         for end in [1, complete.len() - 1] {
-            let mut partial = &complete[..end];
-            let error = read_response_header(&mut partial, &session)
-                .await
-                .unwrap_err();
+            let session = Session {
+                ambiguous_header_io: routed_carrier,
+                ..fixed_session()
+            };
+            let mut stream = response_stream(complete[..end].to_vec(), session);
+            let error = anyhow::Error::new(stream.read_u8().await.unwrap_err());
             let cause = error.root_cause().downcast_ref::<io::Error>().unwrap();
             assert_eq!(cause.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(crate::proxy::node_failure(&error), !routed_carrier);
@@ -180,17 +272,18 @@ async fn dropping_vmess_stream_closes_physical_transport() {
     let (physical, mut peer) = tokio::io::duplex(4096);
     let uuid = uuid::Uuid::parse_str(UUID).unwrap();
     let target = "93.184.216.34:53".parse().unwrap();
-    let stream =
+    let mut stream =
         VmessHandler::perform_handshake(uuid.as_bytes(), Box::new(physical), target, None, false)
             .unwrap();
 
+    stream.stream.flush().await.unwrap();
     let mut first = [0];
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
         peer.read_exact(&mut first),
     )
     .await
-    .expect("VMess relay must write its request header")
+    .expect("VMess flush must write its request header")
     .unwrap();
     drop(stream);
 
@@ -209,13 +302,11 @@ struct RecordedUpload {
     wire: Vec<u8>,
     delivered: usize,
     flushes: usize,
+    marked: Vec<bool>,
 }
 
 #[derive(Debug)]
-struct RecordingTransport(
-    Arc<parking_lot::Mutex<RecordedUpload>>,
-    Arc<tokio::sync::Notify>,
-);
+struct RecordingTransport(Arc<parking_lot::Mutex<RecordedUpload>>);
 
 impl AsyncRead for RecordingTransport {
     fn poll_read(
@@ -233,7 +324,9 @@ impl AsyncWrite for RecordingTransport {
         _: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.0.lock().wire.extend_from_slice(bytes);
+        let mut log = self.0.lock();
+        log.marked.push(relay_upload::is_terminator());
+        log.wire.extend_from_slice(bytes);
         Poll::Ready(Ok(bytes.len()))
     }
 
@@ -241,7 +334,7 @@ impl AsyncWrite for RecordingTransport {
         let mut recording = self.0.lock();
         recording.delivered = recording.wire.len();
         recording.flushes += 1;
-        self.1.notify_one();
+        recording.marked.push(relay_upload::is_terminator());
         Poll::Ready(Ok(()))
     }
 
@@ -251,57 +344,31 @@ impl AsyncWrite for RecordingTransport {
 }
 
 #[tokio::test]
-async fn upload_batches_a_queued_burst_and_flushes_when_input_goes_idle() {
+async fn short_writes_reuse_scratch_until_explicit_flush() {
     const WRITES: usize = 64;
     const WRITE_SIZE: usize = 8192;
     let payload = vec![0xa5; WRITES * WRITE_SIZE];
-    let (mut client, mut relay_client) = tokio::io::duplex(payload.len());
-    for write in payload.as_chunks::<WRITE_SIZE>().0 {
-        client.write_all(write).await.unwrap();
-    }
     let recording = Arc::new(parking_lot::Mutex::new(RecordedUpload::default()));
-    let changed = Arc::new(tokio::sync::Notify::new());
-    let transport = RecordingTransport(recording.clone(), changed.clone());
     let header = b"request-header";
-    let relay = tokio::spawn(async move {
-        relay::run(
-            Box::new(transport),
-            &mut relay_client,
-            (header.to_vec(), fixed_session()),
-            &super::super::transport::relay_upload::pipe().1,
-            &mut None,
-            &mut Vec::new(),
-            None,
-        )
-        .await
-    });
-    let wire_length =
-        header.len() + payload.len() + payload.len().div_ceil(CHUNK_MAX_LEN) * (2 + GCM_TAG_LEN);
-    let wait_for_delivery = |length| {
-        let recording = recording.clone();
-        let changed = changed.clone();
-        async move {
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                loop {
-                    let notified = changed.notified();
-                    if recording.lock().delivered >= length {
-                        break;
-                    }
-                    notified.await;
-                }
-            })
-            .await
-            .expect("idle VMess producer did not flush its upload");
-        }
-    };
-    wait_for_delivery(wire_length).await;
-    let idle_flushes = {
+    let transport = RecordingTransport(recording.clone());
+    let mut client =
+        VmessStream::start(Box::new(transport), header.to_vec(), fixed_session()).unwrap();
+    assert_eq!((client.wire.capacity(), client.recv.capacity()), (0, 0));
+    assert!(client.read_u8().now_or_never().is_none());
+    assert_eq!(recording.lock().delivered, header.len());
+    assert_eq!((client.wire.capacity(), client.recv.capacity()), (0, 0));
+    for chunk in payload.chunks(WRITE_SIZE) {
+        assert_eq!(client.write(chunk).await.unwrap(), WRITE_SIZE);
+    }
+    assert_eq!(recording.lock().flushes, 1);
+    assert!(client.wire.capacity() >= CHUNK_MAX_LEN);
+    client.flush().await.unwrap();
+    assert_eq!(client.wire.capacity(), 0);
+    let wire_length = header.len() + payload.len() + WRITES * (2 + GCM_TAG_LEN);
+    assert_eq!(recording.lock().delivered, wire_length);
+    {
         let recording = recording.lock();
-        assert!(
-            recording.flushes < WRITES / 4,
-            "queued burst flushed {} times",
-            recording.flushes
-        );
+        assert_eq!(recording.flushes, 2);
         assert_eq!(&recording.wire[..header.len()], header);
         let mut body = BodyChunks::new(&fixed_session().req_key, &fixed_session().req_iv).unwrap();
         let mut wire = &recording.wire[header.len()..recording.delivered];
@@ -317,62 +384,24 @@ async fn upload_batches_a_queued_burst_and_flushes_when_input_goes_idle() {
             );
         }
         assert_eq!(decoded, payload);
-        recording.flushes
-    };
+    }
     client.shutdown().await.unwrap();
-    wait_for_delivery(wire_length + 2 + GCM_TAG_LEN).await;
-    assert!(
-        recording.lock().flushes > idle_flushes,
-        "upload terminator was not flushed"
-    );
-    relay.abort();
-    assert!(relay.await.unwrap_err().is_cancelled());
+    assert_eq!(recording.lock().delivered, wire_length + 2 + GCM_TAG_LEN);
+    assert_eq!(recording.lock().flushes, 3);
 }
 
 #[tokio::test]
-async fn runtime_shutdown_joins_vmess_relay_with_live_stream() -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = listener.local_addr()?;
-    let physical = TcpStream::connect(endpoint).await?;
-    let (mut peer, _) = listener.accept().await?;
-    let node = vmess_at(endpoint, false);
-    let (registry, _) = crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
-        std::slice::from_ref(&node),
-        1,
-        1,
-        1,
-        true,
-        None,
-    )?;
-    let runtime = registry.get(&node.id).unwrap();
-    let uuid = uuid::Uuid::parse_str(UUID)?;
-    let target = "192.0.2.1:80".parse()?;
-    let stream = runtime
-        .scope_tasks(async {
-            VmessHandler::perform_handshake(
-                uuid.as_bytes(),
-                Box::new(physical),
-                target,
-                None,
-                false,
-            )
-        })
-        .await?;
-    let mut first = [0];
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        peer.read_exact(&mut first),
-    )
-    .await??;
-    tokio::time::timeout(std::time::Duration::from_secs(1), registry.shutdown()).await?;
-    let mut remaining_header = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        peer.read_to_end(&mut remaining_header),
-    )
-    .await??;
-    drop(stream);
-    Ok(())
+async fn nested_vmess_marks_only_termination_records() {
+    let log = Arc::new(parking_lot::Mutex::new(RecordedUpload::default()));
+    let wrap = |carrier| VmessStream::start(carrier, vec![1], fixed_session()).unwrap();
+    let inner = wrap(Box::new(RecordingTransport(log.clone())));
+    let mut app = wrap(Box::new(inner));
+    app.write_all(b"normal").await.unwrap();
+    app.flush().await.unwrap();
+    assert!(log.lock().marked.iter().all(|v| !v));
+    log.lock().marked.clear();
+    app.shutdown().await.unwrap();
+    assert!(log.lock().marked.starts_with(&[true, true]));
 }
 
 /// End-to-end over the WebSocket transport: a mock server parses the
@@ -419,11 +448,12 @@ async fn test_vmess_dial_over_ws_handshake() {
     ws.ws_path = Some("/vmess".into());
     node.id = node.derive_id();
     let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
-    let _ps = VmessHandler::new()
+    let mut ps = VmessHandler::new()
         .dial(&node, target, None, std::time::Duration::from_secs(3))
         .await
         .unwrap();
 
+    ps.stream.flush().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -442,6 +472,7 @@ async fn rejected_response_header_surfaces_as_stream_error() {
         VmessHandler::perform_handshake(uuid.as_bytes(), Box::new(physical), target, None, false)
             .unwrap();
 
+    stream.stream.flush().await.unwrap();
     let mut first = [0];
     peer.read_exact(&mut first).await.unwrap();
     // 18 bytes: a full sealed length that does not authenticate.
@@ -524,6 +555,7 @@ async fn response_header_eof_and_transport_failures_keep_scope_and_cause() {
             VmessHandler::perform_handshake(uuid.as_bytes(), physical, target, None, false)
                 .unwrap();
 
+        stream.stream.flush().await.unwrap();
         peer.read_exact(&mut [0]).await.unwrap();
         peer.write_all(&[0x5a; 3][..prefix_len]).await.unwrap();
         // Leave the request side open so only the response read can fail.
@@ -629,6 +661,9 @@ async fn response_chunk_length_preserves_typed_carrier_failures_after_payload() 
             let mut received = [0; b"HTTP/1.1 200 OK".len()];
             stream.read_exact(&mut received).await.unwrap();
             assert_eq!(&received, payload);
+            assert!(stream.recv.capacity() > 0);
+            assert!(stream.read_u8().now_or_never().is_none());
+            assert_eq!(stream.recv.capacity(), 0);
 
             if terminal_chunk {
                 peer.write_all(&body.seal_chunk(b"").unwrap())
@@ -654,6 +689,7 @@ async fn response_chunk_length_preserves_typed_carrier_failures_after_payload() 
                 let mut upload = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
                 expected.extend(upload.seal_chunk(&[]).unwrap());
                 let mut sent = Vec::new();
+                drop(stream);
                 peer.read_to_end(&mut sent).await.unwrap();
                 assert_eq!(sent, expected);
             }
@@ -661,52 +697,6 @@ async fn response_chunk_length_preserves_typed_carrier_failures_after_payload() 
         .await
         .expect("VMess payload and terminal read must settle");
     }
-}
-
-#[tokio::test]
-async fn deferred_request_observation_follows_relay_write_not_stream_construction() {
-    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
-    let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let captured = std::sync::Arc::clone(&events);
-    let observer = FlowObserver::new(
-        FlowContext {
-            flow_id: uuid::Uuid::new_v4(),
-            generation: 11,
-            attempt_id: Some(uuid::Uuid::new_v4()),
-            lookup_id: None,
-            dns_purpose: "proxy_server",
-        },
-        std::sync::Arc::new(move |_, event| captured.lock().push(event)),
-    );
-    let (physical, mut peer) = tokio::io::duplex(4096);
-    let uuid = uuid::Uuid::parse_str(UUID).unwrap();
-    let stream = observer
-        .scope(async {
-            VmessHandler::perform_handshake(
-                uuid.as_bytes(),
-                Box::new(physical),
-                "127.0.0.1:80".parse().unwrap(),
-                None,
-                false,
-            )
-            .unwrap()
-        })
-        .await;
-    assert!(
-        events.lock().is_empty(),
-        "constructing a deferred relay has sent nothing"
-    );
-    let mut first = [0];
-    peer.read_exact(&mut first).await.unwrap();
-    assert!(matches!(
-        events.lock().as_slice(),
-        [FlowEvent::Milestone {
-            milestone: crate::runtime::flow_observation::Milestone::TargetRequestSent
-        }]
-    ));
-    drop(stream);
-    let mut remaining = Vec::new();
-    peer.read_to_end(&mut remaining).await.unwrap();
 }
 
 async fn read_request_header(wire: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
@@ -1042,3 +1032,42 @@ async fn three_hop_vmess_attributes_a_bad_header_but_not_a_socks_carrier_reset()
 
 mod vmess_uot;
 mod websocket;
+
+#[tokio::test]
+async fn runtime_shutdown_has_no_vmess_task_to_join() -> anyhow::Result<()> {
+    let owner = Arc::new(crate::runtime::TaskOwner::production());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let physical = TcpStream::connect(listener.local_addr()?).await?;
+    let (mut peer, _) = listener.accept().await?;
+    let mut stream = owner
+        .scope(async { VmessStream::start(Box::new(physical), vec![1], fixed_session()) })
+        .await?;
+    stream.flush().await?;
+    assert_eq!(peer.read_u8().await?, 1);
+    owner.close().await;
+    // The caller, not an owned background task, now holds the carrier.
+    drop(stream);
+    assert_eq!(peer.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_request_observation_follows_header_flush_not_stream_construction()
+-> anyhow::Result<()> {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone::TargetRequestSent;
+    let (observer, events) = observed();
+    let (wire, mut peer) = tokio::io::duplex(4096);
+    let uuid = uuid::Uuid::parse_str(UUID)?;
+    let dst = "127.0.0.1:80".parse()?;
+    let mut stream = observer.sync_scope(|| {
+        VmessHandler::perform_handshake(uuid.as_bytes(), Box::new(wire), dst, None, false)
+    })?;
+    assert!(events.lock().is_empty());
+    stream.stream.flush().await?;
+    peer.read_u8().await?;
+    assert_eq!(milestones(&events.lock(), TargetRequestSent), 1);
+    drop(stream);
+    peer.read_to_end(&mut Vec::new()).await?;
+    Ok(())
+}

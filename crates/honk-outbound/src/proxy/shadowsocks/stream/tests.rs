@@ -58,6 +58,33 @@ fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut 
 }
 
 #[tokio::test]
+async fn idle_batches_release_and_ready_batches_reuse() {
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let (mut stream, mut peer) = wire_stream(cipher());
+    let capacities =
+        |s: &SsStream<Box<dyn AsyncReadWrite>>| (s.send_buf.capacity(), s.recv_buf.capacity());
+    assert_eq!(capacities(&stream), (0, 0));
+    let mut nonce = [0; 12];
+    let mut warm = None;
+    for _ in 0..4 {
+        let mut wire = Vec::new();
+        record(&cipher(), &mut nonce, b"payload", &mut wire);
+        record(&cipher(), &mut nonce, b"tail", &mut wire);
+        peer.write_all(&wire).await.unwrap();
+        stream.write_all(b"payload").await.unwrap();
+        assert_eq!(stream.read(&mut [0; 42]).await.unwrap(), 7);
+        assert_eq!(stream.carry, 1);
+        stream.read_exact(&mut [0; 4]).await.unwrap();
+        assert_eq!(capacities(&stream), (SEND_BUF_CAP, RECV_BUF_CAP));
+        let pointers = (stream.send_buf.as_ptr(), stream.recv_buf.as_ptr());
+        assert_eq!(*warm.get_or_insert(pointers), pointers);
+    }
+    stream.flush().await.unwrap();
+    assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut [0]))).is_pending());
+    assert_eq!(capacities(&stream), (0, 0));
+}
+
+#[tokio::test]
 async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
     use crate::proxy::shadowsocks::aead2022::Ss2022Method;
 
@@ -407,11 +434,15 @@ async fn authenticated_stream_corruption_is_a_node_failure() {
     let master = ShadowsocksHandler::master_key(PASSWORD, conf.key_len);
     let (send, recv) = ciphers(&master, &[7; 16], &[9; 16]);
     let mut stream = legacy_stream(client, send, recv);
+    stream.prefill_plaintext(b"x");
+    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+    assert_eq!(stream.recv_buf.capacity(), RECV_BUF_CAP);
     peer.write_all(&[0; 18]).await.unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut [0; 1]))
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut [0; 18]))
         .await
         .unwrap()
         .unwrap_err();
+    assert_eq!(stream.recv_buf.capacity(), 0);
     assert_eq!(
         crate::group::ScoreOutcome::from_io_error(&error),
         crate::group::ScoreOutcome::NodeFailure
@@ -614,7 +645,9 @@ async fn truncated_tail_is_unexpected_eof() {
     let s2c = AeadCipher::new(METHOD, &sub).unwrap();
     let mut nonce = vec![0u8; 12];
     seal_chunks_into(&s2c, &mut nonce, b"hello-tail", &mut sealed).unwrap();
-    stream.recv_buf[..sealed.len() / 2].copy_from_slice(&sealed[..sealed.len() / 2]);
+    stream
+        .recv_buf
+        .extend_from_slice(&sealed[..sealed.len() / 2]);
     stream.carry = sealed.len() / 2;
     let mut buf = [0u8; 64];
     let err = stream

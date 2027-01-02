@@ -277,6 +277,18 @@ async fn stream_carrier<'a>(
     Ok(carrier)
 }
 
+impl<T: ?Sized + PacketTransport + 'static> PreparedUdpTransport<T> {
+    fn guard_hops(self, path: &RouteRuntime, used: usize) -> Self {
+        let live = path.hop_liveness(used);
+        Self::new(async move {
+            anyhow::ensure!(live(), PacketRejection::Cancelled);
+            let result = self.commit().await;
+            anyhow::ensure!(live(), PacketRejection::Cancelled);
+            result
+        })
+    }
+}
+
 /// Dials a chain through the hop runtimes of its own generation, using the
 /// same handler instances the registry dispatches to.
 pub struct ChainHandler {
@@ -629,6 +641,7 @@ impl ChainHandler {
             },
         )
         .await
+        .map(|p| p.guard_hops(path, handlers.len()))
     }
 
     pub(super) fn udp_terminal<'a>(
@@ -811,7 +824,8 @@ impl ChainHandler {
                 Self::located_failure(DialPurpose::Udp(speculative), index, node, error)
             })?;
             Ok(project(codec.attach(carrier, index, native_udp)))
-        }))
+        })
+        .guard_hops(path, handlers.len()))
     }
 
     /// One deadline covers the whole chain, the caller's per-candidate bound;
@@ -928,7 +942,8 @@ impl SharedSourceOutbound for ChainHandler {
         speculative: bool,
         _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        let hops = runtime.chain_hops();
+        let path = runtime.chain_path()?;
+        let hops = path.hops();
         let (index, handlers) = self.udp_handlers(hops, true)?;
         let exit = &hops.last().unwrap().node;
         let handlers = &handlers[..=index];
@@ -938,7 +953,7 @@ impl SharedSourceOutbound for ChainHandler {
         if exit.protocol() == NodeProtocol::SS {
             return self
                 .prepare_ss_exit(
-                    runtime.chain_path()?,
+                    path,
                     handlers,
                     (target, target_domain),
                     connect_timeout,
@@ -948,7 +963,7 @@ impl SharedSourceOutbound for ChainHandler {
                 .await;
         }
         self.dial_chain(
-            runtime.chain_path()?,
+            path,
             handlers,
             connect_timeout,
             DialPurpose::Udp(speculative),
@@ -964,6 +979,7 @@ impl SharedSourceOutbound for ChainHandler {
             },
         )
         .await
+        .map(|p| p.guard_hops(path, handlers.len()))
     }
 }
 

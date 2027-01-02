@@ -14,11 +14,11 @@ pub(in crate::proxy) fn scope<F: Future>(future: F) -> impl Future<Output = F::O
     TERMINATOR.scope(true, future)
 }
 
-pub(super) fn is_terminator() -> bool {
+pub(in crate::proxy) fn is_terminator() -> bool {
     TERMINATOR.try_with(|marked| *marked).unwrap_or(false)
 }
 
-pub(super) fn drive<T>(marked: bool, poll: impl FnOnce() -> T) -> T {
+pub(in crate::proxy) fn drive<T>(marked: bool, poll: impl FnOnce() -> T) -> T {
     TERMINATOR.sync_scope(marked, poll)
 }
 

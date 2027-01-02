@@ -108,71 +108,45 @@ impl<T: SsTransport> SsStream<T> {
         recv_cipher: AeadCipher,
         recv_nonce: Vec<u8>,
     ) -> Self {
-        let (read_half, write_half, pressure) = inner.into_parts();
-        Self {
-            write_half,
-            pressure,
-            peer_authenticated: true,
-            read_half: Some(read_half),
-            send_cipher,
-            send_nonce,
-            send_buf: Vec::with_capacity(SEND_BUF_CAP),
-            send_off: 0,
-            recv_cipher: Some(recv_cipher),
-            recv_nonce,
-            recv_prologue: None,
-            recv_pending_len: None,
-            recv_err: None,
-            recv_buf: vec![0u8; RECV_BUF_CAP],
-            plain_start: 0,
-            plain_end: 0,
-            carry_start: 0,
-            carry: 0,
-        }
+        let (read, write, pressure) = inner.into_parts();
+        let mut stream = Self::initial(write, pressure, send_cipher, send_nonce);
+        stream.read_half = Some(read);
+        stream.recv_cipher = Some(recv_cipher);
+        stream.recv_nonce = recv_nonce;
+        stream.peer_authenticated = true;
+        stream
     }
 
-    /// 2022 constructor: the response prologue is deferred to the read
-    /// path (see [`PrologueFuture`]).
     pub(crate) fn new_2022(
         inner: T,
         send_cipher: AeadCipher,
         send_nonce: Vec<u8>,
         prologue: Ss2022Prologue,
     ) -> Self {
-        let (read_half, write_half, pressure) = inner.into_parts();
-        let recv_prologue: PrologueFuture<T::Read> = Box::pin(prologue.run(read_half));
-        Self {
-            write_half,
-            pressure,
-            peer_authenticated: false,
-            read_half: None,
-            send_cipher,
-            send_nonce,
-            send_buf: Vec::with_capacity(SEND_BUF_CAP),
-            send_off: 0,
-            recv_cipher: None,
-            recv_nonce: vec![0u8; 12],
-            recv_prologue: Some(recv_prologue),
-            recv_pending_len: None,
-            recv_err: None,
-            recv_buf: vec![0u8; RECV_BUF_CAP],
-            plain_start: 0,
-            plain_end: 0,
-            carry_start: 0,
-            carry: 0,
-        }
+        let (read, write, pressure) = inner.into_parts();
+        let mut stream = Self::initial(write, pressure, send_cipher, send_nonce);
+        stream.recv_prologue = Some(Box::pin(prologue.run(read)));
+        stream
     }
 
-    /// Legacy constructor: only the request side (salt + header chunk) is
-    /// written in `dial`; the response salt is read from the read path.
     pub(crate) fn new_legacy(
         inner: T,
         send_cipher: AeadCipher,
         send_nonce: Vec<u8>,
         prologue: LegacyPrologue,
     ) -> Self {
-        let (read_half, write_half, pressure) = inner.into_parts();
-        let recv_prologue: PrologueFuture<T::Read> = Box::pin(prologue.run(read_half));
+        let (read, write, pressure) = inner.into_parts();
+        let mut stream = Self::initial(write, pressure, send_cipher, send_nonce);
+        stream.recv_prologue = Some(Box::pin(prologue.run(read)));
+        stream
+    }
+
+    fn initial(
+        write_half: T::Write,
+        pressure: TcpPressure,
+        send_cipher: AeadCipher,
+        send_nonce: Vec<u8>,
+    ) -> Self {
         Self {
             write_half,
             pressure,
@@ -180,14 +154,14 @@ impl<T: SsTransport> SsStream<T> {
             read_half: None,
             send_cipher,
             send_nonce,
-            send_buf: Vec::with_capacity(SEND_BUF_CAP),
+            send_buf: Vec::new(),
             send_off: 0,
             recv_cipher: None,
-            recv_nonce: vec![0u8; 12],
-            recv_prologue: Some(recv_prologue),
+            recv_nonce: Vec::new(),
+            recv_prologue: None,
             recv_pending_len: None,
             recv_err: None,
-            recv_buf: vec![0u8; RECV_BUF_CAP],
+            recv_buf: Vec::new(),
             plain_start: 0,
             plain_end: 0,
             carry_start: 0,
@@ -202,7 +176,10 @@ impl<T: SsTransport> SsStream<T> {
     /// Preload decrypted plaintext (the prologue's first response chunk) so
     /// the first `poll_read` serves it before reading from the carrier.
     pub(crate) fn prefill_plaintext(&mut self, data: &[u8]) {
-        self.recv_buf[..data.len()].copy_from_slice(data);
+        if !data.is_empty() {
+            self.recv_buf.resize(RECV_BUF_CAP, 0);
+            self.recv_buf[..data.len()].copy_from_slice(data);
+        }
         self.plain_start = 0;
         self.plain_end = data.len();
         self.carry_start = 0;
@@ -261,7 +238,19 @@ impl<T: SsTransport> SsStream<T> {
         self.recv_pending_len = None;
     }
 
+    fn release_idle(&mut self) {
+        if self.carry == 0 && self.plain_start == self.plain_end {
+            self.recv_buf = Vec::new();
+        }
+    }
+
     fn poll_staged(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = self.poll_batch(cx);
+        self.release_idle();
+        result
+    }
+
+    fn poll_batch(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.plain_start != self.plain_end {
             return Poll::Ready(Ok(()));
         }
@@ -269,6 +258,7 @@ impl<T: SsTransport> SsStream<T> {
             self.discard_partial_record();
             return Poll::Ready(Err(err));
         }
+        self.recv_buf.resize(RECV_BUF_CAP, 0);
         let mut read_err = None;
         let mut filled = 0usize;
         let mut eof = false;
@@ -383,6 +373,7 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             && let Some(err) = self.recv_err.take()
         {
             self.discard_partial_record();
+            self.release_idle();
             return Poll::Ready(Err(err));
         }
         if self.plain_start == self.plain_end && self.carry == 0 {
@@ -394,9 +385,11 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                 let read_half = this.read_half.as_mut().expect("prologue completed");
                 let mut read_buf = ReadBuf::new(out.initialize_unfilled());
                 match Pin::new(read_half).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => read_buf.filled().len(),
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) if !read_buf.filled().is_empty() => read_buf.filled().len(),
+                    idle => {
+                        this.release_idle();
+                        return idle;
+                    }
                 }
             };
             let (_, out_len, tail, rest) = decrypt_batch::<false>(
@@ -407,13 +400,11 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                 tag_len,
             )
             .map_err(|e| {
+                this.release_idle();
                 io::Error::new(io::ErrorKind::InvalidData, crate::proxy::NodeFailure(e))
             })?;
-            if n == 0 {
-                // Clean EOF (the fast path runs only with an empty carry).
-                return Poll::Ready(Ok(()));
-            }
             if rest > 0 {
+                this.recv_buf.resize(RECV_BUF_CAP, 0);
                 let buf = out.initialize_unfilled();
                 this.recv_buf[..rest].copy_from_slice(&buf[tail..n]);
                 #[cfg(test)]
@@ -445,20 +436,13 @@ impl<T: SsTransport> AsyncWrite for SsStream<T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        // Flush pending ciphertext first; only then take new plaintext.
-        match this.poll_flush_ciphertext(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+        ready!(this.poll_flush_ciphertext(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        // Take as much of the caller's buffer as the batch buffer holds.
-        // Once sealed, the bytes are OWNED by the stream (they flush via
-        // poll_flush / later writes), so returning Ok(n) here honors the
-        // AsyncWrite contract — unlike the previous version, which could
-        // return Pending after already consuming plaintext (advancing the
-        // nonce and writing partial ciphertext). After the flush above the
-        // buffer is empty, so non-empty writes are always fully accepted.
-        let accepted = buf.len().min(SEND_BUF_CAP - this.send_buf.len());
+        // Leave room for length records and tags. Only explicit flush cools the batch.
+        let accepted = buf.len().min(RELAY_BATCH);
+        this.send_buf.reserve_exact(SEND_BUF_CAP);
         seal_chunks_into(
             &this.send_cipher,
             &mut this.send_nonce,
@@ -473,17 +457,14 @@ impl<T: SsTransport> AsyncWrite for SsStream<T> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        match this.poll_flush_ciphertext(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.write_half).poll_flush(cx),
-            other => other,
-        }
+        ready!(this.poll_flush_ciphertext(cx))?;
+        this.send_buf = Vec::new();
+        Pin::new(&mut this.write_half).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.as_mut().poll_flush(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.write_half).poll_shutdown(cx),
-            other => other,
-        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.write_half).poll_shutdown(cx)
     }
 }
 

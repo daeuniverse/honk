@@ -55,7 +55,8 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
                 transport::wrap_tunnel(&ws_node, physical, TunnelDialOptions::new(TIMEOUT)),
                 tokio_tungstenite::accept_async(peer),
             );
-            let vmess = VmessStream::start(stream.unwrap(), hex(HEADER_WIRE), fixed_session()).unwrap();
+            let mut vmess = VmessStream::start(stream.unwrap(), hex(HEADER_WIRE), fixed_session()).unwrap();
+            vmess.flush().await.unwrap();
             let mut peer = peer.unwrap();
             assert_eq!(peer.next().await.unwrap().unwrap().into_data().as_ref(), hex(HEADER_WIRE));
             let mut reply = BodyChunks::new(&session.resp_key, &session.resp_iv).unwrap();
@@ -159,12 +160,14 @@ async fn one_byte_request(
         lower
     };
     let mut app = VmessStream::start(lower, hex(HEADER_WIRE), fixed_session()).unwrap();
+    app.flush().await.unwrap();
     let mut peer = peer.unwrap();
     assert_eq!(
         peer.next().await.unwrap().unwrap().into_data().as_ref(),
         hex(HEADER_WIRE)
     );
     app.write_all(b"q").await.unwrap();
+    app.flush().await.unwrap();
     let session = fixed_session();
     let request = BodyChunks::new(&session.req_key, &session.req_iv)
         .unwrap()
@@ -206,23 +209,37 @@ fn close_frame(code: CloseCode) -> CloseFrame {
     }
 }
 
+#[tokio::test]
+async fn closed_tail_has_a_hard_limit() {
+    let limit = 65536 + CHUNK_MAX_LEN;
+    for len in [limit, limit + 1] {
+        let (mut wire, mut body) = response(&vec![3; len]);
+        wire.extend(body.seal_chunk(&[]).unwrap());
+        let mut s = response_stream(wire, fixed_session());
+        s.flush().await.unwrap();
+        s.upload = Upload::Verify;
+        assert_eq!(s.shutdown().await.is_ok(), len == limit);
+        assert!(s.plain.len() <= limit);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn peer_first_ws_close_finishes_vmess_and_preserves_the_unread_response() {
     tokio::time::timeout(Duration::from_secs(3), async {
-        for marker in [false, true] {
+        for prefix in [0, 1, 8] {
             let (lower, peer) = tokio::io::duplex(256 * 1024);
             let (mut app, mut peer) =
                 one_byte_request(Box::new(lower), peer, Route::Physical).await;
-            let payload = if marker {
+            let payload = if prefix == 1 {
                 (0..72 * 1024).map(|n| (n % 251) as u8).collect()
             } else {
                 1u64.to_be_bytes().to_vec()
             };
             let (mut wire, mut body) = response(&payload);
-            if marker {
+            if prefix == 1 {
                 replace_command(&mut wire, 0, 9);
-                wire.extend(body.seal_chunk(&[]).unwrap());
             }
+            wire.extend(body.seal_chunk(&[]).unwrap());
             let mut wire = bytes::Bytes::from(wire);
             let first = wire.split_to(wire.len() / 2);
             peer.send(Message::Frame(Frame::message(
@@ -239,25 +256,24 @@ async fn peer_first_ws_close_finishes_vmess_and_preserves_the_unread_response() 
             )))
             .await
             .unwrap();
-            let close = Message::Close((!marker).then(|| close_frame(CloseCode::Normal)));
+            let close = Message::Close((prefix != 1).then(|| close_frame(CloseCode::Normal)));
             peer.send(close.clone()).await.unwrap();
             peer.get_mut().shutdown().await.unwrap();
+            if prefix == 1 {
+                assert_eq!(app.read_u8().await.unwrap(), payload[0]);
+            }
             assert_eq!(peer.next().await.unwrap().unwrap(), close);
             assert_eq!(peer.get_mut().read(&mut [0]).await.unwrap(), 0);
-            if !marker {
+            if prefix == 8 {
                 let mut ack = [0; 8];
                 app.read_exact(&mut ack).await.unwrap();
                 assert_eq!(u64::from_be_bytes(ack), 1);
             }
-            // The other ordering waits for upload shutdown before reading more than one duplex holds.
             app.shutdown().await.unwrap();
             app.shutdown().await.unwrap();
             let mut remaining = Vec::new();
             app.read_to_end(&mut remaining).await.unwrap();
-            assert_eq!(
-                remaining.as_slice(),
-                if marker { &payload[..] } else { &[] }
-            );
+            assert_eq!(remaining, payload[prefix..]);
         }
     })
     .await
@@ -269,7 +285,9 @@ async fn peer_close_sends_local_fin_before_waiting_for_the_peer_fin() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let (wire, peer) = tokio::io::duplex(4096);
         let (mut app, mut peer) = one_byte_request(Box::new(wire), peer, Route::Physical).await;
-        peer.send(Message::Binary(response(b"reply").0.into())).await.unwrap();
+        let (mut wire,mut body) = response(b"reply");
+        wire.extend(body.seal_chunk(&[]).unwrap());
+        peer.send(Message::Binary(wire.into())).await.unwrap();
         peer.send(Message::Close(None)).await.unwrap();
         let mut reply = Vec::new();
         app.read_to_end(&mut reply).await.unwrap();
@@ -296,6 +314,7 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
         for case in [
             "header",
             "command extent",
+            "missing terminator",
             "length",
             "ciphertext",
             "bad tag",
@@ -343,7 +362,10 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
             let (mut wire, mut body) = response(&payload);
             match case {
                 "header" => wire.truncate(3),
-                "command extent" => replace_command(&mut wire, 1, 9),
+                "command extent" => {
+                    replace_command(&mut wire, 1, 9);
+                    wire.extend(body.seal_chunk(&[]).unwrap());
+                }
                 "length" => wire.push(body.seal_chunk(b"next").unwrap()[0]),
                 "ciphertext" | "bad tag" => {
                     let mut bad = body.seal_chunk(b"next").unwrap();
@@ -397,6 +419,9 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
                     .unwrap();
             }
             peer.get_mut().shutdown().await.unwrap();
+            if case == "bad terminal tag" {
+                received.push(app.read_u8().await.unwrap());
+            }
             peer.get_mut().read_to_end(&mut Vec::new()).await.unwrap();
             let error = app.shutdown().await.expect_err(case);
             let kind = error.kind();
@@ -419,7 +444,11 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
             assert_eq!(read_error.kind(), kind, "{case}");
             if matches!(
                 case,
-                "command extent" | "bad tag" | "bad terminal tag" | "bad tag after ordinary eof"
+                "command extent"
+                    | "missing terminator"
+                    | "bad tag"
+                    | "bad terminal tag"
+                    | "bad tag after ordinary eof"
             ) {
                 assert!(
                     crate::group::ScoreOutcome::from_io_error(&read_error).is_node_failure(),
