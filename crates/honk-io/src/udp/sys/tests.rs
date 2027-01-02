@@ -1,6 +1,6 @@
 use super::*;
 use crate::udp::{BackendKind, BatchGrant};
-use honk_netstack::MemoryBudget;
+use honk_quota::{MemoryBudget, reserve_with_cap};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ const IO: BackendKind = BackendKind::Epoll;
 
 fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
     BatchGrant::reserve(
-        |bytes| MemoryBudget::new(1 << 20).reserve(bytes).map(|r| (r, None)),
+        |bytes| reserve_with_cap(&MemoryBudget::new(1 << 20), None, bytes),
         n,
         cap,
         0,
@@ -302,7 +302,7 @@ fn oversized_batch_is_refused_before_selecting_a_syscall() {
 
 #[test]
 fn gso_keeps_empty_short_tail_and_next_size_separate() {
-    use honk_netstack::udp_gso_prefix as prefix;
+    use crate::udp::gso_prefix as prefix;
     assert_eq!(prefix(&[b"abcd", b"efgh", b"i", b"jklm"], 65507), (3, 9));
     assert_eq!(prefix(&[b"abcd", b"", b"efgh"], 65507), (1, 4));
     assert_eq!(prefix(&[b"", b"abcd"], 65507), (1, 0));
@@ -481,18 +481,14 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
 fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
     let budget = MemoryBudget::new(1 << 20);
     let cap = MemoryBudget::new(1 << 18);
-    let (cells, owner) = BatchGrant::reserve(
-        |n| Some((budget.reserve(n)?, Some(cap.reserve(n)?))),
-        2,
-        4096,
-        64,
-    )
-    .unwrap()
-    .allocate();
-    let bytes = owner.0.bytes();
+    let (cells, owner) =
+        BatchGrant::reserve(|n| reserve_with_cap(&budget, Some(&cap), n), 2, 4096, 64)
+            .unwrap()
+            .allocate();
+    let bytes = owner.bytes();
     assert!(bytes >= 2 * (4096 + size_of::<Buffer>()) + SCRATCH_BYTES + 64);
     let tight = MemoryBudget::new(bytes - 1);
-    assert!(BatchGrant::reserve(|n| tight.reserve(n).map(|r| (r, None)), 2, 4096, 64).is_none());
+    assert!(BatchGrant::reserve(|n| reserve_with_cap(&tight, None, n), 2, 4096, 64).is_none());
     assert_eq!(tight.used(), 0);
     let mut cells = cells;
     let last = cells.pop().unwrap();

@@ -37,7 +37,7 @@ pub(super) const BATCH_OVERHEAD: usize = MAX_SEND
     + MAX_RECEIVE * (size_of::<SockAddrStorage>() + size_of::<Control<FULL_CONTROL>>());
 const _: () = assert!(
     BATCH_OVERHEAD
-        >= SCRATCH_BYTES + size_of::<honk_netstack::MemoryReservation>() + 2 * size_of::<usize>()
+        >= SCRATCH_BYTES + size_of::<honk_quota::MemoryReservation>() + 2 * size_of::<usize>()
 );
 
 #[inline]
@@ -249,7 +249,7 @@ fn submit<const N: usize>(
         && payloads.len() > 1
         && required.is_none_or(|s| usize::from(s.get()) == payloads[0].len())
     {
-        let (n, bytes) = honk_netstack::udp_gso_prefix(payloads, gso_payload_cap(target));
+        let (n, bytes) = super::gso_prefix(payloads, gso_payload_cap(target));
         if n > 1 {
             let mut end = base;
             control::segment(control, &mut end, payloads[0].len() as u16);
@@ -325,7 +325,7 @@ pub(super) fn send_segmented_with(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let count = slab.len().div_ceil(seg);
-    if count > honk_netstack::MAX_USO_TX {
+    if count > super::MAX_GSO_SEGMENTS {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if count == 1 {

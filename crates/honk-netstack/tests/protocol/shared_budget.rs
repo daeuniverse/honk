@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    Config, ConnectError, ExcludeSet, FlowId, FragmentLimits, MemoryBudget, Mode, Rx, Stack,
-    StreamError,
+    Config, ConnectError, ExcludeSet, FlowId, FragmentLimits, Mode, Rx, Stack, StreamError,
 };
+use honk_quota::MemoryBudget;
 
 const CHUNK: usize = 16 * 1024;
 const MS: Duration = Duration::from_millis(1);

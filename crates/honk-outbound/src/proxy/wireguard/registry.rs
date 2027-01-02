@@ -25,7 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use honk_config::node::{Node, WireGuardConfig};
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
@@ -157,7 +157,7 @@ impl AllowedIps {
 }
 
 /// Share when the process never set one: the netstack's own default limit.
-pub(super) const DEFAULT_SHARE: usize = 256 << 20;
+pub const DEFAULT_SHARE: usize = 256 << 20;
 /// What one live tunnel costs outside the budget, rounded up. Measured from the code: the receive
 /// scratch (64 KiB), the GRO batch (16 x 64 KiB), the send batch (64 x 1.47 KiB, double-buffered)
 /// and the segment table add up to about 1.3 MiB; a stack with no flows holds nothing else. 4 MiB leaves room for

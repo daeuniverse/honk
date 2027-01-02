@@ -1,6 +1,6 @@
 use super::*;
 use crate::observe::meter::CoreFlowMeter;
-use honk_netstack::MemoryReservation;
+use honk_quota::MemoryReservation;
 
 pub(super) struct WorkerRemote<'a> {
     pub(super) accounting: &'a mut Option<RemoteAccounting>,

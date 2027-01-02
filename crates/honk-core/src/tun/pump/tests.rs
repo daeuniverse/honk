@@ -1,6 +1,6 @@
 use super::*;
-use honk_netstack::MemoryBudget;
 use honk_netstack::TxCaps;
+use honk_quota::MemoryBudget;
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 use std::io::Read;
 use std::os::unix::net::UnixStream;

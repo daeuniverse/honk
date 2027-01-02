@@ -405,7 +405,8 @@ pub(crate) fn quote_syn(tuple: FourTuple, seq: u32, out: &mut [u8]) -> Option<us
 mod tests {
     use super::*;
     use crate::wire::testutil::{v4, v6};
-    use crate::{Config, ExcludeSet, MemoryBudget, Mode, RxMeta, TxCaps};
+    use crate::{Config, ExcludeSet, Mode, RxMeta, TxCaps};
+    use honk_quota::MemoryBudget;
     use std::io::ErrorKind::{self, BrokenPipe, WouldBlock};
     use std::num::NonZeroU64;
     use std::sync::Arc;

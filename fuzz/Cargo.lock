@@ -244,8 +244,13 @@ name = "honk-netstack"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "honk-quota",
  "thiserror",
 ]
+
+[[package]]
+name = "honk-quota"
+version = "0.1.0"
 
 [[package]]
 name = "http"

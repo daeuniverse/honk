@@ -7,4 +7,4 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-honk-netstack.workspace = true
+honk-quota.workspace = true

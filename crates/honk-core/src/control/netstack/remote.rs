@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_utils::atomic::AtomicCell;
 use futures::task::AtomicWaker;
-use honk_netstack::{FlowId, MemoryBudget, MemoryReservation, Stack, StreamError};
+use honk_netstack::{FlowId, Stack, StreamError};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use parking_lot::Mutex;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 

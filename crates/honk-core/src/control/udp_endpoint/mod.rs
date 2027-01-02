@@ -10,7 +10,7 @@
 #[cfg(test)]
 use self::driver::TRANSPORT_SEND_TIMEOUT;
 use crate::control::netstack::{AuxiliaryBindingRetired, AuxiliaryWork, SourceWork};
-use crate::control::task_registry::{MemoryCharge, TaskRegistry, reserve_with_cap};
+use crate::control::task_registry::TaskRegistry;
 use crate::ebpf::UdpFlowOwner;
 use crate::observe::meter::CoreFlowMeter;
 use crate::stats::{ActiveConnectionGuard, OutboundTracker, StatsManager};
@@ -20,6 +20,7 @@ use honk_datapath::ScopeId;
 use honk_netstack::SourceContext;
 use honk_outbound::group::ScoreOutcome;
 use honk_outbound::proxy::AtomicDatagrams;
+use honk_quota::{MemoryCharge, reserve_with_cap};
 use parking_lot::Mutex;
 pub(in crate::control) use source::UplinkStall;
 use std::collections::HashSet;
@@ -1119,11 +1120,11 @@ pub struct UdpEndpointPool {
     reservation_publication_hook: Mutex<Option<Arc<ReservationPublicationHook>>>,
     #[cfg(test)]
     reservation_gate_hook: Mutex<Option<Arc<ReservationGateHook>>>,
-    memory_budget: Option<Arc<honk_netstack::MemoryBudget>>,
-    pub(in crate::control) live_cap: Option<Arc<honk_netstack::MemoryBudget>>,
+    memory_budget: Option<Arc<honk_quota::MemoryBudget>>,
+    pub(in crate::control) live_cap: Option<Arc<honk_quota::MemoryBudget>>,
     metadata_slots: Option<Arc<Semaphore>>,
     completed_tasks: Option<Arc<AtomicUsize>>,
-    _map_memory: Option<honk_netstack::MemoryReservation>,
+    _map_memory: Option<honk_quota::MemoryReservation>,
 }
 
 impl UdpEndpointPool {
@@ -1238,14 +1239,14 @@ impl UdpEndpointPool {
 
     pub(in crate::control) fn packet_memory_budget(
         &self,
-    ) -> Option<&Arc<honk_netstack::MemoryBudget>> {
+    ) -> Option<&Arc<honk_quota::MemoryBudget>> {
         self.memory_budget.as_ref()
     }
 
     pub(in crate::control) fn with_packet_reply_factory(
         udp: (usize, Option<ReplyIdle>),
         factory: Arc<dyn UdpReplySocketFactory>,
-        budget: Arc<honk_netstack::MemoryBudget>,
+        budget: Arc<honk_quota::MemoryBudget>,
     ) -> io::Result<Self> {
         let memory = budget::PoolMemory::new(udp.0, budget)?;
         Ok(Self::build_pool(udp, factory, Some(memory)))
@@ -1365,7 +1366,7 @@ fn host_packet_scope() -> (
     config.tcp_snd_buf_max = 8192;
     let (scope, owner) = crate::control::netstack::PacketScope::new(
         config,
-        honk_netstack::MemoryBudget::new(32 << 20),
+        honk_quota::MemoryBudget::new(32 << 20),
         crate::control::netstack::RuntimeLimits {
             max_slots: 4,
             control_frames: 2,

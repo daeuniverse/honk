@@ -1,5 +1,5 @@
 use super::*;
-use honk_netstack::MemoryReservation;
+use honk_quota::MemoryReservation;
 use std::ops::Range;
 
 pub(super) const INITIAL_BATCH: usize = 256;

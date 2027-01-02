@@ -13,9 +13,9 @@ use futures::future::Abortable;
 use futures::task::AtomicWaker;
 use honk_io::epoll::{EpollFd, WATCH_BYTES};
 use honk_io::udp::{BatchGrant, Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
-use honk_io::{BackendKind, BufferCharge, OwnerKind};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_io::{BackendKind, OwnerKind};
 use honk_outbound::proxy::direct::DirectUdpCandidate;
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::borrow::BorrowMut;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
@@ -83,7 +83,7 @@ struct Table {
     free: Vec<usize>,
     ready: VecDeque<usize>,
     closed: bool,
-    buffer_credit: Option<Arc<BufferCharge>>,
+    buffer_credit: Option<Arc<MemoryCharge>>,
     buffers: Option<Buffers>,
 }
 
@@ -99,7 +99,7 @@ pub(crate) struct Queue {
     wake: AtomicWaker,
     table: Mutex<Table>,
     occupied: AtomicUsize,
-    _memory: BufferCharge,
+    _memory: MemoryCharge,
 }
 
 /// Driver totals count prefixes accepted by the socket, not pending SQEs or remote deliveries.
@@ -198,7 +198,7 @@ impl Wake for Signal {
 struct Watch {
     queue: Arc<Queue>,
     signal: Arc<Signal>,
-    _memory: BufferCharge,
+    _memory: MemoryCharge,
 }
 
 impl Drop for Watch {

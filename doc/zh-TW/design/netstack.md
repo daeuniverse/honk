@@ -1,5 +1,7 @@
 # 使用者空間網路堆疊
 
+`honk-netstack` 只依賴 `blake3`、`thiserror` 和 `honk-quota`。`honk-io` 與 `honk-datapath` 直接使用 `honk-quota` 的記憶體預算，不依賴網路堆疊。`honk-io` 選出可合併傳送的 UDP 前綴，堆疊則獨立驗證每個封包的長度與分段數。
+
 `embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算（透過 `PacketScope::bare_tun` 適配 24–32 MiB 預算檔位），單個堆疊取得其中一半並啟用 15 秒 `FIN_WAIT_2` 孤兒逾時；所有計帳堆疊（`Stack::new_accounted`，涵蓋 XDP、獨立 TUN 與裸 TUN）在槽位壓力下均會按 O(1) 淘汰最舊的未耗盡 `TIME_WAIT` 墓碑。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 使用 `capture_scope_with_output`，嵌入式裸 TUN 使用 `PacketScope::bare_tun`（`max_slots = live * 7 / 2`，`mtu > 4096` 時 `bulk_frames = 16` 否則 `64`，`fin_wait2_timeout = 15 s`），XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。`ScopeFrameLayout` 將控制訊框上限固定為 `MAX_CONTROL_FRAME = 1500` 位元組，獨立單佇列 TUN 預留 32 個控制訊框與 128 個 `65,535` 位元組 bulk 訊框（共 `8,436,480` 位元組）；嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。發往已設定虛擬 TUN DNS IP 的 `AppDirect` UDP/53 與 TCP/53 查詢會直接轉發至實體備援 DNS（非 53 埠流量於本機拒絕）。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
 
 裸 TUN 依照活躍流數預留 Direct TCP 槽位，`TIME_WAIT` 別名不占這些槽位。24 MiB 預算下有 256 個槽位。每個佇列最多容納 64 筆、共 512 KiB 的 UDP 回覆，以及 64 筆待處理的 ICMP 拒絕請求。回覆緩衝區和串流分塊的快取上限分別為 128 KiB 和 256 KiB。本機 TCP 直接嗅探接收緩衝區，每條流為下載預讀預留 4,144 位元組。

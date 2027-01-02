@@ -546,7 +546,7 @@ impl ControlPlane {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_netstack::MemoryBudget> {
+    pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_quota::MemoryBudget> {
         let limit = self.resource_budget.capture_memory;
         tracing::info!(
             backend,
@@ -557,7 +557,7 @@ impl ControlPlane {
             udp_endpoint_ceiling = self.packet_udp_capacity(limit, limit),
             "Capture memory budget"
         );
-        honk_netstack::MemoryBudget::new(limit)
+        honk_quota::MemoryBudget::new(limit)
     }
 
     pub(crate) fn packet_udp_capacity(&self, limit_bytes: usize, remaining_bytes: usize) -> usize {

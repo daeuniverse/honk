@@ -1786,7 +1786,7 @@ impl UdpEndpointPool {
 
 #[test]
 fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
-    let budget = honk_netstack::MemoryBudget::new(32 << 20);
+    let budget = honk_quota::MemoryBudget::new(32 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
             (1, None),
@@ -1813,7 +1813,7 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
             None,
         )
     };
-    let other = honk_netstack::MemoryBudget::new(budget.limit());
+    let other = honk_quota::MemoryBudget::new(budget.limit());
     let foreign = FundedDatagram::copy_from(b"wrong root", &other).unwrap();
     assert!(matches!(
         send(DatagramPayload::Funded(foreign)),
@@ -1850,7 +1850,7 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
 fn occupied_queue_moves_funded_payload_through_retry() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = StatsManager::new();
-    let budget = honk_netstack::MemoryBudget::new(4096);
+    let budget = honk_quota::MemoryBudget::new(4096);
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");

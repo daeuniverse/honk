@@ -302,7 +302,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::task::{Wake, Waker};
 
     #[cfg(target_os = "linux")]

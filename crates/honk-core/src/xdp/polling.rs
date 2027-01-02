@@ -14,7 +14,7 @@ use honk_config::{
     Config,
     datapath::{BusyPollConfig, CalibrationStatus, PollMode},
 };
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use sha2::{Digest as _, Sha256};
 use std::pin::Pin;
 use std::time::Instant;

@@ -92,9 +92,9 @@ test-ci:
     cargo test -p honk-core --no-default-features --lib audit_feature_tests::
     cargo test -p honk-core --no-default-features --features dns-syslog --lib -- audit:: syslog
 
-# Run core + outbound + netstack tests
+# Run core + outbound + netstack + quota tests
 test-core:
-    cargo test -p honk-core -p honk-outbound -p honk-netstack
+    cargo test -p honk-core -p honk-outbound -p honk-netstack -p honk-quota
 
 # Run config unit and integration tests
 test-config:

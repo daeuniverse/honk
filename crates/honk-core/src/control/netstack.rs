@@ -24,10 +24,10 @@ use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
 #[cfg(target_os = "linux")]
 use honk_netstack::wire::icmp::Quote;
 use honk_netstack::{
-    AcceptOpts, Config, CongestionControl, DropReason, FlowId, MemoryBudget, MemoryReservation,
-    Mode, Ready, ReceiveOptions, Rx, RxMeta, SourceContext, Stack, StackStats, SynInfo, Transmit,
-    TxCaps, UdpError,
+    AcceptOpts, Config, CongestionControl, DropReason, FlowId, Mode, Ready, ReceiveOptions, Rx,
+    RxMeta, SourceContext, Stack, StackStats, SynInfo, Transmit, TxCaps, UdpError,
 };
+use honk_quota::{MemoryBudget, MemoryReservation};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
@@ -1910,7 +1910,7 @@ impl Inner {
                 .frame_size
                 .min(usize::from(u16::MAX))
                 .saturating_sub(honk_netstack::wire::ip_header_len(_client.is_ipv6()) + 8);
-            return honk_netstack::udp_gso_prefix(payloads, cap);
+            return honk_io::udp::gso_prefix(payloads, cap);
         }
         (1, payloads[0].len())
     }

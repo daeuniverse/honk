@@ -7,6 +7,7 @@ members = [
     "crates/honk-dns",
     "crates/honk-ebpf-common",
     "crates/honk-netstack",
+    "crates/honk-quota",
     "crates/honk-io",
     "crates/honk-datapath",
     "crates/honk-xsk",
@@ -31,6 +32,7 @@ honk-matcher = { path = "crates/honk-matcher" }
 honk-dns = { path = "crates/honk-dns" }
 honk-ebpf-common = { path = "crates/honk-ebpf-common" }
 honk-netstack = { path = "crates/honk-netstack" }
+honk-quota = { path = "crates/honk-quota" }
 honk-io = { path = "crates/honk-io" }
 honk-datapath = { path = "crates/honk-datapath" }
 honk-xsk = { path = "crates/honk-xsk" }
@@ -171,6 +173,8 @@ stats_alloc = "0.1.10"
 # Debug assertions and overflow checks stay on.
 [profile.dev.package.honk-netstack]
 opt-level = 2
+[profile.dev.package.honk-quota]
+opt-level = 2
 
 # One test hashes the whole test binary, which takes up to 43 seconds unoptimised.
 [profile.dev.package.sha2]
@@ -213,6 +217,8 @@ boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b
 # Packet-processing crates use O3, honk-core uses O2, and other crates keep workspace Os.
 # Cargo 1.100.0 needs explicit symbol stripping on the honk-core package override.
 [profile.release.package.honk-netstack]
+opt-level = 3
+[profile.release.package.honk-quota]
 opt-level = 3
 [profile.release.package.honk-io]
 opt-level = 3

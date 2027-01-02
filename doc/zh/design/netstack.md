@@ -19,10 +19,16 @@ flowchart LR
   OUT[honk-outbound<br/>proxy/wireguard] --> NS[honk-netstack]
   OUT --> BT[boringtun 0.7.1]
   NS --> B3[blake3]
+  NS --> ERR[thiserror]
+  NS --> Q[honk-quota]
+  OUT --> Q
+  OUT --> IO[honk-io] --> Q
+  DP[honk-datapath] --> Q
 ```
 
-- `honk-netstack` 只依赖 `blake3` 和 `thiserror`，`publish = false`，禁止 `unsafe`。outbound、datapath 和 core 依赖它；它不知道节点、Tokio 或 socket。固定版本 `smoltcp` 仅作为开发测试基线。
+- `honk-netstack` 只依赖 `blake3`、`thiserror` 和 `honk-quota`，`publish = false`，禁止 `unsafe`。outbound、xsk 和 core 依赖它；它不知道节点、Tokio 或 socket。固定版本 `smoltcp` 仅作为开发测试基线。
 - 它从不读取时钟、环境变量或配置文件。调用方提供 `Instant`、接口地址和 MTU、32 字节私有 secret 以及内存上限（`Config`）。默认值：MTU 1420、4096 个流、256 MiB 内存、每流 8 MiB 接收缓冲和 6 MiB 发送缓冲、`Mode::Endpoint`；透明模式的字段见[配置与计数器](#配置与计数器)。
+- `honk-io` 和 `honk-datapath` 直接使用 `honk-quota`，不依赖协议栈。`honk-io` 选择可合并发送的 UDP 前缀，协议栈独立校验分段数和报文长度。
 - `wire` 公开 IPv4/IPv6/TCP/UDP/ICMP 编解码和校验和。
 
 ## 编程模型

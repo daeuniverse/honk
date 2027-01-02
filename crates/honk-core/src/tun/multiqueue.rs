@@ -8,7 +8,8 @@ use crate::control::{
 use crate::tun::pump::{BATCH, MAX_IP_BYTES, admit_result, turn_limit};
 use anyhow::Context as _;
 use honk_io::epoll::WakeFd;
-use honk_netstack::{MemoryBudget, MemoryReservation, OwnedPacket, RxMeta, wire};
+use honk_netstack::{OwnedPacket, RxMeta, wire};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,

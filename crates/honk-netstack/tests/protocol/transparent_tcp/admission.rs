@@ -1,6 +1,6 @@
 use super::*;
-use honk_netstack::MemoryBudget;
 use honk_netstack::wire;
+use honk_quota::MemoryBudget;
 
 fn set_dscp(packet: &mut [u8], dscp: u8, ecn: u8) {
     let traffic_class = dscp << 2 | ecn;

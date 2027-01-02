@@ -1,7 +1,7 @@
 use super::TEST_TOKEN;
 use crate::control::direct_io::tcp::{TOKEN_DIRECT_BIT, tests::*};
 use honk_io::epoll::{Poller, WaitCause};
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;

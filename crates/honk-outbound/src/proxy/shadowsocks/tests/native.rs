@@ -584,10 +584,8 @@ async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
     let (method, key) = METHODS_2022[0];
     let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
     let (_, from) = w.start(&Peer2022::new(method)).await;
-    let credit = Arc::new((
-        honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
-        None,
-    ));
+    let credit =
+        Arc::new(honk_quota::reserve_with_cap(&honk_quota::MemoryBudget::new(1), None, 1).unwrap());
     let sock = socket2::SockRef::from(&w.exact.socket);
     sock.set_recv_buffer_size(16384).unwrap();
     let initial = sock.recv_buffer_size().unwrap();

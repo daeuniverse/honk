@@ -52,6 +52,7 @@ http.workspace = true
 # WireGuard outbound: userspace Noise transport and the inner TCP/UDP stack
 honk-io.workspace = true
 honk-netstack.workspace = true
+honk-quota.workspace = true
 boringtun = { version = "0.7.1", default-features = false }
 ipnet.workspace = true
 

@@ -182,7 +182,7 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     let ip = [192, 0, 2, 17];
     let wire = query_with_txid("example.com", 1);
     let (controller, _) = test_controller(a_response(&wire, ip), Duration::ZERO);
-    let budget = honk_netstack::MemoryBudget::new(8 << 20);
+    let budget = honk_quota::MemoryBudget::new(8 << 20);
     let (scope, owner) =
         auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let mut driver = owner.hand_off();
@@ -303,7 +303,7 @@ async fn kernel_gateway_auxiliary_drain_fences_queued_fills() {
     projection
         .prepare_snapshot_publication()
         .commit(Arc::clone(&snapshot), None);
-    let budget = honk_netstack::MemoryBudget::new(32 << 20);
+    let budget = honk_quota::MemoryBudget::new(32 << 20);
     let (a, owner_a) =
         auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let (b, owner_b) =

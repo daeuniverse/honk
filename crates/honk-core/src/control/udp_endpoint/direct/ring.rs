@@ -192,7 +192,7 @@ pub(in crate::control::udp_endpoint) struct Native {
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
-    _credit: BufferCharge,
+    _credit: MemoryCharge,
 }
 
 impl Native {

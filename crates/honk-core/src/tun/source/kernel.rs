@@ -2,7 +2,7 @@
 use super::sys;
 use crate::ebpf::common::btf::{self, Btf, Leaf, field};
 use anyhow::{Context as _, ensure};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::{TunKernelOffsets, TunTraceTarget};
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;

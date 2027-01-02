@@ -21,7 +21,7 @@ use honk_datapath::ScopeId;
 #[cfg(feature = "packet-ebpf")]
 use honk_ebpf_common::xdp_gateway::HostFlowMeta;
 use honk_ebpf_common::xdp_gateway::{GatewayKey, GatewayReason};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
     AuxDevicePair, AuxGatewayProgram, AuxTcxLink, BpfReaderGrace, ConntrackKfuncs, GatewayLoad,
     GatewayMaps, GeneralCapture, HostCleanupProgress, OwnedXdpLink, Programs, SkbConntrackKfuncs,

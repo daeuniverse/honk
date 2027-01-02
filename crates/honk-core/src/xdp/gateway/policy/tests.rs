@@ -635,7 +635,7 @@ fn kernel_host_gateway_btf_subprog_and_stress_budget() -> anyhow::Result<()> {
         let peer = nix::net::if_::if_nametoindex("gwtest1")?;
         nl.set_link_up(ifindex, true)?;
         nl.set_link_up(peer, true)?;
-        let budget = honk_netstack::MemoryBudget::new(512 << 20);
+        let budget = honk_quota::MemoryBudget::new(512 << 20);
         let pair = Arc::new(AuxDevicePair::new_host(ifindex, peer, &budget)?);
         let conntrack = ConntrackKfuncs::read()?;
         let skb = SkbConntrackKfuncs::read()?;

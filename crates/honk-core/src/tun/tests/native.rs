@@ -9,9 +9,10 @@ use crate::control::{
 use crate::stats::StatsManager;
 use crate::tun::pump::decode_record;
 use honk_netstack::{
-    CongestionControl, MemoryBudget,
+    CongestionControl,
     wire::{self, tcp},
 };
+use honk_quota::MemoryBudget;
 use std::{
     future::poll_fn,
     io::{Read, Write},

@@ -1104,7 +1104,7 @@ TCP 沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝區；閒置流
 `MTU + 32` 位元組。槽位或位元組不足都會傳回 `WouldBlock`。
 
 行程預算限制的是堆疊承諾的記憶體，不是 RSS。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
-記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_netstack::MemoryBudget`，所有隧道的堆疊都使用它
+記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_quota::MemoryBudget`，所有隧道的堆疊都使用它
 （`Config::shared_budget`），每個堆疊自己的 `memory_limit` 也等於份額：流無論位於哪條隧道，都無鎖地向預算計費，因此一條繁忙的隧道可以用滿它，
 許多閒置隧道只佔各自的 floor，各堆疊的承諾之和永遠不會超過份額。預算內被接納的流保有自己的 floor，預算耗盡時仍能推進；
 此後的新流會以本機 `Capacity` 拒絕。

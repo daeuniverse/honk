@@ -7,7 +7,7 @@ use honk_ebpf_common::xdp_gateway::{
     GATEWAY_REALM_CAPACITY, GATEWAY_REASON_COUNT, GatewayDnsKey, GatewayDnsValue, GatewayHold,
     GatewayKey, GatewayReason, LocalAddressKey,
 };
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -428,7 +428,7 @@ pub struct GatewayMaps {
     hold_scan: Mutex<scan::Cursor<GatewayKey, GatewayHold>>,
     lookup_scratch: Mutex<Vec<u64>>,
     lookup_scratch_bytes: usize,
-    memory: Option<honk_netstack::MemoryReservation>,
+    memory: Option<honk_quota::MemoryReservation>,
 }
 
 type RealmBinding = (u32, Option<Arc<AuxDevicePair>>);
@@ -1378,7 +1378,7 @@ pub(super) mod tests {
         require_vm();
         let (_outer, outer) = auxiliary_tun(None);
         let (_inner, inner) = auxiliary_tun(None);
-        let budget = honk_netstack::MemoryBudget::new(128 << 20);
+        let budget = honk_quota::MemoryBudget::new(128 << 20);
         let pair = Arc::new(AuxDevicePair::new(outer, inner, &budget).unwrap());
         let new_pair = Arc::new(AuxDevicePair::new(outer, inner, &budget).unwrap());
         let physical_pair = Arc::new(AuxDevicePair::new(1, inner, &budget).unwrap());
@@ -1465,7 +1465,7 @@ pub(super) mod tests {
     #[ignore = "requires disposable VM root and private network namespace"]
     fn kernel_aux_tun_guard_requires_its_fd_and_outlives_return_link() {
         use crate::AuxTunGuard;
-        use honk_netstack::MemoryBudget;
+        use honk_quota::MemoryBudget;
 
         require_vm();
         let (outer_fd, outer) = auxiliary_tun(None);

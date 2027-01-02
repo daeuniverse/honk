@@ -1,4 +1,5 @@
 use super::*;
+use honk_netstack::{DEFAULT_HALF_OPEN_MAX, DEFAULT_HALF_OPEN_PER_SOURCE, MAX_UDP_PENDING_BYTES};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 
@@ -263,18 +264,20 @@ impl RealmResources {
                     size_of::<Self>() + size_of::<MemoryBudget>() + 4 * size_of::<usize>(),
                 )
             })
-            .and_then(|n| n.checked_add(1024 * size_of::<Option<(IpAddr, usize)>>()))
+            .and_then(|n| {
+                n.checked_add(DEFAULT_HALF_OPEN_MAX * size_of::<Option<(IpAddr, usize)>>())
+            })
             .and_then(|n| n.checked_add(OwnershipDir::bytes(directory_slots)?))
             .ok_or_else(capacity)?;
         let memory = budget.reserve(bytes).ok_or_else(capacity)?;
         Ok(Arc::new(Self {
             half_open: Mutex::new(HalfOpen {
                 total: 0,
-                sources: (0..1024).map(|_| None).collect(),
+                sources: vec![None; DEFAULT_HALF_OPEN_MAX].into_boxed_slice(),
             }),
             directory: (directory_slots != 0).then(|| OwnershipDir::new(directory_slots, stripes)),
             icmp: Mutex::new((honk_netstack::IcmpState::new(limits), now)),
-            udp_pending: MemoryBudget::new(512 * 1024),
+            udp_pending: MemoryBudget::new(MAX_UDP_PENDING_BYTES),
             local_eligible,
             #[cfg(target_os = "linux")]
             single_member: _single_member,
@@ -285,7 +288,7 @@ impl RealmResources {
     pub(super) fn reserve(self: &Arc<Self>, source: IpAddr) -> Option<HalfOpenHold> {
         let source = source.to_canonical();
         let mut state = self.half_open.lock();
-        if state.total == 1024 {
+        if state.total == DEFAULT_HALF_OPEN_MAX {
             return None;
         }
         let index = state
@@ -294,7 +297,7 @@ impl RealmResources {
             .position(|entry| entry.is_some_and(|(ip, _)| ip == source))
             .or_else(|| state.sources.iter().position(Option::is_none))?;
         let entry = state.sources[index].get_or_insert((source, 0));
-        if entry.1 == 128 {
+        if entry.1 == DEFAULT_HALF_OPEN_PER_SOURCE {
             return None;
         }
         entry.1 += 1;

@@ -121,8 +121,8 @@ async fn send(
 mod tests {
     use super::*;
     use budget::ReceiveSlots;
-    use honk_netstack::MemoryBudget;
     use honk_outbound::proxy::{PacketTransport, ProxyRegistry};
+    use honk_quota::MemoryBudget;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -292,7 +292,7 @@ mod tests {
             assert_eq!(
                 cap.used(),
                 0,
-                "SsUdpTransport GRO must release Arc<BufferCharge> on poll_shrink (leaked {} B)",
+                "SsUdpTransport GRO must release Arc<MemoryCharge> on poll_shrink (leaked {} B)",
                 cap.used()
             );
             assert_eq!(root.used(), 0);

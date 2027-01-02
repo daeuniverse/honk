@@ -752,11 +752,7 @@ impl PacketTransport for SsUdpTransport {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
+    fn receive_batch_width(&self, funded: usize, credit: &Arc<honk_quota::MemoryCharge>) -> usize {
         if funded == honk_io::udp::MAX_RECEIVE {
             self.gro.promote(&self.socket);
         }

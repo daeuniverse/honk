@@ -5,7 +5,7 @@ use honk_ebpf_common::xdp_gateway::{
     GATEWAY_DNS_EPOCH_SHARDS, GatewayDnsKey, GatewayDnsValue, LocalAddressKey,
     gateway_dns_epoch_shard,
 };
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::GatewayDnsMaps;
 use parking_lot::Mutex;
 use std::io;

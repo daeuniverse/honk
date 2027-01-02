@@ -133,7 +133,7 @@ fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
             if n >= 897 {
                 assert_eq!(buckets, 4096);
             }
-            assert!(peak <= table_peak::<(usize, usize)>(n + usize::from(probe)).unwrap());
+            assert!(peak <= churn_table_peak::<(usize, usize)>(n + usize::from(probe)).unwrap());
             if probe {
                 let stride = size_of::<(EndpointKey, EndpointEntry)>()
                     + size_of::<(SourceScope, Arc<SourceOwner>)>()

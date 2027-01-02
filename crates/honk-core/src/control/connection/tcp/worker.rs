@@ -9,8 +9,8 @@ use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::group::ScoreOutcome;
 use crate::stats::{OutboundKind, StatsManager};
-use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
+use honk_quota::MemoryReservation;
 use std::future::poll_fn;
 use std::io;
 use tokio::sync::mpsc;
@@ -466,7 +466,7 @@ mod tests {
     use crate::control::packet_endpoint::worker_copy_tests::{
         COPY_BYTES, CopyPressure, accept_local_syn,
     };
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;

@@ -1,6 +1,7 @@
 use super::GROUP;
-use crate::udp::{Buffer, BufferCharge, UdpRxMeta, sys};
+use crate::udp::{Buffer, UdpRxMeta, sys};
 use crate::uring::{Cqe, Kernel, Map, page};
+use honk_quota::MemoryCharge;
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
 use std::{
@@ -36,7 +37,7 @@ pub(super) struct Pool {
     capacity: usize,
     tail: u16,
     pub available: usize,
-    credit: Arc<BufferCharge>,
+    credit: Arc<MemoryCharge>,
 }
 
 impl Pool {
@@ -51,7 +52,7 @@ impl Pool {
         let (ring_bytes, slab) = Self::layout(count, capacity);
         ring_bytes
             + count * (slab + size_of::<Option<Buffer>>())
-            + size_of::<BufferCharge>()
+            + size_of::<MemoryCharge>()
             + 2 * size_of::<usize>()
     }
 
@@ -59,7 +60,7 @@ impl Pool {
         k: &Kernel,
         count: usize,
         capacity: usize,
-        reserve: impl FnOnce(usize) -> Option<BufferCharge>,
+        reserve: impl FnOnce(usize) -> Option<MemoryCharge>,
     ) -> io::Result<Self> {
         let (ring_bytes, slab) = Self::layout(count, capacity);
         let bytes = Self::required_bytes(count, capacity);
@@ -277,10 +278,9 @@ mod tests {
             capacity: 1,
             tail: 0,
             available: 0,
-            credit: Arc::new((
-                honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
-                None,
-            )),
+            credit: Arc::new(
+                honk_quota::reserve_with_cap(&honk_quota::MemoryBudget::new(1), None, 1).unwrap(),
+            ),
         };
         pool.recycle(Buffer::new(1));
     }

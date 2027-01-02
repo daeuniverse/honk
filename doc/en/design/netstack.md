@@ -19,10 +19,16 @@ flowchart LR
   OUT[honk-outbound<br/>proxy/wireguard] --> NS[honk-netstack]
   OUT --> BT[boringtun 0.7.1]
   NS --> B3[blake3]
+  NS --> ERR[thiserror]
+  NS --> Q[honk-quota]
+  OUT --> Q
+  OUT --> IO[honk-io] --> Q
+  DP[honk-datapath] --> Q
 ```
 
-- `honk-netstack` depends only on `blake3` and `thiserror`, is `publish = false`, and forbids `unsafe`. Outbound, datapath and core depend on it; it knows nothing about nodes, Tokio or sockets. `smoltcp` is a pinned development-only baseline.
+- `honk-netstack` depends only on `blake3`, `thiserror` and `honk-quota`, is `publish = false`, and forbids `unsafe`. Outbound, XSK and core depend on it; it knows nothing about nodes, Tokio or sockets. `smoltcp` is a pinned development-only baseline.
 - It never reads a clock, an environment variable or a configuration file. The caller supplies `Instant`s, the interface addresses and MTU, a 32-byte private secret and the memory limits (`Config`). Defaults: MTU 1420, 4096 flows, 256 MiB memory, 8 MiB receive and 6 MiB send buffer per flow, `Mode::Endpoint`; the transparent-mode fields are listed under [Configuration and counters](#configuration-and-counters).
+- `honk-io` and `honk-datapath` use `honk-quota` directly, without the stack. `honk-io` selects a UDP send prefix; the stack independently validates segment counts and wire lengths.
 - `wire` exposes IPv4/IPv6/TCP/UDP/ICMP codecs and checksums.
 
 ## Programming model
