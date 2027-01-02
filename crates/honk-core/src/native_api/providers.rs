@@ -732,20 +732,23 @@ impl RefreshReport for RefreshOperation {
                 }
             }
             Err(code) => {
-                self.operations.fail(
-                    id,
-                    code,
-                    error_message(code)
-                        .unwrap_or("Provider refresh did not complete successfully."),
-                    load.fetch
-                        .as_ref()
-                        .filter(|f| {
-                            f.http_status.is_some()
-                                || f.socket_error.is_some()
-                                || f.stage == crate::subscription::REDIRECT_DOWNGRADE
-                        })
-                        .map(fetch_details),
-                );
+                // A stopped supervisor can return the previous fetch's failure in `load`.
+                let fetch = load.fetch.as_ref().filter(|_| code == "fetch_failed");
+                let parse_failed = fetch.is_some_and(|f| f.stage == "parse_failed");
+                let message = if parse_failed {
+                    "The subscription was downloaded, but no usable nodes could be parsed from the response body."
+                } else {
+                    error_message(code).unwrap_or("Provider refresh did not complete successfully.")
+                };
+                let details = fetch
+                    .filter(|f| {
+                        parse_failed
+                            || f.http_status.is_some()
+                            || f.socket_error.is_some()
+                            || f.stage == crate::subscription::REDIRECT_DOWNGRADE
+                    })
+                    .map(fetch_details);
+                self.operations.fail(id, code, message, details);
             }
         }
     }

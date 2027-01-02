@@ -77,7 +77,7 @@ impl ProxyRegistry {
                 .is_none_or(|runtime| runtime.node.protocol() == NodeProtocol::Direct)
     }
 
-    /// The pinned proxy node whose successful single-hop dial leaves a bare worker socket.
+    /// The pinned proxy node whose successful single-hop dial can supply a worker carrier.
     pub fn plain_packet_relay_node<'a>(
         &self,
         generation: &'a crate::runtime::OutboundRuntimeRegistry,
@@ -88,9 +88,47 @@ impl ProxyRegistry {
         }
         let node = &generation.get_ref(&target.node.id)?.node;
         let protocol = node.protocol();
-        (protocol == target.node.protocol()
-            && matches!(self.find(protocol)?, RegisteredProtocol::Socks5))
-        .then_some(node)
+        if protocol != target.node.protocol() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let tcp = || {
+            node.transport()
+                .is_some_and(|t| matches!(t.transport.as_str(), "" | "tcp"))
+                && node
+                    .tls()
+                    .is_some_and(|t| t.effective_reality_public_key().is_ok())
+        };
+        match self.find(protocol)? {
+            RegisteredProtocol::Socks5 => Some(node),
+            #[cfg(target_os = "linux")]
+            RegisteredProtocol::Trojan if tcp() && node.trojan() == target.node.trojan() => {
+                Some(node)
+            }
+            #[cfg(all(target_os = "linux", feature = "rprx"))]
+            RegisteredProtocol::VMess if tcp() && node.vmess() == target.node.vmess() => Some(node),
+            #[cfg(target_os = "linux")]
+            RegisteredProtocol::Shadowsocks
+                if node.shadowsocks() == target.node.shadowsocks()
+                    && node
+                        .shadowsocks()
+                        .is_some_and(|s| s.plugin.is_none() && s.plugin_opts.is_none()) =>
+            {
+                Some(node)
+            }
+            #[cfg(all(target_os = "linux", feature = "rprx"))]
+            RegisteredProtocol::VLess(_)
+                if node.vless() == target.node.vless()
+                    && node.vless().is_some_and(|v| {
+                        v.tcp_path() == honk_config::node::VlessTcpPath::Direct
+                            && !v.is_encrypted()
+                            && tcp()
+                    }) =>
+            {
+                Some(node)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn register_chain(&mut self) {
@@ -127,7 +165,7 @@ impl ProxyRegistry {
             let terminal = self
                 .chain()
                 .ok_or(MissingProtocolHandler(protocol))?
-                .udp_terminal(runtime.chain_hops(), runtime.udp_capable)?;
+                .udp_terminal(runtime.chain_hops())?;
             return Ok((packet, terminal));
         }
         if !generation.udp_capable(node) {
@@ -155,7 +193,7 @@ impl ProxyRegistry {
                 let terminal = self
                     .chain()
                     .ok_or(MissingProtocolHandler(NodeProtocol::Chain))?
-                    .udp_terminal(runtime.hops(), runtime.udp_capable())?;
+                    .udp_terminal(runtime.hops())?;
                 Ok(&generation
                     .get_ref(&terminal.id)
                     .ok_or(PacketRejection::Cancelled)?
@@ -474,7 +512,7 @@ impl ProxyRegistry {
     }
 
     /// Generation-pinned UDP over a route through group exits: its exit
-    /// tunnels UDP over the stream the earlier hops open. The exit answers
+    /// frames UDP over the prefix transport. The exit answers
     /// the destination-port policy, as the node that frames the UDP. A route
     /// never shares a source: its runtime is not a node of the generation.
     pub async fn dial_udp_route(
@@ -485,6 +523,33 @@ impl ProxyRegistry {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        let prepared = self
+            .prepare_udp_route(
+                generation.clone(),
+                route,
+                target,
+                target_domain,
+                connect_timeout,
+                false,
+            )
+            .await?;
+        let transport = prepared.commit().await?;
+        if generation.is_shutdown() {
+            anyhow::bail!("outbound runtime generation shut down during dial");
+        }
+        Ok(transport)
+    }
+
+    /// Defer publication of a physical carrier until this route wins selection.
+    pub async fn prepare_udp_route(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        route: &honk_config::route::Route,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        speculative: bool,
+    ) -> anyhow::Result<PreparedUdpTransport> {
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation is shut down");
         }
@@ -494,8 +559,13 @@ impl ProxyRegistry {
         let runtime = generation
             .route_runtime(route)
             .ok_or_else(|| anyhow::anyhow!("route is not in runtime generation"))?;
-        let dial =
-            std::pin::pin!(chain.dial_route_udp(&runtime, target, target_domain, connect_timeout));
+        let dial = std::pin::pin!(chain.prepare_route_udp(
+            &runtime,
+            target,
+            target_domain,
+            connect_timeout,
+            speculative
+        ));
         let result = generation
             .scope_dials(crate::runtime::scope_owner(None, dial))
             .await?;
@@ -620,8 +690,7 @@ impl ProxyRegistry {
     }
 
     /// [`Self::has_shared_source`] for a captured runtime. A chain shares
-    /// one association only through an exit registered as a tunneled shared
-    /// source; a chain without hops in its generation shares nothing.
+    /// one association only through an exit with a compatible shared source.
     pub fn has_shared_source_for(&self, runtime: &crate::runtime::NodeRuntime) -> bool {
         let protocol = runtime.node.protocol();
         if protocol != NodeProtocol::Chain {
@@ -630,6 +699,11 @@ impl ProxyRegistry {
         }
         runtime.udp_capable
             && runtime.chain_hops().last().is_some_and(|exit| {
+                if exit.node.protocol() == NodeProtocol::SS {
+                    return self.chain().is_some_and(|chain| {
+                        chain.udp_handlers(runtime.chain_hops(), true).is_ok()
+                    });
+                }
                 self.find(exit.node.protocol())
                     .is_some_and(|entry| entry.has_tunneled_shared())
             })
@@ -702,7 +776,7 @@ impl ProxyRegistry {
         Ok((runtime, packet))
     }
 
-    fn packet_for_runtime<'a>(
+    pub(super) fn packet_for_runtime<'a>(
         runtime: &crate::runtime::NodeRuntime,
         entry: &'a RegisteredProtocol,
         target_port: u16,

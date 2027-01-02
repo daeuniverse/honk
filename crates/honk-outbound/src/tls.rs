@@ -12,7 +12,7 @@
 //! (only the Chrome profile exists; other values warn and fall back).
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
@@ -26,14 +26,13 @@ use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
 pub use honk_config::node::parse_pin_sha256;
 use honk_config::node::{
-    Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
+    Node, decode_and_validate_ech_config_list, ech_discovery_name, has_selectable_ech_v13,
 };
 
+pub(crate) mod bridge;
 mod record;
+pub use bridge::{TlsStep, TlsStream};
 pub use record::RecordReader;
-
-/// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
 
 // BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
 // record header and ciphertext below SSL_read. Vision may lend the raw fd
@@ -70,9 +69,9 @@ type RelayWrite<S> =
 /// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
-    inner: S,
-    pending_error: Option<io::Error>,
-    write: Option<RelayWrite<S>>,
+    pub(crate) inner: S,
+    pub(crate) pending_error: Option<io::Error>,
+    pub(crate) write: Option<RelayWrite<S>>,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
@@ -237,10 +236,11 @@ pub struct TlsConnector {
     connector: SslConnector,
     chrome: bool,
     alps: bool,
-    ech_config_list: Option<Arc<Vec<u8>>>,
+    ech_config_list: Option<Arc<[u8]>>,
     /// `ech_enabled` without a static config: discover via DNS HTTPS RR at
-    /// connect time (best-effort, fail-open).
+    /// connect time. The active DNS generation decides whether this is required.
     ech_discovery: bool,
+    ech_query_server_name: Option<Arc<str>>,
 }
 
 impl TlsConnector {
@@ -263,9 +263,23 @@ impl TlsConnector {
         Ok(cfg)
     }
 
-    /// Whether `connect` to `domain` may query DNS for its ECHConfigList.
-    pub(crate) fn discovers_ech(&self, domain: &str) -> bool {
-        self.ech_discovery && ech_discovery_name(domain).is_some()
+    pub(crate) async fn preflight_ech(&self, domain: &str) -> io::Result<Option<EchDiscovery>> {
+        if self.ech_discovery
+            && (self.ech_query_server_name.is_some() || ech_discovery_name(domain).is_none())
+        {
+            return discover_ech(domain, self.ech_query_server_name.as_deref())
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    /// A tunnel cannot discover ECH locally or bypass strict policy with an IP name.
+    pub(crate) fn discovers_ech(&self, domain: &str) -> io::Result<bool> {
+        Ok(self.ech_discovery
+            && (self.ech_query_server_name.is_some()
+                || ech_discovery_name(domain).is_some()
+                || crate::bootstrap::ech_required()?))
     }
 
     #[cfg(test)]
@@ -284,52 +298,45 @@ impl TlsConnector {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let discovered = if self.ech_discovery {
-            discover_ech_config(domain).await?
-        } else {
-            None
+        self.handshake(domain, stream, None).await
+    }
+
+    pub(crate) async fn handshake<S>(
+        &self,
+        domain: &str,
+        stream: S,
+        discovery: Option<EchDiscovery>,
+    ) -> anyhow::Result<TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let discovered = match discovery {
+            Some(result) => result,
+            None if self.ech_discovery => {
+                discover_ech(domain, self.ech_query_server_name.as_deref()).await?
+            }
+            None => EchDiscovery::default(),
         };
         let ech = self
             .ech_config_list
-            .as_ref()
-            .map(|list| list.as_slice())
-            .or(discovered.as_deref());
-        let cfg = self.configuration(ech)?;
-        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
-            Ok(stream) => {
-                if ech.is_some() {
-                    tracing::debug!(
-                        ech_accepted = stream.ssl().ech_accepted(),
-                        sni = domain,
-                        "TLS handshake completed"
-                    );
-                }
-                Ok(stream)
-            }
-            Err(e) => {
-                // ECH rejection: the server may hand us fresh retry configs.
-                // NB: SSL_get0_ech_retry_configs asserts unless the failure
-                // reason really is ECH_REJECTED — gate on the error text.
-                let rejected = e.to_string().contains("ECH_REJECTED");
-                if rejected
-                    && let Some(ssl) = e.ssl()
-                    && ssl.get_ech_retry_configs().is_some()
-                {
-                    tracing::debug!(
-                        sni = domain,
-                        "ECH rejected; server offered retry ECH configs (not persisted)"
-                    );
-                }
-                if let Some(cause) = e
-                    .as_io_error()
-                    .and_then(crate::proxy::retain_typed_io_error)
-                {
-                    return Err(anyhow::Error::new(cause)
-                        .context(format!("TLS handshake with {domain} failed")));
-                }
-                Err(anyhow::anyhow!("TLS handshake with {domain} failed: {e}"))
-            }
+            .as_deref()
+            .or(discovered.config.as_deref());
+        let mut cfg = self.configuration(ech)?;
+        if discovered.required {
+            cfg.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         }
+        let stream = bridge::connect(cfg, domain, self.reads.wrap(stream), "TLS").await?;
+        if discovered.required && !stream.ssl().ech_accepted() {
+            anyhow::bail!("TLS peer did not accept required ECH");
+        }
+        if ech.is_some() {
+            tracing::debug!(
+                ech_accepted = stream.ssl().ech_accepted(),
+                sni = domain,
+                "TLS handshake completed"
+            );
+        }
+        Ok(stream)
     }
 }
 
@@ -494,7 +501,8 @@ pub fn chrome_mode() -> bool {
 /// Process-wide cache for DNS-discovered ECHConfigLists (RFC 9460 HTTPS RR).
 struct EchCacheEntry {
     epoch: crate::util::NetworkEpoch,
-    config: Option<Vec<u8>>,
+    version: u64,
+    config: Option<Arc<[u8]>>,
     expires: std::time::Instant,
 }
 
@@ -526,54 +534,141 @@ fn insert_ech_cache_entry(
     cache.insert(key, entry);
 }
 
-/// Discover a domain's ECHConfigList via DNS HTTPS records (RFC 9460),
-/// cached per domain (positive: record TTL clamped to 60s..1d; negative:
-/// 5 min). Ordinary DNS failures yield `None`; a refused physical socket fails the dial, as does
-/// explicit `ech_config` which is fail-closed.
-pub async fn discover_ech_config(domain: &str) -> std::io::Result<Option<Vec<u8>>> {
-    let Some(key) = ech_discovery_name(domain) else {
-        return Ok(None);
-    };
-    let key = key.to_ascii_lowercase();
+static ECH_CACHE_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Fence entries and outstanding lookups without taking a cache lock at DNS publication.
+pub fn invalidate_ech_cache() {
+    ECH_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Default)]
+pub(crate) struct EchDiscovery {
+    pub config: Option<Arc<[u8]>>,
+    pub required: bool,
+}
+
+/// Return the HTTPS record's selected list, if available. A configured ECH leaf is authoritative.
+pub async fn discover_ech_config(domain: &str) -> io::Result<Option<Arc<[u8]>>> {
+    Ok(discover_ech(domain, None).await?.config)
+}
+
+pub(crate) fn missing_ech_upstream() -> io::Error {
+    io::Error::other(
+        anyhow::Error::new(crate::fault::LocalRefusal::Capability)
+            .context("ECH query_server_name requires dns.ech_upstream"),
+    )
+}
+
+pub(crate) async fn discover_ech(
+    domain: &str,
+    query_name: Option<&str>,
+) -> io::Result<EchDiscovery> {
     let epoch = crate::util::current_network_epoch();
+    let version = ECH_CACHE_VERSION.load(Ordering::Acquire);
+    let Some(name) = ech_discovery_name(query_name.unwrap_or(domain)) else {
+        return if crate::bootstrap::ech_required()? {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                anyhow::Error::new(crate::fault::LocalRefusal::Capability)
+                    .context("ECH requires a DNS name"),
+            ))
+        } else {
+            Ok(EchDiscovery::default())
+        };
+    };
+    let key = name.to_ascii_lowercase();
+    // Check admission even on hits: a paused generation or a host network resolver
+    // cannot authorize an answer retained by an earlier DNS policy.
+    let lookup = crate::bootstrap::ech_lookup(&key)
+        .and_then(|lookup| match lookup {
+            None if query_name.is_some() => Err(missing_ech_upstream()),
+            _ => Ok(lookup),
+        })
+        .map_err(|error| {
+            if crate::util::socket_protection_refused(&error) {
+                error
+            } else {
+                epoch.check().err().unwrap_or(error)
+            }
+        })?;
+    let required = lookup.is_some();
+    if !required && crate::bootstrap::has_network_resolver() {
+        return Ok(EchDiscovery::default());
+    }
+    let check_current = || {
+        epoch.check()?;
+        if version != ECH_CACHE_VERSION.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                anyhow::Error::new(crate::proxy::PacketRejection::Cancelled)
+                    .context("ECH resolver changed"),
+            ));
+        }
+        Ok(())
+    };
     if let Some(hit) = ECH_DISCOVERY_CACHE.lock().get(&key)
         && hit.epoch == epoch
+        && hit.version == version
+        && (!required || hit.config.is_some())
         && hit.expires > std::time::Instant::now()
     {
-        return Ok(hit.config.clone());
+        check_current()?;
+        return Ok(EchDiscovery {
+            config: hit.config.clone(),
+            required,
+        });
     }
-    let (config, ttl) = match tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        crate::bootstrap::query_ech_config(&key),
-    )
-    .await
-    {
-        Ok(Ok(Some((ech, ttl)))) => match validate_ech_config_list(&ech) {
-            Ok(()) => (Some(ech), ttl.clamp(60, 86400)),
-            Err(_) => {
-                tracing::debug!(domain = %key, "ignoring malformed ECHConfigList from HTTPS RR");
-                (None, 300)
-            }
-        },
-        Ok(Err(error)) if crate::util::socket_protection_refused(&error) => return Err(error),
-        _ => (None, 300),
+    let query = async {
+        match lookup {
+            Some(lookup) => crate::bootstrap::parse_https_rr_ech(&lookup.await?),
+            None => crate::bootstrap::query_ech_config(&key).await,
+        }
     };
-    if config.is_some() {
-        tracing::debug!(domain = %key, "discovered ECH config via DNS HTTPS RR");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), query)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    if !result
+        .as_ref()
+        .is_err_and(crate::util::socket_protection_refused)
+    {
+        epoch.check()?;
     }
-    let now = std::time::Instant::now();
-    epoch.check()?;
-    insert_ech_cache_entry(
-        &mut ECH_DISCOVERY_CACHE.lock(),
-        key,
-        EchCacheEntry {
-            epoch,
-            config: config.clone(),
-            expires: now + std::time::Duration::from_secs(ttl as u64),
-        },
-        now,
-    );
-    Ok(config)
+    let (config, ttl) = match result {
+        Ok(Some((bytes, ttl))) if has_selectable_ech_v13(&bytes) => {
+            (Some(Arc::<[u8]>::from(bytes)), ttl.min(86_400))
+        }
+        Ok(_) if required => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no selectable ECH configuration in HTTPS answer",
+            ));
+        }
+        Ok(_) => (None, 300),
+        Err(error) if required || crate::util::socket_protection_refused(&error) => {
+            return Err(error);
+        }
+        Err(_) => {
+            check_current()?;
+            return Ok(EchDiscovery::default());
+        }
+    };
+    let mut cache = ECH_DISCOVERY_CACHE.lock();
+    check_current()?;
+    if ttl != 0 {
+        let now = std::time::Instant::now();
+        insert_ech_cache_entry(
+            &mut cache,
+            key,
+            EchCacheEntry {
+                epoch,
+                version,
+                config: config.clone(),
+                expires: now + std::time::Duration::from_secs(u64::from(ttl)),
+            },
+            now,
+        );
+    }
+    Ok(EchDiscovery { config, required })
 }
 
 /// Build the shared BoringSSL trust and protocol defaults.
@@ -583,7 +678,9 @@ pub async fn discover_ech_config(domain: &str) -> std::io::Result<Option<Vec<u8>
 /// override it for verification, leaving that copy resident. Replacing the
 /// store itself frees the copy and shares the process-wide one.
 fn base_builder(skip_cert_verify: bool) -> anyhow::Result<boring::ssl::SslConnectorBuilder> {
+    use boring::ssl::SslMode;
     let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER | SslMode::ENABLE_PARTIAL_WRITE);
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_cert_store(root_store()?);
@@ -744,7 +841,8 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
         alps,
         reads: RecordReads::for_node(node),
         ech_discovery: tls.uses_ech_discovery(),
-        ech_config_list: ech_config_list.map(Arc::new),
+        ech_query_server_name: tls.ech_query_server_name.as_deref().map(Arc::from),
+        ech_config_list: ech_config_list.map(Arc::from),
     })
 }
 
@@ -779,6 +877,7 @@ pub fn build_dns_connector(
         ech_config_list: None,
         reads: RecordReads::Buffered,
         ech_discovery: false,
+        ech_query_server_name: None,
     })
 }
 
@@ -795,7 +894,7 @@ pub fn build_http_probe_connector(skip_cert_verify: bool) -> anyhow::Result<TlsC
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod pin_tests;

@@ -7,6 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use tokio::sync::Semaphore;
 
+const SPARE_POOL_CAP: usize = 64;
+
 #[derive(Default)]
 struct State {
     packets: VecDeque<(Vec<u8>, SocketAddr)>,
@@ -33,7 +35,7 @@ impl State {
         self.bytes -= n;
         if !self.closed
             && data.capacity() <= 2048
-            && self.spare.len() < honk_netstack::MAX_USO_TX
+            && self.spare.len() < SPARE_POOL_CAP
             && self.spare.try_reserve(1).is_ok()
         {
             self.spare.push(data);
@@ -259,13 +261,13 @@ mod tests {
             Poll::Ready(Ok(Some((2, Some((1200, _))))))
         ));
         assert_eq!(budget.available_permits(), RECEIVE_BYTE_BUDGET - 254 * 1200);
-        for _ in 0..honk_netstack::MAX_USO_TX / 2 {
+        for _ in 0..SPARE_POOL_CAP / 2 {
             assert!(matches!(
                 drain(&mut cx, &mut slots),
                 Poll::Ready(Ok(Some((2, _))))
             ));
         }
-        assert_eq!(queue.state.lock().spare.len(), honk_netstack::MAX_USO_TX);
+        assert_eq!(queue.state.lock().spare.len(), SPARE_POOL_CAP);
         queue.close(false);
         assert!(queue.state.lock().spare.is_empty());
         assert!(matches!(drain(&mut cx, &mut slots), Poll::Ready(Ok(None))));

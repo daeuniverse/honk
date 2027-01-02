@@ -36,6 +36,21 @@ fn connected(now: Instant) -> ((Stack, FlowId), (Stack, FlowId)) {
     ((server, id), (client, client_id))
 }
 
+fn test_pair(
+    id: FlowId,
+    budget: &Arc<MemoryBudget>,
+    wake: Waker,
+    pressure: Arc<AtomicU64>,
+) -> io::Result<(RemoteOwner, RemoteEndpoint)> {
+    pair(
+        id,
+        budget,
+        &RemoteChunkPool::new(budget, 1).unwrap(),
+        wake,
+        pressure,
+        None,
+    )
+}
 fn handshake(client: &mut Stack, server: &mut Stack, now: Instant) -> (FlowId, FlowId) {
     let client_id = client
         .tcp_connect(now, "198.51.100.9:443".parse().unwrap())
@@ -59,15 +74,8 @@ async fn check_partial_stack_commit(split: bool) {
     let ((mut server, id), (mut client, client_id)) = connected(now);
     let budget = MemoryBudget::new(128 << 10);
     let wakes = Arc::new(Wakes::default());
-    let (mut owner, mut app) = pair(
-        id,
-        &budget,
-        &RemoteChunkPool::new(&budget, 1).unwrap(),
-        wakes.clone().into(),
-        Arc::new(0.into()),
-        None,
-    )
-    .unwrap();
+    let (mut owner, mut app) =
+        test_pair(id, &budget, wakes.clone().into(), Arc::new(0.into())).unwrap();
     let progress = app.progress();
     let empty = budget.used();
     let mut write_half;
@@ -80,7 +88,7 @@ async fn check_partial_stack_commit(split: bool) {
     };
     assert_eq!(tx.write(b"abcdef").await.unwrap(), 6);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(progress.snapshot(), (0, None, None));
+    assert!(matches!(progress.snapshot(), (0, None, None, None)));
     assert!(futures::poll!(std::pin::pin!(tx.flush())).is_pending());
     assert_eq!(owner.pump_tx(&mut server, 2, now).unwrap(), 2);
     assert_eq!(progress.snapshot().0, 2);
@@ -94,7 +102,7 @@ async fn check_partial_stack_commit(split: bool) {
     owner.finish_shutdown(server.tcp_shutdown(id));
     tx.shutdown().await.unwrap();
     assert!(progress.finished());
-    let (total, first, last) = progress.snapshot();
+    let (total, first, last, _) = progress.snapshot();
     assert_eq!(total, 6);
     assert!(last.unwrap() >= first.unwrap());
     transfer(&mut server, &mut client, now);
@@ -114,15 +122,8 @@ async fn full_rings_return_credit_and_deliver_buffered_data_before_reset() {
     let budget = MemoryBudget::new(ring_bytes * 2 + (32 << 10));
     let wakes = Arc::new(Wakes::default());
     let pressure = Arc::new(AtomicU64::new(0));
-    let (mut owner, mut app) = pair(
-        id,
-        &budget,
-        &RemoteChunkPool::new(&budget, 1).unwrap(),
-        wakes.clone().into(),
-        pressure.clone(),
-        None,
-    )
-    .unwrap();
+    let (mut owner, mut app) =
+        test_pair(id, &budget, wakes.clone().into(), pressure.clone()).unwrap();
     let empty = budget.used();
     let bytes: Vec<_> = (0..=ring_bytes).map(|i| i as u8).collect();
     let (a, b) = bytes.split_at(17);
@@ -153,10 +154,8 @@ async fn full_rings_return_credit_and_deliver_buffered_data_before_reset() {
     let err = app.flush().await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     let mut drained = Vec::new();
-    assert_eq!(
-        app.read_to_end(&mut drained).await.unwrap_err().kind(),
-        io::ErrorKind::ConnectionReset
-    );
+    let kind = app.read_to_end(&mut drained).await.unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::ConnectionReset);
     let consumed = BULK_CHUNK * (SLOTS - WAKE_LOW_WATERMARK);
     assert_eq!(drained[..drained.len() - 1], bytes[consumed..ring_bytes]);
     assert_eq!(drained.last(), Some(&b'x'));
@@ -172,15 +171,8 @@ async fn shared_budget_refund_rearms_writer_and_eof_preserves_payload() {
     let ((_, id), _) = connected(Instant::now());
     let budget = MemoryBudget::new(32 << 10);
     let owner_wake = Arc::new(Wakes::default());
-    let (mut owner, mut app) = pair(
-        id,
-        &budget,
-        &RemoteChunkPool::new(&budget, 1).unwrap(),
-        owner_wake.clone().into(),
-        Arc::new(0.into()),
-        None,
-    )
-    .unwrap();
+    let (mut owner, mut app) =
+        test_pair(id, &budget, owner_wake.clone().into(), Arc::new(0.into())).unwrap();
     let other_flow = budget.reserve(budget.limit() - budget.used()).unwrap();
     let task_wake = Arc::new(Wakes::default());
     let waker = Waker::from(task_wake.clone());
@@ -217,15 +209,8 @@ async fn reader_and_owner_wake_across_multiple_ring_wraps() {
     let budget = MemoryBudget::new(2048 << 10);
     let wake = Arc::new(AtomicWaker::new());
     let owner_wake = waker_fn(wake.clone());
-    let (mut owner, mut app) = pair(
-        id,
-        &budget,
-        &RemoteChunkPool::new(&budget, 1).unwrap(),
-        owner_wake,
-        Arc::new(AtomicU64::new(0)),
-        None,
-    )
-    .unwrap();
+    let (mut owner, mut app) =
+        test_pair(id, &budget, owner_wake, Arc::new(AtomicU64::new(0))).unwrap();
     let expected = bytes.clone();
     let producer = std::thread::spawn(move || {
         futures::executor::block_on(async {
@@ -251,6 +236,71 @@ async fn reader_and_owner_wake_across_multiple_ring_wraps() {
     assert_eq!(received, expected);
     drop(app);
     assert_eq!(budget.used(), 0);
+}
+
+thread_local! {
+    static WRITER_CREDIT: std::cell::Cell<Option<std::sync::Weak<ProgressState>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for LiveDownload {
+    fn drop(&mut self) {
+        if let Some(credit) = WRITER_CREDIT.take() {
+            assert!(credit.strong_count() > 0);
+        }
+    }
+}
+
+fn observed_pair(
+    id: FlowId,
+    pool: &Arc<RemoteChunkPool>,
+    wake: Waker,
+    observe_live: bool,
+) -> (RemoteOwner, RemoteEndpoint) {
+    let counters = RemoteCounters {
+        download: Arc::default(),
+        outbound: None,
+        observe_live,
+    };
+    pair(id, &pool.budget, pool, wake, Arc::default(), Some(counters)).unwrap()
+}
+
+impl RemoteProgress {
+    pub(in crate::control) fn live_writer(id: FlowId) -> (Self, impl FnMut(usize, Instant)) {
+        let budget = MemoryBudget::new(64 << 10);
+        let pool = RemoteChunkPool::with_cap(&budget, 0).unwrap();
+        let (mut owner, _app) = observed_pair(id, &pool, Waker::noop().clone(), true);
+        (owner.progress.clone(), move |n, at| {
+            owner.progress.accept(n, at, owner.live.as_deref_mut())
+        })
+    }
+}
+
+#[test]
+fn live_writer_drops_before_its_progress_credit() {
+    assert!(size_of::<RemoteOwner>() <= 72);
+    let ((_, id), _) = connected(Instant::now());
+    let budget = MemoryBudget::new(64 << 10);
+    let pool = RemoteChunkPool::with_cap(&budget, 0).unwrap();
+    let baseline = budget.used();
+    for observe_live in [false, true] {
+        let (owner, app) = observed_pair(id, &pool, Waker::noop().clone(), observe_live);
+        let extra = if observe_live {
+            size_of::<DownloadRates>() + size_of::<LiveDownload>()
+        } else {
+            0
+        };
+        assert_eq!(owner.live.is_some(), observe_live);
+        assert_eq!(owner.progress.0.rates.is_some(), observe_live);
+        let actual = owner.progress.0._memory.bytes();
+        assert_eq!(actual, ARC_HEADER + size_of::<ProgressState>() + extra);
+        drop(app);
+        if observe_live {
+            WRITER_CREDIT.set(Some(Arc::downgrade(&owner.progress.0)));
+        }
+        drop(owner);
+        assert!(WRITER_CREDIT.take().is_none());
+        assert_eq!(budget.used(), baseline);
+    }
 }
 
 #[tokio::test]
@@ -318,19 +368,9 @@ async fn bulk_recycle_and_direct_progress_throttle_wakeups() {
 
     // 2. Live-observed counters (Score): wake on first byte and every 100ms, not per batch.
     let ((mut server, id), _) = connected(now);
-    let (mut owner, mut app) = pair(
-        id,
-        &budget,
-        &RemoteChunkPool::new(&budget, 1).unwrap(),
-        owner_wake.into(),
-        Arc::new(0.into()),
-        Some(RemoteCounters {
-            download: Arc::new(AtomicU64::new(0)),
-            outbound: None,
-            observe_live: true,
-        }),
-    )
-    .unwrap();
+    let pool = RemoteChunkPool::new(&budget, 1).unwrap();
+    let (mut owner, mut app) = observed_pair(id, &pool, owner_wake.into(), true);
+    drop(pool);
     let progress = app.progress();
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
@@ -340,19 +380,13 @@ async fn bulk_recycle_and_direct_progress_throttle_wakeups() {
     assert_eq!(owner.pump_tx(&mut server, 4, now).unwrap(), 4);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     assert!(progress.poll_changed(&mut cx, 4).is_pending());
-    assert_eq!(
-        owner
-            .pump_tx(&mut server, 4, now + Duration::from_millis(50))
-            .unwrap(),
-        4
-    );
+    let halfway = now + Duration::from_millis(50);
+    assert_eq!(owner.pump_tx(&mut server, 4, halfway).unwrap(), 4);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        owner
-            .pump_tx(&mut server, 4, now + PROGRESS_REPORT_INTERVAL)
-            .unwrap(),
-        4
-    );
+    let actual = owner
+        .pump_tx(&mut server, 4, now + PROGRESS_REPORT_INTERVAL)
+        .unwrap();
+    assert_eq!(actual, 4);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
     drop((owner, app, progress));
     assert_eq!(budget.used(), 0);

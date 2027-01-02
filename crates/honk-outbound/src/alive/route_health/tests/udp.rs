@@ -292,13 +292,11 @@ async fn udp_dns_witness_requires_explicit_target_matching_family_and_current_pi
     gm.set_selector_choice("root", "b", crate::group::SelectorNetworks::Udp)
         .unwrap();
     assert!(!ticket.is_current());
-    assert_eq!(
-        alive
-            .route_udp_probe_addr(&ticket, |_| true, None)
-            .await
-            .unwrap(),
-        None
-    );
+    let actual = alive
+        .route_udp_probe_addr(&ticket, |_| true, None)
+        .await
+        .unwrap();
+    assert_eq!(actual, None);
     complete_udp(&ticket);
     drop(ticket);
     assert!(alive.take_route_probe().is_none());
@@ -355,10 +353,7 @@ fn physical_udp_retirement_uses_exact_domain_family_and_no_prefix_sweep() {
     let ticket = alive.take_route_probe().unwrap();
     assert_eq!(ticket.target(), pick(&gm, "A").key());
     complete_udp(&ticket);
-    assert!(
-        !gm.udp_route_current(&last),
-        "the other failed scope still owns a claim"
-    );
+    assert!(!gm.udp_route_current(&last));
     drop(ticket);
     complete_udp(&alive.take_route_probe().unwrap());
     assert!(gm.udp_route_current(&last));
@@ -379,13 +374,11 @@ async fn udp_recovery_never_bootstraps_or_resolves_past_local_refusal() {
         assert!(gm.report_udp_route_failure(&flow, crate::proxy::test_prefix_refusal(1).as_ref()));
     }
     let ticket = alive.take_route_probe().unwrap();
-    assert_eq!(
-        alive
-            .route_udp_probe_addr(&ticket, |_| true, None)
-            .await
-            .unwrap(),
-        None
-    );
+    let actual = alive
+        .route_udp_probe_addr(&ticket, |_| true, None)
+        .await
+        .unwrap();
+    assert_eq!(actual, None);
     let never_resolve: crate::alive::ResolveHook =
         Arc::new(|_, _| panic!("denied port reached DNS"));
     assert!(crate::proxy::is_packet_rejection(
@@ -480,27 +473,24 @@ fn udp_final_cannot_probe_past_a_nested_selected_block() {
     let gm = manager(&alive, &[root, child], &nodes);
     gm.publish_route_health_with_udp(Some(&["127.0.0.1:5300".into()]));
     let refusal = crate::proxy::test_prefix_refusal(1);
-    assert_eq!(
-        gm.dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
-            .0
-            .entries[0]
-            .final_owners,
-        ["root"]
-    );
+    let plan = gm
+        .dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
+        .0;
+    let observed = &plan.entries[0].final_owners;
+    assert_eq!(observed, &["root"]);
     for _ in 0..50 {
         let attempt = udp_pick(&gm, "root", DATA, V4).unwrap();
         assert!(gm.report_udp_route_failure(&attempt, refusal.as_ref()));
     }
     gm.set_selector_choice("root", "child", crate::group::SelectorNetworks::Udp)
         .unwrap();
-    assert_eq!(
-        gm.dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
-            .0
-            .entries[0]
-            .node
-            .id,
-        honk_config::config::BLOCK_NODE_ID
-    );
+    let observed = gm
+        .dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
+        .0
+        .entries[0]
+        .node
+        .id;
+    assert_eq!(observed, honk_config::config::BLOCK_NODE_ID);
     assert!(alive.take_route_probe().is_none());
     gm.set_selector_choice("root", "b", crate::group::SelectorNetworks::Udp)
         .unwrap();
@@ -528,13 +518,11 @@ fn removing_the_original_path_drops_its_active_framing_witness() {
     // Independent native framing evidence and a later carrier reply on E -> far.
     alive.apply_signal(TrafficFailure(e, DATA, V4));
     gm.report_udp_route_reply(&udp_pick(&gm, "carrier", DATA, V4).unwrap());
-    assert_eq!(
-        alive
-            .store
-            .read_state(e, alive_index(DATA, V4))
-            .traffic_failures,
-        1
-    );
+    let observed = alive
+        .store
+        .read_state(e, alive_index(DATA, V4))
+        .traffic_failures;
+    assert_eq!(observed, 1);
     assert!(!alive.routed_udp_node_available(e, DATA, V4));
     assert!(alive.udp_carrier_available(e, DATA, V4));
     let other_role = manager(&alive, std::slice::from_ref(&carrier), &nodes);
@@ -543,20 +531,14 @@ fn removing_the_original_path_drops_its_active_framing_witness() {
     let rebound = manager(&alive, &[carrier, group("B", &nodes[1])], &nodes);
     rebound.republish_route_health();
     assert!(udp_pick(&rebound, "B", DATA, V4).is_none());
-    assert!(
-        alive.take_route_probe().is_none(),
-        "a different front cannot authorize new active UDP traffic"
-    );
+    assert!(alive.take_route_probe().is_none());
     let restored = manager(
         &alive,
         &[group("A", &nodes[0]), group("B", &nodes[1])],
         &nodes,
     );
     restored.republish_route_health();
-    assert!(
-        alive.take_route_probe().is_none(),
-        "readding a path cannot resurrect a dropped witness"
-    );
+    assert!(alive.take_route_probe().is_none());
     assert!(!alive.routed_udp_node_available(e, DATA, V4));
     let bare = restored.capture_udp_bare_reply(e, V4).unwrap();
     restored.report_udp_bare_reply(&bare);
@@ -684,20 +666,16 @@ fn removing_the_last_udp_route_keeps_only_the_surviving_bare_framing_fault() {
         alive.sync_registrations_retaining_routes(Default::default(), |_| true, |_| false);
         plain.republish_route_health();
         assert!(alive.take_route_probe().is_none());
-        assert_eq!(
-            plain.is_node_selectable_for_domain(exit, DATA, V4),
-            strikes < 50
-        );
+        let observed = plain.is_node_selectable_for_domain(exit, DATA, V4);
+        assert_eq!(observed, strikes < 50);
         assert!(plain.is_node_selectable_for_domain(exit, DATA, V6));
         assert!(plain.is_node_selectable_for_domain(exit, DNS, V4));
         assert!(plain.is_node_selectable_for_domain(nodes[0].id, DATA, V4));
         assert!(plain.capture_udp_bare_reply(nodes[0].id, V4).is_none());
         assert!(plain.capture_udp_bare_reply(exit, V6).is_none());
         plain.report_udp_bare_reply(&stale);
-        assert_eq!(
-            plain.is_node_selectable_for_domain(exit, DATA, V4),
-            strikes < 50
-        );
+        let actual = plain.is_node_selectable_for_domain(exit, DATA, V4);
+        assert_eq!(actual, strikes < 50);
         if strikes == 50 {
             let removed = manager(&alive, &[], &nodes[..2]);
             alive.sync_registrations_retaining_routes(Default::default(), |_| true, |_| false);
@@ -747,10 +725,8 @@ fn removing_an_exit_discards_its_collapsed_udp_witness_even_if_the_dial_key_surv
         let ticket = alive
             .take_route_probe()
             .expect("original collapse is authorized");
-        assert_eq!(
-            (ticket.target(), ticket.family()),
-            (DialKey::Node(exit), V4)
-        );
+        let observed = (ticket.target(), ticket.family());
+        assert_eq!(observed, (DialKey::Node(exit), V4));
         drop(ticket);
 
         inner.exit = None;
@@ -777,4 +753,90 @@ fn removing_an_exit_discards_its_collapsed_udp_witness_even_if_the_dial_key_surv
         assert!(successor.is_node_selectable_for_domain(exit, DATA, V4));
         assert!(alive.take_route_probe().is_none());
     }
+}
+
+#[test]
+fn consumed_heartbeat_orders_health_commit_before_successor() {
+    use crate::alive::UdpProofOutcome::*;
+    let alive = Arc::new(AliveDialerSet::new());
+    let nodes = udp_nodes();
+    let id = nodes[2].id;
+    let groups = [group("A", &nodes[0])];
+    let gm = manager(&alive, &groups, &nodes);
+    gm.publish_route_health();
+    let proof = gm.capture_udp_bare_reply(id, V4).unwrap();
+    gm.report_udp_bare_reply(&proof);
+    let successor = manager(&alive, &groups, &nodes);
+    let heartbeat = || alive.settle_available_traffic(id, DATA, V4);
+    let up = || alive.store().is_alive_for(id, DATA, V4);
+    alive.apply_signal(ForceDown(id, DATA, V4));
+    assert!(matches!(
+        gm.settle_udp_bare_reply(&proof, || false, heartbeat),
+        Stale
+    ));
+    assert!(!up(), "shutdown heartbeat revived health");
+    let (entered, paused) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (probed, probe) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let old = scope.spawn(|| {
+            gm.settle_udp_bare_reply(
+                &proof,
+                || true,
+                move || {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(limit).unwrap();
+                    heartbeat()
+                },
+            )
+        });
+        paused.recv_timeout(limit).unwrap();
+        // The writer probes the exact publication lock. With split authority it
+        // can finish publication and force the UUID down before the old commit.
+        let publish = scope.spawn(|| {
+            let blocked = alive.store.route_health.try_write().is_none();
+            if blocked {
+                probed.send(true).unwrap();
+            }
+            successor.publish_route_health();
+            alive.apply_signal(ForceDown(id, DATA, V4));
+            if !blocked {
+                probed.send(false).unwrap();
+            }
+        });
+        let blocked = probe.recv_timeout(limit).unwrap();
+        resume.send(()).unwrap();
+        let AlreadyConsumed(Some(notify)) = old.join().unwrap() else {
+            panic!("missing deferred heartbeat notification")
+        };
+        publish.join().unwrap();
+        assert!(!up(), "old heartbeat wiped successor failure");
+        assert!(blocked, "authority dropped before health commit");
+        assert!(alive.store.route_health.try_write().is_some());
+        notify();
+    });
+    assert!(matches!(
+        gm.settle_udp_bare_reply(&proof, || true, heartbeat),
+        Stale
+    ));
+    assert!(!up(), "superseded heartbeat revived health");
+}
+
+#[test]
+fn p10_episode_fence_no_wrap_double_count() {
+    use crate::alive::HealthSignal::TrafficFailureEpisode;
+    let alive = AliveDialerSet::new();
+    let node = udp_nodes()[0].id;
+    let failures =
+        || alive.store.states.read()[&node][crate::alive::alive_index(DATA, V4)].traffic_failures;
+    let report = |ep| alive.apply_signal(TrafficFailureEpisode(node, DATA, V4, ep));
+    (1..=9).chain([1]).for_each(report);
+    assert_eq!(failures(), 9, "first episode counted twice");
+    (10..=90).rev().chain(1..=90).for_each(report);
+    assert_eq!(failures(), 90);
+    (91..=257)
+        .chain([1, 2, 128, 129, 130, 255, 257])
+        .for_each(report);
+    assert_eq!(failures(), 257);
 }

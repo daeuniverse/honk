@@ -9,7 +9,8 @@
 
 use crate::sim;
 
-use honk_netstack::{DropReason, MemoryBudget, Stack};
+use honk_netstack::{DropReason, Stack};
+use honk_quota::MemoryBudget;
 use sim::app::{Plan, Role};
 use sim::engine::{Host, Outcome, Sim, epoch};
 use sim::extra::{Fleet, Tap, tcp_flags};

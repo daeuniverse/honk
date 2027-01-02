@@ -68,6 +68,8 @@ struct Extension {
     routing: Option<Value>,
     xdp: Option<crate::stats::read::XdpWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tun: Option<crate::stats::read::TunWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tcp_admission: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tun_write_pressure_drops: Option<String>,
@@ -304,6 +306,7 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
         extension: Extension {
             routing,
             xdp: None,
+            tun: None,
             tcp_admission: None,
             tun_write_pressure_drops: None,
         },
@@ -346,6 +349,7 @@ pub(super) async fn get(
         Some(honk_config::datapath::DatapathConfig::Tun(_))
     ) || state.observation.configuration.profile.in_process();
     if tun_active && datapath.kind == "userspace" {
+        datapath.extension.tun = state.stats.tun_json();
         datapath.extension.tun_write_pressure_drops =
             Some(crate::stats::tun_write_pressure_drops().to_string());
     }
@@ -603,10 +607,55 @@ mod tests {
             )),
         ));
         state.published = crate::control::PublishedGenerationHandle::for_config(tun_cfg);
+        #[cfg(target_os = "linux")]
+        let queue = {
+            let q = Arc::new(crate::stats::TunDiagnostics::new(
+                (0..8)
+                    .map(|queue_id| {
+                        let mut row = crate::stats::read::TunQueue {
+                            queue_id,
+                            backend: Some(honk_io::BackendKind::IoUring),
+                            direct_udp: Some(Default::default()),
+                            ..Default::default()
+                        };
+                        row.epoll.fd_events = u64::MAX - queue_id as u64;
+                        row
+                    })
+                    .collect(),
+            ));
+            state.stats.install_tun(&q);
+            q
+        };
         let resp = get(&state, &uri, &id).await.unwrap();
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(body["kind"], "userspace");
         assert_eq!(body["x-honk"]["tun_write_pressure_drops"], expected);
+        #[cfg(target_os = "linux")]
+        {
+            let queues = body["x-honk"]["tun"]["queues"].as_array().unwrap();
+            assert_eq!(queues.len(), 8);
+            for (id, row) in queues.iter().enumerate() {
+                assert_eq!(row["queue_id"], id);
+                assert_eq!(row["udp_io_backend"], "io_uring");
+                assert_eq!(
+                    row["epoll"]["fd_events"],
+                    (u64::MAX - id as u64).to_string()
+                );
+                assert_eq!(row["direct_udp"]["submitted_packets"], "0");
+            }
+            queue.lock()[0].backend = Some(honk_io::BackendKind::Epoll);
+            assert_eq!(
+                json!(state.stats.tun_json())["queues"][0]["udp_io_backend"],
+                "epoll"
+            );
+            drop(queue);
+            let resp = get(&state, &uri, &id).await.unwrap();
+            let stopped: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert!(stopped["x-honk"].get("tun").is_none());
+            assert_eq!(stopped["x-honk"]["tun_write_pressure_drops"], expected);
+        }
     }
 }

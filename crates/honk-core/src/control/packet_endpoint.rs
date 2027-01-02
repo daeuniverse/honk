@@ -17,12 +17,11 @@ use super::udp_endpoint::{
 use super::{ControlPlane, TcpAdmissionGuard};
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub use crate::tun::admission::validate_embedded_tun_config;
-#[cfg(packet_datapath)]
-pub use crate::tun::pump::TunPump;
 use futures::FutureExt;
 use honk_datapath::ScopeId;
 use honk_ebpf_common::host::HostSourceFacts;
-use honk_netstack::{MemoryBudget, MemoryReservation, Rx, RxMeta, SourceContext, ValidatedSource};
+use honk_netstack::{Rx, RxMeta, SourceContext, ValidatedSource};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -246,7 +245,7 @@ struct Shared {
     realms: Arc<[PacketRealm]>,
     budget: Arc<MemoryBudget>,
     udp_pool: Arc<UdpEndpointPool>,
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     sniffer_pool: Arc<super::packet_sniffer::PacketSnifferPool>,
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
@@ -380,7 +379,7 @@ struct EndpointRuntime {
     scope_tasks: TaskRegistry,
     tcp_tasks: TaskRegistry,
     #[cfg(packet_datapath)]
-    // Each queued or active completion holds its funded TCP admission.
+    // Each job retains its future and bookkeeping charge even after returning a TCP permit.
     direct_completions: mpsc::UnboundedSender<DirectCompletion>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -424,7 +423,17 @@ async fn run_driven_scope(
     owner.run().await;
 }
 
-type BareUdpConfig = (ReplyIdle, Arc<[std::net::IpAddr]>);
+#[cfg(all(test, feature = "embedded", packet_datapath))]
+pub(crate) static PANIC_SUPERVISOR_TEARDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+type BareUdpConfig<'a> = (
+    ReplyIdle,
+    Arc<[std::net::IpAddr]>,
+    &'a mut Option<honk_outbound::util::ProtectLease>,
+);
+#[cfg(not(all(feature = "embedded", packet_datapath)))]
+type BareUdpConfig<'a> = (ReplyIdle, std::marker::PhantomData<&'a ()>);
 
 impl PacketEndpoints {
     /// Claim-retirement ownership, including source-wide controller DNS work.
@@ -532,6 +541,7 @@ impl PacketEndpoints {
         }) || self.shared.udp_pool.retains_source(scope, address)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn prepare_dns_bind(
         config: &honk_config::Config,
     ) -> io::Result<Option<PreparedDnsBind>> {
@@ -612,6 +622,7 @@ impl PacketEndpoints {
     #[cfg(all(feature = "embedded", packet_datapath))]
     pub(crate) async fn start_bare(
         plane: &mut Option<ControlPlane>,
+        protect: &mut Option<honk_outbound::util::ProtectLease>,
         scope: (PacketScope, PacketOwner),
         (capacity, idle): (usize, ReplyIdle),
         virtual_dns_ips: Arc<[std::net::IpAddr]>,
@@ -620,7 +631,7 @@ impl PacketEndpoints {
         Self::start(
             plane,
             vec![scope],
-            (capacity, Some((idle, virtual_dns_ips))),
+            (capacity, Some((idle, virtual_dns_ips, protect))),
             true,
             None,
             id,
@@ -631,7 +642,7 @@ impl PacketEndpoints {
     async fn start<P: Into<PacketRealmPlan>>(
         plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
-        udp: (usize, Option<BareUdpConfig>),
+        udp: (usize, Option<BareUdpConfig<'_>>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -701,15 +712,18 @@ impl PacketEndpoints {
         owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
-        (udp_capacity, bare): (usize, Option<BareUdpConfig>),
+        (udp_capacity, bare): (usize, Option<BareUdpConfig<'_>>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
-        let (bare_idle, _virtual_dns_ips) = match bare {
-            Some((idle, ips)) => (Some(idle), ips),
-            None => (None, Arc::from([])),
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let (bare_idle, virtual_dns_ips, bare_protect) = match bare {
+            Some((idle, ips, protect)) => (Some(idle), ips, Some(protect)),
+            None => (None, Arc::from([]), None),
         };
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        let bare_idle = bare.map(|(idle, _)| idle);
         let plane = owner_plane.as_ref().expect("packet control plane");
         let scopes = &*pending_scopes;
         anyhow::ensure!(
@@ -836,7 +850,7 @@ impl PacketEndpoints {
             realms,
             budget,
             udp_pool: Arc::clone(&udp_pool),
-            #[cfg(packet_datapath)]
+            #[cfg(target_os = "linux")]
             sniffer_pool: Arc::clone(&plane.sniffer_pool),
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
@@ -850,7 +864,7 @@ impl PacketEndpoints {
             },
             reversible,
             #[cfg(all(feature = "embedded", packet_datapath))]
-            virtual_dns_ips: _virtual_dns_ips,
+            virtual_dns_ips,
             capture_ready: AtomicBool::new(false),
             changed: Notify::new(),
             closed: crate::connection_tracker::CloseSignal::new(),
@@ -914,17 +928,25 @@ impl PacketEndpoints {
                     driver.udp_live_cap = shared.udp_pool.live_cap.clone();
                 }
             }
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            let protect_lease = bare_protect.and_then(Option::take);
             let completed = Arc::clone(&shared.closed);
             let commands_closed = Arc::clone(&shared.commands_closed);
             Ok(async move {
                 let _completion =
                     crate::connection_tracker::CloseCompletion(Arc::clone(&completed));
                 let _commands = crate::connection_tracker::CloseCompletion(commands_closed);
+                // Declared strictly after `_completion` so unwind withdraws socket
+                // protection before `CloseCompletion::drop` wakes `wait_closed_blocking()`.
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                let protect = protect_lease;
                 #[cfg(packet_datapath)]
                 let ((plane, result), ()) =
                     tokio::join!(runtime.run(), run_direct_completions(direct_rx));
                 #[cfg(not(packet_datapath))]
                 let (plane, result) = runtime.run().await;
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                drop(protect);
                 completed.finish(result.is_ok());
                 (plane, result)
             })
@@ -1048,6 +1070,31 @@ impl PacketEndpoints {
                 )
             },
         )
+    }
+
+    #[cfg(packet_datapath)]
+    pub(crate) fn receive_local_tun_on(
+        &self,
+        driver: &mut PacketDriver,
+        packet: &[u8],
+        meta: honk_netstack::RxMeta,
+        ingress: Instant,
+    ) -> io::Result<PacketReceive> {
+        self.shared.udp_pool.reap_tasks();
+        let (rx, received, mut completion) =
+            driver.receive_tun_local(packet, meta, ingress, ingress)?;
+        let result = self.dispatch_received::<true>(
+            driver.owner_scope(),
+            packet,
+            rx,
+            received,
+            &mut completion,
+            None,
+            None,
+            None,
+        );
+        self.accept_local_ready(driver)?;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1343,7 +1390,7 @@ impl PacketEndpoints {
         routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
-        mut make: impl FnMut(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
+        make: impl FnOnce(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
     ) -> io::Result<(bool, bool)> {
         if self.shared.is_closing() {
             return Err(io::Error::new(
@@ -1365,84 +1412,76 @@ impl PacketEndpoints {
         let fund = |data: Option<DatagramPayload<'_>>| {
             data.and_then(|data| data.fund(budget)).ok_or_else(capacity)
         };
-        let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
+        let pool = &self.shared.udp_pool;
+        let stats = &self.shared.stats;
+        let lineage = packet_source.as_ref().and_then(PacketSource::lineage);
+        let lookup = || pool.bound_packet(scope.scope(), source, destination, lineage);
+        let ordinary = destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip());
+        let bound = ordinary.then(lookup);
+        #[cfg(not(packet_datapath))]
+        let local = None;
+        #[cfg(packet_datapath)]
+        let (bound, local) = if packet_source.is_none()
+            && scope.is_local()
+            && bound.as_ref().is_none_or(|b| b.needs_initialization())
+        {
+            // Never enter the scope with a shard guard. Recheck after taking the hold.
+            drop(bound);
+            let Some(work) = scope.local_source_work(source)? else {
+                return Ok((false, false));
+            };
+            (ordinary.then(lookup), Some(work))
+        } else {
+            (bound, None)
+        };
         let hold_source = || match packet_source {
             Some(work) => work.hold(scope),
-            None => scope.hold_udp_source(source),
+            None => local.map_or_else(|| scope.hold_udp_source(source), Ok),
         };
-        if destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip()) {
-            let pool = &self.shared.udp_pool;
-            let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
+        if let Some(bound) = bound {
+            let cold = bound.needs_initialization();
             #[cfg(all(feature = "embedded", packet_datapath))]
-            let needs_bare =
-                !self.shared.bare || bound.needs_initialization() || bound.is_bare_direct();
+            let needs_bare = !self.shared.bare || cold || bound.is_bare_direct();
             #[cfg(not(all(feature = "embedded", packet_datapath)))]
             let needs_bare = true;
-            // Only a miss or an Initializing follower can continue to slow admission.
-            let (_cold_work, bytes) = if bound.needs_initialization() {
-                (
-                    Some(reserve_work()?),
-                    DatagramPayload::Funded(fund(make(budget, true))?),
-                )
+            // The shard guard pins Ready through enqueue. Only cold payloads can fall through.
+            let _cold_work = cold.then(reserve_work).transpose()?;
+            let data = make(budget, needs_bare);
+            let bytes = if cold {
+                DatagramPayload::Funded(fund(data)?)
             } else {
-                (None, make(budget, needs_bare).ok_or_else(capacity)?)
+                data.ok_or_else(capacity)?
             };
             let now = super::udp_endpoint::queue_now();
-            let payload = match enqueue_bound_datagram(
-                bound,
-                bytes,
-                None,
-                None,
-                now,
-                &self.shared.stats,
-                auxiliary,
-            ) {
-                Ok((EndpointReservation::CapacityRejected, _)) => return Err(capacity()),
-                Ok((reservation, _)) => {
-                    let enqueued = matches!(reservation, EndpointReservation::Enqueued);
-                    return Ok((enqueued, enqueued));
-                }
-                Err(payload) => {
-                    if needs_bare || !matches!(payload, DatagramPayload::Borrowed(_)) {
-                        payload
-                    } else {
-                        // Ready-to-Retiring race: materialize BarePacket from the still-borrowed
-                        // ingress slice before falling through to cold initialization / refusal.
-                        drop(payload);
-                        DatagramPayload::Funded(fund(make(budget, true))?)
+            let payload =
+                match enqueue_bound_datagram(bound, bytes, None, None, now, stats, auxiliary) {
+                    Ok((EndpointReservation::CapacityRejected, _)) => return Err(capacity()),
+                    Ok((reservation, _)) => {
+                        let enqueued = matches!(reservation, EndpointReservation::Enqueued);
+                        return Ok((enqueued, enqueued));
                     }
-                }
-            };
+                    Err(payload) => payload,
+                };
             let initializer = self.initializers.try_reserve().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "packet initializer queue is full",
                 )
             })?;
-            let Some(slow) = super::udp_ingress::try_admit_udp_slow_path(
-                &self.shared.stats,
-                &self.shared.udp_slots,
-            ) else {
+            let Some(slow) =
+                super::udp_ingress::try_admit_udp_slow_path(stats, &self.shared.udp_slots)
+            else {
                 return Ok((false, false));
             };
             let epoch = pool.initialization_epoch();
-            let payload = match pool
-                .bound_packet(scope.scope(), source, destination, packet_lineage)
-                .enqueue(
-                    payload,
-                    None,
-                    now,
-                    &self.shared.stats,
-                    Some(epoch),
-                    auxiliary,
-                ) {
+            let payload = match lookup().enqueue(payload, None, now, stats, Some(epoch), auxiliary)
+            {
                 Ok((reservation, ready)) => {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((ready && enqueued, enqueued));
                 }
                 Err(payload) => payload,
             };
-            let packet_source = Some(hold_source()?);
             let reservation = pool.reserve_payload_or_enqueue_at(
                 scope.scope(),
                 source,
@@ -1453,8 +1492,8 @@ impl PacketEndpoints {
                 epoch,
                 slow,
                 now,
-                &self.shared.stats,
-                packet_source,
+                stats,
+                Some(hold_source()?),
             );
             return match reservation {
                 EndpointReservation::Initializing(mut lease) => {
@@ -1535,7 +1574,7 @@ impl PacketEndpoints {
     }
 
     fn accept_ready(&self, scope: &PacketScope, auxiliary: Option<&AuxiliaryWork>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if scope.is_local() {
             return;
         }
@@ -1578,7 +1617,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn accept_local_ready(&self, driver: &mut PacketDriver) -> io::Result<()> {
         if self.shared.is_closing() {
             return Ok(());
@@ -1587,7 +1626,9 @@ impl PacketEndpoints {
             return Ok(());
         };
         if !driver.has_pending_accept_local() {
-            clear_saturation(saturated);
+            if !self.shared.bare || self.shared.tcp_slots.available_permits() != 0 {
+                clear_saturation(saturated);
+            }
             return Ok(());
         }
         for _ in 0..INGRESS_CAPACITY {
@@ -1596,11 +1637,27 @@ impl PacketEndpoints {
                 || driver.has_pending_accept_local(),
                 None,
             ) else {
+                if self.shared.bare
+                    && let Some((_, mut flow)) = driver.poll_accept_local()?
+                {
+                    flow.drop_syn(
+                        self.shared.admission_open()
+                            && !self.sender.is_closed()
+                            && !self.shared.tcp_slots.is_closed(),
+                    );
+                    if driver.has_pending_accept_local() {
+                        continue;
+                    }
+                }
                 break;
             };
-            let Some((_, flow)) = driver.poll_accept_local()? else {
+            let Some((_, mut flow)) = driver.poll_accept_local()? else {
                 break;
             };
+            if self.shared.bare && flow.fund_bare(&self.shared.shutdown).is_none() {
+                flow.drop_syn(self.shared.admission_open());
+                continue;
+            }
             permit.send(Work::Tcp(flow, slot, None));
         }
         Ok(())
@@ -1620,6 +1677,11 @@ impl PacketEndpoints {
         Ok(())
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn wait_closed_blocking(&self) {
+        // The existing terminal watch is sticky. It needs no Tokio runtime or second publication.
+        futures::executor::block_on(self.shared.closed.completed());
+    }
     pub(crate) fn is_closing(&self) -> bool {
         self.shared.is_closing()
     }
@@ -1670,6 +1732,7 @@ impl PacketEndpointOwner {
             .map_err(|_| anyhow::anyhow!("packet startup failed"))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_joined(&self) -> bool {
         self.task.is_none()
     }
@@ -1717,6 +1780,7 @@ impl PacketEndpointOwner {
         }))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn fail_control(&self) -> anyhow::Result<()> {
         self.shared.fatal_control.store(true, Ordering::Release);
         self.shared.close();
@@ -1890,10 +1954,6 @@ impl EndpointRuntime {
                         failure = Some(anyhow::anyhow!(
                             "TUN requires its plain scope and configured Host scope"
                         ));
-                    }
-                    #[cfg(packet_datapath)]
-                    if failure.is_none() && self.driven && !host_facts {
-                        buffered_tun_scope = Some(self.standalone_dns_scope);
                     }
                 }
                 #[cfg(packet_datapath)]
@@ -2111,10 +2171,10 @@ impl EndpointRuntime {
                         }
                         self.plane.udp_pool.reap_tasks();
                         #[cfg(packet_datapath)]
-                        let (flow, permit) = if flow.is_local() || (auxiliary.is_none() && flow.tun_direct_fence().is_some()) {
-                            let Some(pair) = self.dispatch_worker_connection(&handle, flow, permit) else { continue };
-                            pair
-                        } else { (flow, permit) };
+                        if flow.is_local() {
+                            self.dispatch_worker_connection(&handle, flow, permit);
+                            continue;
+                        }
                         let mut auxiliary = auxiliary;
                         let bare = flow.bare.is_some();
                         let owner = flow.direct_relay_runtime()
@@ -2175,7 +2235,7 @@ impl EndpointRuntime {
                                             async move {
                                                 let bare_buffers = if bare {
                                                     let Some(pair) = flow.prepare_bare(&mut admission) else { return };
-                                                    Some(pair)
+                                                    Some((pair.0, pair.1.expect("shared sniff credit")))
                                                 } else { None };
                                                 if let Err(error) = handle.serve_packet_connection(flow, None, bare_buffers).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
@@ -2283,6 +2343,10 @@ impl EndpointRuntime {
         if let Err(error) = maintenance.abort_and_join().await {
             failure.get_or_insert(error);
         }
+        #[cfg(all(test, feature = "embedded", packet_datapath))]
+        if PANIC_SUPERVISOR_TEARDOWN.swap(false, Ordering::AcqRel) {
+            panic!("injected packet supervisor teardown panic");
+        }
         #[cfg(all(feature = "embedded", packet_datapath))]
         if let Some(session) = self.plane.embedded.as_mut() {
             if authorizations.is_some() {
@@ -2294,7 +2358,6 @@ impl EndpointRuntime {
             if !shutdown.graceful {
                 failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
             }
-            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
             return (self.plane, failure.map_or(Ok(()), Err));
         }
         let result = maintenance::shutdown(&mut self.plane, failure, Some(shutdown)).await;
@@ -2308,8 +2371,7 @@ impl EndpointRuntime {
         handle: &ControlPlaneHandle,
         flow: FlowIo,
         permit: OwnedSemaphorePermit,
-    ) -> Option<(FlowIo, OwnedSemaphorePermit)> {
-        let plain = !flow.is_local();
+    ) {
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
@@ -2320,19 +2382,11 @@ impl EndpointRuntime {
                     io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
                 })?;
                 // Reserve the ordinary copy path before transferring the dialed socket.
-                let copy = stream.reserve_memory(if plain {
-                    crate::relay::COPY_BUFFER_MEMORY
-                } else {
-                    crate::control::netstack::remote::LOOKAHEAD_MEMORY
-                })?;
+                let copy =
+                    stream.reserve_memory(crate::control::netstack::remote::LOOKAHEAD_MEMORY)?;
                 #[cfg(all(test, target_os = "linux"))]
                 worker_copy_tests::observe(&copy);
                 Some((completion, copy))
-            };
-            let sniff = if plain && credits.is_some() {
-                crate::sniffing::SNIFF_MEMORY
-            } else {
-                0
             };
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {
@@ -2341,19 +2395,19 @@ impl EndpointRuntime {
                     let mut admission = TcpAdmissionGuard::new(permit, &self.plane);
                     let handle = handle.clone();
                     async move {
-                        let (completion, copy, sniff) = match credits {
-                            Some((completion, copy)) => (Some(completion), copy, None),
+                        let credits = match credits {
+                            Some((completion, copy)) => (Some(completion), copy),
                             None => {
-                                let Some((copy, sniff)) = flow.prepare_bare(&mut admission) else {
+                                let Some((copy, None)) = flow.prepare_bare(&mut admission) else {
                                     return;
                                 };
-                                (None, copy, Some(sniff))
+                                (None, copy)
                             }
                         };
                         if let Err(error) = handle
                             .serve_worker_packet_connection(
                                 flow,
-                                (completion, copy, sniff),
+                                credits,
                                 registration,
                                 completions,
                                 admission,
@@ -2364,25 +2418,23 @@ impl EndpointRuntime {
                         }
                     }
                 },
-                sniff,
+                0,
             )
         })();
         if let Err(error) = result {
-            if plain && error.kind() == io::ErrorKind::OutOfMemory {
-                return pending;
-            }
             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() {
                 self.shared.stats.record_tcp_capacity_rejection();
             }
             let flow = &mut pending.as_mut().unwrap().0;
             if flow.bare.is_some() {
-                flow.drop_syn(false);
+                flow.drop_syn(
+                    error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open(),
+                );
             } else {
                 flow.abort();
             }
             tracing::debug!(%error,"packet TCP task admission refused");
         }
-        None
     }
 
     async fn dispatch_datagram(&self, handle: &ControlPlaneHandle, datagram: Datagram) {
@@ -2474,7 +2526,7 @@ impl EndpointRuntime {
                         network,
                         original,
                         honk_netstack::UdpRefuse::PortUnreachable,
-                        || !shared.is_closing() && !shared.shutdown.requested(),
+                        &shared.shutdown,
                     );
                 }
                 return;

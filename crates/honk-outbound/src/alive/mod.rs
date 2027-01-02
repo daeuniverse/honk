@@ -24,6 +24,12 @@ pub use route_health::{
     RouteHealthRevision, RouteHealthStamp, RouteProbeTicket, UdpBareReply, UdpHealthNotifications,
     UdpHopRole, UdpRouteAdmission,
 };
+/// Only a live, previously applied bare proof permits ordinary heartbeats.
+pub enum UdpProofOutcome<'a, T> {
+    Applied(UdpHealthNotifications<'a>),
+    AlreadyConsumed(T),
+    Stale,
+}
 pub use runner::{HealthCheckError, HealthProbePermit, ProbeCancellation};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

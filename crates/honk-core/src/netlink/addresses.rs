@@ -1,6 +1,6 @@
 //! Namespace-bound local addresses for the XDP Gateway. Join multicast groups before taking the baseline.
 use super::*;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::rtnl;
 use std::{
     net::{Ipv4Addr, Ipv6Addr},

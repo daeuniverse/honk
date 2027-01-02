@@ -218,6 +218,50 @@ async fn login_issues_a_session_and_logout_ends_only_that_one() {
     app.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn session_lifetime_applies_to_the_next_login() {
+    let app = password_app().await;
+    let first: Value = post_credentials(&app, "/api/v1/auth/setup", USER, PASSWORD)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let token = first["token"].as_str().unwrap().to_owned();
+    let patch = |body: Value| {
+        app.client
+            .patch(app.url("/api/v1/runtime/settings"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+    for bad in [3599, 7_776_001] {
+        error_response(
+            patch(serde_json::json!({"auth": {"session_lifetime_seconds": bad}}))
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    let month = serde_json::json!({"auth": {"session_lifetime_seconds": 2_592_000}});
+    let changed = patch(month.clone()).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    let changed: Value = changed.json().await.unwrap();
+    assert_eq!(changed["auth"], month["auth"]);
+    let second: Value = post_credentials(&app, "/api/v1/auth/login", USER, PASSWORD)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let expiry = |session: &Value| {
+        chrono::DateTime::parse_from_rfc3339(session["expires_at"].as_str().unwrap()).unwrap()
+    };
+    let longer = (expiry(&second) - expiry(&first)).num_hours();
+    assert!((29 * 24..=30 * 24).contains(&longer), "{longer} hours");
+    app.shutdown().await;
+}
+
 /// Opens an authenticated stream and consumes its first frame.
 async fn open_stream(app: &TestApp, path: &str, token: &str) -> Response {
     // The shared client's whole-request timeout would end any stream on its own.

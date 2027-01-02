@@ -474,7 +474,7 @@ dns {
 ## 原生 API（doona）、Clash API、状态缓存与 NFQUEUE
 
 ### 原生 API（doona）
-- **构建与认证：** 按需启用，编译需加 `--features native-api` 或 `native-ui`（full 与 `-native-api` 发布产物已包含）。配置 `experimental.native_api.enabled: true`，并三选一配置认证：bearer `secret`（请使用足够长的随机值）、`password_auth: true`，或仅限本地开发的 loopback `allow_anonymous_loopback: true`。默认监听 `127.0.0.1:9527`，所有生效字段变更均需重启。
+- **构建与认证：** 按需启用，编译需加 `--features native-api` 或 `native-ui`（full 与 `-native-api` 发布产物已包含）。配置 `experimental.native_api.enabled: true`，并三选一配置认证：bearer `secret`（请使用足够长的随机值）、`password_auth: true`，或仅限本地开发的 loopback `allow_anonymous_loopback: true`。默认监听 `127.0.0.1:9527`，除旧的 geodata URL 和出口字段外，所有生效字段变更均需重启。
 - **UI 与历史：** `ui` 可指向含可读 `index.html` 的目录，或搭配 `--features native-ui` 使用 `ui: embedded` / `ui: embedded-lite`（轻量预览版），内嵌固定版本 doona，运行时不下载也不构建。观测与有界历史默认开启（流量 3,600 点 / 3,600 秒，内存 600 点 / 600 秒）；将 `record_traffic` 或 `record_memory` 设为 `false` 并重启可释放对应缓冲。
 - **配置写入与 `--store db`：** `config_write` 默认 `false`，需非空 `secret` 或 `password_auth` 才可开启，涵盖主文件节点/订阅增删改、整源 PUT、受限组 PATCH、非凭据 include 编辑及校验后的 geodata 更新（激活失败后不自动回滚已写入字节，避免并发外部编辑）。读取配置会遮蔽 listener secret，含 listener secret 的源文件不能整源写入，但可以编辑其中的组、节点和 provider。使用 `--store db` 时运行数据库当前修订，仅在库空时导入 `-c`。
 - 详见[原生设置](./reference/experimental.md#native_api)、[API 契约](./reference/api.md#原生-api)、[配置来源与重载安全](./reference/api.md#配置来源校验与操作)、[主文件条目与 geodata 管理](./reference/api.md#主文件条目与-geodata-管理)及[配置数据库](./reference/api.md#配置数据库--store-db)。

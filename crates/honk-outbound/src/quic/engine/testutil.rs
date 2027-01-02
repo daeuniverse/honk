@@ -83,11 +83,19 @@ pub(super) fn config(tls: PreparedTls, transport: TransportOptions) -> Arc<QuicC
     Arc::new(QuicClientConfig::new(tls, transport).unwrap())
 }
 pub(super) fn client(cfg: &Arc<QuicClientConfig>) -> QuicConnCore {
+    client_with_discovery(cfg, &Default::default())
+}
+
+pub(super) fn client_with_discovery(
+    cfg: &Arc<QuicClientConfig>,
+    discovery: &crate::tls::EchDiscovery,
+) -> QuicConnCore {
     cfg.connect(
         &quiche::ConnectionId::from_ref(b"client01"),
         CLIENT,
         SERVER,
         None,
+        discovery,
     )
     .unwrap()
 }
@@ -229,5 +237,17 @@ pub(super) fn write(client: &mut QuicConnCore, id: u64, chunks: &mut [Bytes]) ->
         Poll::Ready(Ok(w)) => w,
         Poll::Ready(Err(e)) => panic!("write failed: {e}"),
         Poll::Pending => panic!("write unexpectedly blocked"),
+    }
+}
+
+pub(super) fn shared_core(core: QuicConnCore) -> super::driver::Shared {
+    super::driver::Shared {
+        submit: Default::default(),
+        core: core.into(),
+        tx_wake: super::driver::TxWake::Async(Default::default()),
+        signals: Default::default(),
+        protocol_progress: Default::default(),
+        local: CLIENT,
+        remote: SERVER,
     }
 }

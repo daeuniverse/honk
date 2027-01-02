@@ -603,7 +603,7 @@ datapath {
 | `dns_projection` | `true`（配置了 `lan` 或 `host` 时） | 严格布尔值 `true` 或 `false`。仅在 `lan` 或 `host` 非空时允许显式配置；纯 WAN XDP 拒绝任何显式布尔值。见 [XDP Endpoint DNS 投影](#xdp-endpoint-dns-投影)。变更需重启。 |
 | `poll_mode` | `adaptive`（策略） | `event` 或 `adaptive`。二者均从 Event 启动；仅在匹配 `busy_poll` 与 `calibration` 时进入 Busy。**可热重载**（重置本地资格累计，不重置进程配额或债务）。见[有界自适应轮询](#有界自适应轮询)。 |
 | `busy_poll { ... }` | 无 | 可选单例块，内含 9 个必填无符号十进制整数及可选单例 `calibration { ... }` 子块。**可热重载。** 见[有界自适应轮询](#有界自适应轮询)。 |
-| `tcp_congestion_control` | `cubic` | `cubic` 或 `bbr`（BBRv3，不含 ECN），作用于主 XDP realm 与辅助 L3 LAN / Host scope 的用户态 TCP。省略与显式 `cubic` 重载等价；拒绝显式 `null` 及在 `datapath.tc` 中配置。切换生效算法需重启。低丢包局域网保持 `cubic`，高 BDP、丢包或弱 Wi-Fi 链路选用 `bbr`。 |
+| `tcp_congestion_control` | `bbr` | `bbr`（BBRv3，不含 ECN）或 `cubic`，作用于主 XDP realm 与辅助 L3 LAN / Host scope 的用户态 TCP。省略与显式 `bbr` 重载等价；拒绝显式 `null` 及在 `datapath.tc` 中配置。切换生效算法需重启。默认使用 `bbr`；如需在低丢包局域网使用基于丢包的拥塞控制，可显式选用 `cubic`。 |
 
 需要中继的 Direct TCP/UDP 由 Endpoint 在本机终止，再用新套接字转发。选择 XDP 不会把所有包都改为中继。旧版平铺配置见[迁移说明](../../migration/zh/datapath-v2.md)。
 
@@ -741,7 +741,7 @@ routing {
 | `rule_priority` | 必填，首优先级 P；`P >= 1` 且 checked `P+4 < 32766`。五个优先级 `[P,P+4]` 必须全部空闲。 |
 | `host_facts` | 可选严格布尔值，默认 `false`。`true` 要求 `queues: 1`、`packet-ebpf` 构建与真实来源捕获。变更需重启。 |
 | `capture { ... }` | 必填，1–64 条已配置地址族内的规范 CIDR 网络。拒绝 host bits 及互相包含的冗余前缀；排序并去重。仅接受裸前缀，不接受键值条目或嵌套块。 |
-| `tcp_congestion_control` | 可省略，默认 `cubic`（序列化默认省略）；`cubic` 或 `bbr`（BBRv3，不含 ECN），作用于普通及 `host_facts` TUN scope 的用户态 TCP。拒绝显式 `null`，切换生效算法需重启。低丢包本地链路保持 `cubic`，高 BDP、丢包或远程客户端链路选用 `bbr`。 |
+| `tcp_congestion_control` | 可省略，默认 `bbr`（序列化默认省略）；`bbr`（BBRv3，不含 ECN）或 `cubic`，作用于普通及 `host_facts` TUN scope 的用户态 TCP。拒绝显式 `null`，切换生效算法需重启。默认使用 `bbr`；如需在低丢包本地链路使用基于丢包的拥塞控制，可显式选用 `cubic`。 |
 
 TUN 不接受 XDP 接口、绑定或轮询设置。dae 的多个分段或 include 可补充同一 `tun` 后端的不同设置，不可重复字段或 `capture` 块。结构化输入只接受一个 `tun` 对象。
 
@@ -807,7 +807,7 @@ Host 来源且存在时可用；Missing 不匹配正向谓词，但匹配其否�
 读取延迟不刷新原始来源有效期。生成回复不提供原 operation 或 pre-NAT/TTL 等价。
 
 切换后端或改变规范化后的 TUN 设备配置（包括 `queues`、`host_facts` 与 `tcp_congestion_control`）均需重启。
-省略时分别等同于 MTU 1500、`queues: 1`、`host_facts: false` 与 `tcp_congestion_control: cubic`。
+省略时分别等同于 MTU 1500、`queues: 1`、`host_facts: false` 与 `tcp_congestion_control: bbr`。
 policy/group/DNS/订阅/mode 更新沿用既有 FD 与 scope。`dns.bind` 语义变化仍需重启。正常 joined stop 先撤销 capture，等待真实 owner
 退出，再移除自有 rule/guard 与 receipt，恢复 main 路由。失败或未确认清理时保留
 blackhole、rule 与 receipt，供停源后核对并精确清理；不自动重开、接管或回退后端。

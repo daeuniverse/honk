@@ -1,3 +1,4 @@
+const SECS: fn(u64) -> Duration = Duration::from_secs;
 use super::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -54,8 +55,7 @@ impl Sim {
     fn at(&mut self, sec: u64, event: impl FnOnce(&mut Sim) + 'static) {
         let index = self.events.len();
         self.events.push(Some(Box::new(event)));
-        self.queue
-            .push(Reverse((Duration::from_secs(sec), index as u64, index)));
+        self.queue.push(Reverse((SECS(sec), index as u64, index)));
     }
     fn run(&mut self) {
         while let Some(Reverse((time, _, i))) = self.queue.pop() {
@@ -66,6 +66,20 @@ impl Sim {
     }
     fn shard(&self) -> parking_lot::MutexGuard<'_, Score> {
         self.manager.shard("g", self.ctx.network).unwrap().lock()
+    }
+    fn switch(&self, at: Instant) -> ScoreSwitchReason {
+        self.manager
+            .score_runtime_telemetry("g", at)
+            .last_switch
+            .unwrap()
+            .reason
+    }
+    fn selected(&self) -> Uuid {
+        self.manager
+            .selection_plan_for_target("g", &self.ctx)
+            .entries[0]
+            .node
+            .id
     }
     fn pick(&self) -> Option<Uuid> {
         let s = self.shard();
@@ -78,6 +92,11 @@ impl Sim {
             .unwrap()
             .admit(self.now)
             .unwrap()
+    }
+    fn closed_rate(&self, id: Uuid, dir: usize, rate: u64, at: Instant) {
+        let f = self.flow(id);
+        f.rate_dir(dir, rate, at);
+        f.finish(ScoreOutcome::Success, true, true, at);
     }
     fn fault(&self, id: Uuid) {
         self.flow(id)
@@ -95,7 +114,7 @@ impl Sim {
             .read()
             .open(self.now, regular, |g| alive.is_group_idle(g));
         inject(self, &wave);
-        self.now += Duration::from_secs(1);
+        self.now += SECS(1);
         wave.publish("probe.test", self.now);
     }
     fn measured(
@@ -113,7 +132,7 @@ impl Sim {
             id,
             (domain, addr, "probe.test", "CHECK"),
             self.now,
-            self.now + elapsed.unwrap_or(Duration::from_secs(1)),
+            self.now + elapsed.unwrap_or(SECS(1)),
             elapsed,
         );
     }
@@ -148,7 +167,13 @@ fn transfer_requires_every_measured_direction_to_be_slow() {
         let incumbent = s.pick().unwrap();
         s.wave(incumbent, 1, 5);
         for _ in 0..2 {
-            s.flow(incumbent).rate(rates, true, s.now);
+            let f = s.flow(incumbent);
+            for (dir, rate) in rates.into_iter().enumerate() {
+                if let Some(v) = rate {
+                    f.rate_dir(dir, v, s.now);
+                }
+            }
+            f.finish(ScoreOutcome::Success, true, true, s.now);
         }
         assert_eq!(s.pick() != Some(incumbent), switches, "{rates:?}");
     }
@@ -160,10 +185,10 @@ fn half_open_long_lived_tcp_settles_without_a_replacement() {
         let mut s = Sim::new(2, SelectionNetwork::Tcp);
         let id = s.pick().unwrap();
         s.trip(id);
-        s.now += Duration::from_secs(300);
+        s.now += SECS(300);
         for i in 0..if success { 2 } else { 1 } {
             let flow = s.flow(id);
-            s.now += Duration::from_secs(65);
+            s.now += SECS(65);
             flow.finish(
                 if success {
                     ScoreOutcome::Success
@@ -178,10 +203,7 @@ fn half_open_long_lived_tcp_settles_without_a_replacement() {
             if success {
                 assert_eq!(failures, if i == 0 { 3 } else { 0 });
             } else {
-                assert_eq!(
-                    (failures, until),
-                    (4, Some(s.now + Duration::from_secs(600)))
-                );
+                assert_eq!((failures, until), (4, Some(s.now + SECS(600))));
             }
         }
     }
@@ -194,7 +216,7 @@ fn half_open_settlement_checks_replacement_fence_and_reset_not_pool_changes() {
             let mut s = Sim::new(2, SelectionNetwork::Tcp);
             let id = s.pick().unwrap();
             s.trip(id);
-            s.now += Duration::from_secs(300);
+            s.now += SECS(300);
             let old = s.flow(id);
             if state == 0 {
                 let mut shard = s.shard();
@@ -218,7 +240,7 @@ fn half_open_settlement_checks_replacement_fence_and_reset_not_pool_changes() {
                 assert_eq!(s.shard().recovery_order(id), (0, None));
                 continue;
             }
-            s.now += Duration::from_secs(65);
+            s.now += SECS(65);
             if state == 3 {
                 s.shard().reset_epoch();
             }
@@ -247,11 +269,8 @@ fn half_open_settlement_checks_replacement_fence_and_reset_not_pool_changes() {
             };
             let before = s.shard().recovery_order(id);
             old.finish(outcome, true, true, s.now);
-            assert_eq!(
-                s.shard().recovery_order(id),
-                before,
-                "{outcome:?}, state {state}"
-            );
+            let observed = s.shard().recovery_order(id);
+            assert_eq!(observed, before, "{outcome:?}, state {state}");
             if let Some(held) = held {
                 held.finish(ScoreOutcome::Success, true, true, s.now);
                 assert_eq!(s.shard().recovery_order(id).0, 3);
@@ -267,12 +286,12 @@ fn reset_or_recovery_keeps_old_leases_out_of_a_closed_circuit() {
             let mut s = Sim::new(1, SelectionNetwork::Tcp);
             let id = s.nodes[0].id;
             s.trip(id);
-            s.now += Duration::from_secs(300);
+            s.now += SECS(300);
             let old = s.flow(id);
             if reset {
                 s.shard().reset_epoch();
             } else {
-                s.now += Duration::from_secs(61);
+                s.now += SECS(61);
             }
             for _ in 0..2 {
                 s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
@@ -304,11 +323,7 @@ fn score_incumbent_survives_new_hot_peer_negative_cohort_and_tied_breakers() {
         s.manager.score_state(),
     );
     s.manager.publish_score_membership();
-    let plan = |s: &Sim| {
-        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-            .node
-            .id
-    };
+    let plan = |s: &Sim| s.selected();
     assert_eq!(plan(&s), b);
     assert!(s.shard().contains(a));
     s.now = Instant::now();
@@ -327,9 +342,9 @@ fn score_incumbent_survives_new_hot_peer_negative_cohort_and_tied_breakers() {
     assert_eq!(plan(&s), b);
     s.trip(a);
     s.trip(b);
+    let observed = plan(&s);
     assert_eq!(
-        plan(&s),
-        b,
+        observed, b,
         "no lower-UUID failback on equal circuit evidence"
     );
     assert_eq!(s.shard().winner, Some(b));
@@ -337,7 +352,7 @@ fn score_incumbent_survives_new_hot_peer_negative_cohort_and_tied_breakers() {
     assert_eq!(s.shard().affinity_winner(s.now), None);
     assert!(!s.shard().pressure(b, Some(s.now), s.now));
     assert_eq!(s.pick(), None, "neither lease is due yet");
-    s.now += Duration::from_secs(300);
+    s.now += SECS(300);
     assert_eq!(s.pick(), Some(b));
     s.fault(b);
     assert_eq!(s.pick(), Some(a), "a has fewer failures and is due");
@@ -355,10 +370,7 @@ fn mature_winner_breaks_immediately_and_backoff_caps_at_six_hours() {
     for interval in [300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600] {
         s.at(elapsed + interval - 1, move |s| {
             assert_ne!(s.pick(), Some(a));
-            assert_eq!(
-                s.shard().recovery_order(a).1,
-                Some(s.now + Duration::from_secs(1))
-            );
+            assert_eq!(s.shard().recovery_order(a).1, Some(s.now + SECS(1)));
         });
         elapsed += interval;
         s.at(elapsed, move |s| {
@@ -382,7 +394,7 @@ fn probes_never_cure_a_business_fault_and_leases_are_owned() {
     s.at(300, move |s| {
         let old = s.flow(a);
         assert_ne!(s.pick(), Some(a));
-        s.now += Duration::from_secs(60);
+        s.now += SECS(60);
         let replacement = s.flow(a);
         drop(old);
         assert_ne!(s.pick(), Some(a));
@@ -392,10 +404,7 @@ fn probes_never_cure_a_business_fault_and_leases_are_owned() {
         s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
         assert_eq!(s.shard().members[&a].failures, 3);
         s.fault(a);
-        assert_eq!(
-            s.shard().recovery_order(a).1,
-            Some(s.now + Duration::from_secs(600))
-        );
+        assert_eq!(s.shard().recovery_order(a).1, Some(s.now + SECS(600)));
     });
     s.at(960, move |s| {
         for count in [4, 0] {
@@ -428,10 +437,7 @@ fn udp_never_uses_live_flows_for_recovery() {
             s.shard()
                 .udp_sample(a, ProbeDomain::DnsUdp, addr, "dns", ok, s.now);
             if sec == 301 {
-                assert_eq!(
-                    s.shard().recovery_order(a),
-                    (3, Some(s.now + Duration::from_secs(600)))
-                );
+                assert_eq!(s.shard().recovery_order(a), (3, Some(s.now + SECS(600))));
             }
             if sec == 901 {
                 s.shard().udp_sample(
@@ -505,28 +511,21 @@ fn two_distinct_slow_flows_allow_one_trial_then_cool_a_slow_source() {
             s.at(1, move |s| s.wave(a, 1, 5));
             s.at(2, move |s| {
                 let f = s.flow(a);
-                let mut rates = [None; 2];
-                rates[dir] = Some(200 * 1024);
-                for first in [true, false, false] {
-                    f.rate(rates, first, s.now);
+                let mut rate = 200 * 1024;
+                for _ in 0..3 {
+                    f.rate_dir(dir, rate, s.now);
                     assert_eq!(s.pick(), Some(a));
                 }
-                s.flow(a).rate(rates, true, s.now);
+                f.finish(ScoreOutcome::Success, true, true, s.now);
+                s.closed_rate(a, dir, rate, s.now);
                 let b = s.pick().unwrap();
                 assert_ne!(b, a);
-                assert_eq!(
-                    s.manager
-                        .score_runtime_telemetry("g", s.now)
-                        .last_switch
-                        .unwrap()
-                        .reason,
-                    ScoreSwitchReason::SlowEscape
-                );
+                assert_eq!(s.switch(s.now), ScoreSwitchReason::SlowEscape);
                 if !slow_source {
-                    rates[dir] = Some(30 * 1024 * 1024);
+                    rate = 30 * 1024 * 1024;
                 }
                 for i in 0..20 {
-                    s.flow(b).rate(rates, true, s.now + Duration::from_secs(i));
+                    s.closed_rate(b, dir, rate, s.now + SECS(i));
                     assert_eq!(s.pick(), Some(b));
                 }
                 assert_eq!(s.shard().counts.ordinary_switch, 1);
@@ -552,7 +551,7 @@ fn shared_proxy_episode_settles_ten_flows_but_dns_close_is_neutral() {
     s.flow(a).finish(earlier, true, false, s.now);
     assert_eq!(s.shard().members[&a].failures, 2);
     s.fault(a);
-    s.now += Duration::from_secs(300);
+    s.now += SECS(300);
     for failures in [3, 0] {
         s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
         assert_eq!(s.shard().members[&a].failures, failures);
@@ -575,14 +574,7 @@ fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
         s.at(2, move |s| {
             s.wave(b, 1, 100);
             assert_eq!(s.pick(), Some(b));
-            assert_eq!(
-                s.manager
-                    .score_runtime_telemetry("g", s.now)
-                    .last_switch
-                    .unwrap()
-                    .reason,
-                ScoreSwitchReason::WavePromotion
-            );
+            assert_eq!(s.switch(s.now), ScoreSwitchReason::WavePromotion);
             s.flow(b)
                 .finish(ScoreOutcome::TargetFailure, true, false, s.now);
             assert_eq!(s.pick(), Some(b));
@@ -593,10 +585,8 @@ fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
             assert_ne!(s.pick(), Some(b));
             assert_eq!(s.pick() == Some(a), !dead_prev);
             let detail = s.manager.score_runtime_telemetry("g", s.now);
-            assert_eq!(
-                detail.last_switch.unwrap().reason,
-                ScoreSwitchReason::CanaryRollback
-            );
+            let observed = detail.last_switch.unwrap().reason;
+            assert_eq!(observed, ScoreSwitchReason::CanaryRollback);
             assert_eq!(detail.canary_rollbacks, 1);
         });
         for time in [3, 4, 300] {
@@ -709,7 +699,7 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
                     url: "https://probe.example/check".into(),
                     method: Arc::from("GET"),
                     registration: 1,
-                    timeout: Duration::from_secs(1),
+                    timeout: SECS(1),
                 };
                 let probe = wave.http_probe(key, async {
                     calls += 1;
@@ -719,10 +709,8 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
                     )
                 });
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                assert!(matches!(
-                    std::pin::pin!(probe).poll(&mut cx),
-                    std::task::Poll::Ready(Ok(_))
-                ));
+                let observed = std::pin::pin!(probe).poll(&mut cx);
+                assert!(matches!(observed, std::task::Poll::Ready(Ok(_))));
             }
         }
         assert_eq!((logical, calls), (110, 11));
@@ -755,7 +743,7 @@ fn udp_recovery_uses_one_real_result_per_wave() {
         let mut s = Sim::new(1, Udp);
         let id = s.nodes[0].id;
         s.trip(id);
-        s.now += Duration::from_secs(300);
+        s.now += SECS(300);
         s.sweep(false, |_, _| {});
         for (i, (dns_ok, data_ok)) in replies.into_iter().enumerate() {
             let opened = s.now;
@@ -767,10 +755,7 @@ fn udp_recovery_uses_one_real_result_per_wave() {
                 s.measured(w, id, ProbeDomain::DnsUdp, dns, dns_ok.then_some(3));
             });
             if data_ok == Some(false) {
-                assert_eq!(
-                    s.shard().recovery_order(id),
-                    (3, Some(opened + Duration::from_secs(600)))
-                );
+                assert_eq!(s.shard().recovery_order(id), (3, Some(opened + SECS(600))));
             }
             let recovered = i == 1 && data_ok != Some(false) && replies[0].1 == data_ok;
             assert_eq!(s.pick(), recovered.then_some(id));
@@ -784,9 +769,9 @@ fn udp_recovery_rotates_past_missing_samples() {
     let [a, b] = [s.nodes[0].id, s.nodes[1].id];
     s.trip(a);
     let penalty = s.shard().recovery_order(a);
-    s.now += Duration::from_secs(1);
+    s.now += SECS(1);
     s.trip(b);
-    s.now += Duration::from_secs(300);
+    s.now += SECS(300);
     for (turn, expected) in [a, b, a, b, a].into_iter().enumerate() {
         s.sweep(false, |s, w| {
             assert_eq!(
@@ -818,7 +803,7 @@ fn tripped_udp_pool_admits_only_the_explicit_final() {
     for id in ids {
         s.trip(id);
     }
-    s.now += Duration::from_secs(300);
+    s.now += SECS(300);
     assert_eq!(s.pick(), None);
     for id in ids {
         assert!(s.shard().udp_recovery_due(id, s.now));
@@ -875,7 +860,7 @@ fn earlier_broken_peer_must_not_starve_healthy_peer() {
             if expected == a {
                 assert_eq!(
                     s.shard().recovery_order(a).1,
-                    Some(before + Duration::from_secs(if time == 301 { 600 } else { 1200 }))
+                    Some(before + SECS(if time == 301 { 600 } else { 1200 }))
                 );
             }
         });
@@ -900,7 +885,7 @@ fn slow_winner_returns_only_after_its_cooldown() {
         s.at(1, move |s| observe(s));
         s.at(2, move |s| {
             for _ in 0..2 {
-                s.flow(a).rate([Some(200 * 1024), None], true, s.now);
+                s.closed_rate(a, 0, 200 * 1024, s.now);
             }
             assert_eq!(s.pick(), Some(b));
         });
@@ -959,12 +944,11 @@ fn pre_setup_refusal_rolls_back_the_first_canary() {
         s.now,
     );
     assert_eq!(s.pick(), Some(a));
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .canary_rollbacks,
-        1
-    );
+    let observed = s
+        .manager
+        .score_runtime_telemetry("g", s.now)
+        .canary_rollbacks;
+    assert_eq!(observed, 1);
 }
 
 #[test]
@@ -997,10 +981,7 @@ fn nested_rejections_preserve_the_parent_canary() {
         .unwrap();
     assert_eq!(preview.selection_chain, ["g", "child", "b"]);
     assert!(s.shard().canary_id(b, s.now).is_some());
-    assert!(
-        preview.feedback.unwrap().speculate(s.now).is_err(),
-        "canary needs foreground admission"
-    );
+    assert!(preview.feedback.unwrap().speculate(s.now).is_err());
     let routes: [_; 5] = std::array::from_fn(|_| select());
     s.manager
         .shard("child", s.ctx.network)
@@ -1008,8 +989,9 @@ fn nested_rejections_preserve_the_parent_canary() {
         .lock()
         .install(Vec::new(), None, s.now);
     for route in routes {
+        let observed = route.admit(s.now);
         assert!(matches!(
-            route.admit(s.now),
+            observed,
             Err(crate::proxy::PacketRejection::Cancelled)
         ));
         assert!(route.origin().is_err());
@@ -1020,12 +1002,11 @@ fn nested_rejections_preserve_the_parent_canary() {
     assert!(route.admit(s.now).is_err());
     flow.finish(ScoreOutcome::NodeFailure, false, false, s.now);
     assert_eq!(s.shard().winner, Some(a));
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .canary_rollbacks,
-        1
-    );
+    let observed = s
+        .manager
+        .score_runtime_telemetry("g", s.now)
+        .canary_rollbacks;
+    assert_eq!(observed, 1);
 }
 
 #[test]
@@ -1183,11 +1164,7 @@ fn partial_cohorts_and_direct_cold_rotation_preserve_hot_owners() {
                 tell(b, v6, 20);
             });
             if t == 1 {
-                assert_eq!(
-                    s.shard().members[&b].rtt,
-                    None,
-                    "coverage without the incumbent must not win the cohort"
-                );
+                assert_eq!(s.shard().members[&b].rtt, None);
             }
             assert_eq!(
                 s.pick(),
@@ -1263,17 +1240,14 @@ fn affinity_cross_pool_preview_and_foreground() {
         .unwrap()
         .admit(s.now)
         .unwrap();
-    assert_eq!(
-        s.manager.peek_selection("g", Udp).unwrap().leaf.unwrap().id,
-        p
-    );
-    assert_eq!(
-        s.manager
-            .score_verification_for_network("g", Udp)
-            .unwrap()
-            .0,
-        "13"
-    );
+    let observed = s.manager.peek_selection("g", Udp).unwrap().leaf.unwrap().id;
+    assert_eq!(observed, p);
+    let observed = s
+        .manager
+        .score_verification_for_network("g", Udp)
+        .unwrap()
+        .0;
+    assert_eq!(observed, "13");
     let other = old.unwrap();
     for packet in [true, false] {
         let next = if packet { other } else { p };
@@ -1304,42 +1278,24 @@ fn affinity_cold_install_does_not_mask_tcp_promotion_or_udp_failover() {
     let mut s = Sim::new(3, Tcp);
     let p = s.nodes[1].id;
     for _ in 0..2 {
-        s.now += Duration::from_secs(1);
+        s.now += SECS(1);
         s.wave(p, 1, 50);
     }
     assert_eq!(s.shard().winner, Some(p));
     s.ctx.network = Udp;
     s.ctx.probe_domain = ProbeDomain::DataUdp;
     s.shard().members.get_mut(&s.nodes[0].id).unwrap().rtt = Some(Duration::from_millis(2));
-    let pick = |s: &Sim| {
-        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-            .node
-            .id
-    };
+    let pick = |s: &Sim| s.selected();
     assert_eq!(pick(&s), p);
     assert_eq!(s.shard().winner, Some(p));
     assert_eq!(s.shard().counts.ordinary_switch, 0);
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .last_switch
-            .unwrap()
-            .reason,
-        ScoreSwitchReason::WavePromotion
-    );
-    s.now += Duration::from_secs(1);
+    assert_eq!(s.switch(s.now), ScoreSwitchReason::WavePromotion);
+    s.now += SECS(1);
     s.trip(p);
     assert_ne!(pick(&s), p);
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .last_switch
-            .unwrap()
-            .reason,
-        ScoreSwitchReason::Failover
-    );
+    assert_eq!(s.switch(s.now), ScoreSwitchReason::Failover);
     assert_ne!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, p);
-    s.now += Duration::from_secs(301);
+    s.now += SECS(301);
     for _ in 0..2 {
         s.sweep(false, |s, w| {
             s.measured(
@@ -1370,12 +1326,10 @@ fn affinity_avoided_target_cannot_install_or_align() {
     assert_ne!(s.shard().winner, Some(p));
     let mut ctx = s.ctx.clone();
     ctx.target_family = Some(IpVersion::V6);
-    assert_eq!(
-        s.manager.selection_plan_for_target("g", &ctx).entries[0]
-            .node
-            .id,
-        p
-    );
+    let observed = s.manager.selection_plan_for_target("g", &ctx).entries[0]
+        .node
+        .id;
+    assert_eq!(observed, p);
     let original = s
         .manager
         .score_route_for_group("g", p, ctx.clone())
@@ -1415,7 +1369,7 @@ fn affinity_shared_wave_uses_reloaded_group_flags() {
                 .lock()
                 .align_winner(a, s.now);
         }
-        s.now += Duration::from_secs(1);
+        s.now += SECS(1);
         for _ in 0..2 {
             s.sweep(true, |s, w| {
                 for (id, ms) in [(a, 90), (b, 5)] {
@@ -1462,14 +1416,7 @@ fn affinity_wave_pin_cohort_and_vacant_failover() {
         s.measured(w, b, ProbeDomain::DataUdp, v4, Some(50));
     });
     assert_eq!(s.shard().winner, Some(b));
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .last_switch
-            .unwrap()
-            .reason,
-        ScoreSwitchReason::Failover
-    );
+    assert_eq!(s.switch(s.now), ScoreSwitchReason::Failover);
 }
 
 #[test]
@@ -1497,18 +1444,16 @@ fn affinity_wave_preheat_fences_late_and_comparison_free_samples() {
             w
         };
         let old = open(&s, 900);
-        s.now += Duration::from_secs(1);
+        s.now += SECS(1);
         let new = open(&s, 20);
-        new.publish("probe.test", s.now + Duration::from_secs(1));
+        new.publish("probe.test", s.now + SECS(1));
         let rtt = || s.shard().members[&p].rtt;
         assert_eq!(rtt(), Some(Duration::from_millis(20)));
-        old.publish("probe.test", s.now + Duration::from_secs(2));
+        old.publish("probe.test", s.now + SECS(2));
         assert_eq!(rtt(), Some(Duration::from_millis(20)));
         assert!(!s.shard().contains(p));
-        assert_eq!(
-            s.shard().members[&s.nodes[0].id].rtt,
-            (!empty).then_some(Duration::from_millis(1))
-        );
+        let observed = s.shard().members[&s.nodes[0].id].rtt;
+        assert_eq!(observed, (!empty).then_some(Duration::from_millis(1)));
     }
 }
 
@@ -1518,19 +1463,14 @@ fn affinity_slow_escape_blocks_rank_and_wave_but_protects_cold_slot() {
     let [a, b, p, other, cold] = std::array::from_fn(|i| s.nodes[i].id);
     s.wave(b, 1, 20);
     for _ in 0..2 {
-        s.flow(a).rate([Some(10_000); 2], true, s.now);
+        s.closed_rate(a, 0, 10_000, s.now);
     }
     assert_eq!(s.shard().winner, Some(b));
-    s.now += Duration::from_secs(10);
-    s.flow(b).rate([Some(10_000); 2], true, s.now);
+    s.now += SECS(10);
+    s.closed_rate(b, 0, 10_000, s.now);
     pin(&s.manager, p);
-    assert_eq!(
-        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-            .node
-            .id,
-        b
-    );
-    s.now += Duration::from_secs(1);
+    assert_eq!(s.selected(), b);
+    s.now += SECS(1);
     s.sweep(true, |s, w| {
         for (id, ms) in [(b, 3), (other, 20), (p, 100), (cold, 1)] {
             s.measured(
@@ -1545,7 +1485,7 @@ fn affinity_slow_escape_blocks_rank_and_wave_but_protects_cold_slot() {
     assert_eq!(s.shard().winner, Some(b));
     assert!(s.shard().contains(p));
     assert!(s.shard().contains(cold));
-    s.now += Duration::from_secs(601);
+    s.now += SECS(601);
     s.sweep(true, |s, w| {
         s.measured(
             w,
@@ -1652,7 +1592,7 @@ fn affinity_retains_only_the_current_v4_representative() {
                 assert_eq!(s.shard().epoch, epoch);
                 assert!(s.shard().contains(p));
             }
-            s.now += Duration::from_secs(1);
+            s.now += SECS(1);
             s.sweep(true, |s, w| {
                 s.measured(
                     w,
@@ -1671,12 +1611,7 @@ fn affinity_retains_only_the_current_v4_representative() {
                 .lock()
                 .align_winner(c, s.now);
             s.ctx.health_family = IpVersion::V6;
-            assert_eq!(
-                s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-                    .node
-                    .id,
-                a
-            );
+            assert_eq!(s.selected(), a);
             assert!(!s.shard().contains(p));
         }
     }
@@ -1768,10 +1703,8 @@ fn affinity_concurrent_pin_projection_and_wave() {
         }
     });
     pin(m, p);
-    assert_ne!(
-        m.dial_plan_for_target("g", &ctx, None).0.entries[0].node.id,
-        p
-    );
+    let observed = m.dial_plan_for_target("g", &ctx, None).0.entries[0].node.id;
+    assert_ne!(observed, p);
 }
 
 #[test]
@@ -1783,19 +1716,13 @@ fn affinity_udp_pin_wins_over_tcp_in_plan_warmup_and_verification() {
         .publish_override("g", &SelectorMember::Node(c), SelectorNetworks::Udp)
         .unwrap()
         .run_callbacks();
-    assert_eq!(
-        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-            .node
-            .id,
-        c
-    );
-    assert_eq!(
-        s.manager
-            .score_verification_for_network("g", Udp)
-            .unwrap()
-            .0,
-        "2"
-    );
+    assert_eq!(s.selected(), c);
+    let observed = s
+        .manager
+        .score_verification_for_network("g", Udp)
+        .unwrap()
+        .0;
+    assert_eq!(observed, "2");
     assert_eq!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, c);
     assert_eq!(s.shard().winner, Some(a));
 }
@@ -1838,12 +1765,10 @@ fn affinity_preserves_routed_child_when_direct_alias_cannot_carry_udp() {
             IpVersion::V6,
         ));
         let v6 = ScoreSelectionContext::aggregate(Udp, ProbeDomain::DataUdp, IpVersion::V6);
-        assert_eq!(
-            s.manager.selection_plan_for_target("g", &v6).entries[0]
-                .node
-                .id,
-            nodes[0].id
-        );
+        let observed = s.manager.selection_plan_for_target("g", &v6).entries[0]
+            .node
+            .id;
+        assert_eq!(observed, nodes[0].id);
         assert_eq!(s.shard().epoch, epoch);
         assert!(s.shard().contains(front));
     }
@@ -1895,7 +1820,7 @@ fn wave_margin_applies_to_repeated_and_pressure_promotions() {
                 assert!(s.shard().pressure(a, None, s.now));
             }
             for wave in 1..=2 {
-                s.now += Duration::from_secs(1);
+                s.now += SECS(1);
                 s.wave(b, new, old);
                 let switched = wins && (pressure || wave == 2);
                 assert_eq!(
@@ -1935,10 +1860,11 @@ fn cluster_escape_bounds_slow_failover_and_measured_loss_but_not_dial() {
         };
         let s = setup();
         for _ in 0..2 {
-            s.flow(a).rate([None, Some(100 << 10)], true, s.now);
+            s.closed_rate(a, 1, 100 << 10, s.now);
         }
+        let observed = s.shard().winner;
         assert_eq!(
-            s.shard().winner,
+            observed,
             Some(expected),
             "SlowEscape must respect cluster bound"
         );
@@ -1952,7 +1878,7 @@ fn cluster_escape_bounds_slow_failover_and_measured_loss_but_not_dial() {
         }
         assert_eq!(s.shard().winner, Some(expected), "live displacement");
         let s = setup();
-        let now = s.now + Duration::from_secs(1);
+        let now = s.now + SECS(1);
         let mut shard = s.shard();
         assert!(shard.pressure(a, Some(now), now));
         assert!(shard.wave(
@@ -1965,7 +1891,7 @@ fn cluster_escape_bounds_slow_failover_and_measured_loss_but_not_dial() {
         drop(shard);
         // Only measured alternatives inside the incumbent's bound may escape.
         let s = setup();
-        let now = s.now + Duration::from_secs(1);
+        let now = s.now + SECS(1);
         let mut shard = s.shard();
         assert!(shard.pressure(a, Some(now), now));
         let samples = [(a, ms(100)), (b, ms(120)), (c, ms(165))];
@@ -1998,7 +1924,7 @@ fn cold_margin_protects_epoch_but_not_vacancies() {
     assert_eq!(compare(15), (true, false, epoch));
     assert_eq!(compare(10), (false, true, epoch + 1));
     shard.hot.pop();
-    let readings = HashMap::from([(victim, Some(Duration::from_secs(1)))]);
+    let readings = HashMap::from([(victim, Some(SECS(1)))]);
     shard.observe_cold([victim].into_iter(), &readings, s.now, None);
     assert!(shard.contains(victim));
 }
@@ -2064,7 +1990,7 @@ fn carrier_idle_and_real_wake_do_not_replay_pressure() {
     let ctx = context("web", IpVersion::V4);
     alive.register_idle_group("g", &[a], Some(Duration::from_millis(2)));
     gm.selection_plan_for_target("g", &ctx);
-    let limit = Instant::now() + Duration::from_secs(2);
+    let limit = Instant::now() + SECS(2);
     while !alive.is_group_idle("g") {
         assert!(Instant::now() < limit);
         std::thread::yield_now();
@@ -2113,7 +2039,7 @@ fn carrier_wake_is_published_before_probe_side_effects() {
         ) {
             if event.metadata().target().ends_with("alive::urltest") {
                 self.0.send(()).unwrap();
-                self.1.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                self.1.lock().recv_timeout(SECS(5)).unwrap();
             }
         }
     }
@@ -2136,7 +2062,7 @@ fn carrier_wake_is_published_before_probe_side_effects() {
                 gm.selection_plan_for_target("g", &context("web", IpVersion::V4));
             })
         });
-        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        paused.recv_timeout(SECS(5)).unwrap();
         let since = alive.group_active_since("g").unwrap();
         gm.observe_transport_quality();
         assert!(!notified(&alive));
@@ -2316,7 +2242,7 @@ fn carrier_empty_snapshot_does_not_wait_for_the_shard() {
             gm.observe_transport_quality();
             done.send(()).unwrap();
         });
-        let result = progress.recv_timeout(Duration::from_secs(3));
+        let result = progress.recv_timeout(SECS(3));
         drop(held);
         result.expect("empty pressure must not acquire the shard");
     });
@@ -2327,7 +2253,7 @@ fn carrier_skips_old_authority_and_non_current_samples() {
     let (gm, alive, q, a, _) = carrier_fixture(true);
     let fence = gm.shard("g", Tcp).unwrap().lock().pressure_fence;
     q.report(false, Loss, fence);
-    q.report(true, Rtt, Instant::now() + Duration::from_secs(60));
+    q.report(true, Rtt, Instant::now() + SECS(60));
     gm.observe_transport_quality();
     assert!(!notified(&alive));
     assert_eq!(
@@ -2349,22 +2275,17 @@ fn superseded_half_open_cannot_settle_after_replacement_releases() {
             let mut s = Sim::new(2, Tcp);
             let id = s.pick().unwrap();
             s.trip(id);
-            s.now += Duration::from_secs(300);
+            s.now += SECS(300);
             let old = s.flow(id);
-            s.now += Duration::from_secs(61);
+            s.now += SECS(61);
             s.flow(id).finish(next, true, true, s.now);
             let before = s.shard().recovery_order(id);
             old.finish(stale, true, true, s.now);
-            assert_eq!(
-                s.shard().recovery_order(id),
-                before,
-                "superseded recovery credit"
-            );
+            let observed = s.shard().recovery_order(id);
+            assert_eq!(observed, before, "superseded recovery credit");
             s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
-            assert_eq!(
-                s.shard().members[&id].closed(),
-                next == ScoreOutcome::Success
-            );
+            let observed = s.shard().members[&id].closed();
+            assert_eq!(observed, next == ScoreOutcome::Success);
         }
     }
 }
@@ -2376,7 +2297,7 @@ fn half_open_inconclusive_exits_throttle_without_business_faults() {
         let mut s = Sim::new(2, Tcp);
         let id = s.pick().unwrap();
         s.trip(id);
-        s.now += Duration::from_secs(300);
+        s.now += SECS(300);
         for _ in 0..3 {
             s.flow(id).finish(Shutdown, true, false, s.now);
         }
@@ -2384,9 +2305,10 @@ fn half_open_inconclusive_exits_throttle_without_business_faults() {
         drop(s.flow(id));
         assert_eq!(s.pick(), Some(id));
         s.flow(id).finish(outcome, true, false, s.now);
+        let observed = s.shard().recovery_order(id);
         assert_eq!(
-            s.shard().recovery_order(id),
-            (3, Some(s.now + Duration::from_secs(600))),
+            observed,
+            (3, Some(s.now + SECS(600))),
             "third inconclusive exit"
         );
         assert_ne!(s.pick(), Some(id));
@@ -2396,12 +2318,9 @@ fn half_open_inconclusive_exits_throttle_without_business_faults() {
         let mut s = Sim::new(2, Tcp);
         let id = s.pick().unwrap();
         s.trip(id);
-        s.now += Duration::from_secs(300);
+        s.now += SECS(300);
         s.flow(id).finish(outcome, true, false, s.now);
-        assert_eq!(
-            s.shard().recovery_order(id),
-            (3, Some(s.now + Duration::from_secs(600)))
-        );
+        assert_eq!(s.shard().recovery_order(id), (3, Some(s.now + SECS(600))));
         assert_eq!(s.shard().occupancy(), (0, 0));
     }
 }
@@ -2430,7 +2349,7 @@ fn rejected_child_never_charges_parent_half_open() {
         .unwrap()
         .lock()
         .install(Vec::new(), None, s.now);
-    s.now += Duration::from_secs(300);
+    s.now += SECS(300);
     let before = s.shard().recovery_order(id);
     for route in routes {
         assert!(route.admit(s.now).is_err());
@@ -2454,10 +2373,8 @@ fn pool_replaces_only_actual_udp_vacancies_with_distinct_candidates() {
         let id = plan.entries[0].node.id;
         assert_eq!(hot.contains(&id), net == Tcp);
         assert_eq!(s.shard().hot.len(), k);
-        assert_eq!(
-            s.shard().evictions_since_success,
-            if net == Udp { k } else { 0 }
-        );
+        let observed = s.shard().evictions_since_success;
+        assert_eq!(observed, if net == Udp { k } else { 0 });
         if net == Udp {
             for index in k..2 * k {
                 s.trip(s.nodes[index].id);
@@ -2497,8 +2414,9 @@ fn one_direct_success_rescues_empty_hot_even_during_blackout() {
             s.measured(w, cold, s.ctx.probe_domain, addr, Some(100));
             s.measured(w, dead, s.ctx.probe_domain, addr, None);
         });
+        let observed = s.pick();
         assert_eq!(
-            s.pick(),
+            observed,
             Some(cold),
             "one usable cold leaf must unlock the pool"
         );
@@ -2518,7 +2436,7 @@ fn recovery_and_affinity_are_not_empty_pool_replacements() {
     for id in &hot {
         s.trip(*id);
     }
-    s.now += Duration::from_secs(301);
+    s.now += SECS(301);
     pin(&s.manager, s.nodes[9].id);
     s.shard().evictions_since_success = hot.len() + 2;
     let addr = "192.0.2.1:443".parse().unwrap();
@@ -2547,25 +2465,16 @@ fn data_cohort_rescues_all_noquic_hot_and_clears_cold_failure() {
         }
         s.measured(w, cold, ProbeDomain::DataUdp, addr, Some(90));
     });
-    assert_eq!(
-        s.shard().winner,
-        Some(cold),
-        "cold QUIC beats DNS-only incumbent"
-    );
+    let observed = s.shard().winner;
+    assert_eq!(observed, Some(cold), "cold QUIC beats DNS-only incumbent");
     assert!(!s.shard().members[&cold].data_udp_failed);
-    assert_eq!(
-        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-            .node
-            .id,
-        cold
-    );
-    assert_eq!(
-        s.manager
-            .score_verification_for_network("g", Udp)
-            .unwrap()
-            .0,
-        s.nodes[4].name
-    );
+    assert_eq!(s.selected(), cold);
+    let observed = s
+        .manager
+        .score_verification_for_network("g", Udp)
+        .unwrap()
+        .0;
+    assert_eq!(observed, s.nodes[4].name);
 }
 
 #[test]
@@ -2584,32 +2493,16 @@ fn data_failure_yields_affinity_but_a_global_outage_does_not() {
         assert_eq!(s.shard().winner, Some(expected));
         assert_eq!(s.shard().members[&a].data_udp_failed, success);
         assert_eq!(s.shard().members[&a].rtt, None);
-        assert_eq!(
-            s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id,
-            expected
-        );
-        assert_eq!(
-            s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
-                .node
-                .id,
-            expected
-        );
+        let observed = s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id;
+        assert_eq!(observed, expected);
+        assert_eq!(s.selected(), expected);
     }
-    assert_eq!(
-        s.manager
-            .score_runtime_telemetry("g", s.now)
-            .last_switch
-            .unwrap()
-            .reason,
-        ScoreSwitchReason::Failover
-    );
+    assert_eq!(s.switch(s.now), ScoreSwitchReason::Failover);
     for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
         s.ctx.probe_domain = domain;
         s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
-        assert_eq!(
-            s.shard().members[&a].data_udp_failed,
-            domain == ProbeDomain::DnsUdp
-        );
+        let observed = s.shard().members[&a].data_udp_failed;
+        assert_eq!(observed, domain == ProbeDomain::DnsUdp);
     }
 }
 
@@ -2669,7 +2562,7 @@ fn slow_dial_only_escapes_to_an_unmeasured_tcp_leaf_only() {
         s.shard().dial_only = true;
         s.flow(a).fresh_dial(Duration::from_millis(10), s.now);
         for _ in 0..2 {
-            s.flow(a).rate([Some(10_000), None], true, s.now);
+            s.closed_rate(a, 0, 10_000, s.now);
         }
         assert_eq!(s.pick(), Some(if net == Tcp { b } else { a }));
     }
@@ -2689,11 +2582,7 @@ fn live_window_escapes_at_eight_distinct_business_results() {
             s.flow(a).finish(ep, true, false, s.now);
         }
         assert_eq!(s.shard().members[&a].failures, 1);
-        assert_eq!(
-            s.pick(),
-            Some(if batch == 0 { a } else { b }),
-            "only the eighth result funds escape"
-        );
+        assert_eq!(s.pick(), Some(if batch == 0 { a } else { b }));
     }
 }
 
@@ -2720,7 +2609,7 @@ fn live_family_avoidance_needs_unanswered_hosts_not_ports_or_refusals() {
         }
         s.ctx.target = Some(ScoreTarget::domain("unseen", 443));
         assert_eq!(s.pick(), Some(a));
-        s.now += Duration::from_secs(121);
+        s.now += SECS(121);
         s.flow(a).replied(s.now);
         for i in 0..4 {
             s.ctx.target = Some(ScoreTarget::domain(&format!("host-{i}"), 443));
@@ -2731,8 +2620,9 @@ fn live_family_avoidance_needs_unanswered_hosts_not_ports_or_refusals() {
         }
         assert_eq!(s.shard().winner, Some(a));
         if family == IpVersion::V6 {
+            let observed = s.pick();
             assert_ne!(
-                s.pick(),
+                observed,
                 Some(a),
                 "a new v6 host must avoid the broken family"
             );
@@ -2742,7 +2632,7 @@ fn live_family_avoidance_needs_unanswered_hosts_not_ports_or_refusals() {
             s.flow(a).replied(s.now);
             assert_eq!(s.pick(), Some(a));
         } else {
-            s.now += Duration::from_secs(11);
+            s.now += SECS(11);
             for i in 0..4 {
                 s.ctx.target = Some(ScoreTarget::domain(&format!("later-{i}"), 443));
                 s.flow(a).unanswered(s.now);
@@ -2762,17 +2652,14 @@ fn live_gigabit_cap_and_long_lived_peak() {
         let mut s = Sim::new(2, Tcp);
         let a = s.nodes[0].id;
         s.wave(a, 10, 40);
-        s.flow(a).rate([None, Some(peak << 20)], true, s.now);
-        s.now += Duration::from_secs(300);
+        s.closed_rate(a, 1, peak << 20, s.now);
+        s.now += SECS(300);
         for host in ["site", if same_host { "site" } else { "other" }] {
             s.ctx.target = Some(ScoreTarget::domain(host, 443));
-            s.flow(a).rate([None, Some(rate << 19)], true, s.now);
+            s.closed_rate(a, 1, rate << 19, s.now);
         }
-        assert_eq!(
-            s.pick() != Some(a),
-            escape,
-            "peak={peak}, same_host={same_host}"
-        );
+        let observed = s.pick() != Some(a);
+        assert_eq!(observed, escape, "peak={peak}, same_host={same_host}");
     }
 }
 
@@ -2787,17 +2674,15 @@ fn live_elevated_slow_escape_respects_recent_fast_progress_only_in_its_direction
         let mut s = Sim::new(2, Tcp);
         let a = s.nodes[0].id;
         s.wave(a, 10, 40);
-        s.flow(a).rate([None, Some(32 << 20)], true, s.now);
-        s.now += Duration::from_secs(60);
-        let mut fast = [None; 2];
-        fast[fast_dir] = Some(16 << 20);
-        s.flow(a).rate(fast, false, s.now);
-        s.now += Duration::from_secs(delay);
+        s.closed_rate(a, 1, 32 << 20, s.now);
+        s.now += SECS(60);
+        s.closed_rate(a, fast_dir, 16 << 20, s.now);
+        s.now += SECS(delay);
         for i in 0..2 {
             if rate >= 512 << 10 && i == 1 {
                 s.ctx.target = Some(ScoreTarget::domain("other", 443));
             }
-            s.flow(a).rate([None, Some(rate)], true, s.now);
+            s.closed_rate(a, 1, rate, s.now);
         }
         assert_eq!(
             s.pick() != Some(a),
@@ -2817,7 +2702,7 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
         let mut clock = start;
         // Feed the real sampler on its own monotonic clock; the last sample is delivered below.
         for i in 0..5 {
-            clock = start + Duration::from_secs(i);
+            clock = start + SECS(i);
             sampler.observe(CarrierSample {
                 at: clock,
                 rtt: None,
@@ -2834,7 +2719,7 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
             });
         }
         let loss = q.snapshot()[0].unwrap();
-        assert_eq!(loss.observed_at, start + Duration::from_secs(3));
+        assert_eq!(loss.observed_at, start + SECS(3));
         let mut s = gm.shard("g", Tcp).unwrap().lock();
         assert!(s.pressure(a, Some(loss.observed_at), clock));
         let samples = [
@@ -2874,12 +2759,229 @@ fn calibration_flow(s: &Sim) -> ScoreFlow {
         let f = relay();
         assert!(!f.is_calibration());
         f.replied_timed(s.now, Some(Duration::from_millis(300)));
-        f.rate([None, Some(2 << 20)], true, s.now);
+        f.rate_dir(1, 2 << 20, s.now);
         f.finish(ScoreOutcome::Success, true, true, s.now);
     }
     let f = relay();
     assert!(f.is_calibration());
     f
+}
+
+fn slow_pair_sim(dir: usize) -> (Sim, Uuid, Uuid) {
+    let s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    s.wave(a, 10, 40);
+    s.closed_rate(b, dir, 8 << 20, s.now);
+    (s, a, b)
+}
+
+#[test]
+fn slow_windows_on_either_side_of_last_fast() {
+    const LOW: u64 = 100_000;
+    const HIGH: u64 = 800_000;
+    for delayed in [false, true] {
+        for (prior, ms, next, escape) in [
+            (None, 1180, LOW, false),
+            (None, 1200, LOW, false),
+            (None, 1210, LOW, true),
+            (Some(LOW), 1220, LOW, true),
+            (Some(HIGH), 1220, LOW, true),
+            (Some(LOW), 1220, HIGH, false),
+        ] {
+            let (s, a, b) = slow_pair_sim(1);
+            let at = |ms| s.now + Duration::from_millis(ms);
+            let [q, x, y] = [(); 3].map(|_| s.flow(a));
+            if let Some(first) = prior {
+                x.rate_dir(1, first, at(100));
+            }
+            let fast = || q.rate_dir(1, 8 << 20, at(1200));
+            if !delayed {
+                fast();
+            }
+            x.rate_dir(1, next, at(ms));
+            if delayed {
+                fast();
+            }
+            y.rate_dir(1, LOW, at(1240));
+            for (flow, end) in [(q, 1500), (x, 1510), (y, 1520)] {
+                flow.finish(ScoreOutcome::Success, true, true, at(end));
+            }
+            assert_eq!(
+                s.pick(),
+                Some(if escape { b } else { a }),
+                "{ms} delayed={delayed}"
+            );
+            if prior.is_some() && escape {
+                assert_eq!(s.switch(at(1520)), ScoreSwitchReason::SlowEscape);
+            }
+        }
+    }
+}
+
+#[test]
+fn consumed_flow_cannot_revote() {
+    let mut s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    let t = s.now;
+    let at = |ms| t + Duration::from_millis(ms);
+    let [x, y] = [(); 2].map(|_| s.flow(a));
+    x.rate_dir(1, 100_000, at(1100));
+    y.rate_dir(1, 100_000, at(1120));
+    s.shard().settle_expired_canary(at(3200));
+    assert_eq!(s.pick(), Some(a));
+    s.now = at(3250);
+    s.wave(a, 10, 40);
+    x.rate_dir(1, 100_000, at(4300));
+    y.rate_dir(1, 100_000, at(4320));
+    x.finish(ScoreOutcome::Success, true, true, at(4450));
+    y.finish(ScoreOutcome::Success, true, true, at(4460));
+    s.now = at(4460);
+    assert_eq!(s.pick(), Some(a), "consumed pair voted twice");
+    // Only the second set of windows is still fresh at this read-only projection.
+    let view = s
+        .manager
+        .score_runtime_telemetry("g", at(4320) + Duration::from_millis(119_999));
+    assert_eq!(view.member(a).1.unwrap().sustained_bps[1], Some(800_000));
+    s.closed_rate(a, 1, 100_000, at(4500));
+    assert_eq!(s.pick(), Some(a));
+    s.closed_rate(a, 1, 100_000, at(4520));
+    assert_eq!(s.pick(), Some(b));
+    assert_eq!(s.switch(at(4520)), ScoreSwitchReason::SlowEscape);
+}
+
+#[test]
+fn three_window_earliest_surviving_grace() {
+    for delayed in [false, true] {
+        let (s, a, b) = slow_pair_sim(1);
+        let at = |ms| s.now + Duration::from_millis(ms);
+        let [q, x, y] = [(); 3].map(|_| s.flow(a));
+        x.rate_dir(1, 100_000, at(1100));
+        if !delayed {
+            q.rate_dir(1, 8 << 20, at(2200));
+        }
+        x.rate_dir(1, 100_000, at(2220));
+        x.rate_dir(1, 100_000, at(3340));
+        if delayed {
+            q.rate_dir(1, 8 << 20, at(2200));
+        }
+        q.finish(ScoreOutcome::Success, true, true, at(3390));
+        y.rate_dir(1, 100_000, at(3410));
+        y.finish(ScoreOutcome::Success, true, true, at(3450));
+        s.shard().settle_expired_canary(at(4219));
+        assert_eq!(s.pick(), Some(a), "early escape: delayed={delayed}");
+        s.shard().settle_expired_canary(at(4220));
+        let observed = s.pick();
+        assert_eq!(
+            observed,
+            Some(b),
+            "lost earliest survivor: delayed={delayed}"
+        );
+        assert_eq!(s.switch(at(4220)), ScoreSwitchReason::SlowEscape);
+    }
+}
+
+#[test]
+fn full_open_table_incoming_dup() {
+    let (mut s, a, b) = slow_pair_sim(1);
+    let [c, f, g, y, z] = ["h1", "h3", "h4", "h2", "h1"].map(|host| {
+        s.ctx.target = Some(ScoreTarget::domain(host, 443));
+        s.flow(a)
+    });
+    for flow in [&c, &f, &g, &y, &z] {
+        s.now += Duration::from_millis(10);
+        flow.rate_dir(1, 800_000, s.now);
+    }
+    drop((f, g, z));
+    c.finish(ScoreOutcome::Success, true, true, s.now);
+    assert_eq!(s.pick(), Some(a));
+    y.finish(ScoreOutcome::Success, true, true, s.now);
+    let observed = s.pick();
+    assert_eq!(
+        observed,
+        Some(b),
+        "Y must survive an incoming duplicate of open C"
+    );
+}
+
+#[test]
+fn out_of_order_fast_monotonic() {
+    let mut s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    s.wave(a, 10, 40);
+    for delay in [1000, 0] {
+        s.closed_rate(a, 1, 8 << 20, s.now + Duration::from_millis(delay));
+    }
+    for (host, delay) in [("one", 30_200), ("two", 30_300)] {
+        s.ctx.target = Some(ScoreTarget::domain(host, 443));
+        s.closed_rate(a, 1, 800_000, s.now + Duration::from_millis(delay));
+    }
+    assert_eq!(s.pick(), Some(a));
+}
+
+#[test]
+fn calibration_timing_then_rate_promotes() {
+    let s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    let f = calibration_flow(&s);
+    f.replied_timed(s.now, Some(Duration::from_millis(100)));
+    assert_eq!(trial_outcomes(&s), [1, 0, 0]);
+    assert_eq!(s.pick(), Some(a));
+    f.rate_dir(1, 12 << 20, s.now);
+    assert_ne!(s.pick(), Some(a));
+    f.finish(ScoreOutcome::Success, true, true, s.now);
+    assert_eq!(trial_outcomes(&s), [1, 0, 0]);
+}
+
+#[test]
+fn calibration_peak_isolation() {
+    let s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    let candidate = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    let flow = calibration_flow(&s);
+    flow.rate_dir(0, 64 << 20, s.now);
+    flow.rate_dir(1, 12 << 20, s.now);
+    flow.finish(ScoreOutcome::Success, true, true, s.now);
+    assert_eq!(trial_outcomes(&s), [1, 0, 0]);
+    assert_eq!(s.pick(), Some(candidate));
+    s.shard().assert_calibration_rates_untrained(candidate);
+}
+
+#[test]
+fn node_failure_precedes_slow_close() {
+    for delay in [0, 2] {
+        let s = Sim::new(2, Tcp);
+        let a = s.pick().unwrap();
+        s.wave(a, 10, 40);
+        s.closed_rate(a, 0, 60_000, s.now);
+        s.fault(a);
+        s.fault(a);
+        let f = s.flow(a);
+        f.rate_dir(0, 60_000, s.now);
+        let end = s.now + SECS(delay);
+        f.finish(ScoreOutcome::NodeFailure, true, false, end);
+        let view = s.manager.score_runtime_telemetry("g", end);
+        let observed = view.last_switch.unwrap().reason;
+        assert_eq!(observed, ScoreSwitchReason::Failover, "delay={delay}");
+        assert_eq!(view.member(a).1.unwrap().fail_streak, 3);
+        assert_ne!(s.pick(), Some(a));
+    }
+    // Six successes, the slow success, and one fault fill the eight-settlement floor.
+    let s = Sim::new(2, Tcp);
+    let a = s.pick().unwrap();
+    s.wave(a, 10, 40);
+    for _ in 0..6 {
+        s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+    }
+    s.closed_rate(a, 0, 60_000, s.now);
+    s.fault(a);
+    let observed = s.pick();
+    assert_ne!(
+        observed,
+        Some(a),
+        "a slow success still counts for reliability"
+    );
 }
 
 #[test]
@@ -2895,8 +2997,16 @@ fn trial_outcomes_calibration_first_comparison_wins_even_across_close() {
             f.replied_timed(s.now, Some(Duration::from_millis(100)));
             assert_eq!(trial_outcomes(&s), expected, "first valid timing pair");
         }
-        f.rate([None, Some(rate << 20)], true, s.now);
-        assert_eq!(trial_outcomes(&s), expected, "first rate verdict");
+        f.rate_dir(1, rate << 20, s.now);
+        assert_eq!(
+            trial_outcomes(&s),
+            if !reply && rate == 1 {
+                [0; 3]
+            } else {
+                expected
+            },
+            "one loss waits for its companion"
+        );
         f.finish(ScoreOutcome::Cancelled, true, false, s.now);
         assert_eq!(trial_outcomes(&s), expected);
         assert_eq!(s.shard().budget_counters().business_starts, 32);
@@ -2907,12 +3017,12 @@ fn trial_outcomes_calibration_first_comparison_wins_even_across_close() {
 fn trial_outcomes_calibration_third_pair_records_its_actual_decision() {
     for (ms, expected) in [(100, [3, 0, 0]), (350, [2, 1, 0])] {
         let mut s = Sim::new(2, Tcp);
-        s.now -= Duration::from_secs(32);
+        s.now -= SECS(32);
         for _ in 0..3 {
             let f = calibration_flow(&s);
             f.replied_timed(s.now, Some(Duration::from_millis(ms)));
             drop(f);
-            s.now += Duration::from_secs(16);
+            s.now += SECS(16);
         }
         assert_eq!(trial_outcomes(&s), expected, "three timings at {ms}ms");
     }
@@ -2939,8 +3049,9 @@ fn trial_outcomes_unscored_calibration_closes_once_without_inventing_faults() {
         } else {
             drop(f);
         }
+        let observed = trial_outcomes(&s);
         assert_eq!(
-            trial_outcomes(&s),
+            observed,
             [0, u64::from(failed), u64::from(!failed)],
             "{outcome:?}"
         );
@@ -2994,9 +3105,7 @@ fn trial_outcomes_timing_decision_failure_and_cancellation_are_exclusive() {
                 }
             }
             "fault" => s.fault(b),
-            "expiry" => s
-                .shard()
-                .settle_expired_canary(s.now + Duration::from_secs(30)),
+            "expiry" => s.shard().settle_expired_canary(s.now + SECS(30)),
             "epoch" => s.shard().reset_epoch(),
             _ => {
                 let mut shard = s.shard();
@@ -3029,7 +3138,7 @@ fn live_ttfb_trial_holds_udp_and_counts_only_real_rollback() {
         assert_eq!(s.shard().winner, Some(b));
         assert_eq!(s.shard().affinity_winner(s.now), Some(a));
         for i in 0..2 {
-            s.now += Duration::from_secs(1);
+            s.now += SECS(1);
             s.wave(a, 10, 90);
             s.ctx.target = Some(ScoreTarget::domain(&format!("site{i}"), 443));
             s.flow(b).replied_timed(
@@ -3123,7 +3232,7 @@ fn live_udp_confirmations_require_data_and_never_cure_a_circuit() {
     assert_eq!(s.pick(), Some(a));
     let stale = s.flow(a);
     s.trip(a);
-    stale.replied(s.now + Duration::from_secs(2));
+    stale.replied(s.now + SECS(2));
     assert!(!s.shard().members[&a].closed());
 }
 
@@ -3132,9 +3241,9 @@ fn live_stale_lease_cannot_restore_or_promote_before_settlement() {
     let mut s = Sim::new(2, Tcp);
     let [a, b] = [s.nodes[0].id, s.nodes[1].id];
     s.trip(a);
-    s.now += Duration::from_secs(301);
+    s.now += SECS(301);
     let stale = s.flow(a);
-    s.now += Duration::from_secs(61);
+    s.now += SECS(61);
     for _ in 0..2 {
         s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
     }
@@ -3142,7 +3251,7 @@ fn live_stale_lease_cannot_restore_or_promote_before_settlement() {
     s.flow(b).fresh_dial(Duration::from_millis(200), s.now);
     stale.replied(s.now);
     stale.fresh_dial(Duration::from_millis(1), s.now);
-    stale.rate([Some(60 << 20), None], true, s.now);
+    stale.rate_dir(0, 60 << 20, s.now);
     assert!(!s.shard().members[&a].replied);
     assert_eq!(s.shard().winner, Some(b));
     stale.finish(ScoreOutcome::NodeFailure, true, false, s.now);
@@ -3170,31 +3279,28 @@ fn live_selector_path_calibrates_and_recovers_a_slow_peer() {
         let s = Sim::with_graph(nodes, &groups, Tcp, Arc::default());
         s.wave(a, 10, 90);
         // The slow peer's ten-minute cooldown must expire before exploration.
-        let past = s.now - Duration::from_secs(601);
+        let past = s.now - SECS(601);
         for _ in 0..2 {
-            s.flow(a).rate([None, Some(100 << 10)], true, past);
+            s.closed_rate(a, 1, 100 << 10, past);
         }
         assert_eq!(s.shard().winner, Some(b));
         let relay = || s.manager.relay_plan("root", &s.ctx).0.entries.remove(0);
-        let fast = [None, Some(8 << 20)];
+        let fast = 8 << 20;
         for _ in 0..31 {
             let e = relay();
             assert_eq!(e.node.id, b);
             let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
             f.replied_timed(s.now, Some(Duration::from_millis(90)));
-            f.rate(fast, true, s.now);
+            f.rate_dir(1, fast, s.now);
         }
         let e = relay();
         assert_eq!(e.node.id, a, "selector path must explore the demoted peer");
         let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
         assert!(f.is_calibration());
         f.replied_timed(s.now, Some(Duration::from_millis(40)));
-        assert_eq!(
-            trial_outcomes(&s),
-            [0; 3],
-            "timing cannot cure a slow direction"
-        );
-        f.rate(fast, true, Instant::now());
+        let observed = trial_outcomes(&s);
+        assert_eq!(observed, [0; 3], "timing cannot cure a slow direction");
+        f.rate_dir(1, fast, Instant::now());
         assert_eq!(trial_outcomes(&s), [1, 0, 0]);
         assert_eq!(s.shard().winner, Some(a));
     }
@@ -3246,11 +3352,8 @@ fn live_selector_path_rejects_pins_automatic_groups_exits_and_url_checks() {
                 .unwrap()
                 .is_calibration()
         );
-        assert_eq!(
-            pick("child").node.id,
-            nodes[1].id,
-            "child ticket must remain available"
-        );
+        let observed = pick("child").node.id;
+        assert_eq!(observed, nodes[1].id, "child ticket must remain available");
     }
 }
 
@@ -3284,19 +3387,13 @@ fn check_nested_score_url_health(final_outbound: Option<&str>) {
     let ctx = context("target", IpVersion::V4);
     let relay = |name| {
         let mut plan = m.relay_plan(name, &ctx).0;
-        assert_eq!(
-            plan.entries.len(),
-            1,
-            "healthy winner must remain reachable"
-        );
+        let observed = plan.entries.len();
+        assert_eq!(observed, 1, "healthy winner must remain reachable");
         plan.entries.remove(0)
     };
     let ordinary = |name| {
         let e = relay(name);
-        assert_eq!(
-            e.node.id, a,
-            "healthy winner must not fall through to direct"
-        );
+        assert_eq!(e.node.id, a);
         let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
         assert!(!f.is_calibration());
         f.replied_timed(Instant::now(), Some(latency));
@@ -3310,10 +3407,7 @@ fn check_nested_score_url_health(final_outbound: Option<&str>) {
     }
     ordinary("root");
     let e = relay("child");
-    assert_eq!(
-        e.node.id, b,
-        "nested pick must leave the child preview free"
-    );
+    assert_eq!(e.node.id, b);
     assert!(
         e.feedback
             .unwrap()
@@ -3382,9 +3476,7 @@ fn vmess_udp_pressure_requires_independent_carried_udp() {
             .transport_quality()
             .report(false, Both, Instant::now());
         gm.observe_transport_quality();
-        assert_eq!(
-            gm.score_reason_snapshot()[0].udp.carrier_pressure,
-            u64::from(cfg!(feature = "rprx") && !affinity)
-        );
+        let observed = gm.score_reason_snapshot()[0].udp.carrier_pressure;
+        assert_eq!(observed, u64::from(cfg!(feature = "rprx") && !affinity));
     }
 }

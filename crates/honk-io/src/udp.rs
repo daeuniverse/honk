@@ -9,19 +9,32 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerKind {
-    NativeThread,
-    MigratableTask,
-}
+pub use crate::{BackendKind, OwnerKind};
 
-/// Preferred backend. A Linux native owner must still create and register its ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum BackendKind {
-    Epoll,
-    #[cfg(target_os = "linux")]
-    IoUring,
+/// Portable segment count for one kernel UDP segmentation request.
+pub const MAX_GSO_SEGMENTS: usize = 64;
+
+/// Longest FIFO prefix representable by one UDP segmentation request, or the scalar head.
+pub fn gso_prefix(payloads: &[&[u8]], cap: usize) -> (usize, usize) {
+    let Some(first) = payloads.first() else {
+        return (0, 0);
+    };
+    let size = first.len();
+    let mut n = 1;
+    let mut bytes = size;
+    if size != 0 && size <= cap {
+        for p in payloads.iter().skip(1).take(MAX_GSO_SEGMENTS - 1) {
+            if p.is_empty() || p.len() > size || p.len() > cap - bytes {
+                break;
+            }
+            n += 1;
+            bytes += p.len();
+            if p.len() != size {
+                break;
+            }
+        }
+    }
+    (n, bytes)
 }
 
 impl BackendKind {
@@ -143,7 +156,9 @@ mod batch;
 mod sys;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use batch::{BatchGrant, Buffer, BufferCharge, MAX_RECEIVE, MAX_SEND};
+pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND, ReceiveBatch};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use sys::{RecvRecord, control::Control, recv_records, sendmsg_with_src};
 
 #[cfg(test)]
 mod tests {

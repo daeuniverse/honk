@@ -1,6 +1,6 @@
 use super::{BackendKind, UdpRxMeta, UdpTxMeta, sys};
-use honk_netstack::MemoryReservation;
-use socket2::SockAddr;
+use honk_quota::MemoryCharge;
+use socket2::{SockAddr, SockAddrStorage};
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -8,23 +8,20 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
+pub const MAX_SEND: usize = 32;
 pub const MAX_RECEIVE: usize = 16;
-
-/// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
-pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);
 
 /// Reserve before registration, allocate only after registration succeeds. The owner and
 /// every outstanding receive cell keep this one reservation until their storage is gone.
 pub struct BatchGrant {
     count: usize,
     capacity: usize,
-    credit: BufferCharge,
+    credit: MemoryCharge,
 }
 
 impl BatchGrant {
     pub fn reserve(
-        reserve: impl FnOnce(usize) -> Option<BufferCharge>,
+        reserve: impl FnOnce(usize) -> Option<MemoryCharge>,
         count: usize,
         capacity: usize,
         owner_bytes: usize,
@@ -36,7 +33,7 @@ impl BatchGrant {
             .checked_add(size_of::<Buffer>())?
             .checked_mul(count)?
             .checked_add(sys::BATCH_OVERHEAD)?
-            .checked_add(size_of::<BufferCharge>() + 2 * size_of::<usize>())?
+            .checked_add(size_of::<MemoryCharge>() + 2 * size_of::<usize>())?
             .checked_add(owner_bytes)?;
         Some(Self {
             count,
@@ -46,7 +43,7 @@ impl BatchGrant {
     }
 
     /// Keep the returned owner credit with the pool's slots, waiters and syscall scratch.
-    pub fn allocate(self) -> (Vec<Buffer>, Arc<BufferCharge>) {
+    pub fn allocate(self) -> (Vec<Buffer>, Arc<MemoryCharge>) {
         let credit = Arc::new(self.credit);
         let cells = (0..self.count)
             .map(|_| Buffer {
@@ -69,7 +66,7 @@ pub struct Buffer {
     pub(super) control: sys::Control<32>,
     #[cfg(target_os = "linux")]
     pub(super) provided: Option<NonZeroU16>,
-    pub(super) _credit: Option<Arc<BufferCharge>>,
+    pub(super) _credit: Option<Arc<MemoryCharge>>,
 }
 
 impl Buffer {
@@ -142,6 +139,108 @@ impl Buffer {
     }
 }
 
+/// Reusable `recvmmsg` buffers and scratch descriptors (GRO-only, no packet-info metadata).
+/// Owns its heap allocations privately so repeated receives avoid per-call stack allocations and
+/// address-array zeroing; syscall pointers are freshly derived from the current `&mut self` borrow
+/// on every `receive` call.
+pub struct ReceiveBatch {
+    buffers: Box<[Buffer]>,
+    addrs: Box<[SockAddrStorage]>,
+    iov: Box<[libc::iovec]>,
+    msgs: Box<[libc::mmsghdr]>,
+}
+
+// SAFETY: `ReceiveBatch` uniquely owns its boxed slices and never aliases them across threads.
+// Raw pointers stored in `iov`/`msgs` are overwritten from the active `&mut self` borrow before
+// each synchronous `recvmmsg` call and are never dereferenced outside that call.
+unsafe impl Send for ReceiveBatch {}
+
+impl ReceiveBatch {
+    pub fn new(count: usize, capacity: usize) -> Self {
+        assert!((1..=64).contains(&count), "invalid UDP receive batch size");
+        let buffers: Box<[Buffer]> = (0..count).map(|_| Buffer::new(capacity)).collect();
+        let addrs: Box<[SockAddrStorage]> = (0..count).map(|_| SockAddrStorage::zeroed()).collect();
+        let iov: Box<[libc::iovec]> = vec![
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            };
+            count
+        ]
+        .into_boxed_slice();
+        // SAFETY: zero is a valid empty `mmsghdr`.
+        let msgs: Box<[libc::mmsghdr]> =
+            vec![unsafe { std::mem::zeroed() }; count].into_boxed_slice();
+        Self {
+            buffers,
+            addrs,
+            iov,
+            msgs,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buffers.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
+    #[inline]
+    pub fn buffers(&self) -> &[Buffer] {
+        &self.buffers
+    }
+
+    /// Borrow one received buffer's peer and mutable segments without exposing `&mut [Buffer]`.
+    #[inline]
+    pub fn buffer_segments_mut(
+        &mut self,
+        index: usize,
+    ) -> (SocketAddr, impl Iterator<Item = &mut [u8]>) {
+        let buf = &mut self.buffers[index];
+        (buf.peer(), buf.segments_mut())
+    }
+
+    /// Fast path for a non-GRO valid buffer; returns `None` if invalid or GRO-segmented.
+    #[inline]
+    pub fn single_segment_mut(&mut self, index: usize) -> Option<(SocketAddr, &mut [u8])> {
+        let buf = &mut self.buffers[index];
+        if buf.invalid.is_some() || buf.stride.is_some() {
+            return None;
+        }
+        let peer = buf.peer;
+        let slice = &mut buf.data[buf.offset as usize..buf.len as usize];
+        Some((peer, slice))
+    }
+
+    pub fn receive(&mut self, socket: &(impl AsFd + ?Sized)) -> io::Result<usize> {
+        sys::receive_batch(
+            socket,
+            &mut self.buffers,
+            &mut self.addrs,
+            &mut self.iov,
+            &mut self.msgs,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn receive_with(
+        &mut self,
+        recv: impl FnOnce(*mut libc::mmsghdr, usize) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        sys::receive_batch_with(
+            &mut self.buffers,
+            &mut self.addrs,
+            &mut self.iov,
+            &mut self.msgs,
+            recv,
+        )
+    }
+}
+
 impl BackendKind {
     /// Best-effort GRO is optional; refusal leaves ordinary receives intact.
     pub fn enable_gro(self, socket: &(impl AsFd + ?Sized)) -> io::Result<()> {
@@ -197,6 +296,17 @@ impl BackendKind {
         gso: &mut bool,
     ) -> io::Result<(usize, bool)> {
         sys::send_plain(socket, peer, payloads, gso)
+    }
+
+    /// Submit a single plain datagram via nonblocking `sendto`, skipping batch/GSO setup.
+    #[inline]
+    pub fn send_one(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        peer: &SockAddr,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        sys::send_one(socket, peer, payload).map(|_| ())
     }
 
     /// Submit a prefix of a contiguous slab of equal-size datagrams with an optional short tail.

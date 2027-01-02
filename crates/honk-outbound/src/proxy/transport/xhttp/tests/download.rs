@@ -255,3 +255,53 @@ async fn dead_upload_carrier_fails_commit_without_publishing_either_peer() {
     .await
     .expect("dead upload carrier stalled the preparation");
 }
+
+#[tokio::test]
+async fn split_get_waits_for_explicit_ech_admission_on_the_upload() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::transport::xhttp::tests::download::split_get_waits_for_explicit_ech_admission_on_the_upload",
+    ) {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut upload = node(XhttpMode::PacketUp, 32);
+    upload.address = "127.0.0.1".into();
+    upload.port = listener.local_addr().unwrap().port();
+    let tls = upload.tls_mut().unwrap();
+    tls.enabled = true;
+    tls.ech_enabled = true;
+    tls.ech_query_server_name = Some("owner.test".into());
+    upload.normalize_stream_transport().unwrap();
+    upload.id = upload.derive_id();
+    let mut download = upload.clone();
+    download.tls_mut().unwrap().ech_query_server_name = None;
+    download.tls_mut().unwrap().ech_enabled = false;
+    let transport = XhttpRuntime::with_download(&upload, Some(download));
+    let owner = EphemeralRuntimeGuard::with_xhttp(&upload, transport.clone());
+    struct NoLeaf;
+    impl crate::bootstrap::EchResolver for NoLeaf {
+        fn required(&self) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn lookup(&self, _: &str) -> std::io::Result<Option<crate::bootstrap::EchLookup>> {
+            panic!("split admission must not start an ECH lookup")
+        }
+    }
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(NoLeaf)));
+    let warm = tokio::time::timeout(DEADLINE, XhttpRuntime::warm(&owner.runtime(), DEADLINE))
+        .await
+        .unwrap()
+        .unwrap_err();
+    crate::test_support::assert_ech_capability_refusal(&warm);
+    assert!(transport.pools().all(|pool| pool.live_session_count() == 0));
+    let error = transport
+        .open(&owner.runtime(), None, Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    crate::test_support::assert_ech_capability_refusal(&error);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}

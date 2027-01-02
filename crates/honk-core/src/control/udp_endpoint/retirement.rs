@@ -590,6 +590,10 @@ impl UdpEndpointPool {
                 if let EndpointEntry::Retiring { io: Some(io), .. } = occupied.get() {
                     io.close.finish(true);
                 }
+                #[cfg(packet_datapath)]
+                if self.native_peers.load(Ordering::Acquire) != 0 {
+                    self.fence_replies(key);
+                }
                 Some(occupied.remove())
             }
             _ => None,
@@ -842,7 +846,7 @@ async fn bare_udp_eviction_rechecks_original_stamp_and_identity_under_write_lock
         unreplied: Duration::from_secs(10),
         replied: Duration::from_secs(30),
     };
-    let root = honk_netstack::MemoryBudget::new(24 << 20);
+    let root = honk_quota::MemoryBudget::new(24 << 20);
     for bare in [None, Some(idle)] {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(

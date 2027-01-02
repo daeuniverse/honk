@@ -1282,3 +1282,22 @@ async fn underlying_resolver_lifetime_tracks_engine_and_tunnel_rollback() {
         .is_none()
     );
 }
+
+#[test]
+fn process_lease_releases_ech_and_node_resolvers() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_ECH_EMBED_DROP_CHILD",
+        "embed::tests::process_lease_releases_ech_and_node_resolvers",
+    ) {
+        return;
+    }
+    let lease = ProcessLease::acquire().unwrap();
+    let resources = crate::dns::DnsResources::for_config(&Default::default()).unwrap();
+    let weak = Arc::downgrade(&resources);
+    let service = crate::dns::DnsService::standalone(resources);
+    bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(&service)));
+    bootstrap::set_ech_resolver(Some(Arc::new(service)));
+    assert!(weak.upgrade().is_some());
+    drop(lease);
+    assert!(weak.upgrade().is_none());
+}

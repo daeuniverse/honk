@@ -20,7 +20,7 @@
 
 ## Crate 分工
 
-根 workspace 包含十二个 crate。`honk-ebpf` 因面向 `bpfel-unknown-none` 而作为独立 Cargo 项目：它被排除在 workspace 外，并维护自己的 `Cargo.lock`。
+根 workspace 包含十三个 crate。`honk-ebpf` 因面向 `bpfel-unknown-none` 而作为独立 Cargo 项目：它被排除在 workspace 外，并维护自己的 `Cargo.lock`。
 
 | Crate | Workspace | 职责 |
 | --- | --- | --- |
@@ -29,8 +29,9 @@
 | `honk-dns` | 成员 | 与传输无关的 DNS 策略编译器、执行器和应答缓存；socket、持久化与投影所有者留在 `honk-core`。 |
 | `honk-ebpf-common` | 成员 | 内核程序与用户态 map 写入端共享的 `no_std`、`#[repr(C)]` 常量和 ABI 类型。 |
 | `honk-nfqueue` | 成员 | raw `NETLINK_NETFILTER` 队列 `320`、verdict 所有权和自有 nftables 事务。 |
-| `honk-netstack` | 成员 | sans-I/O IPv4/IPv6 TCP/UDP 栈，用于 WireGuard 及 scoped packet Endpoint，包括配置 XDP/TUN；只依赖 `blake3` 与 `thiserror`。见[用户态网络栈](./netstack.md)。 |
-| `honk-io` | 成员 | 受预算约束的 UDP 批量收发与报文元数据。Linux 原生 XDP 工作线程为自己持有的每个域分片尝试一个 `io_uring`；TUN 始终使用 epoll。显式设置 `HONK_UDP_IO_BACKEND=io_uring` 后，若启动时无法启用，守护进程会记录警告并改用 epoll。已开始的请求不会迁移到另一后端。设置 `HONK_UDP_IO_BACKEND=epoll` 则完全跳过 ring 创建。 |
+| `honk-quota` | 成员 | 共享字节预算、预留凭证与固定槽位的聚合记账。仅使用 Rust 标准库。 |
+| `honk-netstack` | 成员 | sans-I/O IPv4/IPv6 TCP/UDP 栈，用于 WireGuard 及 scoped packet Endpoint，包括配置 XDP/TUN；只依赖 `blake3`、`thiserror` 与 `honk-quota`。见[用户态网络栈](./netstack.md)。 |
+| `honk-io` | 成员 | 提供受预算约束的 Linux 和 Android epoll、Linux `io_uring` 核心、UDP 批量收发与报文元数据。对于 Direct UDP，Linux 原生 XDP 工作线程为自己持有的每个域分片尝试创建一个 `io_uring`；Linux 普通 TUN（1 到 8 个队列）在未设置或设为 `auto` 时默认使用 epoll，仅在显式设置 `HONK_UDP_IO_BACKEND=io_uring` 时尝试启用 `io_uring`。协调器会先为所有队列预留 TCP 最低内存。如果剩余预算不足以为每个队列建立最小环，全部队列都使用 epoll。启用 HostFacts 的 TUN 和嵌入式裸 TUN 始终使用 epoll。显式设置 `HONK_UDP_IO_BACKEND=io_uring` 后，若启动时无法启用，守护进程会记录警告并改用 epoll。已开始的请求不会迁移到另一后端。设置 `HONK_UDP_IO_BACKEND=epoll` 则完全跳过 ring 创建。 |
 | `honk-datapath` | 成员 | 作用域身份、有限帧和描述符所有权、L2 回包头。 |
 | `honk-xsk` | 成员 | 已配置 daemon 与显式实验消费端共用的 Linux XDP/AF_XDP 原语；不承诺提供延迟 DMA 释放栅栏，也不声称已通过硬件验收。 |
 | `honk-outbound` | 成员 | 协议 handler、逐节点 runtime、出站组、健康状态、URLTest 探测和始终编译的 Score 评分器。 |
@@ -53,10 +54,17 @@ flowchart LR
   CORE --> DNS
   CORE --> NS[honk-netstack]
   OUT --> NS
-  CORE --> IO[honk-io] --> NS
+  CORE --> IO[honk-io]
   OUT --> IO
-  CORE --> DP[honk-datapath] --> NS
+  CORE --> DP[honk-datapath]
   CORE --> XSK --> DP
+  XSK --> NS
+  NS --> Q[honk-quota]
+  IO --> Q
+  DP --> Q
+  XSK --> Q
+  OUT --> Q
+  CORE --> Q
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG
@@ -84,7 +92,7 @@ flowchart LR
 - `src/share_link.rs` 是唯一的 `Node::from_share_link` 解析器。`src/share_link/options.rs` 把 URI 报文编码和独立的复用控制项归入规范协议模型，先规范化和校验，再派生身份，不保留第二套 VLESS 模式模型。
 - `src/node/wire.rs` 是唯一的扁平 serde 适配器。VLESS 输入只要含有已移除的旧字段，即使值为 `null`，也会被拒绝。同一字段在非 VLESS 输入上仅为兼容而保留。`VlessConfig.network`、`udp_encoding` 与 `multiplex` 参与身份派生，因此切换规范模型会改变 VLESS `Node.id`，但不会改变 VMess 的行为或身份。
 - 行为概要见[出站设计](./outbound.md#vless-wire-契约)，字段语法见[节点参考](../reference/nodes.md)。
-- `src/experimental.rs`：`ExperimentalConfig` 持有 `clash_api: ClashApiConfig`、`cache_file: CacheFileConfig` 和 `native_api`。原生设置严格校验、独立启用，而且都需要重启。`native-api` 要显式编译，可用 `--features native-api` 或 `native-ui` 构建，full 与 `-native-api` 发布产物都包含它。它提供用户态观测、有界历史、由源文件管理的组 PATCH 和主文件条目管理，以及已验证 geodata 的激活。listener 仍默认关闭。`.dae` 仍是唯一的配置权威。原文披露与写入权限各自独立。带凭据的来源不能整源写入，但可以做条目编辑。接口返回正文时会遮蔽 listener secret 的值，而不是省略整段正文。按网络的自动策略 pin/clear 已启用；pin 归属于当前 `GroupManager`，激活后失效。原生 mode 与完整内核透明仍未开放。`native-ui` 默认关闭，打包时通过 `ci/fetch-doona.sh` 和 `.github/ci/pins.env` 获取带许可及版本记录的 doona 发行资产。`build.rs` 读取绝对路径 `HONK_DOONA_DIR`，运行时不会获取资产或构建前端。dae 解析器目前显式允许 `clash_api` 和 `cache_file` 这两个嵌套节。旧的 `udp_nfqueue` 只作为迁移输入：解析时发出 warning，且只在没有配置 `global.nfqueue_enable` 时，把 `enabled` 复制到 `GlobalConfig::nfqueue_enable`。
+- `src/experimental.rs`：`ExperimentalConfig` 持有 `clash_api: ClashApiConfig`、`cache_file: CacheFileConfig` 和 `native_api`。原生设置严格校验、独立启用；除 geodata 下载 URL 和出口外，修改都需要重启。`native-api` 要显式编译，可用 `--features native-api` 或 `native-ui` 构建，full 与 `-native-api` 发布产物都包含它。它提供用户态观测、有界历史、由源文件管理的组 PATCH 和主文件条目管理，以及已验证 geodata 的激活。listener 仍默认关闭。`.dae` 仍是唯一的配置权威。原文披露与写入权限各自独立。带凭据的来源不能整源写入，但可以做条目编辑。接口返回正文时会遮蔽 listener secret 的值，而不是省略整段正文。按网络的自动策略 pin/clear 已启用；pin 归属于当前 `GroupManager`，激活后失效。原生 mode 与完整内核透明仍未开放。`native-ui` 默认关闭，打包时通过 `ci/fetch-doona.sh` 和 `.github/ci/pins.env` 获取带许可及版本记录的 doona 发行资产。`build.rs` 读取绝对路径 `HONK_DOONA_DIR`，运行时不会获取资产或构建前端。dae 解析器目前显式允许 `clash_api` 和 `cache_file` 这两个嵌套节。旧的 `udp_nfqueue` 只作为迁移输入：解析时发出 warning，且只在没有配置 `global.nfqueue_enable` 时，把 `enabled` 复制到 `GlobalConfig::nfqueue_enable`。
 - `src/subscription.rs`、`src/types.rs`、`src/error.rs`。`src/types.rs` 里 `NodeProtocol` 的 `Direct` 和 `Block` 留给内置节点，`Chain` 用于链式节点。`DialMode` 为 `ip`、`domain`、`domain+` 或 `domain++`。该文件还定义 `SubscriptionType`、`DnsProtocol` 以及共享的 `default_true`/`parse_duration_secs` helper。`src/error.rs` 定义 `ConfigError`。
 
 `src/node/wireguard.rs` 负责单 peer WireGuard 配置、身份材料与准入。

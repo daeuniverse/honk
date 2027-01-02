@@ -1,7 +1,7 @@
 //! Raw BTF reader for the few kernel and object layouts aya does not expose.
 
 use anyhow::{Context, ensure};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation, sizing::vector_peak};
 use std::io::Read as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -104,19 +104,6 @@ pub(crate) fn declared_extent(header: &[u8; BTF_HEADER_LEN]) -> Option<usize> {
     header_len
         .checked_add(type_end.max(string_end))
         .filter(|&bytes| bytes <= isize::MAX as usize)
-}
-
-fn vector_peak(elements: usize, width: usize) -> Option<usize> {
-    if elements == 0 {
-        return Some(0);
-    }
-    // The pinned Vec growth retains an old and doubled new backing. Three
-    // power-of-two capacities also cover exact-size collect/to_vec paths.
-    elements
-        .max(4)
-        .checked_next_power_of_two()?
-        .checked_mul(width)?
-        .checked_mul(3)
 }
 
 #[derive(Clone, Copy)]

@@ -200,7 +200,7 @@ Geodata URL 必须是 HTTP(S)，不能带 userinfo 和 fragment，最长 4096 �
 
 ## 已存储设置
 
-有状态数据库时，honk 在启动时把配置中的 geodata URL、出口、更新计划和校验开关写入已存储设置。此后 API 的修改会覆盖它们，直到下次启动。
+有状态数据库时，honk 在启动时把配置中的 geodata URL、出口、更新计划和校验开关写入已存储设置。此后 API 的修改会覆盖它们，直到下次启动，或 reload 时配置文件里的该 URL 或出口有改动。
 
 `auto_update` 和 `cron` 合起来是一个更新计划：只设置其中一项时，另一项取默认值。两项都不再设置时，如果先前的计划是配置文件写进去的，就恢复默认计划。移除 `checksum` 时也一样，前提是先前的值来自配置文件。文件没有指定替代值时，API 写入的设置继续保留。
 
@@ -223,7 +223,7 @@ assets {
 
 ## 重启与 reload
 
-修改任何 `assets.geodata` 设置，或者修改解析后的 UI 下载 URL 或出口，都需要重启。SIGHUP 会拒绝这类修改。订阅默认值跟随使用它们的订阅一起 reload。
+修改 geodata 下载 URL 和出口，reload 后生效。修改 `assets.geodata.auto_update`、`cron`、`checksum`，或者修改解析后的 UI 下载 URL 或出口，都需要重启。SIGHUP 会拒绝这类修改。订阅默认值跟随使用它们的订阅一起 reload。
 
 ## 时区与计划校验
 

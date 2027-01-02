@@ -1,5 +1,25 @@
 use super::*;
 
+pub(super) async fn operation_frame(
+    events: &mut axum::body::BodyDataStream,
+    accepted: &Value,
+    provider: Uuid,
+    status: &str,
+    check: impl FnOnce(&str),
+) -> Value {
+    use futures::StreamExt as _;
+    let frame = timeout(WAIT, events.next()).await.unwrap();
+    let frame = frame.unwrap().unwrap();
+    let text = std::str::from_utf8(&frame).unwrap();
+    check(text);
+    let data: Value =
+        serde_json::from_str(text.lines().find_map(|s| s.strip_prefix("data: ")).unwrap()).unwrap();
+    assert_eq!(data["resource_id"], accepted["operation_id"]);
+    assert_eq!(data["target_id"], provider.to_string());
+    assert_eq!(data["status"], status);
+    data
+}
+
 pub(super) struct Origin {
     address: SocketAddr,
     requests: mpsc::UnboundedReceiver<TcpStream>,
@@ -176,6 +196,25 @@ impl Fixture {
         let response = self.client.get(self.url(path)).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         response.json().await.unwrap()
+    }
+    pub(super) async fn operation_events(&self) -> axum::body::BodyDataStream {
+        use futures::StreamExt as _;
+        let request = Request::builder()
+            .uri("/api/v1/events?kinds=operation.updated")
+            .header("accept", "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut events = crate::native_api::events::http::serve(
+            &self.state,
+            request,
+            &RequestId("refresh".into()),
+        )
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+        events.next().await.unwrap().unwrap();
+        events
     }
     pub(super) async fn refresh(&self, provider: Uuid, key: &str) -> reqwest::Response {
         self.client

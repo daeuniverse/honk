@@ -79,6 +79,7 @@ impl DnsService {
         let resources = self.resources();
         if matches!(selection, CacheInvalidation::All) {
             resources.pool.invalidate();
+            honk_outbound::tls::invalidate_ech_cache();
         }
         let cache = &resources.cache;
         self.flush_generation

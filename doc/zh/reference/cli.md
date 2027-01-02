@@ -192,7 +192,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 
 解析地址后直连 TCP，打印耗时毫秒数，含解析时间。没给 `--url` 时用节点服务端地址。[链式节点](./nodes.md#链式节点)没有自己的服务端地址，没给 `--url` 时 `delay` 拒绝测试它。
 
-解析出的多个地址会并行竞速，同时最多两个，间隔 250 ms，每次尝试超时五秒。
+解析出的多个地址会并行竞速，同时最多六个（首次 fallback 间隔 250 ms，后续每 150 ms），每次尝试超时五秒。
 
 这条路径不经过代理，不是 HTTP URLTest，也不联系运行中的引擎。
 
@@ -208,7 +208,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `NO_COLOR` | 省略，未设置 | `honk-core` 控制台：非空值关闭 ANSI 颜色。否则只在 stdout 是终端时启用颜色。 |
 | `HONK_UI_DOWNLOAD_URL` | 省略，未设置 | 最高优先级的 dashboard ZIP URL，覆盖 `assets.ui.url`。见 [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url)。 |
 | `HONK_POOL_DISABLE` | 省略，未设置 | 绕过 Ready 流和裸 TCP 两类池。见 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
-| `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作线程上尝试 `io_uring`，否则使用 epoll。`epoll` 跳过建环。显式选择 `io_uring` 但启动时不可用会告警并改用 epoll；在途请求不迁移。TUN 始终使用 epoll。 |
+| `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作线程上尝试 `io_uring`，在 Linux 普通 TUN（1 到 8 个队列）上默认使用 epoll；显式设置 `io_uring` 可为普通 TUN 启用 `io_uring`。协调器会先为所有队列预留 TCP 最低内存。如果剩余预算不足以为每个队列建立最小环，全部队列都使用 epoll。启用 HostFacts 的 TUN 和嵌入式裸 TUN 始终使用 epoll。`epoll` 跳过建环。显式选择 `io_uring` 但启动时不可用会告警并改用 epoll；在途请求不迁移。 |
 | `HONK_QUIC_GSO` | 省略，未设置 | 强制开启或关闭 QUIC 出站的 UDP GSO。见 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
 | `HONK_QUIC_BBR` | 省略 | 兼容旧的 BBR v1 请求，见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核数 | `honk-core` 的 Tokio worker 数量。见 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |

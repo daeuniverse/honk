@@ -500,7 +500,7 @@ async fn send_dns_reply_cached(
     let send = async |sock: &UdpSocket| {
         let n = sock
             .async_io(Interest::WRITABLE, || {
-                pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
+                pktinfo::sendmsg_with_src(sock, data, original_dst.ip(), 0, client_addr)
             })
             .await?;
         if fallback.load(Relaxed) && fallback.swap(false, Relaxed) {
@@ -537,22 +537,6 @@ const UDP_RECV_PACKET_CAPACITY: usize = 64 * 1024;
 const _: () =
     assert!(UDP_RECV_BATCH_SIZE == honk_ebpf_common::receive_trace::RECEIVE_TRACE_BATCH_SIZE);
 
-/// Raw recvmsg control storage whose first byte is naturally aligned for a
-/// `cmsghdr`. The zero-length field carries `cmsghdr`'s ABI alignment without
-/// consuming cmsg capacity.
-#[repr(C)]
-struct CmsgStorage {
-    _alignment: [libc::cmsghdr; 0],
-    bytes: [u8; CMSG_CONTROL_CAPACITY],
-}
-
-impl CmsgStorage {
-    fn new() -> Self {
-        // SAFETY: raw cmsg storage is initialized to zero before recvmsg.
-        unsafe { std::mem::zeroed() }
-    }
-}
-
 fn cmsg_len(data_len: usize) -> usize {
     // SAFETY: libc exposes CMSG_LEN as the platform ABI macro wrapper.
     unsafe { libc::CMSG_LEN(data_len as _) as usize }
@@ -587,22 +571,7 @@ pub(super) struct UdpRecvMeta {
     pub(super) local_addr: SocketAddr,
 }
 
-struct UdpRecvStorage {
-    data: Vec<u8>,
-    source: libc::sockaddr_storage,
-    control: CmsgStorage,
-}
-
-impl UdpRecvStorage {
-    fn new(packet_capacity: usize) -> Self {
-        Self {
-            data: vec![0; packet_capacity],
-            // SAFETY: all-zero is a valid empty sockaddr storage value.
-            source: unsafe { std::mem::zeroed() },
-            control: CmsgStorage::new(),
-        }
-    }
-}
+type UdpRecvStorage = honk_io::udp::RecvRecord<CMSG_CONTROL_CAPACITY>;
 
 #[derive(Clone, Copy)]
 struct UdpRecvPacket {
@@ -618,6 +587,28 @@ pub(super) struct UdpRecvBatch {
     limit: usize,
     #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
     trace: Option<crate::ebpf::real::receive_trace::ReceiveRegistration>,
+}
+
+// Only EAGAIN preserves an armed epoch. Drain every other attempt before
+// retrying EINTR, even when arming failed and its evidence must be discarded.
+fn recv_attempts<T, P>(
+    trace: &mut T,
+    begin: impl Fn(&mut T) -> bool,
+    mut receive: impl FnMut() -> io::Result<usize>,
+    finish: impl Fn(&mut T, usize) -> Option<P>,
+) -> (io::Result<usize>, Option<P>) {
+    loop {
+        let armed = begin(trace);
+        let result = receive();
+        let error = result.as_ref().err().map(io::Error::kind);
+        if error == Some(io::ErrorKind::WouldBlock) {
+            return (result, None);
+        }
+        let packets = finish(trace, result.as_ref().copied().unwrap_or(0));
+        if error != Some(io::ErrorKind::Interrupted) {
+            return (result, packets.filter(|_| armed));
+        }
+    }
 }
 
 impl UdpRecvBatch {
@@ -637,18 +628,13 @@ impl UdpRecvBatch {
                 "recvmmsg control buffer cannot hold IPv6 ORIGDST, PKTINFO, mark and priority",
             ));
         }
-        let slots = std::array::from_fn(|_| UdpRecvStorage::new(packet_capacity));
-        if slots.iter().any(|slot| {
-            !(slot.control.bytes.as_ptr() as usize)
-                .is_multiple_of(std::mem::align_of::<libc::cmsghdr>())
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recvmmsg control storage is not cmsghdr-aligned",
-            ));
+        const {
+            type Control = honk_io::udp::Control<CMSG_CONTROL_CAPACITY>;
+            assert!(align_of::<Control>() >= align_of::<libc::cmsghdr>());
+            assert!(std::mem::offset_of!(Control, bytes) == 0);
         }
         Ok(Self {
-            slots,
+            slots: std::array::from_fn(|_| UdpRecvStorage::new(packet_capacity)),
             results: std::array::from_fn(|_| None),
             received: 0,
             limit: UDP_RECV_BATCH_SIZE,
@@ -688,122 +674,97 @@ impl UdpRecvBatch {
         &self,
         index: usize,
     ) -> Result<(&[u8], SocketAddr, UdpRecvMeta), &io::Error> {
-        match self.results[index]
+        let packet = self.results[index]
             .as_ref()
             .expect("received UDP slot must have a result")
-        {
-            Ok(packet) => Ok((
-                &self.slots[index].data[..packet.length],
-                packet.source,
-                packet.meta,
-            )),
-            Err(error) => Err(error),
-        }
+            .as_ref()?;
+        Ok((
+            &self.slots[index].data[..packet.length],
+            packet.source,
+            packet.meta,
+        ))
     }
 
-    fn recv_now(&mut self, fd: RawFd, local_addr: SocketAddr) -> io::Result<()> {
-        let limit = self.limit;
+    fn recv_now(
+        &mut self,
+        socket: &(impl std::os::fd::AsFd + ?Sized),
+        local_addr: SocketAddr,
+    ) -> io::Result<()> {
+        let fd = socket.as_fd();
+        let receive = || honk_io::udp::recv_records(&fd, &mut self.slots, self.limit);
+        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+        let (result, packets) = recv_attempts(
+            &mut self.trace,
+            |trace| trace.as_mut().is_some_and(|t| t.begin(fd.as_raw_fd())),
+            receive,
+            |trace, n| trace.as_mut().and_then(|t| t.finish(n)),
+        );
+        #[cfg(not(all(feature = "legacy-tc", target_os = "linux")))]
+        let (result, _) = recv_attempts(&mut (), |_| false, receive, |_, _| None::<()>);
+        self.finish_recv(
+            result,
+            local_addr,
+            #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+            packets,
+        )
+    }
+
+    fn finish_recv(
+        &mut self,
+        result: io::Result<usize>,
+        local_addr: SocketAddr,
+        #[cfg(all(feature = "legacy-tc", target_os = "linux"))] packets: Option<
+            [honk_ebpf_common::receive_trace::ReceiveTracePacket; UDP_RECV_BATCH_SIZE],
+        >,
+    ) -> io::Result<()> {
         self.received = 0;
-        let mut iovecs: [libc::iovec; UDP_RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-        let mut messages: [libc::mmsghdr; UDP_RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-        for index in 0..limit {
-            let slot = &mut self.slots[index];
-            iovecs[index] = libc::iovec {
-                iov_base: slot.data.as_mut_ptr().cast(),
-                iov_len: slot.data.len(),
-            };
-            let message = &mut messages[index].msg_hdr;
-            message.msg_name = (&mut slot.source as *mut libc::sockaddr_storage).cast();
-            message.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-            message.msg_iov = &mut iovecs[index];
-            message.msg_iovlen = 1;
-            message.msg_control = slot.control.bytes.as_mut_ptr().cast();
-            message.msg_controllen = CMSG_CONTROL_CAPACITY as _;
-        }
-
-        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
-        let trace_armed = self.trace.as_mut().is_some_and(|trace| trace.begin(fd));
-
-        // SAFETY: every mmsghdr points to live, disjoint storage above and the
-        // kernel writes at most UDP_RECV_BATCH_SIZE entries synchronously.
-        let count = unsafe {
-            libc::recvmmsg(
-                fd,
-                messages.as_mut_ptr(),
-                limit as _,
-                libc::MSG_DONTWAIT as _,
-                std::ptr::null_mut(),
-            )
-        };
-        let receive_error = (count < 0).then(io::Error::last_os_error);
-        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
-        let trace_packets = self
-            .trace
-            .as_mut()
-            // Nothing was consumed, so the armed batch stays valid for the next receive.
-            .filter(|_| {
-                !receive_error
-                    .as_ref()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-            })
-            .and_then(|trace| {
-                let packets = trace.finish(count.max(0) as usize);
-                trace_armed.then_some(packets).flatten()
-            })
-            .filter(|packets| {
-                messages[..count.max(0) as usize]
-                    .iter()
-                    .enumerate()
-                    .all(|(index, message)| {
-                        packets[index].valid == 0 || packets[index].length == message.msg_len
-                    })
-            });
-        if let Some(error) = receive_error {
-            if error.kind() == io::ErrorKind::WouldBlock {
+        self.received = match result {
+            Ok(0) => {
                 self.limit = 1;
+                return Err(io::ErrorKind::WouldBlock.into());
             }
-            return Err(error);
-        }
-        if count == 0 {
-            self.limit = 1;
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
-        }
-
-        self.received = count as usize;
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.limit = 1;
+                return Err(error);
+            }
+            other => other?,
+        };
+        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+        let trace_packets = packets.filter(|packets| {
+            self.slots[..self.received]
+                .iter()
+                .zip(packets)
+                .all(|(slot, packet)| packet.valid == 0 || packet.length == slot.msg_len)
+        });
         // Keep partial batches warm; otherwise steady medium load oscillates
         // between preparing one and eight slots every receive.
-        self.limit = if limit == 1 || self.received > 1 {
+        self.limit = if self.limit == 1 || self.received > 1 {
             UDP_RECV_BATCH_SIZE
         } else {
             1
         };
-        for (index, message) in messages[..self.received].iter().enumerate() {
-            let slot = &self.slots[index];
+        for (index, slot) in self.slots[..self.received].iter_mut().enumerate() {
             self.results[index] = Some((|| {
-                let length = message.msg_len as usize;
-                if message.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 || length > slot.data.len() {
+                let length = slot.msg_len as usize;
+                if slot.msg_flags & libc::MSG_TRUNC != 0 || length > slot.data.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "recvmmsg UDP payload truncated or oversized",
                     ));
                 }
-                let source = sockaddr_to_std(&slot.source, message.msg_hdr.msg_namelen)?;
-                #[cfg(target_env = "musl")]
-                let returned_control_len = message.msg_hdr.msg_controllen as usize;
-                #[cfg(not(target_env = "musl"))]
-                let returned_control_len = message.msg_hdr.msg_controllen;
-                let control_len = returned_control_len.min(slot.control.bytes.len());
-                let meta = parse_cmsg_control(
-                    &slot.control.bytes[..control_len],
-                    message.msg_hdr.msg_flags,
-                    local_addr,
-                )?;
+                let source = slot.source().ok_or(io::ErrorKind::InvalidData)?;
+                let control = slot
+                    .control
+                    .bytes
+                    .get(..slot.msg_controllen)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let meta = parse_cmsg_control(control, slot.msg_flags, local_addr)?;
                 #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
                 let meta = if let Some(packets) = trace_packets {
                     UdpRecvMeta {
                         packet_priority: crate::ebpf::real::receive_trace::packet_priority(
                             packets[index],
-                            message.msg_len,
+                            slot.msg_len,
                             meta.packet_mark,
                         ),
                         ..meta
@@ -828,9 +789,7 @@ pub(super) async fn recv_batch_from_with_orig_dst(
     batch: &mut UdpRecvBatch,
 ) -> io::Result<()> {
     socket
-        .async_io(Interest::READABLE, || {
-            batch.recv_now(socket.as_raw_fd(), local_addr)
-        })
+        .async_io(Interest::READABLE, || batch.recv_now(socket, local_addr))
         .await
 }
 
@@ -1057,42 +1016,6 @@ pub(super) fn packet_dst_ip_from_cmsg(
     data: &[u8],
 ) -> Option<std::net::IpAddr> {
     packet_info_from_cmsg(cmsg_level, cmsg_type, data).map(|(ip, _)| ip)
-}
-
-fn sockaddr_to_std(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> io::Result<SocketAddr> {
-    if len < std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short sockaddr"));
-    }
-    match addr.ss_family as libc::c_int {
-        libc::AF_INET => {
-            if len < std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "short sockaddr_in",
-                ));
-            }
-            let sin = unsafe { &*(addr as *const _ as *const libc::sockaddr_in) };
-            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            let port = u16::from_be(sin.sin_port);
-            Ok(SocketAddr::new(std::net::IpAddr::V4(ip), port))
-        }
-        libc::AF_INET6 => {
-            if len < std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "short sockaddr_in6",
-                ));
-            }
-            let sin6 = unsafe { &*(addr as *const _ as *const libc::sockaddr_in6) };
-            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            let port = u16::from_be(sin6.sin6_port);
-            Ok(SocketAddr::new(std::net::IpAddr::V6(ip), port))
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unknown address family",
-        )),
-    }
 }
 
 pub(super) fn get_original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddr> {

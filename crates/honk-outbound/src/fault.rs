@@ -109,6 +109,30 @@ pub fn is_local_refusal(error: &(dyn Error + 'static)) -> bool {
     local_refusal(error).is_some()
 }
 
+/// Attribute a scoped failure to the selected leaf. A configured chain without
+/// an exit has no separate route to charge (`leaf_hops == None`).
+pub fn score_dial_failure(
+    outcome: ScoreOutcome,
+    scope: DialFailureScope,
+    collapse: ExitCollapse,
+    leaf_hops: Option<usize>,
+) -> ScoreOutcome {
+    use DialFailureScope::*;
+    use ScoreOutcome::*;
+    if matches!(outcome, Success | Cancelled | Shutdown | Rejected) {
+        return outcome;
+    }
+    match scope {
+        Target => TargetFailure,
+        LocalRejection => Rejected,
+        Hop(i) | Prefix(i) if leaf_hops.is_some_and(|n| i < n) => outcome,
+        Hop(0) if collapse == ExitCollapse::Member => outcome,
+        Unattributed if collapse == ExitCollapse::Member && outcome.is_node_failure() => outcome,
+        _ if leaf_hops.is_none() => outcome,
+        _ => RouteFailure,
+    }
+}
+
 impl FaultOrigin {
     /// Classify an `anyhow::Error` using only typed causes plus the caller's phase.
     pub fn from_error(error: &anyhow::Error, phase: FaultPhase) -> Self {

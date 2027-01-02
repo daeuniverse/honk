@@ -278,6 +278,21 @@ impl TaskOwner {
         OWNER.sync_scope(Some(std::sync::Arc::downgrade(self)), build)
     }
 
+    #[cfg(feature = "rprx")]
+    pub(super) fn run_sync<T>(
+        self: &std::sync::Arc<Self>,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.sync_scope(|| {
+            if self.is_closed() {
+                drop(commit);
+                return None;
+            }
+            let result = commit();
+            (!self.is_closed()).then_some(result)
+        })
+    }
+
     /// Run inline work in this owner; callers still drain the inline future.
     pub async fn scope<T, F>(self: &std::sync::Arc<Self>, future: F) -> anyhow::Result<T>
     where

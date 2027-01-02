@@ -40,22 +40,15 @@ async fn warm_shared_datagrams_allocate_nothing() {
             let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
             let mut send = std::pin::pin!(t.send_to(target, None, b"hello", false, None));
             if !warm {
-                assert_eq!(
-                    region.change().allocations,
-                    0,
-                    "constructing packet send allocated"
-                );
+                let observed = region.change().allocations;
+                assert_eq!(observed, 0, "constructing packet send allocated");
             }
             poll_fn(|cx| {
                 let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
                 let result = send.as_mut().poll(cx);
                 let delta = region.change();
                 if !warm {
-                    assert_eq!(
-                        (delta.allocations, delta.reallocations),
-                        (0, 0),
-                        "warm shared TX allocated"
-                    );
+                    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
                 }
                 result
             })
@@ -72,22 +65,15 @@ async fn warm_shared_datagrams_allocate_nothing() {
             let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
             let mut receive = std::pin::pin!(t.recv_packets(&mut slot));
             if !warm {
-                assert_eq!(
-                    region.change().allocations,
-                    0,
-                    "constructing batch receive allocated"
-                );
+                let observed = region.change().allocations;
+                assert_eq!(observed, 0, "constructing batch receive allocated");
             }
             poll_fn(|cx| {
                 let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
                 let result = receive.as_mut().poll(cx);
                 let delta = region.change();
                 if !warm {
-                    assert_eq!(
-                        (delta.allocations, delta.reallocations),
-                        (0, 0),
-                        "warm shared RX allocated"
-                    );
+                    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
                 }
                 result
             })
@@ -95,10 +81,8 @@ async fn warm_shared_datagrams_allocate_nothing() {
             .unwrap()
         };
         assert_eq!(n, 1);
-        assert_eq!(
-            slot[0].take_packet().unwrap(),
-            Some((b"hello".as_slice(), target))
-        );
+        let actual = slot[0].take_packet().unwrap();
+        assert_eq!(actual, Some((b"hello".as_slice(), target)));
     }
 }
 
@@ -147,10 +131,8 @@ async fn native_datagrams_preserve_wire_names_size_and_cancelled_read() {
     assert_eq!(&wire[10..n], largest);
     server.relay.send_to(&wire[..n], client).await.unwrap();
     receive(t.as_ref(), &mut slot).await.unwrap();
-    assert_eq!(
-        slot[0].take_packet().unwrap(),
-        Some((largest.as_slice(), target))
-    );
+    let observed = slot[0].take_packet().unwrap();
+    assert_eq!(observed, Some((largest.as_slice(), target)));
     let bad = vec![0; largest.len() + 1];
     let error = io
         .send_one(target, None, &bad, Some(&admitted), None)
@@ -172,10 +154,60 @@ async fn native_datagrams_preserve_wire_names_size_and_cancelled_read() {
         .await
         .unwrap();
     receive(t.as_ref(), &mut slot).await.unwrap();
-    assert_eq!(
-        slot[0].take_packet().unwrap(),
-        Some((b"mapped".as_slice(), target))
-    );
+    let actual = slot[0].take_packet().unwrap();
+    assert_eq!(actual, Some((b"mapped".as_slice(), target)));
+}
+
+async fn native_association() -> (UdpAssociateTestServer, Socks5UdpTransport, SocketAddr) {
+    let server =
+        run_udp_associate_test_server(socks5_udp_associate_reply("127.0.0.1:0".parse().unwrap()))
+            .await;
+    let target = "192.0.2.7:5335".parse().unwrap();
+    let t = Socks5Handler::open_udp(
+        &socks5_test_node(server.proxy_addr),
+        target,
+        None,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    (server, t, target)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn socks5_continue_burst_no_peek() -> io::Result<()> {
+    let (server, t, _) = native_association().await;
+    let relay = server.relay;
+    let socket = t.socket.get_ref();
+    let local = socket.local_addr()?;
+    let mut slots = [(); 2].map(|_| DatagramSlot::new(256));
+    let packet = [0, 0, 0, 1, 192, 0, 2, 1, 0, 53, 42];
+    relay.send_to(&packet, local).await?;
+    assert_eq!(t.recv_packets(&mut slots).await?, 1);
+    relay.send_to(&packet, local).await?;
+    let late = t.continue_receive_burst();
+    assert_eq!(t.recv_packets(&mut slots).await?, 1);
+    assert!(!t.continue_receive_burst());
+    assert!(!late, "late packet changed a short SOCKS5 batch");
+    let ready = t.socket.try_io(tokio::io::Interest::READABLE, |_| Ok(()));
+    assert_eq!(ready.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    for _ in 0..2 {
+        relay.send_to(&packet, local).await?;
+    }
+    assert_eq!(t.recv_packets(&mut slots).await?, 2);
+    assert!(t.continue_receive_burst());
+    assert!(!t.continue_receive_burst());
+    // A real ICMP error is independent of the cached READABLE event.
+    drop(relay);
+    socket.send(&packet)?;
+    let error = t.socket.ready(tokio::io::Interest::ERROR);
+    let _error = tokio::time::timeout(Duration::from_secs(2), error).await??;
+    wire::readable!(t.socket, |_| Ok(()), || Ok(((), true)));
+    t.socket.try_io(tokio::io::Interest::ERROR, |_| Ok(()))?;
+    let error = socket.take_error()?.unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    Ok(())
 }
 
 #[tokio::test]
@@ -185,32 +217,24 @@ async fn native_control_wakes_idle_and_preempts_readable_udp() {
         (true, None, io::ErrorKind::ConnectionAborted),
         (true, Some(7u8), io::ErrorKind::InvalidData),
     ] {
-        let mut server = run_udp_associate_test_server(socks5_udp_associate_reply(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await;
-        let target = "192.0.2.7:5335".parse().unwrap();
-        let t = Socks5Handler::open_udp(
-            &socks5_test_node(server.proxy_addr),
-            target,
-            None,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
+        let (mut server, t, target) = native_association().await;
         let mut slot = [DatagramSlot::new(1 << 16)];
         let mut pending = std::pin::pin!(t.recv_packets(&mut slot));
         assert!(futures_util::poll!(&mut pending).is_pending());
         if busy {
             let wire = expected_socks5_udp_datagram(target, None, 0, b"busy");
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let socket = t.socket.get_ref();
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let socket = &t.socket;
             for _ in 0..16 {
                 server
                     .relay
-                    .send_to(&wire, t.socket.local_addr().unwrap())
+                    .send_to(&wire, socket.local_addr().unwrap())
                     .await
                     .unwrap();
             }
-            t.socket.readable().await.unwrap();
+            let _ready = t.socket.readable().await.unwrap();
         }
         server.close_control.take().unwrap().send(byte).unwrap();
         server.control_closed.await.unwrap();
@@ -243,10 +267,8 @@ async fn sendmmsg_reports_only_the_wire_prefix() {
     else {
         panic!("SOCKS5 cannot request QUIC fragmentation")
     };
-    assert_eq!(
-        crate::proxy::io_packet_rejection(&e),
-        Some(crate::proxy::PacketRejection::InvalidSize)
-    );
+    let observed = crate::proxy::io_packet_rejection(&e);
+    assert_eq!(observed, Some(crate::proxy::PacketRejection::InvalidSize));
     assert_eq!(
         poll_fn(|cx| io.poll_send_batch(cx, target, None, &data[n + 1..]))
             .await
@@ -265,10 +287,14 @@ async fn sendmmsg_reports_only_the_wire_prefix() {
             expected_socks5_udp_datagram(target, None, 0, want)
         );
     }
-    assert_eq!(
-        server.relay.try_recv_from(&mut wire).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let kind = server.relay.try_recv_from(&mut wire).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::WouldBlock);
+    const CAP: usize = honk_io::udp::MAX_GSO_SEGMENTS;
+    let burst = [b"x".as_slice(); CAP + 1];
+    let sent = poll_fn(|cx| io.poll_send_batch(cx, target, None, &burst))
+        .await
+        .unwrap();
+    assert!((1..=CAP).contains(&sent));
 }
 
 #[cfg(target_os = "linux")]
@@ -295,19 +321,13 @@ async fn recvmmsg_preserves_wire_slots_order_and_each_decode_outcome() {
     }
     let n = receive(t.as_ref(), &mut slots).await.unwrap();
     assert_eq!(n, 6, "recvmmsg did not consume the ready wire prefix");
-    assert_eq!(
-        slots[0].take_packet().unwrap(),
-        Some((b"first".as_slice(), target))
-    );
+    let observed = slots[0].take_packet().unwrap();
+    assert_eq!(observed, Some((b"first".as_slice(), target)));
     for slot in &mut slots[1..4] {
         assert!(slot.take_packet().unwrap().is_none());
     }
-    assert_eq!(
-        slots[4].take_packet().unwrap(),
-        Some((b"last".as_slice(), target))
-    );
-    assert_eq!(
-        slots[5].take_packet().unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    let actual = slots[4].take_packet().unwrap();
+    assert_eq!(actual, Some((b"last".as_slice(), target)));
+    let kind = slots[5].take_packet().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::InvalidData);
 }

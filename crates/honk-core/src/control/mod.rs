@@ -96,7 +96,8 @@ use janitor::BpfJanitor;
 use socket2::{Domain, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
@@ -129,21 +130,32 @@ pub(crate) use reload::{LogFiles, StartupDowngrades};
 pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
 use sockets::*;
 
-type TcpLifetime = (ConnectionGuard, crate::stats::TcpFlowGuard);
+struct TcpLifetime {
+    _drain: ConnectionGuard,
+    active: Option<crate::stats::TcpFlowGuard>,
+}
 
 pub(in crate::control) struct TcpAdmissionGuard {
-    _slot: tokio::sync::OwnedSemaphorePermit,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
     lifetime: Option<TcpLifetime>,
 }
 
 impl TcpAdmissionGuard {
     fn new(slot: tokio::sync::OwnedSemaphorePermit, plane: &ControlPlane) -> Self {
         Self {
-            _slot: slot,
-            lifetime: Some((
-                ConnectionGuard::new(Arc::clone(&plane.drain_tracker)),
-                plane.stats.track_tcp_flow(),
-            )),
+            _slot: Some(slot),
+            lifetime: Some(TcpLifetime {
+                _drain: ConnectionGuard::new(Arc::clone(&plane.drain_tracker)),
+                active: Some(plane.stats.track_tcp_flow()),
+            }),
+        }
+    }
+
+    #[cfg(packet_datapath)]
+    fn release_descriptor(&mut self) {
+        if let Some(lifetime) = &mut self.lifetime {
+            lifetime.active.take();
+            self._slot.take();
         }
     }
 }
@@ -535,7 +547,7 @@ impl ControlPlane {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_netstack::MemoryBudget> {
+    pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_quota::MemoryBudget> {
         let limit = self.resource_budget.capture_memory;
         tracing::info!(
             backend,
@@ -546,7 +558,7 @@ impl ControlPlane {
             udp_endpoint_ceiling = self.packet_udp_capacity(limit, limit),
             "Capture memory budget"
         );
-        honk_netstack::MemoryBudget::new(limit)
+        honk_quota::MemoryBudget::new(limit)
     }
 
     pub(crate) fn packet_udp_capacity(&self, limit_bytes: usize, remaining_bytes: usize) -> usize {

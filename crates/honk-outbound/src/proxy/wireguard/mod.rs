@@ -1,8 +1,8 @@
 //! WireGuard outbound over a userspace tunnel: boringtun for the Noise transport and
-//! `honk-netstack` for the inner TCP/UDP, driven by one owner task per tunnel.
+//! `honk-netstack` for the inner TCP/UDP, driven by a shared socket reactor.
 //!
 //! Layout: `registry` owns the one-tunnel-per-(keys, endpoint) rule and the memory share, `tunnel`
-//! the shared state and owner task, `socket` the marked outer UDP socket with GRO/GSO batching,
+//! the shared state and driver, `socket` the marked outer UDP socket with GRO/GSO batching,
 //! `stream`/`udp` the flow adapters. This file is the handler: dial, warm and probe entry points.
 //!
 //! Deviations from the other protocols, all consequences of sharing:
@@ -11,7 +11,7 @@
 //!   sessions with the same keys to the same peer would invalidate each other's handshakes. Two
 //!   planes in one process never share a tunnel; node-only dials (no runtime) share a
 //!   process-wide registry of their own.
-//! - The owner task belongs to its plane's registry, not a node's task owner;
+//! - The driver belongs to its plane's registry, not a node's task owner;
 //!   `OutboundRuntimeRegistry::shutdown_wireguard_tunnels` joins it at teardown. It ends on
 //!   failure, replacement by a different config for the same key pair and endpoint, when the last
 //!   runtime using it closes with nothing left to serve, or after 120 s with no flow and no warm
@@ -41,7 +41,7 @@ mod tests;
 mod tunnel;
 mod udp;
 
-pub use registry::init_memory_share;
+pub use registry::{DEFAULT_SHARE, init_memory_share};
 pub(crate) use registry::{Registry as TunnelRegistry, TunnelConfig};
 use stream::refusal;
 pub use tunnel::RuntimeClosed;

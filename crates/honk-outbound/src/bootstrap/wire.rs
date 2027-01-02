@@ -2,7 +2,9 @@
 use super::*;
 
 pub(super) const QTYPE_HTTPS: u16 = 65;
+const SVCB_KEY_IPV4HINT: u16 = 4;
 const SVCB_KEY_ECH: u16 = 5;
+const SVCB_KEY_IPV6HINT: u16 = 6;
 
 pub(super) fn build_query(host: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let host = host.strip_suffix('.').unwrap_or(host);
@@ -85,23 +87,23 @@ struct Record {
     data: std::ops::Range<usize>,
 }
 
-fn records(msg: &[u8]) -> io::Result<(Vec<u8>, Vec<Record>)> {
-    if msg.len() < 12 || msg[4..6] != [0, 1] || msg[2] & 2 != 0 {
+fn records(msg: &[u8], qtype: u16) -> io::Result<(Vec<u8>, Vec<Record>)> {
+    if msg.len() < 12 || msg[4..6] != [0, 1] || msg[2] & 0xfa != 0x80 {
         return Err(bad());
     }
     let mut pos = 12;
     let question = name(msg, &mut pos)?;
-    pos += 4;
-    if pos > msg.len() {
+    let fields = msg.get(pos..pos + 4).ok_or_else(bad)?;
+    if fields[..2] != qtype.to_be_bytes() || fields[2..] != [0, 1] {
         return Err(bad());
     }
+    pos += 4;
     let mut answers = Vec::new();
-    match msg[3] & 15 {
-        0 => (),
-        3 => return Ok((question, answers)),
-        code => return Err(io::Error::other(format!("bootstrap DNS RCODE {code}"))),
-    }
-    for _ in 0..u16::from_be_bytes([msg[6], msg[7]]) {
+    let count = |offset: usize| usize::from(u16::from_be_bytes([msg[offset], msg[offset + 1]]));
+    let answer_end = count(6);
+    let additional_start = answer_end + count(8);
+    let mut extended_rcode = None;
+    for index in 0..additional_start + count(10) {
         let owner = name(msg, &mut pos)?;
         let header = msg.get(pos..pos + 10).ok_or_else(bad)?;
         let kind = u16::from_be_bytes([header[0], header[1]]);
@@ -117,7 +119,18 @@ fn records(msg: &[u8]) -> io::Result<(Vec<u8>, Vec<Record>)> {
                 "truncated rdata",
             ));
         }
-        if class == 1 {
+        if kind == 41 {
+            if index < additional_start || owner != [0] || extended_rcode.is_some() {
+                return Err(bad());
+            }
+            extended_rcode = Some((ttl >> 24) as u16);
+            let mut options = &msg[data];
+            while !options.is_empty() {
+                let (header, rest) = options.split_first_chunk::<4>().ok_or_else(bad)?;
+                let len = u16::from_be_bytes([header[2], header[3]]);
+                options = rest.get(usize::from(len)..).ok_or_else(bad)?;
+            }
+        } else if index < answer_end && class == 1 {
             answers.push(Record {
                 owner,
                 kind,
@@ -126,11 +139,18 @@ fn records(msg: &[u8]) -> io::Result<(Vec<u8>, Vec<Record>)> {
             });
         }
     }
-    Ok((question, answers))
+    if pos != msg.len() {
+        return Err(bad());
+    }
+    match (extended_rcode.unwrap_or(0) << 4) | u16::from(msg[3] & 15) {
+        0 => Ok((question, answers)),
+        3 => Ok((question, Vec::new())),
+        code => Err(io::Error::other(format!("bootstrap DNS RCODE {code}"))),
+    }
 }
 
-pub(super) fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Records> {
-    let (mut owner, answers) = records(msg)?;
+fn matching_answers(msg: &[u8], qtype: u16) -> io::Result<(impl Iterator<Item = Record>, u32)> {
+    let (mut owner, answers) = records(msg, qtype)?;
     let mut ttl = u32::MAX;
     for hop in 0..=16 {
         let Some(alias) = answers.iter().find(|r| r.owner == owner && r.kind == 5) else {
@@ -143,11 +163,18 @@ pub(super) fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Records> {
         }
         ttl = ttl.min(alias.ttl);
     }
+    Ok((
+        answers
+            .into_iter()
+            .filter(move |r| r.kind == qtype && r.owner == owner),
+        ttl,
+    ))
+}
+
+pub(super) fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Records> {
+    let (answers, mut ttl) = matching_answers(msg, qtype)?;
     let mut ips = Vec::new();
-    for r in answers
-        .into_iter()
-        .filter(|r| r.kind == qtype && r.owner == owner)
-    {
+    for r in answers {
         let bytes = &msg[r.data];
         let ip = match qtype {
             1 if let Ok(octets) = <[u8; 4]>::try_from(bytes) => IpAddr::from(octets),
@@ -166,23 +193,57 @@ pub(super) fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Records> {
     })
 }
 
-pub(super) fn parse_https_rr_ech(msg: &[u8]) -> Option<(Vec<u8>, u32)> {
-    records(msg).ok()?.1.into_iter().find_map(|r| {
+pub(crate) fn parse_https_rr_ech(msg: &[u8]) -> io::Result<Option<(Vec<u8>, u32)>> {
+    let (answers, cname_ttl) = matching_answers(msg, QTYPE_HTTPS)?;
+    let mut best = None;
+    let mut alias = false;
+    for r in answers {
         let data = &msg[r.data];
-        if r.kind != QTYPE_HTTPS || data.len() < 3 || data[..2] == [0, 0] {
-            return None;
-        }
-        let mut pos = 2;
-        name(data, &mut pos).ok()?;
-        while pos + 4 <= data.len() {
-            let key = u16::from_be_bytes([data[pos], data[pos + 1]]);
-            let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-            pos += 4;
-            if key == SVCB_KEY_ECH {
-                return Some((data.get(pos..pos + len)?.to_vec(), r.ttl));
+        let (priority, mut params) = data.split_first_chunk::<2>().ok_or_else(bad)?;
+        let priority = u16::from_be_bytes(*priority);
+        // RFC 9460 TargetName is uncompressed and confined to this RDATA.
+        let start = params.len();
+        loop {
+            let (&len, rest) = params.split_first().ok_or_else(bad)?;
+            if len > 63 || start - rest.len() + usize::from(len) > 255 {
+                return Err(bad());
             }
-            pos += len;
+            params = rest.get(usize::from(len)..).ok_or_else(bad)?;
+            if len == 0 {
+                break;
+            }
         }
-        None
-    })
+        if priority == 0 {
+            // RFC 9460 §2.4.1: AliasMode overrides ServiceMode for this owner.
+            alias = true;
+            continue;
+        }
+        let mut previous = None;
+        while !params.is_empty() {
+            let (header, rest) = params.split_first_chunk::<4>().ok_or_else(bad)?;
+            let key = u16::from_be_bytes([header[0], header[1]]);
+            if previous.is_some_and(|prev| key <= prev) {
+                return Err(bad());
+            }
+            previous = Some(key);
+            let len = u16::from_be_bytes([header[2], header[3]]);
+            let (value, tail) = rest.split_at_checked(usize::from(len)).ok_or_else(bad)?;
+            if (key == SVCB_KEY_IPV4HINT && (len == 0 || !len.is_multiple_of(4)))
+                || (key == SVCB_KEY_IPV6HINT && (len == 0 || !len.is_multiple_of(16)))
+            {
+                return Err(bad());
+            }
+            if key == SVCB_KEY_ECH
+                && best.is_none_or(|(p, _, _)| priority < p)
+                && honk_config::node::has_selectable_ech_v13(value)
+            {
+                best = Some((priority, value, cname_ttl.min(r.ttl)));
+            }
+            params = tail;
+        }
+    }
+    if alias {
+        return Ok(None);
+    }
+    Ok(best.map(|(_, value, ttl)| (value.to_vec(), ttl)))
 }

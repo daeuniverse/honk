@@ -1,4 +1,4 @@
-//! Configured TCP chains and QUIC datagram associations against independent loopback peers.
+//! Configured TCP and UDP chains and QUIC datagram associations against independent loopback peers.
 
 #![cfg(all(target_os = "linux", feature = "rprx"))]
 
@@ -761,6 +761,113 @@ async fn sing_box_native_datagrams_report_actual_peer() -> Result<()> {
         drop(transport);
         runtime.close().await?;
         server.assert_alive()?;
+    }
+    Ok(())
+}
+
+/// Each server only accepts the preceding server's egress IP and can only dial
+/// its immediate successor. An echo cannot pass by skipping a proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an explicit sing-box executable with QUIC inbounds"]
+async fn sing_box_udp_chains_follow_every_hop() -> Result<()> {
+    use Protocol::*;
+    use honk_config::node::Node;
+    let bin = executable("HONK_SING_BOX_BIN")?;
+    let registry = ProxyRegistry::default_resolver()?;
+    for (path, first_udp) in [
+        (&[Ss, Ss2022, Ss, Ss2022][..], 0),
+        (&[Ss, Hy2, Ss2022], 0),
+        (&[Socks, Trojan, Tuic, Ss2022], 1),
+        (&[Socks, Trojan, Ss2022], 1),
+        (&[Hy2, Trojan, Ss, Ss2022], 1),
+        (&[Tuic, Ss, Ss2022], 0),
+    ] {
+        let directory = Directory::new()?;
+        let credentials = Credentials::new(&directory.0)?;
+        let target = tokio::net::UdpSocket::bind((V4, 0)).await?;
+        let dest = target.local_addr()?;
+        let mut next = Destination {
+            addr: dest,
+            domain: None,
+        };
+        let mut servers = Vec::new();
+        let mut nodes = Vec::new();
+        let source = |i: usize| {
+            if i == 0 {
+                V4
+            } else {
+                Ipv4Addr::new(127, 0, 0, 100 + i as u8).into()
+            }
+        };
+        for (i, &protocol) in path.iter().enumerate().rev() {
+            let ss = matches!(protocol, Ss | Ss2022);
+            let udp = protocol.udp_listener() || ss;
+            let slot = bind(SocketAddr::new(V4, 0), udp)?;
+            let listen = Destination {
+                addr: slot.local_addr()?.as_socket().unwrap(),
+                domain: matches!(protocol, Ss2022).then_some(SS2022_HOST),
+            };
+            let hop = Hop {
+                protocol,
+                listen,
+                source: source(i),
+                egress: source(i + 1),
+            };
+            let label = format!("{}-{i}", protocol.name());
+            nodes.push(Node::from_share_link(&format!(
+                "{}#{label}",
+                hop.share_link(&credentials)
+            ))?);
+            let network = if i >= first_udp { "udp" } else { "tcp" };
+            let mut config = hop.sing_box(next, &credentials, network);
+            if ss {
+                config["inbounds"][0]["network"] = json!("udp");
+            }
+            drop(slot);
+            let mut server = Server::start(&bin, &directory.0, &label, config)?;
+            server
+                .wait_bound(listen.addr, udp.then_some("udp server started at "))
+                .await?;
+            servers.push(server);
+            next = listen;
+        }
+        nodes.reverse();
+        let via = Node::chain_from_nodes("via", &nodes.iter().collect::<Vec<_>>())?;
+        let id = via.id;
+        nodes.push(via);
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes)?);
+        let exchange = async {
+            let io = registry
+                .dial_udp_transport_runtime(generation.clone(), id, dest, None, STARTUP)
+                .await?;
+            let mut buf = [0; 2048];
+            for size in [100, 1901, 1200] {
+                let request = vec![0x3a; size];
+                io.send_packet_checked(&request, &|| true).await?;
+                let (n, src) = target.recv_from(&mut buf).await?;
+                ensure!(
+                    src.ip() == source(path.len()) && buf[..n] == request,
+                    "wrong egress or request"
+                );
+                let reply = [size as u8; 1803];
+                target.send_to(&reply, src).await?;
+                let (n, peer) = io.recv_packet(&mut buf).await?;
+                ensure!(peer == dest && buf[..n] == reply, "wrong reply or peer");
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = timeout(EXCHANGE, exchange)
+            .await
+            .context("UDP chain stalled")
+            .and_then(|r| r);
+        if result.is_err() {
+            for server in servers.iter().rev() {
+                eprintln!("{}", server.diagnostics());
+            }
+        }
+        timeout(STARTUP, generation.shutdown()).await?;
+        result.with_context(|| format!("{path:?}"))?;
+        eprintln!("{path:?} delivered three UDP round trips");
     }
     Ok(())
 }

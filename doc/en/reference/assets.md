@@ -200,7 +200,7 @@ A URL in the file replaces that asset's list; honk does not add it as a mirror.
 
 ## Stored settings
 
-With a state db, honk writes the configured geodata URLs, route, schedule and checksum switch into the stored settings at startup. API changes override them until the next startup.
+With a state db, honk writes the configured geodata URLs, route, schedule and checksum switch into the stored settings at startup. API changes override them until the next startup, or until a reload in which that URL or route changed in the file.
 
 `auto_update` and `cron` form one schedule: naming only one takes the default for the other. Removing both restores the default schedule if a file wrote the stored one. Removing `checksum` likewise restores its default when the file owned it. honk keeps API-owned settings when the file names no replacement.
 
@@ -223,7 +223,7 @@ assets {
 
 ## Restart and reload
 
-Changing any `assets.geodata` setting, or the resolved UI download URL or route, requires a restart. SIGHUP rejects it. Subscription defaults reload with the subscriptions that use them.
+A reload applies changed geodata download URLs and routes. Changing `assets.geodata.auto_update`, `cron` or `checksum`, or the resolved UI download URL or route, requires a restart. SIGHUP rejects it. Subscription defaults reload with the subscriptions that use them.
 
 ## Time zone and schedule checks
 

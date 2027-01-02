@@ -1,68 +1,10 @@
 use super::*;
 use crate::proxy::DatagramSlot;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::test_support::chain_relay::{frame, read_udp_frame, wire_addr, wire_domain};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Independent peer-side codec: addresses are spelled out byte by byte so
-/// the production encoder and decoder are not what verifies each other.
-fn wire_addr(peer: SocketAddr) -> Vec<u8> {
-    let mut out = Vec::new();
-    match peer {
-        SocketAddr::V4(v4) => {
-            out.push(0x01);
-            out.extend_from_slice(&v4.ip().octets());
-        }
-        SocketAddr::V6(v6) => {
-            out.push(0x04);
-            out.extend_from_slice(&v6.ip().octets());
-        }
-    }
-    out.extend_from_slice(&peer.port().to_be_bytes());
-    out
-}
-
-fn wire_domain(domain: &str, port: u16) -> Vec<u8> {
-    let mut out = vec![0x03, domain.len() as u8];
-    out.extend_from_slice(domain.as_bytes());
-    out.extend_from_slice(&port.to_be_bytes());
-    out
-}
-
-fn frame(address: Vec<u8>, payload: &[u8]) -> Vec<u8> {
-    let mut out = address;
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(payload);
-    out
-}
-
-/// Read one frame as the server would: SOCKS5 address, length, CRLF, payload.
 async fn read_frame<R: AsyncReadExt + Unpin>(server: &mut R) -> (SocketAddr, Vec<u8>) {
-    let mut atyp = [0u8; 1];
-    server.read_exact(&mut atyp).await.unwrap();
-    let peer = match atyp[0] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            server.read_exact(&mut ip).await.unwrap();
-            let mut port = [0u8; 2];
-            server.read_exact(&mut port).await.unwrap();
-            SocketAddr::new(Ipv4Addr::from(ip).into(), u16::from_be_bytes(port))
-        }
-        0x04 => {
-            let mut ip = [0u8; 16];
-            server.read_exact(&mut ip).await.unwrap();
-            let mut port = [0u8; 2];
-            server.read_exact(&mut port).await.unwrap();
-            SocketAddr::new(Ipv6Addr::from(ip).into(), u16::from_be_bytes(port))
-        }
-        other => panic!("unexpected ATYP {other:#x}"),
-    };
-    let mut head = [0u8; 4];
-    server.read_exact(&mut head).await.unwrap();
-    assert_eq!(&head[2..], b"\r\n");
-    let mut payload = vec![0u8; u16::from_be_bytes([head[0], head[1]]) as usize];
-    server.read_exact(&mut payload).await.unwrap();
-    (peer, payload)
+    read_udp_frame(server).await.unwrap()
 }
 
 fn transport_over<S: AsyncReadWrite + 'static>(
@@ -631,6 +573,27 @@ async fn drop_releases_the_stream() {
     assert_eq!(server.read(&mut byte).await.unwrap(), 0);
 }
 
+fn assert_no_opener(events: &crate::proxy::request_observation_support::Events) {
+    use crate::proxy::request_observation_support::milestones;
+    use crate::runtime::flow_observation::Milestone::TargetRequestSent;
+    assert_eq!(
+        milestones(&events.lock(), TargetRequestSent),
+        0,
+        "shared association is not an opener request"
+    );
+}
+
+async fn send_pair(transport: &dyn MultiTargetTransport, first: SocketAddr, second: SocketAddr) {
+    transport
+        .send_to_checked(first, None, b"one", None, &|| true)
+        .await
+        .unwrap();
+    transport
+        .send_to(second, None, b"two", false, None)
+        .await
+        .unwrap();
+}
+
 /// Real loopback TCP through the production preparation: the associate
 /// request names the first destination, later frames name their own, and
 /// a third peer can answer first.
@@ -685,22 +648,8 @@ async fn plain_tcp_association_serves_every_destination() {
         .await
         .unwrap();
     let transport = prepared.commit().await.unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0,
-        "shared association is not an opener request"
-    );
-    transport
-        .send_to_checked(first, None, b"one", None, &|| true)
-        .await
-        .unwrap();
-    transport
-        .send_to(second, None, b"two", false, None)
-        .await
-        .unwrap();
+    assert_no_opener(&events);
+    send_pair(&*transport, first, second).await;
     let mut buf = [0u8; 64];
     let (n, peer) = transport.recv_packet(&mut buf).await.unwrap();
     assert_eq!((peer, &buf[..n]), (stranger, &b"hi"[..]));
@@ -748,14 +697,11 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
             },
         ))
         .await
+        .unwrap()
+        .commit()
+        .await
         .unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0
-    );
+    assert_no_opener(&events);
     let (carrier, _peer) = tokio::io::duplex(4096);
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let _standalone = opener
@@ -768,13 +714,7 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
         ))
         .await
         .unwrap();
-    assert_eq!(
-        crate::proxy::request_observation_support::milestones(
-            &events.lock(),
-            crate::runtime::flow_observation::Milestone::TargetRequestSent
-        ),
-        0
-    );
+    assert_no_opener(&events);
 
     // hex(sha224("tunnel-secret")) | CRLF | UDP ASSOCIATE | first | CRLF.
     let mut expected = b"e18a99df762a533a40db57010c34dde76778a0ca43091577bf581b2b\r\n\x03".to_vec();
@@ -784,14 +724,7 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
     server.read_exact(&mut request).await.unwrap();
     assert_eq!(request, expected);
 
-    transport
-        .send_to_checked(first, None, b"one", None, &|| true)
-        .await
-        .unwrap();
-    transport
-        .send_to(second, None, b"two", false, None)
-        .await
-        .unwrap();
+    send_pair(&*transport, first, second).await;
     assert_eq!(read_frame(&mut server).await, (first, b"one".to_vec()));
     assert_eq!(read_frame(&mut server).await, (second, b"two".to_vec()));
 

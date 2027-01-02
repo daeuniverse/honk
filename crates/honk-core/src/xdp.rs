@@ -61,10 +61,8 @@ use honk_config::{
 use honk_datapath::{ScopeId, buffer::TxClass, l2::LinkPath};
 use honk_ebpf_common::xdp::{CaptureAuthority, METADATA_LEN};
 use honk_ebpf_common::xdp_gateway::LocalAddressKey;
-use honk_netstack::{
-    MemoryBudget, MemoryReservation,
-    wire::{self, PacketView},
-};
+use honk_netstack::wire::{self, PacketView};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
     BindMode, DecodedPacket, FRAME_SIZE, GeneralCapture, OwnedXdpLink, Port, PortConfig,
     PortCounters, Programs, RingSnapshot, TxFrame, TxRegistration,
@@ -86,7 +84,6 @@ use std::{
 use tokio::io::unix::AsyncFd;
 pub(crate) use topology::InterfaceRole;
 use topology::{CapturePlan, CaptureTopology};
-use worker::epoll::{self, WorkerEpoll};
 
 const PEERS: usize = 4096;
 const PEER_CONFLICT_HOLD: Duration = Duration::from_secs(60);

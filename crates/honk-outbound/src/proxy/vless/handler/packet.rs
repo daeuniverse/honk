@@ -47,6 +47,7 @@ impl VlessConnectedTransport {
     async fn send(
         &self,
         data: &[u8],
+        admitted: Option<&std::sync::atomic::AtomicBool>,
         current: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> std::io::Result<()> {
         if data.is_empty() || data.len() > MAX_NATIVE_PACKET_SIZE {
@@ -59,7 +60,7 @@ impl VlessConnectedTransport {
         packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
         packet.extend_from_slice(data);
         self.poison
-            .write_frame(stream, packet, None, self.tls_handoff, current)
+            .write_frame(stream, packet, admitted, self.tls_handoff, current)
             .await
     }
 }
@@ -73,6 +74,10 @@ impl std::fmt::Debug for VlessConnectedTransport {
 }
 
 impl PacketTransport for VlessConnectedTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn max_payload_size(&self) -> u16 {
         MAX_NATIVE_PACKET_SIZE as u16
     }
@@ -85,7 +90,7 @@ impl PacketTransport for VlessConnectedTransport {
         if let Some(reason) = send.refusal(self.tls_handoff.is_some()) {
             return SendUdpFuture::Rejected(reason);
         }
-        SendUdpFuture::stateful(self.send(send.data, send.current))
+        SendUdpFuture::stateful(self.send(send.data, send.admitted, send.current))
     }
 
     fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {

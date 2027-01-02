@@ -85,10 +85,9 @@ impl ControlPlaneHandle {
                 .map(|source| source.memory_budget())
                 .or(udp_pool.packet_memory_budget()),
         );
-        let started = candidates
-            .iter()
-            .any(|row| row.feedback.is_some())
-            .then(|| Arc::new(parking_lot::Mutex::new(Some(Vec::new()))));
+        let dials = crate::control::race::DialRace::new(
+            candidates.iter().any(|row| row.feedback.is_some()),
+        );
         let mut expired_started = Vec::new();
         let domain = target_domain.as_deref();
         let prepare = async |_: usize, row: &ResolvedCandidate| {
@@ -167,30 +166,28 @@ impl ControlPlaneHandle {
                     } else {
                         evidence.clone()
                     };
-                    return udp_pool
-                        .prepare_source(
-                            scope,
-                            registry,
-                            generation,
-                            runtime,
-                            client_addr,
-                            path,
-                            target_is_domain.then_some(original_dst),
-                            original_dst,
-                            domain,
-                            connect_timeout,
-                            Arc::clone(&self.alive_set),
-                            Arc::clone(stats),
-                            scheduler_ipver,
-                            cold,
-                            packet_source.clone(),
-                        )
-                        .await
-                        .map(|source| {
-                            PreparedEndpointTransport::Source(
-                                source.with_evidence(creator_evidence),
-                            )
-                        });
+                    // Keep the protocol handshake state out of the enclosing candidate race.
+                    return Box::pin(udp_pool.prepare_source(
+                        scope,
+                        registry,
+                        generation,
+                        runtime,
+                        client_addr,
+                        path,
+                        target_is_domain.then_some(original_dst),
+                        original_dst,
+                        domain,
+                        connect_timeout,
+                        Arc::clone(&self.alive_set),
+                        Arc::clone(stats),
+                        scheduler_ipver,
+                        cold,
+                        packet_source.clone(),
+                    ))
+                    .await
+                    .map(|source| {
+                        PreparedEndpointTransport::Source(source.with_evidence(creator_evidence))
+                    });
                 }
                 #[cfg(packet_datapath)]
                 if plain_numeric
@@ -205,9 +202,10 @@ impl ControlPlaneHandle {
                 let timeout = connect_timeout;
                 let transport = match target.dial_ref() {
                     DialRef::Route(route) => {
-                        registry
-                            .dial_udp_route(generation, route, dst, domain, timeout)
+                        return registry
+                            .prepare_udp_route(generation, route, dst, domain, timeout, cold)
                             .await
+                            .map(PreparedEndpointTransport::Flow);
                     }
                     DialRef::Node(id) if cold => {
                         return registry
@@ -235,20 +233,12 @@ impl ControlPlaneHandle {
                 ))
             };
             let operation = async {
-                let Some((list, meter)) = started.as_ref().zip(reporter.as_ref()) else {
-                    return operation.await;
-                };
                 // A pool-owned dial can outlive this race. It must not retain the generation.
-                let entry = Arc::new((meter.clone(), evidence.clone()));
-                let pending = Arc::downgrade(&entry);
-                let list = Arc::clone(list);
-                let scope = runtime_generation.dial_scope(move || {
-                    if let Some(open) = list.lock().as_mut()
-                        && let Some(entry) = pending.upgrade()
-                    {
-                        open.push(entry);
-                    }
-                });
+                let entry = reporter
+                    .clone()
+                    .map(|meter| Arc::new((meter, evidence.clone())));
+                let pending = entry.as_ref().map(Arc::downgrade);
+                let scope = dials.scope(runtime_generation, move || pending?.upgrade());
                 scope.scope(operation).await
             };
             let result = match native_attempt
@@ -292,11 +282,9 @@ impl ControlPlaneHandle {
         };
         let callbacks = UdpStaggerCallbacks {
             on_stop: |expired| {
-                if let Some(list) = &started {
-                    let snapshot = std::mem::take(&mut *list.lock());
-                    if expired {
-                        expired_started = snapshot.unwrap_or_default();
-                    }
+                let snapshot = dials.stop();
+                if expired {
+                    expired_started = snapshot;
                 }
             },
             on_discard: |p: PreparedEndpoint, expired| {

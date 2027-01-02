@@ -3,7 +3,7 @@ use crate::control::netstack::OutputLease;
 use crate::tun::{self, pump::BATCH};
 use anyhow::{Context as _, ensure};
 use honk_datapath::buffer::TxClass;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::sync::Arc;
 use std::{
     io,

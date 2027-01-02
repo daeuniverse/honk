@@ -3,12 +3,12 @@
 //! runtimes its generation already holds for its hops.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 
 use honk_config::node::MAX_CHAIN_HOPS;
 use honk_config::route::Route;
 
-use super::NodeRuntime;
+use super::{NodeRuntime, Ordering};
 
 /// Maximum route runtimes cached per generation. A route past it dials over an
 /// uncached runtime.
@@ -150,6 +150,23 @@ impl RouteRuntime {
         Ok(node)
     }
 
+    // Later QUIC hops share a generation-private owner even when every bare hop moves.
+    pub(crate) fn hop_liveness(&self, used: usize) -> impl Fn() -> bool + use<> {
+        let hops = self.hops();
+        let flags = std::array::from_fn::<_, MAX_CHAIN_HOPS, _>(|i| {
+            hops.get(i).map(|hop| hop.transport_quality.closed.clone())
+        });
+        let uses_prefix = hops[1..used].iter().any(|h| h.node.datagram_ingress());
+        let prefix = uses_prefix
+            .then(|| LazyLock::get(&self.prefixes.owner).map_or_else(Weak::new, Arc::downgrade));
+        move || {
+            flags.iter().flatten().all(|f| !f.load(Ordering::Acquire))
+                && prefix
+                    .as_ref()
+                    .is_none_or(|p| p.upgrade().is_some_and(|o| !o.is_closed()))
+        }
+    }
+
     pub(super) fn retire_private(&self) {
         self.prefixes.retire();
     }
@@ -160,7 +177,7 @@ impl RouteRuntime {
 
     /// Intrinsic UDP capability of the entire captured hop sequence.
     pub fn udp_capable(&self) -> bool {
-        crate::descriptor::tunneled_hops_carry_udp(self.hops(), |hop| Some(hop.node.as_ref()))
+        crate::descriptor::udp_carrier_index(self.hops(), |hop| Some(hop.node.as_ref())).is_some()
     }
 
     /// The hop runtimes, entry first.

@@ -64,29 +64,6 @@ pub const MAX_USO_RX: usize = 128;
 /// UDP segments one transmitted super-packet may carry (portable limit; Linux 6.12 allows 128).
 pub const MAX_USO_TX: usize = 64;
 
-/// Longest FIFO prefix representable by one UDP segmentation request, or the scalar head.
-pub fn udp_gso_prefix(payloads: &[&[u8]], cap: usize) -> (usize, usize) {
-    let Some(first) = payloads.first() else {
-        return (0, 0);
-    };
-    let size = first.len();
-    let mut n = 1;
-    let mut bytes = size;
-    if size != 0 && size <= cap {
-        for p in payloads.iter().skip(1).take(MAX_USO_TX - 1) {
-            if p.is_empty() || p.len() > size || p.len() > cap - bytes {
-                break;
-            }
-            n += 1;
-            bytes += p.len();
-            if p.len() != size {
-                break;
-            }
-        }
-    }
-    (n, bytes)
-}
-
 impl RxMeta {
     /// The stack-side validation shared by TCP and UDP: whether the L4 checksum must be verified,
     /// and the super-packet size (`0`: none) if it applies to this protocol.

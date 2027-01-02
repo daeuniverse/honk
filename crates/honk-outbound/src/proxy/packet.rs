@@ -60,6 +60,24 @@ impl<'a> PacketSend<'a> {
         self.destination.unwrap_or((addr, domain))
     }
 
+    pub(super) fn poll_atomic(
+        self,
+        submit: impl FnOnce() -> Poll<Result<usize, BatchSendError>>,
+    ) -> Poll<io::Result<()>> {
+        if self.current.is_some_and(|authority| !authority()) {
+            return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+        }
+        let n = std::task::ready!(submit()).map_err(|e| match e {
+            BatchSendError::Io(e) => e,
+            BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
+        })?;
+        assert_eq!(n, 1, "invalid atomic UDP prefix");
+        if let Some(admitted) = self.admitted {
+            admitted.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn fixed(data: &'a [u8], confirmed: bool) -> Self {
         Self {
             destination: None,
@@ -95,26 +113,12 @@ impl<'a> SendUdpFuture<'a> {
 impl Future for SendUdpFuture<'_> {
     type Output = io::Result<()>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        use std::task::{Poll, ready};
         // SAFETY: inline operations stay pinned in their variant; no arm is moved or replaced.
         match unsafe { self.get_unchecked_mut() } {
             Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
             Self::Rejected(reason) => Poll::Ready(Err((*reason).into())),
             Self::Atomic(io, target, domain, send) => {
-                if send.current.is_some_and(|authority| !authority()) {
-                    return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
-                }
-                let n = ready!(io.poll_send_batch(cx, *target, *domain, &[send.data])).map_err(
-                    |e| match e {
-                        BatchSendError::Io(e) => e,
-                        BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
-                    },
-                )?;
-                assert_eq!(n, 1, "invalid atomic UDP prefix");
-                if let Some(admitted) = send.admitted {
-                    admitted.store(true, std::sync::atomic::Ordering::Release);
-                }
-                Poll::Ready(Ok(()))
+                send.poll_atomic(|| io.poll_send_batch(cx, *target, *domain, &[send.data]))
             }
         }
     }
@@ -158,16 +162,36 @@ impl QuicSendToken {
 /// Completes one asynchronous QUIC packet send exactly once.
 #[must_use]
 pub struct QuicSendAttempt<'a> {
-    transport: &'a dyn PacketTransport,
+    transport: AttemptOwner<'a>,
     token: QuicSendToken,
     completed: bool,
 }
 
+enum AttemptOwner<'a> {
+    Borrowed(&'a dyn PacketTransport),
+    Owned(Arc<dyn MultiTargetTransport>),
+}
+impl<'a> std::ops::Deref for AttemptOwner<'a> {
+    type Target = dyn PacketTransport + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(t) => *t,
+            Self::Owned(t) => t.as_ref(),
+        }
+    }
+}
 impl<'a> QuicSendAttempt<'a> {
+    pub fn owned(t: Arc<dyn MultiTargetTransport>) -> Self {
+        Self {
+            token: t.record_quic_send_started(),
+            transport: AttemptOwner::Owned(t),
+            completed: false,
+        }
+    }
     pub fn new(transport: &'a dyn PacketTransport) -> Self {
         Self {
             token: transport.record_quic_send_started(),
-            transport,
+            transport: AttemptOwner::Borrowed(transport),
             completed: false,
         }
     }
@@ -194,9 +218,19 @@ impl<'a> QuicSendAttempt<'a> {
     }
 }
 
+#[cfg(feature = "quic-test-support")]
+thread_local! {static CANCELLED: std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(feature = "quic-test-support")]
+impl QuicSendAttempt<'_> {
+    pub fn cancellations() -> usize {
+        CANCELLED.get()
+    }
+}
 impl Drop for QuicSendAttempt<'_> {
     fn drop(&mut self) {
         if !self.completed && self.token.is_active() {
+            #[cfg(feature = "quic-test-support")]
+            CANCELLED.set(CANCELLED.get() + 1);
             self.transport.record_quic_send_failure(self.token);
         }
     }
@@ -217,6 +251,11 @@ pub trait PacketTransport: Send + Sync + Debug {
     /// Present only when sends can name an independent wire destination.
     fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
         None
+    }
+    /// Whether a cancelled frame write has torn this transport's reliable
+    /// stream, so every later send fails with [`super::FrameInterrupted`].
+    fn frame_stream_torn(&self) -> bool {
+        false
     }
     /// Maximum application datagram the carrier can accept for its relay target.
     fn max_payload_size(&self) -> u16 {
@@ -261,6 +300,10 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn quic_stall_episode(&self) -> Option<u64> {
         self.quic_path().and_then(|path| path.0.stall_episode())
     }
+    /// A local size refusal leaves the carrier ready for the next datagram.
+    fn size_rejection_is_packet_local(&self) -> bool {
+        false
+    }
     /// Whether a driver send deadline is packet-local congestion rather than
     /// evidence that the tunnel died. Stream-framed transports keep the safe
     /// default of `false`; atomic datagram/QUIC waits opt in.
@@ -300,11 +343,7 @@ pub trait PacketTransport: Send + Sync + Debug {
     /// Split a funded tier between caller slots and transport-owned receive slabs.
     /// Keep a credit reference for as long as transport buffers outlive their receiver.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        _credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
+    fn receive_batch_width(&self, funded: usize, _credit: &Arc<honk_quota::MemoryCharge>) -> usize {
         funded
     }
     /// Releases any transport-retained receive slabs/credits when no decoded datagrams
@@ -487,6 +526,13 @@ impl dyn AtomicDatagrams + '_ {
 /// core source scope shares across a client's destinations. Replies must carry
 /// the real peer from [`PacketTransport::recv_packet`], never a captured target.
 pub trait MultiTargetTransport: PacketTransport {
+    fn local_port(
+        self: Arc<Self>,
+        _wake: std::task::Waker,
+        _budget: super::LocalBudget,
+    ) -> Option<Box<super::LocalDatagramPort>> {
+        None
+    }
     /// Keep the echoed port of the dialed name for a hopping QUIC association's source filter.
     fn enable_dialed_domain_reply_ports(&self);
 
@@ -552,11 +598,6 @@ pub trait MultiTargetTransport: PacketTransport {
     /// Server address reported when a shared association is reused.
     fn carrier_addr(&self) -> Option<SocketAddr> {
         None
-    }
-    /// Whether a cancelled frame write has torn this transport's reliable
-    /// stream, so every later send fails with [`super::FrameInterrupted`].
-    fn frame_stream_torn(&self) -> bool {
-        false
     }
 }
 
@@ -699,68 +740,58 @@ impl<T> std::fmt::Debug for RuntimeOwnedPacketTransport<T> {
     }
 }
 
-impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
-    fn relay_addr(&self) -> SocketAddr {
-        self.inner.relay_addr()
-    }
-    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
-        self.inner.multi_target()
-    }
-    fn max_payload_size(&self) -> u16 {
-        self.inner.max_payload_size()
-    }
-    fn allows_full_cone_replies(&self) -> bool {
-        self.inner.allows_full_cone_replies()
-    }
-    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
-        self.inner.quic_path()
-    }
-    fn send_timeout(&self) -> std::time::Duration {
-        self.inner.send_timeout()
-    }
-    fn record_quic_send_started(&self) -> QuicSendToken {
-        self.inner.record_quic_send_started()
-    }
-    fn record_quic_send_success(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_success(token);
-    }
-    fn record_quic_send_timeout(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_timeout(token);
-    }
-    fn record_quic_send_failure(&self, token: QuicSendToken) {
-        self.inner.record_quic_send_failure(token);
-    }
-    fn quic_stall_episode(&self) -> Option<u64> {
-        self.inner.quic_stall_episode()
-    }
-    fn send_timeout_is_congestion(&self) -> bool {
-        self.inner.send_timeout_is_congestion()
-    }
+// Packet wrappers must preserve the carrier's receive credits, frame state and
+// QUIC watchdog tokens even when they change addressing and packet boundaries.
+macro_rules! forward_packet {
+    ($inner:ident; $($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),*) $(-> $out:ty)?;)*) => {
+        $(
+            $(#[$attr])*
+            fn $name(&self, $($arg: $ty),*) $(-> $out)? {
+                self.$inner.$name($($arg),*)
+            }
+        )*
+    };
+}
+pub(super) use forward_packet;
 
+macro_rules! forward_carrier {
+    ($inner:ident) => {
+        $crate::proxy::packet::forward_packet! {
+            $inner;
+            frame_stream_torn() -> bool;
+            quic_path() -> Option<crate::quic::QuicPathRef<'_>>;
+            send_timeout() -> std::time::Duration;
+            record_quic_send_started() -> crate::proxy::QuicSendToken;
+            record_quic_send_success(token: crate::proxy::QuicSendToken);
+            record_quic_send_timeout(token: crate::proxy::QuicSendToken);
+            record_quic_send_failure(token: crate::proxy::QuicSendToken);
+            quic_stall_episode() -> Option<u64>;
+            send_timeout_is_congestion() -> bool;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            receive_batch_width(funded: usize, credit: &Arc<honk_quota::MemoryCharge>) -> usize;
+            release_receive_batch() -> bool;
+            continue_receive_burst() -> bool;
+            receive_backlog() -> bool;
+        }
+    };
+}
+pub(super) use forward_carrier;
+
+impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
+    forward_carrier!(inner);
+    forward_packet! {
+        inner;
+        relay_addr() -> SocketAddr;
+        multi_target() -> Option<&dyn MultiTargetTransport>;
+        size_rejection_is_packet_local() -> bool;
+        max_payload_size() -> u16;
+        allows_full_cone_replies() -> bool;
+    }
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
         self.inner.start_send(send)
     }
-
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
         self.inner.receive(slots)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
-        self.inner.receive_batch_width(funded, credit)
-    }
-    fn release_receive_batch(&self) -> bool {
-        self.inner.release_receive_batch()
-    }
-    fn continue_receive_burst(&self) -> bool {
-        self.inner.continue_receive_burst()
-    }
-    fn receive_backlog(&self) -> bool {
-        self.inner.receive_backlog()
     }
 }
 
@@ -818,50 +849,199 @@ impl<T: ?Sized + Send + Sync + 'static> PreparedUdpTransport<T> {
         self.commit.await
     }
 }
-pub(super) async fn prepare_detached_quic_transport<T, P, F, Fut>(
-    runtime: Arc<crate::runtime::NodeRuntime>,
-    client: Arc<T>,
-    prepare: F,
-) -> anyhow::Result<PreparedUdpTransport<P>>
-where
-    T: crate::runtime::QuicRuntimeClient,
-    P: ?Sized + PacketTransport + 'static,
-    F: FnOnce(Arc<T>) -> Fut,
-    Fut: Future<Output = anyhow::Result<Arc<P>>>,
-{
-    if !matches!(runtime.runtime, crate::runtime::ProtocolRuntime::Quic(_)) {
-        anyhow::bail!("node '{}' has no QUIC runtime", runtime.node.name);
-    }
-    let task_scope = runtime.task_scope();
-    let transport = {
-        let operation = std::pin::pin!(prepare(Arc::clone(&client)));
-        runtime.scope_tasks(operation).await?
-    };
-    Ok(PreparedUdpTransport::new(task_scope.scope_owned(
-        async move {
-            let crate::runtime::ProtocolRuntime::Quic(quic) = &runtime.runtime else {
-                anyhow::bail!("node '{}' lost its QUIC runtime", runtime.node.name);
-            };
-            quic.publish_client(client).await?;
-            Ok(transport)
-        },
-    )))
-}
 
-// All three QUIC handlers open a target view or a shared association on the same client.
-// Only target views own request observation; speculative clients publish at commit.
+// The two session protocols share address projection, reader ownership and admission.
+macro_rules! quic_datagrams {
+    ($vis:vis $packet:ident, $state:ty, $id:ty, $name:literal, $limit:expr, $header:path, $encode:path, |$s:ident| $enabled:expr, $($addr:ident:$ty:ty),+) => {
+        pub struct $packet {
+            $vis state: Arc<crate::quic::TrackedState<$state>>,
+            $vis session_id: $id,
+            $vis packet_id: AtomicU16,
+            $vis slot: SessionSlot<UdpInbound>,
+            $vis rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
+            $vis backlog: AtomicBool,
+            $vis reply_ports: Arc<crate::proxy::addr::ReplyPorts>,
+            $vis target: SocketAddr,
+            $vis request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
+            $($vis $addr: $ty),+
+        }
+        impl Drop for $packet {
+            fn drop(&mut self) {
+                self.state.open.fetch_sub(1, Ordering::Relaxed);
+                if remove(&self.state.sessions, self.session_id, &self.slot) {
+                    self.state.conn.forget_datagram_writer(self.session_id as u32);
+                }
+                self.cleanup();
+            }
+        }
+        impl std::fmt::Debug for $packet {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($packet)).field("session_id", &self.session_id)
+                    .field("target", &self.target).finish()
+            }
+        }
+        impl $packet {
+            $vis fn session(state: Arc<crate::quic::TrackedState<$state>>, session_id: $id,
+                (slot, rx): Session<UdpInbound>, target: SocketAddr, observe: bool, $($addr: $ty),+) -> Arc<Self> {
+                let rx = ReceiveMutex::new((rx, Defragmenter::new(Self::LIMIT)));
+                Arc::new(Self {
+                    state, session_id, slot, rx, target, $($addr,)+ packet_id: AtomicU16::new(0),
+                    backlog: AtomicBool::new(false), reply_ports: Default::default(),
+                    request_observer: observe.then(crate::runtime::flow_observation::target_observer).flatten(),
+                })
+            }
+            const LIMIT: usize = $limit;
+            fn datagrams(&$s) -> bool { $enabled }
+            pub fn server_addr(&self) -> SocketAddr { self.state.conn.remote_address() }
+            fn next_packet(&self) -> u16 {
+                self.state.touch();
+                self.packet_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+            }
+        }
+        impl Codec for $packet {
+            fn submit(&self, writer: Writer<'_>, target: SocketAddr, domain: Option<&str>,
+                payloads: &[&[u8]]) -> Poll<Result<usize, BatchSendError>> {
+                self.with_address(target, domain, |addr| {
+                    self.state.udp_path().poll_applications(writer, self.session_id as u32,
+                        payloads, $header(addr), Self::LIMIT, |data, max| {
+                            $encode(self.session_id, self.next_packet(), addr, data, max).map_err(io::Error::other)
+                        })
+                })?
+            }
+        }
+        impl AtomicDatagrams for $packet {
+            fn poll_send_batch(&self, cx: &mut std::task::Context<'_>, target: SocketAddr,
+                domain: Option<&str>, payloads: &[&[u8]]) -> Poll<Result<usize, BatchSendError>> {
+                self.submit((cx.waker(), None), target, domain, payloads)
+            }
+        }
+        impl crate::proxy::MultiTargetTransport for $packet {
+            fn local_port(self: Arc<Self>, wake: std::task::Waker, budget: LocalBudget) -> Option<Box<LocalDatagramPort>> {
+                self.atomic_datagrams()?;
+                LocalDatagramPort::claim(self.clone(), self.session_id, &self.slot,
+                    (self.target_domain(), &self.reply_ports,Self::LIMIT), wake, budget)
+            }
+            fn enable_dialed_domain_reply_ports(&self) { self.reply_ports.enable() }
+            fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+                self.datagrams().then_some(self)
+            }
+            fn carrier_addr(&self) -> Option<SocketAddr> { Some(self.server_addr()) }
+            fn is_interruption(&self, _: &io::Error) -> bool { false }
+        }
+        impl PacketTransport for $packet {
+            fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> { Some(self) }
+            fn max_payload_size(&self) -> u16 { Self::LIMIT.min(65_507) as u16 }
+            fn relay_addr(&self) -> SocketAddr { self.target }
+            fn allows_full_cone_replies(&self) -> bool { true }
+            fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> { Some(self.state.udp_path()) }
+            fn send_timeout_is_congestion(&self) -> bool { self.datagrams() }
+            fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+                let (target, domain) = send.target(self.target, self.target_domain());
+                self.send_to(target, domain, send.data, send.admitted, send.current)
+            }
+            fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+                crate::quic::defrag::receive(&self.rx, &self.backlog, slots,
+                    move |addr, frag| crate::quic::bridge::project(addr, frag, self.target_domain(), self.target, &self.reply_ports),
+                    concat!($name, " packet exceeds buffer"),
+                    move || self.state.udp_path().demux_closed(concat!($name, " connection closed")))
+            }
+            fn receive_backlog(&self) -> bool { self.backlog.load(Ordering::Acquire) }
+        }
+    };
+}
+pub(super) use quic_datagrams;
+
+// TCP streams and UDP views share the generation client. Only target views
+// own request observation. A speculative UDP exit publishes at commit.
 macro_rules! quic_udp_outbound {
-    ($vis:vis $handler:ident, $packet:ty) => {
+    ($vis:vis $handler:ident, $packet:ty, $client:ty, $name:literal) => {
+        #[async_trait]
+        impl crate::runtime::QuicRuntimeClient for $client {
+            fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+
+            async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
+                self.quic.enable_metrics(quality).await;
+            }
+
+            async fn force_close(&self) {
+                self.quic.force_close().await;
+            }
+
+            async fn release_warm(&self) {
+                self.quic.release_cached().await;
+            }
+        }
+
+        #[async_trait]
+        impl TcpOutbound for $handler {
+            async fn dial(
+                &self, node: &Node, target: SocketAddr, domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.build_client(node, None).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            async fn dial_runtime(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.client_for_runtime(&runtime).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            async fn dial_with_tcp(
+                &self, _node: &Node, _target: SocketAddr, _domain: Option<&str>,
+                _tcp: tokio::net::TcpStream, _timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                anyhow::bail!(concat!($name, " runs over QUIC; a bare TCP connection cannot be reused"))
+            }
+        }
+
         impl $handler {
+            async fn client_for_runtime(
+                &self, runtime: &crate::runtime::NodeRuntime,
+            ) -> anyhow::Result<Arc<$client>> {
+                let slot = runtime.quic()?;
+                runtime.quic_client(|| self.build_client(&runtime.node, Some((slot, false)))).await
+            }
+
+            // A winning prefix keeps TrackedState through its stream or datagram view,
+            // without ever installing the private client in the generation slot.
+            pub(super) async fn dial_detached_tcp(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                let client = self.build_client(&runtime.node, Some((runtime.quic()?, true))).await?;
+                self.dial_via_client(client, target, domain, timeout).await
+            }
+
+            pub(super) async fn dial_detached_packet(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration,
+            ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+                let client = self.build_client(&runtime.node, Some((runtime.quic()?, true))).await?;
+                Ok(self.udp_transport_via_client(client, target, domain, timeout, false).await?)
+            }
+
             async fn detached_udp<P: ?Sized + PacketTransport + 'static>(
                 &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
                 domain: Option<&str>, timeout: Duration, observe: bool, project: fn(Arc<$packet>) -> Arc<P>,
             ) -> anyhow::Result<super::PreparedUdpTransport<P>> {
                 let slot = runtime.quic()?;
-                let client = self.build_client(&runtime.node, Some(slot)).await?;
-                super::prepare_detached_quic_transport(runtime, client, |client| async move {
-                    self.udp_transport_via_client(client, target, domain, timeout, observe).await.map(project)
-                }).await
+                let client = self.build_client(&runtime.node, Some((slot, true))).await?;
+                let transport = {
+                    let open = std::pin::pin!(self.udp_transport_via_client(
+                        Arc::clone(&client), target, domain, timeout, observe,
+                    ));
+                    project(runtime.scope_tasks(open).await?)
+                };
+                let scope = runtime.task_scope();
+                Ok(super::PreparedUdpTransport::new(scope.scope_owned(async move {
+                    runtime.quic()?.publish_client(client, |c| c.quic.promote()).await?;
+                    Ok(transport)
+                })))
             }
 
             $vis async fn prepare_udp_source(

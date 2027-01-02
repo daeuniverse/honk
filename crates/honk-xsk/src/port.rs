@@ -14,7 +14,7 @@ use std::sync::Arc;
 use honk_datapath::buffer::{
     DrainState, FrameConfig, FrameLease, FrameLedger, LedgerError, OutstandingTx, TxClass,
 };
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 
 #[path = "ring.rs"]
 mod ring;

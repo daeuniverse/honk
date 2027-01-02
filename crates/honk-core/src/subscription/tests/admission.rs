@@ -64,6 +64,69 @@ fn uri_rejections_keep_safe_reason_fields_during_admission() {
 }
 
 #[test]
+fn terminal_diagnostics_distinguish_encoding_format_and_no_usable_nodes() {
+    for (body, code, message) in [
+        (
+            "/w==",
+            "invalid-subscription-encoding",
+            "subscription body is not valid UTF-8",
+        ),
+        (
+            "proxies: [PRIVATE_VALUE",
+            "invalid-subscription-body",
+            "subscription body could not be parsed in a supported format",
+        ),
+        (
+            "proxies: []",
+            "empty-subscription-body",
+            "subscription body contains no usable nodes",
+        ),
+    ] {
+        let mut diagnostics = Vec::new();
+        let error = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            body,
+            &mut diagnostics,
+        )
+        .unwrap_err();
+        assert_eq!(error.diagnostic.code, code);
+        assert_eq!(error.diagnostic.message, message);
+        assert_eq!(error.diagnostic.value, SafeValue::Redacted);
+        assert!(error.diagnostic.terminal);
+        assert_eq!(diagnostics, [*error.diagnostic]);
+    }
+}
+
+fn assert_rejected_ech_url(body: &str, neighbor: &str) {
+    let sub = Subscription::default();
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(&sub, body, &mut diagnostics).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].name, neighbor);
+    assert_eq!(nodes[0].subscription_id, Some(sub.id));
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.code, "malformed-subscription-entry");
+    assert_eq!(diagnostic.setting.to_string(), "entries[1].ech_config");
+    assert_eq!(
+        diagnostic.message,
+        "ECH query parameter does not support resolver URLs"
+    );
+    assert_eq!(diagnostic.value, SafeValue::Redacted);
+    assert!(!diagnostic.terminal);
+    assert!(!format!("{diagnostic:?}").contains("secret-"));
+}
+
+#[test]
+fn ech_resolver_url_rejects_only_its_share_link() {
+    assert_rejected_ech_url(
+        "trojan://secret-password@secret-host.test:443?ech=https://secret-resolver.test/secret-path#secret-node\n\
+         socks5://127.0.0.1:1080#neighbor",
+        "neighbor",
+    );
+}
+
+#[test]
 fn structured_stream_rejections_keep_semantic_fields_and_siblings() {
     let overflow = (0..65)
         .map(|index| (format!("x-{index}"), serde_json::json!("PRIVATE_VALUE")))
@@ -1111,6 +1174,7 @@ fn ech_sing_box_pem_and_discovery_are_isolated_per_entry() {
     .unwrap();
     assert_eq!(nodes.len(), 4);
     for n in &nodes[..2] {
+        assert!(n.tls().unwrap().ech_query_server_name.is_none());
         assert_eq!(n.tls().unwrap().ech_config.as_deref(), Some(b64));
     }
     assert!(nodes[2].tls().unwrap().uses_ech_discovery());
@@ -1174,6 +1238,7 @@ fn ech_clash_activation_and_diagnostics() {
     .unwrap();
     assert_eq!(nodes.len(), 5);
     assert_eq!(nodes[0].wireguard().unwrap().mtu, 1400);
+    assert!(nodes[1].tls().unwrap().ech_query_server_name.is_none());
     assert_eq!(nodes[1].tls().unwrap().ech_config.as_deref(), Some(b64));
     assert!(nodes[2].tls().unwrap().uses_ech_discovery());
     assert!(nodes[4].tls().unwrap().ech_enabled && !nodes[4].uses_tls());
@@ -1182,7 +1247,7 @@ fn ech_clash_activation_and_diagnostics() {
         assert_eq!(d.entry_index, Some(ordinal));
         assert_eq!(
             d.code,
-            if matches!(ordinal, 5..=7 | 13 | 14) {
+            if matches!(ordinal, 5 | 6 | 13 | 14) {
                 "unsupported-subscription-entry"
             } else {
                 "malformed-subscription-entry"
@@ -1190,4 +1255,88 @@ fn ech_clash_activation_and_diagnostics() {
         );
         assert!(!format!("{d:?}").contains("PRIVATE"));
     }
+}
+
+#[test]
+fn explicit_ech_query_owners_survive_sibling_rejection_and_dedup_without_dns() {
+    use serde_json::json;
+    let names = [
+        "OwNer.TEST",
+        "other.test",
+        "OWNER.test",
+        "PRIVATE",
+        "private..test",
+        "127.0.0.1",
+        "https://private.test",
+        "private.123",
+    ];
+    let mut clash = Vec::new();
+    let mut sing = Vec::new();
+    let mut links = Vec::new();
+    for (i, query) in names.into_iter().enumerate() {
+        clash.push(json!({"type":"trojan","name":format!("entry{i}"),"server":"edge.test","port":443,"password":"p","ech-opts":{"enable":true,"query-server-name":query}}));
+        sing.push(json!({"type":"trojan","tag":format!("entry{i}"),"server":"edge.test","server_port":443,"password":"p","tls":{"enabled":true,"ech":{"enabled":true,"query_server_name":query}}}));
+        links.push(format!("trojan://p@edge.test:443?ech={query}#entry{i}"));
+    }
+    let mut bodies = vec![links.join("\n")];
+    for v in [json!({"proxies":clash}), json!({"outbounds":sing})] {
+        bodies.push(v.to_string());
+        bodies.push(serde_yaml::to_string(&v).unwrap());
+    }
+    for body in bodies {
+        let mut diagnostics = Vec::new();
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &body,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].ech_query_name().as_deref(), Some("owner.test"));
+        assert_eq!(nodes[1].ech_query_name().as_deref(), Some("other.test"));
+        assert_ne!(nodes[0].id, nodes[1].id);
+        assert_eq!(diagnostics.len(), names.len() - 2);
+        assert_eq!(diagnostics[0].code, "duplicate-subscription-entry");
+        for (i, d) in diagnostics[1..].iter().enumerate() {
+            assert_eq!(d.code, "malformed-subscription-entry");
+            assert_eq!(d.entry_index, Some(i + 4));
+            assert!(!format!("{d:?}").to_ascii_lowercase().contains("private"));
+        }
+    }
+}
+
+#[test]
+fn empty_ech_owner_is_absent_but_spaces_are_not_trimmed_by_adapters() {
+    use serde_json::json;
+    let values = ["", "   ", " owner.test ", "Owner.Test"];
+    let clash = values.map(|owner| json!({"type":"trojan","server":"edge.test","port":443,"password":"p","ech-opts":{"enable":true,"query-server-name":owner}}));
+    let sing = values.map(|owner| json!({"type":"trojan","server":"edge.test","server_port":443,"password":"p","tls":{"enabled":true,"ech":{"enabled":true,"query_server_name":owner}}}));
+    for body in [json!({"proxies":clash}), json!({"outbounds":sing})] {
+        let mut diagnostics = Vec::new();
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &body.to_string(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].ech_query_name().as_deref(), Some("edge.test"));
+        assert!(nodes[0].tls().unwrap().ech_query_server_name.is_none());
+        assert_eq!(nodes[1].ech_query_name().as_deref(), Some("owner.test"));
+        assert_eq!(diagnostics.len(), 2);
+        for (i, d) in diagnostics.iter().enumerate() {
+            assert_eq!(d.entry_index, Some(i + 2));
+            assert_eq!(d.code, "malformed-subscription-entry");
+            assert_eq!(d.value, SafeValue::Ordinal(i + 2));
+            assert!(!format!("{d:?}").contains("owner.test"));
+        }
+    }
+}
+
+#[test]
+fn active_ech_on_plain_link_drops_only_that_entry() {
+    assert_rejected_ech_url(
+        "socks5://127.0.0.1:1080?ech=https%3A%2F%2Fprivate.test#bad\nsocks5://127.0.0.1:1081#ok",
+        "ok",
+    );
 }

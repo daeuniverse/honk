@@ -2965,6 +2965,15 @@ fn quic_pmtud_uri_and_flat_roundtrip_keep_identity() {
     }
 }
 
+const ECH_URL_ERROR: &str = "ECH query parameter does not support resolver URLs";
+
+fn rejected_ech(link: &str) -> honk_config::error::DetailedConfigError {
+    let err = Node::from_share_link_with_detailed_diagnostics(link, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.diagnostic.code, "invalid-config-value");
+    assert_eq!(err.diagnostic.value, SafeValue::Redacted);
+    err
+}
+
 #[test]
 fn ech_query_bytes_precedence_and_rejections() {
     const STATIC: &str = "ABb+DQASAQAgAAKquwAEAAEAASABYQAA";
@@ -2998,6 +3007,11 @@ fn ech_query_bytes_precedence_and_rejections() {
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
+    let error = rejected_ech(
+        "trojan://PRIVATE_PASSWORD@private.test:443?ech=https%3A%2F%2Fprivate.test%2FPRIVATE_PATH",
+    );
+    assert_eq!(error.diagnostic.setting.to_string(), "nodes.ech_config");
+    assert_eq!(error.diagnostic.message, ECH_URL_ERROR);
     for disabled in ["0", "FaLse"] {
         assert!(parse(&format!("ech_config={STATIC}&ech={disabled}")).is_err());
         assert!(
@@ -3062,5 +3076,138 @@ fn vmess_uot_accepts_only_explicit_claims_and_exports_authority() {
             assert_eq!(back.id, n.id);
             assert_eq!(back.vmess().unwrap().udp_enabled(), enabled);
         }
+    }
+}
+
+#[test]
+fn explicit_ech_owner_uri_roundtrips_and_rejects_resolver_urls() {
+    let vmess = b64(&format!("auto:{UUID_A}@edge.example:443"));
+    for link in [
+        "trojan://p@edge.example:443?".to_owned(),
+        "hy2://p@edge.example:443?".to_owned(),
+        "anytls://p@edge.example:443?".to_owned(),
+        format!("vmess://{vmess}?tls=1&"),
+        format!("vless://{UUID_A}@edge.example:443?security=tls&"),
+    ] {
+        let node =
+            Node::from_share_link(&format!("{link}sni=origin.example&ech=OwNeR.Example#name"))
+                .unwrap();
+        assert_eq!(
+            node.ech_query_name().as_deref(),
+            Some("owner.example"),
+            "{link}"
+        );
+        assert_eq!(node.tls_server_name(), "origin.example");
+        let encoded = node.to_share_link().unwrap();
+        assert!(encoded.contains("ech=owner.example"), "{encoded}");
+        let back = Node::from_share_link(&encoded).unwrap();
+        assert_eq!(back.outbound, node.outbound);
+        assert_eq!(back.id, node.id);
+    }
+    for value in [
+        "https://private.invalid",
+        "one.test+https%3A%2F%2Fprivate.invalid",
+        "a.b+doh",
+        "a.b.",
+        "1.2.3.4",
+        "a..b",
+        "a.123",
+        "a.0XFF",
+        "a.b%20",
+        "a_b.test",
+    ] {
+        let e = rejected_ech(&format!("trojan://p@edge.example:443?ech={value}"));
+        if value.contains("https") {
+            assert_eq!(e.diagnostic.message, ECH_URL_ERROR);
+        }
+    }
+    let fixed = Node::from_share_link(
+        "trojan://p@edge.example:443?ech=owner.test&echconfig=ABb+DQASAQAgAAKquwAEAAEAASABYQAA",
+    )
+    .unwrap();
+    assert!(fixed.tls().unwrap().ech_query_server_name.is_none());
+    assert!(fixed.ech_query_name().is_none());
+    assert!(
+        Node::from_share_link(&format!(
+            "vless://{UUID_A}@edge.example:443?security=reality&pbk=key&ech=owner.test"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn explicit_ech_owner_flat_inputs_normalize_and_non_tls_strips_with_warning() {
+    use serde_json::json;
+    let mut flat = flat_credential_fixture("trojan");
+    flat["password"] = json!("p");
+    flat["tls"] = json!(true);
+    flat["ech_enabled"] = json!(true);
+    let ordinary = serde_json::from_value::<Node>(flat.clone()).unwrap();
+    assert!(
+        serde_json::to_value(&ordinary)
+            .unwrap()
+            .get("ech_query_server_name")
+            .is_none()
+    );
+    flat["ech_query_server_name"] = json!("A-b.Test");
+    for n in [
+        serde_json::from_value::<Node>(flat.clone()).unwrap(),
+        serde_yaml::from_str(&serde_yaml::to_string(&flat).unwrap()).unwrap(),
+        toml::from_str(&toml::to_string(&flat).unwrap()).unwrap(),
+    ] {
+        assert_eq!(n.ech_query_name().as_deref(), Some("a-b.test"));
+        assert_eq!(
+            serde_json::to_value(&n).unwrap()["ech_query_server_name"],
+            "a-b.test"
+        );
+    }
+    for bad in ["", "   ", "one", "a.test ", "a.b.", "10.0.0.1"] {
+        flat["ech_query_server_name"] = json!(bad);
+        assert!(
+            serde_json::from_value::<Node>(flat.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    let mut socks = flat_credential_fixture("socks5");
+    socks["ech_query_server_name"] = json!("PRIVATE.test");
+    let mut diagnostics = Vec::new();
+    let config = Config::from_json_str_with_detailed_diagnostics(
+        &json!({"nodes":[socks]}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert!(config.nodes[0].tls().is_none());
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "incompatible-node-fields")
+    );
+    assert!(!format!("{diagnostics:?}").contains("PRIVATE"));
+}
+
+#[test]
+fn non_tls_links_reject_effective_ech_parameters() {
+    let ss = format!("ss://{}@edge.test:443", b64("aes-128-gcm:pass"));
+    for base in ["socks5://127.0.0.1:1080", &ss, "wg://edge.test:51820"] {
+        for claim in [
+            "ech=owner.test",
+            "ech=1",
+            "ech_config=PRIVATE",
+            "echconfig=PRIVATE",
+            "ech=https%3A%2F%2Fprivate.test",
+        ] {
+            let err = rejected_ech(&format!("{base}?{claim}"));
+            assert_eq!(
+                err.diagnostic.message,
+                if claim.contains("https") {
+                    ECH_URL_ERROR
+                } else {
+                    "ECH requires enabled TLS"
+                }
+            );
+        }
+    }
+    for disabled in ["", "0", "FaLsE", "owner.test&ech=0"] {
+        Node::from_share_link(&format!("socks5://127.0.0.1:1080?ech={disabled}")).unwrap();
     }
 }

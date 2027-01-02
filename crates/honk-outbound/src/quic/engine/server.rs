@@ -118,7 +118,7 @@ impl ServerConfig {
             DriverIo::packet(PacketTransportIo::new(carrier, remote, false)?),
             addr,
             remote,
-            QuicConnCore::new(conn, Arc::new(cfg), None),
+            QuicConnCore::new(conn, Arc::new(cfg), Default::default()),
             Default::default(),
         )
     }
@@ -300,7 +300,7 @@ impl H3Server {
             &mut conn.shared().core.lock().conn,
             &h3::Config::new()?,
         )?;
-        conn.shared().tx_wake.notify_one();
+        conn.shared().wake_tx();
         Ok(Self { h3, conn })
     }
     pub async fn event(&mut self) -> Result<(u64, h3::Event)> {
@@ -339,7 +339,7 @@ impl H3Server {
                         }
                     }
                     drop(core);
-                    self.conn.shared().tx_wake.notify_one();
+                    self.conn.shared().wake_tx();
                 }
                 _ => (),
             }
@@ -360,7 +360,7 @@ impl H3Server {
             );
         }
         drop(core);
-        self.conn.shared().tx_wake.notify_one();
+        self.conn.shared().wake_tx();
         Ok(())
     }
     /// Sends a response across congestion windows, until completion or peer cancellation.
@@ -372,7 +372,7 @@ impl H3Server {
             &[Header::new(b":status", status.to_string().as_bytes())],
             body.is_empty(),
         )?;
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         while !body.is_empty() {
             let mut progress = std::pin::pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
@@ -391,7 +391,7 @@ impl H3Server {
                     Err(e) => return Err(e.into()),
                 }
             }
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
             if !body.is_empty() {
                 progress.await;
             }
@@ -401,7 +401,7 @@ impl H3Server {
     pub fn goaway(&mut self, id: u64) -> Result<()> {
         self.h3
             .send_goaway(&mut self.conn.shared().core.lock().conn, id)?;
-        self.conn.shared().tx_wake.notify_one();
+        self.conn.shared().wake_tx();
         Ok(())
     }
     pub async fn request_stream(&mut self) -> Result<u64> {

@@ -129,15 +129,15 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
     use honk_config::datapath::TcpCongestionControl;
 
     let fixture = Fixture::new().await;
-    let bbr_node = fixture.variant(|config| {
-        config.tcp_congestion_control = TcpCongestionControl::Bbr;
+    let cubic_node = fixture.variant(|config| {
+        config.tcp_congestion_control = TcpCongestionControl::Cubic;
     });
-    assert_eq!(fixture.node.derive_id(), bbr_node.derive_id());
-    assert_eq!(fixture.node.id, bbr_node.id);
+    assert_eq!(fixture.node.derive_id(), cubic_node.derive_id());
+    assert_eq!(fixture.node.id, cubic_node.id);
 
-    let cubic_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
-    let bbr_cfg = TunnelConfig::from_node(&bbr_node).unwrap();
-    assert_ne!(cubic_cfg, bbr_cfg);
+    let bbr_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    let cubic_cfg = TunnelConfig::from_node(&cubic_node).unwrap();
+    assert_ne!(bbr_cfg, cubic_cfg);
 
     let old = generation(&fixture.node);
     let mut first = dial(&old, &fixture.node, ECHO).await.unwrap();
@@ -150,13 +150,13 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
         .cached()
         .unwrap();
 
-    let new = successor(&old, &bbr_node);
-    let mut fresh = dial(&new, &bbr_node, ECHO).await.unwrap();
+    let new = successor(&old, &cubic_node);
+    let mut fresh = dial(&new, &cubic_node, ECHO).await.unwrap();
     echo_roundtrip(&mut fresh, b"after-cc-change").await;
     assert!(old_tunnel.is_dead());
 
     let new_tunnel = new
-        .get(&bbr_node.id)
+        .get(&cubic_node.id)
         .unwrap()
         .wireguard()
         .unwrap()
@@ -165,7 +165,7 @@ async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel
     assert!(!old_tunnel.same(&new_tunnel));
     assert_eq!(
         new_tunnel.0.cfg.wg.tcp_congestion_control,
-        TcpCongestionControl::Bbr
+        TcpCongestionControl::Cubic
     );
 
     let error = tokio::time::timeout(TIMEOUT, first.stream.read(&mut [0; 8]))
@@ -575,7 +575,7 @@ async fn plane_shutdown_closes_flows_without_blame_and_joins_the_owner() {
             .unwrap()
             .registry()
             .contains(&config),
-        "the owner task had ended when shutdown returned"
+        "the driver had exited when shutdown returned"
     );
     let error = tokio::time::timeout(TIMEOUT, stream.stream.read(&mut [0; 8]))
         .await
@@ -735,6 +735,31 @@ async fn received_cookie_reply_does_not_roam() {
     assert_eq!(tunnel.endpoint(), original_addr);
     assert_eq!(packet[0], 1);
     assert!(packet[len - 16..len].iter().any(|byte| *byte != 0));
+}
+
+#[tokio::test]
+async fn reactor_wake_shortens_idle_deadline_and_registry_drop_stops_live_owner() {
+    let fixture = Fixture::new().await;
+    let template = TunnelConfig::from_node(&fixture.node).unwrap();
+    let registry = Registry::new();
+    let limits = Limits::new(DEFAULT_SHARE);
+    let active = silent(&template, &registry, &limits).await.unwrap();
+    let start = std::time::Instant::now();
+    let idle = silent(&template, &registry, &limits).await.unwrap();
+    wait_until("first turn parked", || idle.parked()).await;
+    idle.set_idle_timeout(Duration::from_millis(20));
+    wait_until("wake and idle deadline", || !registry.contains(&idle.0.cfg)).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(150),
+        "waited for periodic tick"
+    );
+    assert!(idle.is_dead() && !active.is_dead());
+    drop(registry);
+    wait_until("unjoined lease release", || {
+        Arc::strong_count(&active.0) == 1
+    })
+    .await;
+    assert!(active.is_dead());
 }
 
 /// A tunnel whose peer never answers, with its own key pair: it costs the registry a slot and the

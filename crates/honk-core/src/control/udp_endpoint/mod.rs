@@ -10,7 +10,7 @@
 #[cfg(test)]
 use self::driver::TRANSPORT_SEND_TIMEOUT;
 use crate::control::netstack::{AuxiliaryBindingRetired, AuxiliaryWork, SourceWork};
-use crate::control::task_registry::{MemoryCharge, TaskRegistry, reserve_with_cap};
+use crate::control::task_registry::TaskRegistry;
 use crate::ebpf::UdpFlowOwner;
 use crate::observe::meter::CoreFlowMeter;
 use crate::stats::{ActiveConnectionGuard, OutboundTracker, StatsManager};
@@ -20,6 +20,7 @@ use honk_datapath::ScopeId;
 use honk_netstack::SourceContext;
 use honk_outbound::group::ScoreOutcome;
 use honk_outbound::proxy::AtomicDatagrams;
+use honk_quota::{MemoryCharge, reserve_with_cap};
 use parking_lot::Mutex;
 pub(in crate::control) use source::UplinkStall;
 use std::collections::HashSet;
@@ -230,7 +231,9 @@ pub struct UdpEndpoint {
     /// When this endpoint expires (monotonic nanos).
     expires_at: AtomicI64,
     /// Whether the endpoint has received at least one reply.
-    has_reply: AtomicBool,
+    reply_stamp: AtomicU64,
+    valid_rx: AtomicBool,
+    local_delivery_dropped: AtomicBool,
     has_sent_datagram: AtomicBool,
     reply_epoch: AtomicU64,
     reply_notify: Notify,
@@ -275,6 +278,11 @@ enum DeliveryState {
 
 struct Delivery(Arc<UdpEndpoint>);
 
+#[cfg(test)]
+thread_local! {
+    static RUN_EVENTS: [std::cell::Cell<usize>; 3] = Default::default();
+}
+
 impl Drop for Delivery {
     fn drop(&mut self) {
         *self.0.send_gate.lock() = DeliveryState::Idle;
@@ -283,6 +291,8 @@ impl Drop for Delivery {
 
 impl UdpEndpoint {
     fn begin_delivery(self: &Arc<Self>) -> io::Result<Delivery> {
+        #[cfg(test)]
+        RUN_EVENTS.with(|e| e[0].set(e[0].get() + 1));
         let mut state = self.send_gate.lock();
         if *state != DeliveryState::Idle || self.dead.load(Ordering::Acquire) {
             return Err(retired_send(self.packet_source(), "UDP reply retired"));
@@ -371,7 +381,9 @@ impl UdpEndpoint {
             target_is_domain,
             node_id,
             expires_at: AtomicI64::new(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT)),
-            has_reply: AtomicBool::new(false),
+            reply_stamp: AtomicU64::new(0),
+            valid_rx: AtomicBool::new(false),
+            local_delivery_dropped: AtomicBool::new(false),
             has_sent_datagram: AtomicBool::new(false),
             reply_epoch: AtomicU64::new(0),
             reply_notify: Notify::new(),
@@ -471,20 +483,28 @@ impl UdpEndpoint {
         self.evidence = evidence;
     }
 
+    fn has_valid_rx(&self) -> bool {
+        self.valid_rx.load(Ordering::Acquire)
+    }
+
+    fn idle_terminal(&self) -> UdpTerminal {
+        if self.has_reply() {
+            UdpTerminal::ReplyIdle
+        } else if self.has_valid_rx() {
+            UdpTerminal::TimeoutAfterReply
+        } else {
+            UdpTerminal::TimeoutBeforeReply
+        }
+    }
+
     fn finish_native_source(&self, retirement: SourceRetirement) {
         let outcome = match retirement {
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) if self.has_reply() => {
-                UdpTerminal::ReplyIdle
-            }
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) if self.native.received_reply() => {
-                UdpTerminal::TimeoutAfterReply
-            }
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) => UdpTerminal::TimeoutBeforeReply,
+            SourceRetirement::Neutral(ScoreOutcome::Timeout)
+            | SourceRetirement::Failure(ScoreOutcome::Timeout, _) => self.idle_terminal(),
             SourceRetirement::Neutral(_) => UdpTerminal::IntentionalRetirement,
-            SourceRetirement::Failure(
-                ScoreOutcome::Timeout | ScoreOutcome::Io(io::ErrorKind::TimedOut),
-                _,
-            ) => UdpTerminal::TransportTimeout,
+            SourceRetirement::Failure(ScoreOutcome::Io(io::ErrorKind::TimedOut), _) => {
+                UdpTerminal::TransportTimeout
+            }
             SourceRetirement::Failure(..) => UdpTerminal::TransportError,
         };
         self.native.finish(outcome);
@@ -521,10 +541,7 @@ impl UdpEndpoint {
         }
     }
 
-    pub(crate) fn finish_score(&self, outcome: ScoreOutcome) {
-        let Some(reporter) = &self.score_reporter else {
-            return;
-        };
+    fn terminal_score(&self, outcome: ScoreOutcome) -> ScoreOutcome {
         let outcome = match &self.transport {
             EndpointTransport::Source(source) if outcome != ScoreOutcome::Shutdown => {
                 match source.score_retirement() {
@@ -538,6 +555,18 @@ impl UdpEndpoint {
             }
             _ => outcome,
         };
+        match outcome {
+            ScoreOutcome::Timeout if self.has_reply() => ScoreOutcome::Success,
+            ScoreOutcome::Timeout if self.has_valid_rx() => ScoreOutcome::Cancelled,
+            _ => outcome,
+        }
+    }
+
+    pub(crate) fn finish_score(&self, outcome: ScoreOutcome) {
+        let Some(reporter) = &self.score_reporter else {
+            return;
+        };
+        let outcome = self.terminal_score(outcome);
         UdpTrafficEvidence::publish_score(self.evidence.as_deref(), reporter, |reporter| {
             reporter.finish(outcome)
         });
@@ -579,16 +608,18 @@ impl UdpEndpoint {
     }
 
     pub fn mark_reply(&self) {
-        self.mark_reply_at(monotonic_nanos(), 1);
+        self.mark_reply_at(monotonic_nanos(), 1, self.delivery_stamp());
     }
 
-    fn mark_reply_at(&self, now: i64, count: usize) {
-        self.advance_reply_at(now, count);
-        self.reply_notify.notify_waiters();
+    fn delivery_stamp(&self) -> u64 {
+        match &self.transport {
+            EndpointTransport::Source(source) => source.reply_stamp(),
+            _ => 1,
+        }
     }
 
-    fn advance_reply_at(&self, now: i64, count: usize) {
-        let first = !self.has_reply.swap(true, Ordering::Relaxed);
+    fn mark_reply_at(&self, now: i64, count: usize, stamp: u64) {
+        let first = self.reply_stamp.fetch_max(stamp, Ordering::AcqRel) == 0;
         if first && let Some(flow) = self.native.flow() {
             flow.transition(
                 crate::observe::vocab::ConnectionState::Active,
@@ -599,6 +630,9 @@ impl UdpEndpoint {
         }
         self.refresh_at(now);
         self.reply_epoch.fetch_add(count as u64, Ordering::Release);
+        if first {
+            self.reply_notify.notify_waiters();
+        }
     }
 
     fn take_first_reply_metric(&self) -> Option<Duration> {
@@ -620,7 +654,7 @@ impl UdpEndpoint {
     }
 
     pub fn has_reply(&self) -> bool {
-        self.has_reply.load(Ordering::Relaxed)
+        self.reply_stamp.load(Ordering::Acquire) != 0
     }
 
     pub fn release(&self) {
@@ -628,7 +662,9 @@ impl UdpEndpoint {
     }
 
     fn retired(&self) -> bool {
-        self.dead.load(Ordering::Acquire) || !packet_binding_active(self.packet_source())
+        self.dead.load(Ordering::Acquire)
+            || matches!(&self.transport, EndpointTransport::Source(view) if view.retired())
+            || !packet_binding_active(self.packet_source())
     }
 
     pub fn kill(&self, fence_peer: bool) {
@@ -646,7 +682,7 @@ impl UdpEndpoint {
             #[cfg(packet_datapath)]
             EndpointTransport::Direct(socket) => {
                 self.dead.store(true, Ordering::Release);
-                socket.wake();
+                socket.watch.wake();
             }
             _ => self.dead.store(true, Ordering::Release),
         }
@@ -700,7 +736,7 @@ impl UdpEndpoint {
     fn packet_transport(&self) -> Option<&dyn honk_outbound::proxy::PacketTransport> {
         match &self.transport {
             EndpointTransport::Flow(transport) => Some(transport.as_ref()),
-            EndpointTransport::Source(source) => Some(source.packet_transport()),
+            EndpointTransport::Source(source) => source.packet_transport(),
             #[cfg(packet_datapath)]
             EndpointTransport::Direct(_) => None,
         }
@@ -808,7 +844,9 @@ impl UdpEndpoint {
     fn source_uplink_stall(&self) -> Option<&UplinkStall> {
         match &self.transport {
             EndpointTransport::Source(source)
-                if source.packet_transport().quic_path().is_none() =>
+                if source
+                    .packet_transport()
+                    .is_none_or(|t| t.quic_path().is_none()) =>
             {
                 Some(source.uplink_stall())
             }
@@ -847,11 +885,14 @@ impl UdpEndpoint {
         }
     }
 
+    fn source_view(&self) -> &source::SourceEndpoint {
+        let EndpointTransport::Source(view) = &self.transport else {
+            unreachable!("not a UDP source")
+        };
+        view
+    }
     fn source_reply_socket(&self) -> &Arc<ReplySocket> {
-        match &self.transport {
-            EndpointTransport::Source(source) => source.reply_socket(),
-            _ => panic!("private UDP endpoint has no source reply lease"),
-        }
+        self.source_view().reply_socket()
     }
 
     fn record_source_reply(&self, len: u64) {
@@ -868,17 +909,6 @@ impl UdpEndpoint {
             panic!("test endpoint is not source-bound");
         };
         source.mark_send_active_for_test();
-    }
-
-    async fn wait_for_reply_after(&self, observed: u64) -> u64 {
-        loop {
-            let notified = self.reply_notify.notified();
-            let current = self.reply_epoch.load(Ordering::Acquire);
-            if current != observed {
-                return current;
-            }
-            notified.await;
-        }
     }
 
     pub fn ref_count(&self) -> i64 {
@@ -1087,6 +1117,8 @@ pub struct UdpEndpointPool {
     sources: DashMap<SourceScope, Arc<SourceOwner>>,
     source_slots: Arc<Semaphore>,
     next_source_owner: AtomicU64,
+    #[cfg(packet_datapath)]
+    native_peers: std::sync::atomic::AtomicU32,
     source_tasks: Mutex<TaskRegistry>,
     source_changed: Notify,
     /// Linearizes finalized-node binding against node-death scans. Without
@@ -1119,11 +1151,11 @@ pub struct UdpEndpointPool {
     reservation_publication_hook: Mutex<Option<Arc<ReservationPublicationHook>>>,
     #[cfg(test)]
     reservation_gate_hook: Mutex<Option<Arc<ReservationGateHook>>>,
-    memory_budget: Option<Arc<honk_netstack::MemoryBudget>>,
-    pub(in crate::control) live_cap: Option<Arc<honk_netstack::MemoryBudget>>,
+    memory_budget: Option<Arc<honk_quota::MemoryBudget>>,
+    pub(in crate::control) live_cap: Option<Arc<honk_quota::MemoryBudget>>,
     metadata_slots: Option<Arc<Semaphore>>,
     completed_tasks: Option<Arc<AtomicUsize>>,
-    _map_memory: Option<honk_netstack::MemoryReservation>,
+    _map_memory: Option<honk_quota::MemoryReservation>,
 }
 
 impl UdpEndpointPool {
@@ -1209,6 +1241,8 @@ impl UdpEndpointPool {
             },
             source_slots: Arc::new(Semaphore::new(capacity_limit)),
             next_source_owner: AtomicU64::new(1),
+            #[cfg(packet_datapath)]
+            native_peers: Default::default(),
             source_tasks: Mutex::new(source_tasks),
             source_changed: Notify::new(),
             node_binding_gate: Mutex::new(()),
@@ -1238,14 +1272,14 @@ impl UdpEndpointPool {
 
     pub(in crate::control) fn packet_memory_budget(
         &self,
-    ) -> Option<&Arc<honk_netstack::MemoryBudget>> {
+    ) -> Option<&Arc<honk_quota::MemoryBudget>> {
         self.memory_budget.as_ref()
     }
 
     pub(in crate::control) fn with_packet_reply_factory(
         udp: (usize, Option<ReplyIdle>),
         factory: Arc<dyn UdpReplySocketFactory>,
-        budget: Arc<honk_netstack::MemoryBudget>,
+        budget: Arc<honk_quota::MemoryBudget>,
     ) -> io::Result<Self> {
         let memory = budget::PoolMemory::new(udp.0, budget)?;
         Ok(Self::build_pool(udp, factory, Some(memory)))
@@ -1365,7 +1399,7 @@ fn host_packet_scope() -> (
     config.tcp_snd_buf_max = 8192;
     let (scope, owner) = crate::control::netstack::PacketScope::new(
         config,
-        honk_netstack::MemoryBudget::new(32 << 20),
+        honk_quota::MemoryBudget::new(32 << 20),
         crate::control::netstack::RuntimeLimits {
             max_slots: 4,
             control_frames: 2,

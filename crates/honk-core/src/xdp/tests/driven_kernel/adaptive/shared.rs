@@ -234,23 +234,27 @@ async fn natural_and_fair(rig: &mut Rig) -> anyhow::Result<()> {
     let before_b = rig.b().state().await?;
     rig.a().ready.control.fairness(true)?;
     rig.b().ready.control.fairness(true)?;
-    let a = qualified(rig.a(), &before_a).await?;
-    let b = qualified(rig.b(), &before_b).await?;
-    ensure!(
-        a.fair_turns > before_a.fair_turns
-            && a.fair_thread == Some(a.owner_thread)
-            && b.fair_turns > before_b.fair_turns
-            && b.fair_thread == Some(b.owner_thread),
-        "Busy and competitor did not share an actual packet epoll thread: {a:?}, {b:?}"
-    );
+    qualified(rig.a(), &before_a).await?;
+    qualified(rig.b(), &before_b).await?;
+    // Polling can qualify within one Busy segment, before the competitor's first turn.
     let a = rig
         .a()
-        .wait_for(|state| queue_rx_advanced(&before_a.polling, &state.polling))
+        .wait_for(|state| {
+            state.fair_turns > before_a.fair_turns
+                && queue_rx_advanced(&before_a.polling, &state.polling)
+        })
         .await?;
     let b = rig
         .b()
-        .wait_for(|state| queue_rx_advanced(&before_b.polling, &state.polling))
+        .wait_for(|state| {
+            state.fair_turns > before_b.fair_turns
+                && queue_rx_advanced(&before_b.polling, &state.polling)
+        })
         .await?;
+    ensure!(
+        a.fair_thread == Some(a.owner_thread) && b.fair_thread == Some(b.owner_thread),
+        "Busy and competitor did not share an actual packet epoll thread: {a:?}, {b:?}"
+    );
     for name in ["dut0", "dut1"] {
         ensure!(
             a.polling
@@ -282,12 +286,17 @@ async fn natural_and_fair(rig: &mut Rig) -> anyhow::Result<()> {
         .step("RETRANSMIT", "shared-fair", "RETRANSMITTED")
         .await?;
     rig.tcp().step("CLOSE", "shared-fair", "CLOSED").await?;
-    let after = rig.a().state().await?;
+    // Both owners share one Busy interval, so A can be waiting its turn right here.
+    let after = rig
+        .a()
+        .wait_for(|state| {
+            state.fair_turns > a.fair_turns
+                && state.polling.probe_rounds > a.polling.probe_rounds
+                && published(&state.polling) > published(&a.polling)
+        })
+        .await?;
     ensure!(
-        after.fair_turns > a.fair_turns
-            && after.polling.probe_rounds > a.polling.probe_rounds
-            && after.fair_thread == Some(after.owner_thread)
-            && published(&after.polling) > published(&a.polling),
+        after.fair_thread == Some(after.owner_thread),
         "real control/bulk/close wire progress did not coexist with same-worker Busy fairness: {after:?}"
     );
     loop {

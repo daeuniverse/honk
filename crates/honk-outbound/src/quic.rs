@@ -14,6 +14,7 @@ use parking_lot::Mutex as SyncMutex;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Mutex;
 
+pub(crate) mod bridge;
 mod client;
 mod engine;
 mod flow_control;
@@ -212,7 +213,7 @@ pub async fn client_config(
     options: QuicClientOptions,
 ) -> anyhow::Result<Arc<QuicClientConfig>> {
     Ok(Arc::new(QuicClientConfig::new(
-        PreparedTls::for_node(node, alpn).await?,
+        PreparedTls::for_node(node, alpn)?,
         options,
     )?))
 }
@@ -254,6 +255,17 @@ pub struct TrackedState<C> {
 }
 
 impl<C> TrackedState<C> {
+    #[cfg(feature = "quic-test-support")]
+    pub(crate) fn fixture(conn: QuicConnection, protocol: C) -> Arc<Self> {
+        use metrics::spawn_quic_client_connection_monitor as monitor;
+        let monitor = monitor(conn, Default::default(), false, || (), None);
+        Arc::new(Self {
+            protocol,
+            monitor: Arc::new(monitor),
+            connections: Weak::new(),
+            _prefix_tasks: None,
+        })
+    }
     pub(crate) fn udp_path(&self) -> QuicPathRef<'_>
     where
         C: QuicConnState,
@@ -325,11 +337,12 @@ pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
     config: Arc<QuicClientConfig>,
-    prefix: Option<Arc<crate::proxy::PacketPrefix>>,
+    // Detachment belongs to the client, never to the cached route prefix:
+    // a cold dial must also isolate QUIC hops nested under its packet carrier.
+    prefix: Option<(Arc<crate::proxy::PacketPrefix>, AtomicBool)>,
     udp_filter_factory: Option<Arc<dyn Fn() -> Box<dyn UdpFilter> + Send + Sync>>,
     flow_control_profiles: Arc<AdaptiveFlowProfiles>,
-    // A cold dial remains single-flight while the embedder calls outside the state lock.
-    #[cfg(feature = "socket-protect")]
+    // Serialize cold setup without holding state across discovery or host callbacks.
     setup: tokio::sync::Semaphore,
     state: Mutex<State<C>>,
     connections: Arc<Connections<C>>,

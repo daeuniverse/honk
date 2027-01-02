@@ -824,6 +824,47 @@ fn test_event_ip() {
 }
 
 #[test]
+fn parse_kernel_release_handles_two_and_three_segment_versions() {
+    for (release, expected) in [
+        ("7.4", (7, 4, 0)),
+        ("7.4-rc1", (7, 4, 0)),
+        ("7.4-openwrt", (7, 4, 0)),
+        ("7.4-1", (7, 4, 0)),
+        ("7.4-rc1.2", (7, 4, 0)),
+        ("7.4+git1", (7, 4, 0)),
+        ("6.12.0-061200-generic", (6, 12, 0)),
+        ("6.12.5-arch1", (6, 12, 5)),
+        ("6.12.94-deb13", (6, 12, 94)),
+        ("5.15.90.1-microsoft-standard-WSL2", (5, 15, 90)),
+    ] {
+        assert_eq!(
+            parse_kernel_release(release),
+            Some(expected),
+            "release {release:?}"
+        );
+    }
+
+    for malformed in [
+        "",
+        "7",
+        "7.",
+        ".7.4",
+        "7..4",
+        "7.4.",
+        "7.4.-rc1",
+        "abc",
+        "v7.4",
+        "7.4.99999999999999999",
+    ] {
+        assert_eq!(
+            parse_kernel_release(malformed),
+            None,
+            "malformed release {malformed:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires root and Linux 6.12+; run in the isolated VM gate"]
 fn datapath_observation_crosschecks_program_hook_root_and_admission() {
     use crate::ebpf::{DatapathCheck, DatapathObservationError};

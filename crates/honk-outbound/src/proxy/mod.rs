@@ -1,15 +1,24 @@
 //! Fixed-slot dispatch for built-in protocols and explicitly registered custom handlers.
 
+pub use crate::quic::bridge::{BindingClock, LocalBudget, LocalDatagramPort, notify_local};
 pub(crate) mod addr;
 pub mod anytls;
 pub mod block;
 mod chain;
 mod datagram;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod native_udp;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use native_udp::NativeUdpSource;
 pub mod direct;
 pub mod hysteria2;
 pub mod juicity;
 pub mod shadowsocks;
 pub mod socks5;
+#[cfg(any(target_os = "linux", target_os = "android", feature = "rprx"))]
+mod steady;
+#[cfg(any(target_os = "linux", target_os = "android", feature = "rprx"))]
+pub use steady::{PressureMailbox, SteadyTcp};
 pub(crate) mod transport;
 pub mod trojan;
 pub mod tuic;
@@ -46,7 +55,6 @@ pub use outbound::{
     PacketOutbound, ProbeableOutbound, SharedSourceContext, SharedSourceKey, SharedSourceOutbound,
     TcpOutbound, TunnelDialOptions, WarmOutcome, WarmRequirement, WarmableOutbound,
 };
-use packet::prepare_detached_quic_transport;
 pub use packet::{
     AtomicDatagrams, BatchSendError, DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport,
     PacketAuthority, PacketOperation, PacketSend, PacketSlots, PacketTransport,
@@ -289,24 +297,26 @@ impl ProxyStream {
     /// Borrow the physical socket for a pool probe without transferring its owner.
     /// Opaque carriers cannot be probed at the fd level.
     pub fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        use crate::tls::BatchRead;
+        use crate::tls::{BatchRead, TlsStream};
         use std::os::fd::{AsFd, BorrowedFd};
         use tokio_boring::SslStream;
 
-        fn tls<T: 'static>(io: &dyn std::any::Any) -> Option<&SslStream<T>> {
-            io.downcast_ref::<SslStream<T>>().or_else(|| {
-                io.downcast_ref::<BatchRead<SslStream<T>>>()
-                    .map(BatchRead::get_ref)
-            })
+        fn tls<T: 'static>(io: &dyn std::any::Any) -> Option<&T> {
+            io.downcast_ref::<T>()
+                .or_else(|| io.downcast_ref::<BatchRead<T>>().map(BatchRead::get_ref))
         }
 
         fn project<T: AsFd + 'static>(io: &dyn std::any::Any) -> Option<BorrowedFd<'_>> {
             if let Some(tcp) = io.downcast_ref::<T>() {
                 return Some(tcp.as_fd());
             }
-            tls::<crate::tls::RecordReader<T>>(io)
-                .map(|s| s.get_ref().get_ref().as_fd())
-                .or_else(|| tls::<T>(io).map(|s| s.get_ref().as_fd()))
+            tls::<TlsStream<T>>(io)
+                .map(TlsStream::get_ref)
+                .or_else(|| {
+                    tls::<SslStream<crate::tls::RecordReader<T>>>(io).map(SslStream::get_ref)
+                })
+                .map(|s| s.get_ref().as_fd())
+                .or_else(|| tls::<SslStream<T>>(io).map(|s| s.get_ref().as_fd()))
         }
 
         let io = (*self.stream).as_any();

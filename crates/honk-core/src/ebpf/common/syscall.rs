@@ -1,8 +1,13 @@
 use aya::Ebpf;
 use aya::maps::{Map, MapData};
-use aya_obj::generated::{bpf_attr, bpf_cmd::BPF_OBJ_GET_INFO_BY_FD, bpf_map_info, bpf_map_type};
+use aya_obj::generated::{
+    bpf_attach_type, bpf_attr,
+    bpf_cmd::{BPF_LINK_CREATE, BPF_OBJ_GET_INFO_BY_FD},
+    bpf_link_info, bpf_map_info, bpf_map_type,
+};
 use std::ffi::c_long;
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 pub(crate) unsafe fn bpf_syscall(cmd: c_long, attr: &mut bpf_attr) -> Result<c_long, c_long> {
     let ret = unsafe {
@@ -59,6 +64,37 @@ pub(crate) fn map_data(map: &Map) -> &MapData {
 
 pub(in crate::ebpf) fn map_raw_fd(map: &Map) -> RawFd {
     map_data(map).fd().as_fd().as_raw_fd()
+}
+
+/// Attach a loaded cgroup program via FD-owned `BPF_LINK_CREATE` (`flags = 0`).
+/// Linux `cgroup_bpf_link_attach` requires zero flags and internally attaches
+/// `ALLOW_MULTI`; bypassing Aya avoids its `KernelVersion::at_least(5, 7, 0)`
+/// fallback to legacy `BPF_PROG_ATTACH` on 2-segment kernel release strings.
+pub(crate) fn attach_cgroup_link(
+    prog_fd: BorrowedFd<'_>,
+    cgroup: BorrowedFd<'_>,
+    attach_type: bpf_attach_type,
+) -> io::Result<OwnedFd> {
+    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
+    attr.link_create.__bindgen_anon_1.prog_fd = prog_fd.as_raw_fd() as u32;
+    attr.link_create.__bindgen_anon_2.target_fd = cgroup.as_raw_fd() as u32;
+    attr.link_create.attach_type = attach_type as u32;
+    attr.link_create.flags = 0;
+    let fd = unsafe { bpf_syscall(BPF_LINK_CREATE as c_long, &mut attr) }
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    let fd = RawFd::try_from(fd).map_err(io::Error::other)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(crate) fn raw_link_info(fd: RawFd) -> io::Result<bpf_link_info> {
+    let mut info: bpf_link_info = unsafe { core::mem::zeroed() };
+    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
+    attr.info.bpf_fd = fd as u32;
+    attr.info.info_len = core::mem::size_of::<bpf_link_info>() as u32;
+    attr.info.info = (&mut info as *mut bpf_link_info) as u64;
+    unsafe { bpf_syscall(BPF_OBJ_GET_INFO_BY_FD as c_long, &mut attr) }
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    Ok(info)
 }
 
 pub(crate) fn raw_map_info(fd: RawFd) -> anyhow::Result<bpf_map_info> {

@@ -16,6 +16,15 @@ fn nodes(names: &[&str]) -> Vec<Node> {
         .collect()
 }
 
+fn nodes_with_socks_exit(names: &[&str]) -> Vec<Node> {
+    let mut all = nodes(names);
+    all.push(Node {
+        outbound: honk_config::node::OutboundConfig::Socks5(Default::default()),
+        ..make_node(nid("land"), "land")
+    });
+    all
+}
+
 fn chain_node(name: &str, hops: &[&str]) -> Node {
     Node::chain(name, hops.iter().map(|hop| (*hop).to_owned()).collect())
 }
@@ -353,7 +362,7 @@ fn final_goes_through_the_exit_except_block() {
 }
 
 #[test]
-fn an_exit_group_offers_no_udp_candidates() {
+fn a_socks_exit_group_offers_no_udp_candidates() {
     let mut parent = make_group("parent", GroupPolicy::LoadBalance, vec![nid("b")]);
     parent.groups = vec!["g".into()];
     for policy in [GroupPolicy::Selector, GroupPolicy::Fallback] {
@@ -362,7 +371,7 @@ fn an_exit_group_offers_no_udp_candidates() {
             ..exit_group("g", vec![nid("a")], "land")
         };
         let groups = [parent.clone(), child];
-        let nodes = nodes(&["a", "b", "land"]);
+        let nodes = nodes_with_socks_exit(&["a", "b"]);
         let manager = GroupManager::with_alive_set(
             &groups,
             &nodes,
@@ -401,7 +410,7 @@ fn an_exit_group_offers_no_udp_candidates() {
 #[test]
 fn an_exit_allows_selected_block_without_allowing_a_udp_proxy() {
     let block = honk_config::Config::builtin_block_node();
-    let mut nodes = nodes(&["a", "land"]);
+    let mut nodes = nodes_with_socks_exit(&["a"]);
     nodes.push(block.clone());
     let mut group = exit_group("g", vec![nid("a"), block.id], "land");
     group.policy = GroupPolicy::Fallback;
@@ -534,7 +543,7 @@ fn urltest_retry_caps_distinct_executable_routes_after_composition() {
 }
 
 #[test]
-fn readonly_score_udp_excludes_exits_without_spending_selection_state() {
+fn readonly_score_udp_excludes_unsupported_exits_without_spending_selection_state() {
     let routed_score = Group {
         policy: GroupPolicy::Score,
         ..exit_group("routed", vec![nid("a")], "land")
@@ -547,7 +556,7 @@ fn readonly_score_udp_excludes_exits_without_spending_selection_state() {
     };
     let manager = GroupManager::new(
         &[routed_score, round, parent, terminal],
-        &nodes(&["a", "b", "c", "land"]),
+        &nodes_with_socks_exit(&["a", "b", "c"]),
     );
     let udp = SelectionNetwork::Udp;
     let budget = manager.score_budget_counters("parent", udp);
@@ -1202,6 +1211,22 @@ fn udp_plan(manager: &GroupManager, group: &str) -> Vec<(String, Option<Vec<Stri
 }
 
 #[test]
+fn chained_ss_udp_follows_the_tcp_hops_through_nested_groups() {
+    let inner = exit_group("inner", vec![nid("a")], "near");
+    let mut middle = exit_group("middle", vec![], "via");
+    middle.groups = vec!["inner".into()];
+    let mut outer = exit_group("outer", vec![], "far");
+    outer.groups = vec!["middle".into()];
+    let names = ["a", "near", "via", "far"];
+    let manager = GroupManager::new(&[outer, middle, inner], &nodes(&names));
+    for (group, count) in [("inner", 2), ("middle", 3), ("outer", 4)] {
+        let plan = udp_plan(&manager, group);
+        assert_eq!(plan, [routed("a", &names[..count])]);
+        assert_eq!(plan, tcp_plan(&manager, group));
+    }
+}
+
+#[test]
 fn an_exit_that_carries_udp_gives_route_udp_candidates() {
     let mut all = nodes(&["a"]);
     all.push(trojan("land"));
@@ -1253,7 +1278,7 @@ fn a_child_under_an_exit_drops_udp_less_members_before_its_policy_picks() {
     let child = make_group("child", GroupPolicy::Fallback, vec![nid("a"), nid("land")]);
     let mut outer = exit_group("outer", vec![], "land");
     outer.groups = vec!["child".into()];
-    let manager = GroupManager::new(&[outer, child], &nodes(&["a", "land"]));
+    let manager = GroupManager::new(&[outer, child], &nodes_with_socks_exit(&["a"]));
     assert_eq!(udp_plan(&manager, "outer"), [direct("land")]);
 }
 
@@ -1263,7 +1288,7 @@ fn a_child_under_an_exit_drops_udp_less_members_before_its_policy_picks() {
 fn a_member_route_without_udp_falls_to_the_final() {
     let mut group = exit_group("g", vec![nid("a")], "land");
     group.final_outbound = Some("direct".into());
-    let manager = GroupManager::new(&[group], &nodes(&["a", "land"]));
+    let manager = GroupManager::new(&[group], &nodes_with_socks_exit(&["a"]));
     assert_eq!(udp_plan(&manager, "g"), [direct("land")]);
     assert_eq!(tcp_plan(&manager, "g"), [routed("a", &["a", "land"])]);
 }
@@ -1280,7 +1305,7 @@ fn a_udp_parent_skips_a_child_whose_routes_lack_udp() {
         outer.groups = vec!["g".into()];
         let mut parent = make_group("parent", GroupPolicy::Fallback, vec![]);
         parent.groups = vec!["g".into(), "h".into()];
-        let mut all = nodes(&["a", "b", "c", "land"]);
+        let mut all = nodes_with_socks_exit(&["a", "b", "c"]);
         all.push(trojan("tunnel"));
         let manager = GroupManager::new(
             &[

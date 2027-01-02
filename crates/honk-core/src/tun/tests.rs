@@ -11,7 +11,8 @@ use crate::control::{
 };
 use honk_config::Config;
 use honk_datapath::ScopeId;
-use honk_netstack::{Csum, GsoKind, GsoRx, MemoryBudget, RxMeta, Transmit, TxCaps, TxCsum, wire};
+use honk_netstack::{Csum, GsoKind, GsoRx, RxMeta, Transmit, TxCaps, TxCsum, wire};
+use honk_quota::MemoryBudget;
 use std::os::unix::net::UnixDatagram;
 use std::{
     future::poll_fn,

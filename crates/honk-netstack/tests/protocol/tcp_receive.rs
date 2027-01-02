@@ -1585,3 +1585,48 @@ fn data_beyond_a_recorded_fin_is_not_accepted() {
     );
     assert_eq!(s.stack.tcp_state(s.id), Some(TcpState::CloseWait));
 }
+
+#[test]
+fn small_reads_under_a_large_open_window_do_not_spam_standalone_window_updates() {
+    let mut cfg = config(false);
+    cfg.tcp_rcv_buf_max = 256 * 1024;
+    let mut s = Script::new(cfg, 2600, peer_options(false, true));
+    let now = s.at(20);
+    // Receive two full segments and ACK them so the peer knows our full open window (~64 KiB).
+    let seg = vec![0x42; 1400];
+    for _ in 0..2 {
+        s.input(now, s.rcv_nxt, ACK, &seg);
+        s.rcv_nxt = s.rcv_nxt.wrapping_add(seg.len() as u32);
+    }
+    let ack = s.ack(now, s.rcv_nxt, None, &[]);
+    assert!(ack.window > 0);
+    let _ = s.stack.take_tx_wakeup();
+
+    // Reading those two segments frees only 2800 B while >60 KiB remains advertised:
+    // no standalone WINDOW_UPDATE ACK is needed yet.
+    let mut out = vec![0; 4096];
+    assert_eq!(s.stack.tcp_read(s.id, &mut out), Ok(2800));
+    assert!(
+        !s.stack.take_tx_wakeup(),
+        "small read under a mostly-open window must not schedule a standalone window update"
+    );
+    s.quiet(now);
+
+    // Consuming over half the advertised window DOES trigger a standalone WINDOW_UPDATE on read.
+    let mut received = 0usize;
+    while received < 36 * 1024 {
+        s.input(now, s.rcv_nxt, ACK, &seg);
+        s.rcv_nxt = s.rcv_nxt.wrapping_add(seg.len() as u32);
+        received += seg.len();
+    }
+    let _ = s.ack(now, s.rcv_nxt, None, &[]);
+    let _ = s.stack.take_tx_wakeup();
+    let mut big = vec![0; received];
+    assert_eq!(s.stack.tcp_read(s.id, &mut big), Ok(received));
+    assert!(
+        s.stack.take_tx_wakeup(),
+        "reading past half the advertised window must schedule a window update"
+    );
+    let update = s.ack(now, s.rcv_nxt, None, &[]);
+    assert!(update.window > 0);
+}

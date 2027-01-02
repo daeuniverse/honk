@@ -221,7 +221,9 @@ impl IoHarness {
             SourcePreparation::Fresh {
                 scope,
                 packet_source: None,
-                prepared: PreparedUdpTransport::ready(transport),
+                prepared: crate::control::udp_endpoint::source::SourceCarrier::Tokio(
+                    PreparedUdpTransport::ready(transport),
+                ),
                 source_permit: self
                     .pool
                     .source_slots

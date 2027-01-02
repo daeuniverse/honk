@@ -47,6 +47,7 @@ struct Carrier {
     pause_write: Mutex<Option<Arc<WritePause>>>,
     oversized: AtomicBool,
     hang: AtomicBool,
+    write_timeout: Duration,
     full_cone: bool,
     foreign_source: bool,
     caller: Option<Option<tokio::task::Id>>,
@@ -56,10 +57,7 @@ impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.1 && self.0.strict.load(SeqCst) {
             self.0.cancelled.fetch_add(1, SeqCst);
-            assert!(
-                std::thread::panicking(),
-                "pending framed operation cancelled inside select"
-            );
+            assert!(std::thread::panicking());
         }
     }
 }
@@ -81,6 +79,7 @@ impl Carrier {
             pause_write: Default::default(),
             oversized: false.into(),
             hang: false.into(),
+            write_timeout: Duration::from_secs(2),
             full_cone: false,
             foreign_source: false,
             caller: None,
@@ -141,9 +140,33 @@ async fn packet_mtu_respects_the_framing_limit() {
     let remote = "127.0.0.1:443".parse().unwrap();
     let mut carrier = Carrier::new(remote).await;
     Arc::get_mut(&mut carrier).unwrap().max_payload = 8190;
-    let driver = DriverIo::packet(PacketTransportIo::new(carrier, remote, false).unwrap());
-    assert_eq!(driver.packet_mtu(9000), Some(8190));
-    assert_eq!(driver.packet_mtu(1252), Some(1252));
+    use super::super::config::PacketMtu;
+    let mtu = |send, recv| Some(PacketMtu { send, recv });
+    let direct = DriverIo::packet(PacketTransportIo::new(carrier.clone(), remote, false).unwrap());
+    assert_eq!(direct.packet_mtu(None), mtu(1252, 1252));
+    let mut routed = PacketTransportIo::new(carrier, remote, true).unwrap();
+    routed.outer_hop = Some(0);
+    let driver = DriverIo::packet(routed);
+    assert_eq!(driver.packet_mtu(None), mtu(1252, 8190));
+    assert_eq!(driver.packet_mtu(Some(9000)), mtu(8190, 8190));
+    assert_eq!(driver.packet_mtu(Some(1252)), mtu(1252, 1252));
+    struct Framing;
+    impl crate::quic::UdpFilter for Framing {
+        fn overhead(&self) -> u16 {
+            8
+        }
+        fn encode(&mut self, _: SocketAddr, _: &[u8], _: &mut Vec<u8>) -> io::Result<SocketAddr> {
+            unreachable!()
+        }
+        fn decode(&mut self, _: SocketAddr, _: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            unreachable!()
+        }
+    }
+    let filtered = driver.with_filter(Some(Box::new(Framing)));
+    assert_eq!(filtered.packet_mtu(None), mtu(1244, 8182));
+    assert_eq!(filtered.packet_mtu(Some(9000)), mtu(8182, 8182));
+    assert_eq!(filtered.packet_mtu(Some(1208)), mtu(1200, 1200));
+    assert_eq!(filtered.packet_mtu(Some(1207)), mtu(1199, 1199));
 }
 
 impl PacketTransport for Carrier {
@@ -160,7 +183,7 @@ impl PacketTransport for Carrier {
         if self.hang.load(SeqCst) {
             Duration::ZERO
         } else {
-            Duration::from_secs(2)
+            self.write_timeout
         }
     }
     fn send_timeout_is_congestion(&self) -> bool {
@@ -245,8 +268,7 @@ async fn pending_packet_operations_survive_timer_and_wake_turns() {
             drop(send);
             let churn = async {
                 for _ in 0..8 {
-                    conn.shared().timer_changed.notify_one();
-                    conn.shared().tx_wake.notify_one();
+                    conn.shared().wake_tx();
                     tokio::task::yield_now().await;
                 }
                 tokio::time::sleep(Duration::from_millis(4)).await;
@@ -310,11 +332,7 @@ async fn packet_owner_stop_drains_or_bounds_admitted_write() {
         drop(io);
         owner.abort();
         let _ = bounded(conn.closed()).await;
-        assert_eq!(
-            credits.available_permits(),
-            0,
-            "owner aborted a write already handed to the carrier"
-        );
+        assert_eq!(credits.available_permits(), 0);
         if resume {
             pause.resume.notify_one();
             bounded(pause.finished.notified()).await;
@@ -425,6 +443,93 @@ async fn probe_measures_handshake_and_flushes_close_in_callers_task() {
         server.expect_close(0, b"probe").await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn probe_and_packet_carrier_skip_dynamic_ech_discovery() {
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::engine::tests::packet::probe_and_packet_carrier_skip_dynamic_ech_discovery",
+    ) {
+        return;
+    }
+    let mut node =
+        honk_config::node::Node::from_share_link("hy2://p@node.test:443?ech=1&sni=127.0.0.1")
+            .unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    let config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    let server = Server::new(echo()).await;
+    quic_handshake_probe(
+        Carrier::new(server.addr).await,
+        server.addr,
+        config.clone(),
+        Duration::from_secs(2),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let server = Server::new(echo()).await;
+    let connection = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        config,
+        None,
+        0,
+    )
+    .unwrap()
+    .handshake(Duration::from_secs(2))
+    .await
+    .unwrap();
+    connection.close(0, b"done");
+    let ip_config = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    crate::test_support::forbid_ech_lookup("unexpected DNS during packet handshake");
+    let err = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        ip_config.clone(),
+        None,
+        0,
+    )
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&err));
+    let direct = ip_config.discover_ech().await.err().unwrap();
+    assert_eq!(direct.to_string(), "ECH requires a DNS name");
+    assert_eq!(
+        crate::fault::local_refusal(&direct),
+        Some(crate::fault::LocalRefusal::Capability)
+    );
+    node.tls_mut().unwrap().ech_query_server_name = Some("owner.test".into());
+    let explicit = crate::quic::client_config(&node, &[b"h3"], Default::default())
+        .await
+        .unwrap();
+    crate::bootstrap::set_ech_resolver(None);
+    let carrier = Carrier::new(server.addr).await;
+    let error = quic_handshake_probe(
+        carrier.clone(),
+        server.addr,
+        explicit.clone(),
+        Duration::from_secs(1),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&error));
+    assert_eq!(carrier.ordinary.load(SeqCst), 0);
+    let err = QuicConnection::start_packet(
+        Carrier::new(server.addr).await,
+        server.addr,
+        None,
+        explicit,
+        None,
+        0,
+    )
+    .unwrap_err();
+    assert!(crate::proxy::tunnel_unsupported(&err));
 }
 
 #[tokio::test]
@@ -561,4 +666,204 @@ async fn only_full_cone_carriers_can_project_foreign_reply_sources() {
         }
     })
     .await;
+}
+
+async fn paused_handshake() -> (
+    super::super::driver::Driver,
+    Arc<Carrier>,
+    Arc<WritePause>,
+    UdpSocket,
+) {
+    use super::super::{
+        driver::{Admission, Driver},
+        io::{DriverIo, PacketTransportIo},
+    };
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = silent.local_addr().unwrap();
+    let mut io = Carrier::new(remote).await;
+    Arc::get_mut(&mut io).unwrap().write_timeout = Duration::from_secs(10);
+    let pause = Arc::new(WritePause::default());
+    *io.pause_write.lock() = Some(pause.clone());
+    let driver = Driver::new(
+        DriverIo::packet(PacketTransportIo::new(io.clone(), remote, false).unwrap()),
+        remote,
+        settings("pending-handshake", Default::default()),
+        Admission::default(),
+    )
+    .unwrap();
+    (driver, io, pause, silent)
+}
+
+#[tokio::test]
+async fn external_wake_churn_does_not_extend_close_grace() {
+    let (driver, io, pause, _peer) = paused_handshake().await;
+    let shared = driver.shared();
+    let mut task = tokio::spawn(driver.run());
+    bounded(pause.entered.notified()).await;
+    let start = std::time::Instant::now();
+    shared.close(0, b"closing");
+    let churn = async {
+        loop {
+            shared.wake_tx();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut task => r.unwrap(),
+        _ = churn => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("wake churn extended grace"),
+    }
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(io.confirmed.load(SeqCst), 1);
+    assert_eq!(io.timeouts.load(SeqCst), 0);
+    assert_eq!(io.failures.load(SeqCst), 1);
+}
+
+// The hot side deliberately spends its cooperative budget. An independent
+// operation must get a turn before the next unbounded burst, in either direction.
+#[derive(Default, Debug)]
+struct BusyCarrier {
+    busy_tx: bool,
+    ready: Notify,
+    hot: tokio::sync::Mutex<()>,
+    cold: tokio::sync::Mutex<()>,
+    work: AtomicUsize,
+    progress: AtomicUsize,
+    confirmed: AtomicUsize,
+}
+impl BusyCarrier {
+    async fn step(&self, tx: bool) -> io::Result<()> {
+        if tx != self.busy_tx {
+            self.ready.notify_one();
+            tokio::task::yield_now().await;
+            drop(self.cold.lock().await);
+            self.progress.store(self.work.load(SeqCst) + 1, SeqCst);
+            return Err(io::Error::other("probe finished"));
+        }
+        if self.work.load(SeqCst) == 0 {
+            self.ready.notified().await;
+        }
+        for _ in 0..4 {
+            drop(self.hot.lock().await);
+        }
+        if self.work.fetch_add(1, SeqCst) >= 8192 {
+            return std::future::pending().await;
+        }
+        Ok(())
+    }
+}
+impl PacketTransport for BusyCarrier {
+    fn relay_addr(&self) -> SocketAddr {
+        super::super::testutil::SERVER
+    }
+    fn receive<'a>(
+        &'a self,
+        mut slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move {
+            self.step(false).await?;
+            Ok(slots.filled((0, self.relay_addr())))
+        })
+    }
+    fn start_send<'a>(
+        &'a self,
+        send: crate::proxy::PacketSend<'a>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        crate::proxy::SendUdpFuture::stateful(async move {
+            assert!(send.confirmed);
+            self.confirmed.fetch_add(1, SeqCst);
+            loop {
+                self.step(true).await?;
+            }
+        })
+    }
+}
+#[tokio::test]
+async fn independent_progress_under_load() {
+    for busy_tx in [false, true] {
+        let io = Arc::new(BusyCarrier {
+            busy_tx,
+            ..Default::default()
+        });
+        let cfg = settings("independent-progress", Default::default());
+        let result = bounded(QuicConnection::connect_packet_transport(
+            io.clone(),
+            io.relay_addr(),
+            cfg,
+            false,
+            None,
+        ))
+        .await;
+        assert!(result.is_err());
+        assert_eq!(io.confirmed.load(SeqCst), 1);
+        let work = io
+            .progress
+            .load(SeqCst)
+            .checked_sub(1)
+            .expect("probe stalled");
+        assert!(
+            work <= if busy_tx { 64 } else { 32 },
+            "starved for {work} packets"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pace_alone_restarts_a_parked_write() {
+    use super::super::{
+        config::QuicCongestion,
+        driver::{Admission, Driver},
+        io::{DriverIo, PacketTransportIo},
+        testutil::{CLIENT, Peer, Pipe, SERVER},
+    };
+    let cfg = settings(
+        "pace-only",
+        TransportOptions {
+            congestion: QuicCongestion::Brutal(50_000_000),
+            disable_pmtud: true,
+            ..Default::default()
+        },
+    );
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    p.handshake().unwrap();
+    for _ in 0..32 {
+        p.turn();
+    }
+    // Precharge a burst on the explicit core clock, leaving a future release
+    // and no pending ACKs. The live driver gets neither RX nor an external wake.
+    p.advance(Duration::from_millis(250));
+    p.client
+        .conn
+        .stream_send(0, &[0; 16 * 1024], false)
+        .unwrap();
+    p.deliver_to_server();
+    p.deliver_to_client(1500);
+    p.deliver_to_server();
+    let now = std::time::Instant::now();
+    let at = p
+        .client
+        .pack_tx_batch_at(&mut p.batch, now, 1)
+        .unwrap()
+        .unwrap();
+    assert!(p.batch.segs.is_empty() && at > now);
+    assert!(
+        p.client
+            .timeout()
+            .is_none_or(|pto| pto > at + Duration::from_secs(1))
+    );
+    let io = Carrier::new(SERVER).await;
+    let pause = Arc::new(WritePause::default());
+    *io.pause_write.lock() = Some(pause.clone());
+    let carrier = DriverIo::packet(PacketTransportIo::new(io, SERVER, false).unwrap());
+    let driver =
+        Driver::from_core(carrier, CLIENT, SERVER, p.client, Admission::default()).unwrap();
+    let task = tokio::spawn(driver.run());
+    let sent = tokio::time::timeout_at(
+        (at + Duration::from_secs(1)).into(),
+        pause.entered.notified(),
+    )
+    .await;
+    task.abort();
+    assert!(sent.is_ok(), "no send after the isolated pacing deadline");
+    assert!(std::time::Instant::now() >= at);
 }

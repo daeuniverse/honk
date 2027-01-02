@@ -27,7 +27,7 @@ use crate::fs_guard::{LockedDir, PinnedDir, PinnedDirRef};
 pub(crate) const STATE_DIR: &str = "state";
 pub(crate) const DB_FILE: &str = "honk.db";
 pub(crate) const APPLICATION_ID: i64 = 0x686f_6e6b;
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 const PAGE_SIZE: i64 = 4096;
 /// 112 MiB of 4 KiB pages.
 const MAX_PAGE_COUNT: i64 = 28672;
@@ -71,12 +71,13 @@ CREATE TABLE geodata_status (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NO
 CREATE TABLE traffic_usage_hourly (bucket_start INTEGER PRIMARY KEY, upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL,
   connection_count INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE subscription_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));
+CREATE TABLE auth_settings (id INTEGER PRIMARY KEY CHECK (id=1), session_lifetime_seconds INTEGER NOT NULL);
 ";
 
 /// Upgrades from older versions, in order: entry `n` takes version `n + 1` to
 /// `n + 2`. Version 1 files exist both with and without `geodata_settings`,
 /// so its upgrade only creates the table when it is missing.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS geodata_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 65536));",
     "CREATE TABLE geodata_status (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));",
     "ALTER TABLE revision ADD COLUMN name TEXT;
@@ -84,6 +85,7 @@ const MIGRATIONS: [&str; 4] = [
      CREATE TABLE subscription_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));",
     "ALTER TABLE traffic_usage_hourly ADD COLUMN connection_count INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE revision ADD COLUMN restored_from INTEGER REFERENCES revision(number) ON DELETE SET NULL;",
+    "CREATE TABLE auth_settings (id INTEGER PRIMARY KEY CHECK (id=1), session_lifetime_seconds INTEGER NOT NULL);",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

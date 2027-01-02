@@ -31,7 +31,7 @@ pub struct Timers {
 impl Timers {
     pub fn overhead_bound(slots: usize) -> Option<usize> {
         let high_water = slots.max(16).checked_mul(2)?.checked_add(1)?;
-        crate::budget::collection_peak::<Reverse<(Instant, u32, u32)>>(high_water)?
+        honk_quota::sizing::collection_peak::<Reverse<(Instant, u32, u32)>>(high_water)?
             .checked_add(DIRTY_MAX.checked_mul(std::mem::size_of::<u32>())?)
     }
 

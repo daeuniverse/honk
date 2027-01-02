@@ -6,7 +6,7 @@
 
 const INSPECT_LIMIT: usize = 64 * 1024;
 // X25519MLKEM768 key shares make a ServerHello about 1.2 KiB.
-const MAX_SERVER_HELLO: usize = 4096;
+pub(super) const MAX_SERVER_HELLO: usize = 4096;
 const RECORD_CHANGE_CIPHER_SPEC: u8 = 20;
 const RECORD_HANDSHAKE: u8 = 22;
 const RECORD_APPLICATION_DATA: u8 = 23;

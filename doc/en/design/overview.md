@@ -20,7 +20,7 @@ The configuration syntax and TC datapath derive from dae and stay dae-compatible
 
 ## Crate map
 
-The root workspace contains twelve crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; the workspace excludes it and it keeps its own `Cargo.lock`.
+The root workspace contains thirteen crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; the workspace excludes it and it keeps its own `Cargo.lock`.
 
 | Crate | Workspace | Responsibility |
 | --- | --- | --- |
@@ -29,8 +29,9 @@ The root workspace contains twelve crates. `honk-ebpf` is a separate Cargo proje
 | `honk-dns` | member | Transport-independent DNS policy compiler, executor and answer cache; socket, persistence and projection owners stay in `honk-core`. |
 | `honk-ebpf-common` | member | `no_std`, `#[repr(C)]` constants and ABI types shared by kernel programs and userspace map writers. |
 | `honk-nfqueue` | member | Raw `NETLINK_NETFILTER` queue `320`, verdict ownership, and the owned nftables transaction. |
-| `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3` and `thiserror`. See [Userspace network stack](./netstack.md). |
-| `honk-io` | member | Budgeted UDP batches and packet metadata. Native Linux XDP workers try one `io_uring` per worker-owned realm shard; TUN stays on epoll. If an explicit `HONK_UDP_IO_BACKEND=io_uring` request fails at startup, the daemon warns and uses epoll. Active requests never migrate between backends. `HONK_UDP_IO_BACKEND=epoll` skips ring setup entirely. |
+| `honk-quota` | member | Shared byte budgets, reservations and fixed-slot accounts. Uses only the Rust standard library. |
+| `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3`, `thiserror` and `honk-quota`. See [Userspace network stack](./netstack.md). |
+| `honk-io` | member | Budgeted epoll on Linux and Android, the Linux `io_uring` core, UDP batches and packet metadata. For Direct UDP, native Linux XDP workers try one `io_uring` per owned realm shard; plain Linux TUN (1–8 queues) defaults to epoll under unset or `auto` `HONK_UDP_IO_BACKEND` and enables `io_uring` only when `HONK_UDP_IO_BACKEND=io_uring` is explicitly set. The coordinator reserves all TCP floors first. If the remaining budget cannot fund a minimum ring on every queue, all queues use epoll. HostFacts and embedded bare TUN always use epoll. If an explicit `HONK_UDP_IO_BACKEND=io_uring` request fails at startup, the daemon warns and uses epoll. Active requests never migrate between backends. `HONK_UDP_IO_BACKEND=epoll` skips ring setup entirely. |
 | `honk-datapath` | member | Scoped identities, bounded frame/descriptor ownership and L2 output headers. |
 | `honk-xsk` | member | Linux XDP/AF_XDP primitives used by the configured daemon and explicit experimental consumers; no deferred-DMA release fence or hardware acceptance claim. |
 | `honk-outbound` | member | Protocol handlers, per-node runtimes, outbound groups, health state, URLTest probing, and the always-compiled Score scorer. |
@@ -53,10 +54,17 @@ flowchart LR
   CORE --> DNS
   CORE --> NS[honk-netstack]
   OUT --> NS
-  CORE --> IO[honk-io] --> NS
+  CORE --> IO[honk-io]
   OUT --> IO
-  CORE --> DP[honk-datapath] --> NS
+  CORE --> DP[honk-datapath]
   CORE --> XSK --> DP
+  XSK --> NS
+  NS --> Q[honk-quota]
+  IO --> Q
+  DP --> Q
+  XSK --> Q
+  OUT --> Q
+  CORE --> Q
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG
@@ -102,7 +110,7 @@ Changes to shared map keys, values, constants, or layouts must move together acr
 - `src/share_link.rs` is the sole `Node::from_share_link` parser. `src/share_link/options.rs` maps URI packet encoding and independent mux controls into the canonical protocol model. Normalization and validation precede identity derivation. It does not retain a second VLESS mode model.
 - `src/node/wire.rs` is the sole flat serde adapter. It rejects the removed VLESS legacy field by raw presence, including `null`. The same field on non-VLESS input remains only a compatibility artifact. `VlessConfig.network`, `udp_encoding`, and `multiplex` determine identity, so a canonical cutover can change a VLESS `Node.id` without changing VMess behavior or identity.
 - Canonical VLESS behavior is summarized in [Outbound design](./outbound.md#vless-wire-contracts); field-level syntax and URI values belong in the [node reference](../reference/nodes.md).
-- `src/experimental.rs` defines `ExperimentalConfig` for `clash_api`, `native_api`, and `cache_file`. Native settings are strict, independent, and require a restart. `native-api` is opt-in: build with `--features native-api` or `native-ui`; the full and `-native-api` release artifacts include it. It provides userspace observations, bounded histories, source-owned Group PATCH and main-entry administration, and verified-geodata activation. Its listener is disabled by default. `.dae` remains authoritative. Per-network automatic-policy pin and clear are enabled. A pin belongs to the current GroupManager and disappears on activation. Credential-bearing sources refuse whole-source writes and accept block edits. Returned content masks listener-secret values instead of omitting bodies. Native mode and full kernel transparency stay gated. Default-off `native-ui` embeds licensed pinned doona assets obtained at packaging time through `ci/fetch-doona.sh` and `.github/ci/pins.env`. `build.rs` reads the absolute `HONK_DOONA_DIR`; there is no runtime fetching or frontend build. The dae parser explicitly whitelists the nested sections. It accepts the deprecated `udp_nfqueue` section only as a migration input and warns; `enabled` is copied to `GlobalConfig::nfqueue_enable` only when `global.nfqueue_enable` is absent.
+- `src/experimental.rs` defines `ExperimentalConfig` for `clash_api`, `native_api`, and `cache_file`. Native settings are strict and independent. All except the geodata download URLs and route require a restart. `native-api` is opt-in: build with `--features native-api` or `native-ui`; the full and `-native-api` release artifacts include it. It provides userspace observations, bounded histories, source-owned Group PATCH and main-entry administration, and verified-geodata activation. Its listener is disabled by default. `.dae` remains authoritative. Per-network automatic-policy pin and clear are enabled. A pin belongs to the current GroupManager and disappears on activation. Credential-bearing sources refuse whole-source writes and accept block edits. Returned content masks listener-secret values instead of omitting bodies. Native mode and full kernel transparency stay gated. Default-off `native-ui` embeds licensed pinned doona assets obtained at packaging time through `ci/fetch-doona.sh` and `.github/ci/pins.env`. `build.rs` reads the absolute `HONK_DOONA_DIR`; there is no runtime fetching or frontend build. The dae parser explicitly whitelists the nested sections. It accepts the deprecated `udp_nfqueue` section only as a migration input and warns; `enabled` is copied to `GlobalConfig::nfqueue_enable` only when `global.nfqueue_enable` is absent.
 - `src/subscription.rs`, `src/types.rs` (`NodeProtocol`, including the Direct and Block built-ins and Chain for proxy chains, plus `DialMode` ip/domain/domain+/domain++, `SubscriptionType`, `DnsProtocol`, and the `default_true`/`parse_duration_secs` helpers), `src/error.rs` (`ConfigError`).
 
 ## High-level data path

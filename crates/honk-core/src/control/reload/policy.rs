@@ -216,7 +216,11 @@ pub(crate) fn restart_required_changes(
     if old_api.default_mode != new_api.default_mode {
         changed.push(field!("experimental.clash_api.default_mode"));
     }
-    if current.experimental.native_api != candidate.experimental.native_api {
+    if !current
+        .experimental
+        .native_api
+        .same_startup_settings(&candidate.experimental.native_api)
+    {
         changed.push(field!("experimental.native_api"));
     }
     if current.assets.geodata != candidate.assets.geodata {
@@ -334,7 +338,7 @@ mod syslog_tests {
     }
 
     #[test]
-    fn datapath_tcp_congestion_control_changes_require_restart_except_omitted_cubic() {
+    fn datapath_tcp_congestion_control_changes_require_restart_except_omitted_bbr() {
         let check = |current: &Config, candidate: &Config| {
             restart_required_changes(
                 current,
@@ -348,7 +352,7 @@ mod syslog_tests {
             .collect::<Vec<_>>()
         };
 
-        // TUN: omitted <-> explicit cubic needs no restart; cubic <-> bbr requires datapath restart.
+        // TUN: omitted <-> explicit bbr needs no restart; bbr <-> cubic requires datapath restart.
         let tun_base = |cc: &str| {
             let line = if cc.is_empty() {
                 String::new()
@@ -363,13 +367,13 @@ mod syslog_tests {
         let tun_omitted = tun_base("");
         let tun_cubic = tun_base("cubic");
         let tun_bbr = tun_base("bbr");
-        assert!(check(&tun_omitted, &tun_cubic).is_empty());
-        assert!(check(&tun_cubic, &tun_omitted).is_empty());
-        assert_eq!(check(&tun_omitted, &tun_bbr), ["datapath"]);
+        assert!(check(&tun_omitted, &tun_bbr).is_empty());
+        assert!(check(&tun_bbr, &tun_omitted).is_empty());
+        assert_eq!(check(&tun_omitted, &tun_cubic), ["datapath"]);
         assert_eq!(check(&tun_cubic, &tun_bbr), ["datapath"]);
         assert_eq!(check(&tun_bbr, &tun_cubic), ["datapath"]);
 
-        // XDP: omitted <-> explicit cubic needs no restart; cubic <-> bbr requires datapath restart.
+        // XDP: omitted <-> explicit bbr needs no restart; bbr <-> cubic requires datapath restart.
         let xdp_base = |cc: &str| {
             let line = if cc.is_empty() {
                 String::new()
@@ -384,9 +388,9 @@ mod syslog_tests {
         let xdp_omitted = xdp_base("");
         let xdp_cubic = xdp_base("cubic");
         let xdp_bbr = xdp_base("bbr");
-        assert!(check(&xdp_omitted, &xdp_cubic).is_empty());
-        assert!(check(&xdp_cubic, &xdp_omitted).is_empty());
-        assert_eq!(check(&xdp_omitted, &xdp_bbr), ["datapath"]);
+        assert!(check(&xdp_omitted, &xdp_bbr).is_empty());
+        assert!(check(&xdp_bbr, &xdp_omitted).is_empty());
+        assert_eq!(check(&xdp_omitted, &xdp_cubic), ["datapath"]);
         assert_eq!(check(&xdp_cubic, &xdp_bbr), ["datapath"]);
         assert_eq!(check(&xdp_bbr, &xdp_cubic), ["datapath"]);
     }

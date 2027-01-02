@@ -8,6 +8,8 @@ use parking_lot::Mutex;
 
 pub(crate) mod tcp;
 
+#[cfg(any(target_os = "linux", target_os = "android", feature = "rprx"))]
+pub use tcp::PressureMailbox;
 pub use tcp::RawObserver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,17 +258,23 @@ impl CarrierSampler {
     }
 
     pub(crate) fn observe(&mut self, sample: CarrierSample) {
+        if let Some(reason) = self.detect(sample) {
+            self.quality.report(self.ipv6, reason, sample.at);
+        }
+    }
+
+    fn detect(&mut self, sample: CarrierSample) -> Option<PressureReason> {
         if !self.quality.is_enabled() {
             self.reset();
-            return;
+            return None;
         }
         let Some(previous) = self.previous else {
             self.previous = Some(sample);
-            return;
+            return None;
         };
         let elapsed = sample.at.saturating_duration_since(previous.at);
         if elapsed < Duration::from_secs(1) {
-            return;
+            return None;
         }
         let counters = [
             (sample.acknowledged, previous.acknowledged),
@@ -288,12 +296,12 @@ impl CarrierSampler {
         {
             self.reset();
             self.previous = Some(sample);
-            return;
+            return None;
         }
         self.previous = Some(sample);
         if elapsed > Duration::from_secs(10) {
             self.interrupt();
-            return;
+            return None;
         }
         let tx = delta(sample.tx_bytes, previous.tx_bytes);
         let rx = delta(sample.rx_bytes, previous.rx_bytes);
@@ -311,7 +319,7 @@ impl CarrierSampler {
             .is_some_and(|acknowledged| acknowledged > 0);
         if !active || !acknowledged {
             self.interrupt();
-            return;
+            return None;
         }
         self.last_active = Some(sample.at);
 
@@ -344,13 +352,12 @@ impl CarrierSampler {
             tx.unwrap_or_default(),
             tx_datagrams.unwrap_or_default(),
         ) | self.mss.observe(mss_pressure);
-        let reason = match (rtt, loss) {
-            (true, true) => PressureReason::Both,
-            (true, false) => PressureReason::Rtt,
-            (false, true) => PressureReason::Loss,
-            (false, false) => return,
-        };
-        self.quality.report(self.ipv6, reason, sample.at);
+        match (rtt, loss) {
+            (true, true) => Some(PressureReason::Both),
+            (true, false) => Some(PressureReason::Rtt),
+            (false, true) => Some(PressureReason::Loss),
+            (false, false) => None,
+        }
     }
 }
 

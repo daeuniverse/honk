@@ -342,8 +342,10 @@ pub(super) fn capability(
                 value["interval_hours"] = json!({"min": sources::INTERVAL_HOURS.start(),
                     "max": sources::INTERVAL_HOURS.end(),
                     "default": sources::NOMINAL_INTERVAL_HOURS});
-                // The file is read at startup only; patches live in the state db.
-                value["lifecycle"] = json!({"file_values": "start", "overrides_persist": true});
+                // An activation takes the URLs and route that changed in the file;
+                // patches live in the state db.
+                value["lifecycle"] =
+                    json!({"file_values": "activation", "overrides_persist": true});
             }
             value
         }
@@ -420,16 +422,19 @@ async fn queue(state: &Arc<NativeState>, reservation: Reservation) -> bool {
             .revision()
             .ok_or_else(unsupported)?;
         let sources = state.geodata.clone();
+        // One read of the stored settings: a reload may change them meanwhile.
+        let stored = sources.as_deref().map(Sources::effective);
         Ok::<_, ApiError>(GeoUpdatePlan {
             dns: state.dns.clone(),
             urls: assets
                 .iter()
-                .map(|asset| urls(settings, sources.as_deref(), asset.kind))
+                .map(|asset| match &stored {
+                    Some(stored) => stored.urls(asset.kind).to_vec(),
+                    None => urls(settings, None, asset.kind),
+                })
                 .collect(),
-            route: route(settings, sources.as_deref()),
-            verify_checksum: sources
-                .as_deref()
-                .is_none_or(|sources| sources.effective().verify_checksum),
+            verify_checksum: stored.as_ref().is_none_or(|stored| stored.verify_checksum),
+            route: stored.map_or_else(|| route(settings, None), |stored| stored.download),
             proxy_registry: Arc::clone(&state.proxy_registry),
             catalog: Arc::clone(&state.observation.core.catalog),
             assets,

@@ -8,7 +8,7 @@ fn slow_permit() -> OwnedSemaphorePermit {
 #[tokio::test]
 async fn first_send_channel_exit_is_an_error_but_only_auxiliary_pause_returns_false() {
     for pause in [true, false] {
-        let root = honk_netstack::MemoryBudget::new(4 << 20);
+        let root = honk_quota::MemoryBudget::new(4 << 20);
         let (scope, owner) = crate::control::netstack::auxiliary_scope(
             1500,
             honk_netstack::CongestionControl::Cubic,

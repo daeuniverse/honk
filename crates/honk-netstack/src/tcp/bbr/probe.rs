@@ -114,6 +114,8 @@ impl Bbr {
     pub(super) fn start_down(&mut self, now: u64, delivered: u64) {
         self.mode = Mode::Down;
         self.loss_events = 0;
+        self.round_lost = 0;
+        self.round_min_rtt = u64::MAX;
         self.inflight_latest = 0;
         self.bw_latest = 0;
         // xorshift32: no shared RNG or wall clock. Use disjoint bits for the two clocks.
@@ -225,6 +227,7 @@ impl Bbr {
         self.check_probe_loss = false;
         self.cwnd = self.cwnd.max(self.prior_cwnd);
         self.bounds.reset_short_term();
+        self.loss_round = delivered;
         if self.filled {
             self.start_down(now, delivered);
             self.mode = Mode::Cruise;

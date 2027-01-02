@@ -170,20 +170,6 @@ impl CarrierWriter {
 
     /// Run the binding update only after queue capacity is owned, with no await
     /// between that update, the admission marker, and command publication.
-    async fn send_with_admission<F>(
-        &self,
-        frame: Bytes,
-        flush: bool,
-        admitted: &AtomicBool,
-        before_publish: F,
-    ) -> Result<(), FrameSendFailure>
-    where
-        F: FnOnce() + Send,
-    {
-        self.send_inner(frame, flush, Some(admitted), before_publish)
-            .await
-    }
-
     async fn send_inner<F>(
         &self,
         frame: Bytes,

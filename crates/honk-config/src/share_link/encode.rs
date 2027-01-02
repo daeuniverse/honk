@@ -6,7 +6,7 @@ use base64::{
 };
 use serde_json::{Value, json};
 
-use crate::{ConfigError, datapath::TcpCongestionControl, node::*, options::vocab::packet_network};
+use crate::{ConfigError, node::*, options::vocab::packet_network};
 
 fn unsupported() -> ConfigError {
     ConfigError::Serialization("node cannot be represented by a share link".into())
@@ -223,7 +223,10 @@ fn tls_query(query: &mut QueryBuf<'_>, tls: &TlsOptions, insecure_key: &str) {
     }
     query.pair("pinSHA256", tls.pin_sha256.as_deref());
     if tls.ech_enabled {
-        query.pair("ech", Some("1"));
+        query.pair(
+            "ech",
+            Some(tls.ech_query_server_name.as_deref().unwrap_or("1")),
+        );
     }
     query.pair("ech_config", tls.ech_config.as_deref());
     if let Some(pbk) = tls.reality_public_key.as_deref() {
@@ -300,7 +303,7 @@ fn wireguard_query(query: &mut QueryBuf<'_>, wg: &WireGuardConfig) {
     }
     query.number("mtu", Some(wg.mtu));
     query.number("keepalive", wg.persistent_keepalive);
-    if wg.tcp_congestion_control != TcpCongestionControl::Cubic {
+    if !wg.tcp_congestion_control.is_default() {
         query.pair(
             "tcp_congestion_control",
             Some(wg.tcp_congestion_control.as_str()),

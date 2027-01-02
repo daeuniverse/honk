@@ -154,6 +154,17 @@ async fn plane(config: honk_config::Config) -> (ControlPlane, TcpListener) {
     (plane, health)
 }
 
+fn inject(
+    ep: &PacketEndpoints,
+    scope: &PacketScope,
+    src: SocketAddr,
+    dst: SocketAddr,
+    dscp: u8,
+    body: &[u8],
+) {
+    let wire = packet(src, dst, dscp, body);
+    ep.receive(scope.scope(), &wire, Instant::now()).unwrap();
+}
 fn packet(source: SocketAddr, destination: SocketAddr, dscp: u8, payload: &[u8]) -> Vec<u8> {
     let mut packet = vec![0; payload.len() + 64];
     let length = wire::udp::emit_packet(&mut packet, source, destination, payload).unwrap();
@@ -325,8 +336,10 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
                 .await
                 .unwrap();
-        let _fence = PacketDriver::prepare_tun_direct(&mut drivers, &budget)
-            .unwrap()
+        let poll = honk_io::epoll::Poller::new(&budget, 0).unwrap();
+        drop(drivers[0].make_local_tun(1).unwrap());
+        drivers[0]
+            .bind_worker_epoll(poll.fd.clone(), 0, None)
             .unwrap();
         let driver = &mut drivers[0];
         service_until_ready(driver, &mut owner).await;
@@ -337,13 +350,18 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
         for (i, data) in [b"\xc8".as_slice(), &initial, b""].into_iter().enumerate() {
             let client = SocketAddr::from(([192, 0, 2, 10], 41000 + i as u16));
             endpoints
-                .receive(scope, &packet(client, dst, 0, data), Instant::now())
+                .receive_local_tun_on(
+                    driver,
+                    &packet(client, dst, 0, data),
+                    RxMeta::VERIFY,
+                    Instant::now(),
+                )
                 .unwrap();
             let mut buf = [0; 1500];
             let (n, _) = {
                 let mut rx = std::pin::pin!(server.recv_from(&mut buf));
                 poll_fn(|cx| {
-                    driver.service_tun_direct(cx, Instant::now()).unwrap();
+                    driver.poll_worker(&poll, cx, Instant::now());
                     rx.as_mut().poll(cx)
                 })
                 .await
@@ -353,7 +371,6 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             let flow = endpoints.shared.udp_pool.get(scope, client, dst).unwrap();
             assert_eq!(flow.executor_name(), expected);
         }
-        driver.close_tun_direct();
         endpoints.close();
         drive_close(driver, endpoints.shutdown()).await;
         owner.run().await.unwrap();
@@ -439,11 +456,7 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
                 let (len, source) = socket.recv_from(&mut incoming).await.unwrap();
                 assert_eq!((&incoming[..len], source), (payload, event.mapping));
                 let identity = (event.connection, event.session, source);
-                assert_eq!(
-                    *mapping.get_or_insert(identity),
-                    identity,
-                    "a new destination changed the source association"
-                );
+                assert_eq!(*mapping.get_or_insert(identity), identity);
                 socket.send_to(payload, source).await.unwrap();
                 reply(realm.owner(worker).unwrap(), client, destination, payload).await;
             }
@@ -701,11 +714,8 @@ async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
             ep.receive_on_timed(&scope, &packet, now, now, false, retain)
         }
         .unwrap();
-        assert_eq!(
-            SourceWork::clone_count(),
-            clones,
-            "Ready clone, local={local}"
-        );
+        let observed = SourceWork::clone_count();
+        assert_eq!(observed, clones, "Ready clone, local={local}");
         assert!(report.qualified_rx && report.taken_over);
         assert_eq!(queue.try_recv().unwrap().payload(), b"ready");
         assert!(!scope.retains_source(src.ip()));
@@ -748,14 +758,14 @@ async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn physical_split_dns_retains_the_peer_for_every_chunk() {
-    use crate::xdp::worker::epoll::WorkerEpoll;
+    use honk_io::epoll::Poller;
 
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (ep, mut owner, mut driver, _health) = start_physical_udp(&budget).await;
     driver.make_local(1).unwrap();
-    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    let poll = Poller::new(&budget, 0).unwrap();
     driver.enable_generated_udp();
-    driver.bind_worker_epoll(poll.fd.clone(), 0).unwrap();
+    driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
     service_until_ready(&mut driver, &mut owner).await;
     ep.capture_ready().unwrap();
     let scope = driver.owner_scope().clone();
@@ -807,8 +817,9 @@ async fn physical_split_dns_retains_the_peer_for_every_chunk() {
     for (index, expected) in [b"abc".as_slice(), b"DEF", b"x"].into_iter().enumerate() {
         let d = dns_work();
         assert_eq!(&*d.bytes, expected);
+        let observed = d.source_work.source_mac();
         assert_eq!(
-            d.source_work.source_mac(),
+            observed,
             Some(UDP_PATH.mac),
             "physical source lost at chunk {index}"
         );
@@ -932,10 +943,8 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         upstream.send_to(&bytes[..length], sender).await.unwrap();
         let udp_reply = take_reply(&mut driver).await;
         assert_eq!(udp_reply.peer_hold().unwrap().original_path(), path);
-        assert_eq!(
-            wire_reply_payload(udp_reply.packet(), client, target),
-            payload
-        );
+        let observed = wire_reply_payload(udp_reply.packet(), client, target);
+        assert_eq!(observed, payload);
         assert!(receive(&mut driver, client, target, path, payload));
         let (length, _) = upstream.recv_from(&mut bytes).await.unwrap();
         assert_eq!(&bytes[..length], payload);
@@ -963,10 +972,8 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             17
         ));
         let question = honk_dns::wire::parse_dns_question(&query);
-        assert_eq!(
-            honk_dns::wire::parse_dns_question(&bytes[..length]),
-            question
-        );
+        let observed = honk_dns::wire::parse_dns_question(&bytes[..length]);
+        assert_eq!(observed, question);
         let mut response = bytes[..length].to_vec();
         response[2..4].copy_from_slice(&[0x81, 0x80]);
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -982,8 +989,9 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         assert_ne!(received[2] & 0x80, 0);
         assert_eq!(received[3] & 0x0f, 0);
         assert_eq!(honk_dns::wire::parse_dns_question(received), question);
+        let observed = honk_dns::wire::extract_ips_from_dns_response(received);
         assert_eq!(
-            honk_dns::wire::extract_ips_from_dns_response(received),
+            observed,
             vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
         );
         let filters =
@@ -1046,46 +1054,18 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
             .unwrap();
         let source = "192.0.2.10:41000".parse().unwrap();
         let destination = "198.51.100.53:53".parse().unwrap();
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 0, b"first"),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &scope, source, destination, 0, b"first");
         assert_eq!(alpha.seen.recv().await.unwrap(), b"first");
         reply(&scope, source, destination, b"first").await;
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 46, b"wrong-owner"),
-                Instant::now(),
-            )
-            .unwrap();
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 0, b"same-owner"),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &scope, source, destination, 46, b"wrong-owner");
+        inject(&endpoints, &scope, source, destination, 0, b"same-owner");
         assert_eq!(alpha.seen.recv().await.unwrap(), b"same-owner");
         reply(&scope, source, destination, b"same-owner").await;
         let counts = stats.udp_snapshot();
-        assert_eq!(
-            (counts.endpoint_hits, counts.endpoint_misses),
-            (1, 1),
-            "raw :53 first lookup; mismatched route is neutral"
-        );
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (1, 1));
         let ordinary: SocketAddr = "198.51.100.53:5353".parse().unwrap();
         for data in [b"cold".as_slice(), b"warm"] {
-            endpoints
-                .receive(
-                    scope.scope(),
-                    &packet(source, ordinary, 0, data),
-                    Instant::now(),
-                )
-                .unwrap();
+            inject(&endpoints, &scope, source, ordinary, 0, data);
             reply(&scope, source, ordinary, data).await;
         }
         let counts = stats.udp_snapshot();
@@ -1183,29 +1163,11 @@ async fn nonfinal_raw_udp53_keeps_sniffing_but_cannot_alias_a_must_route() {
         let source = "192.0.2.10:41000".parse().unwrap();
         let destination = "198.51.100.53:53".parse().unwrap();
         let initial = crate::control::quic::test_utils::rfc9001_client_initial();
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 0, &initial),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &scope, source, destination, 0, &initial);
         assert_eq!(beta.seen.recv().await.unwrap(), initial);
         reply(&scope, source, destination, &initial).await;
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 46, b"must-alpha"),
-                Instant::now(),
-            )
-            .unwrap();
-        endpoints
-            .receive(
-                scope.scope(),
-                &packet(source, destination, 0, b"still-beta"),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &scope, source, destination, 46, b"must-alpha");
+        inject(&endpoints, &scope, source, destination, 0, b"still-beta");
         assert_eq!(beta.seen.recv().await.unwrap(), b"still-beta");
         reply(&scope, source, destination, b"still-beta").await;
         endpoints.shutdown().await.unwrap();
@@ -1276,10 +1238,8 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
         }).await.expect("query must reach the upstream or release its actual source owner");
         let work = budget.used().saturating_sub(initial);
         let answer = if let Some((n, peer)) = result {
-            assert_eq!(
-                honk_dns::wire::parse_dns_question(&response[..n]),
-                Some(("a.com".into(), 1))
-            );
+            let observed = honk_dns::wire::parse_dns_question(&response[..n]);
+            assert_eq!(observed, Some(("a.com".into(), 1)));
             response[2..4].copy_from_slice(&[0x81, 0x80]);
             response[6..8].copy_from_slice(&1u16.to_be_bytes());
             let rr = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99];
@@ -1486,10 +1446,8 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(stats.udp_snapshot().slow_permit_accepted, 1);
                 assert_eq!(drain.active_count(), 1);
                 assert!(endpoints.retains_source(scope.scope(), source.ip()));
-                assert_eq!(
-                    honk_dns::wire::parse_dns_question(&response[..length]),
-                    Some(("a.com".to_owned(), 1)),
-                );
+                let observed = honk_dns::wire::parse_dns_question(&response[..length]);
+                assert_eq!(observed, Some(("a.com".to_owned(), 1)));
                 response[2] = 0x81;
                 response[3] = 0x80;
                 response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -1502,10 +1460,8 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(&received[..2], &query[..2]);
                 assert_ne!(received[2] & 0x80, 0);
                 assert_eq!(received[3] & 0x0f, 0);
-                assert_eq!(
-                    honk_dns::wire::parse_dns_question(&received),
-                    Some(("a.com".to_owned(), 1))
-                );
+                let observed = honk_dns::wire::parse_dns_question(&received);
+                assert_eq!(observed, Some(("a.com".to_owned(), 1)));
                 assert_eq!(
                     honk_dns::wire::extract_ips_from_dns_response(&received),
                     vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
@@ -1557,10 +1513,8 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                     "controller" | "must" | "runtime_capacity" | "pname_raw" | "missing_pname_controller"
                 ))
             );
-            assert_eq!(
-                stats.udp_snapshot().slow_permit_rejected,
-                u64::from(disposition == "quota")
-            );
+            let observed = stats.udp_snapshot().slow_permit_rejected;
+            assert_eq!(observed, u64::from(disposition == "quota"));
             let counts = stats.udp_snapshot();
             assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (0, u64::from(matches!(disposition, "must" | "pname_raw"))));
             drop(held_queries);
@@ -1780,13 +1734,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             .await
             .unwrap();
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
-        endpoints
-            .receive(
-                learned.scope(),
-                &packet(source, destination, 0, b"before-dns"),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &learned, source, destination, 0, b"before-dns");
         let mut received = [0; 1024];
         let (length, sender) = recv(&mut received).await;
         assert_eq!(&received[10..length], b"before-dns");
@@ -1798,13 +1746,14 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         let sentinel = std::net::IpAddr::from([198, 51, 100, 2]);
         let mut wan_query = query.clone();
         wan_query[13] = b'w';
-        endpoints
-            .receive(
-                unrelated.scope(),
-                &packet(source, dns_destination, 0, &wan_query),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(
+            &endpoints,
+            &unrelated,
+            source,
+            dns_destination,
+            0,
+            &wan_query,
+        );
         let (n, sender) = dns.recv_from(&mut received).await.unwrap();
         received[2..4].copy_from_slice(&[0x81, 0x80]);
         received[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -1813,12 +1762,10 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         dns.send_to(&received[..n + rr.len()], sender)
             .await
             .unwrap();
-        assert_eq!(
-            honk_dns::wire::extract_ips_from_dns_response(
-                &reply_payload(&unrelated, source, dns_destination).await
-            ),
-            [sentinel]
+        let observed = honk_dns::wire::extract_ips_from_dns_response(
+            &reply_payload(&unrelated, source, dns_destination).await,
         );
+        assert_eq!(observed, [sentinel]);
         assert!(
             !projection
                 .project(&current)
@@ -1827,18 +1774,10 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             "physical WAN DNS created a routing fact"
         );
         assert!(bank.live_fact(sentinel).is_none());
-        endpoints
-            .receive(
-                learned.scope(),
-                &packet(source, dns_destination, 0, &query),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &learned, source, dns_destination, 0, &query);
         let (length, sender) = dns.recv_from(&mut received).await.unwrap();
-        assert_eq!(
-            honk_dns::wire::parse_dns_question(&received[..length]),
-            Some(("a.com".to_owned(), 1)),
-        );
+        let observed = honk_dns::wire::parse_dns_question(&received[..length]);
+        assert_eq!(observed, Some(("a.com".to_owned(), 1)));
         received[2] = 0x81;
         received[3] = 0x80;
         received[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -1849,10 +1788,8 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             .unwrap();
         let response = reply_payload(&learned, source, dns_destination).await;
         assert_eq!(&response[..2], &query[..2]);
-        assert_eq!(
-            honk_dns::wire::extract_ips_from_dns_response(&response),
-            vec![destination.ip()],
-        );
+        let observed = honk_dns::wire::extract_ips_from_dns_response(&response);
+        assert_eq!(observed, vec![destination.ip()]);
 
         let fresh = SocketAddr::new(source.ip(), source.port() + 1);
         let ordered = SocketAddr::new(source.ip(), source.port() + 2);
@@ -1862,22 +1799,12 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             (&unrelated, fresh, 0, b"other-scope".as_slice()),
             (&learned, ordered, 46, b"ordered-direct".as_slice()),
         ] {
-            endpoints
-                .receive(
-                    scope.scope(),
-                    &packet(client, destination, dscp, payload),
-                    Instant::now(),
-                )
-                .unwrap();
+            inject(&endpoints, scope, client, destination, dscp, payload);
         }
         let mut delivered = Vec::new();
         for _ in 0..3 {
             let (length, sender) = recv(&mut received).await;
-            assert_ne!(
-                &received[10..length],
-                b"must-block",
-                "a learned DNS domain must select Block instead of the fallback peer",
-            );
+            assert_ne!(&received[10..length], b"must-block");
             delivered.push((received[..length].to_vec(), sender));
         }
         delivered.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1896,34 +1823,17 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
                 .is_err(),
             "the blocked numeric datagram must not arrive after the positive controls",
         );
-        endpoints
-            .receive(
-                unrelated.scope(),
-                &packet(source, dns_destination, 0, &query),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(&endpoints, &unrelated, source, dns_destination, 0, &query);
         let cached = reply_payload(&unrelated, source, dns_destination).await;
-        assert_eq!(
-            honk_dns::wire::extract_ips_from_dns_response(&cached),
-            vec![destination.ip()]
-        );
-        assert!(
-            dns.try_recv_from(&mut received).is_err(),
-            "WAN answers a real cache hit without learning"
-        );
+        let observed = honk_dns::wire::extract_ips_from_dns_response(&cached);
+        assert_eq!(observed, vec![destination.ip()]);
+        assert!(dns.try_recv_from(&mut received).is_err());
         let cached_fresh = SocketAddr::new(source.ip(), source.port() + 3);
         for (client, payload) in [
             (cached_fresh, b"wan-direct".as_slice()),
             (fresh, b"retained-after-cache".as_slice()),
         ] {
-            endpoints
-                .receive(
-                    unrelated.scope(),
-                    &packet(client, destination, 0, payload),
-                    Instant::now(),
-                )
-                .unwrap();
+            inject(&endpoints, &unrelated, client, destination, 0, payload);
         }
         let mut delivered = Vec::new();
         for _ in 0..2 {
@@ -1942,13 +1852,14 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         bank.renew(shard, bank.ticket_for_shard(shard).unwrap())
             .unwrap();
         let fresh = SocketAddr::new(source.ip(), source.port() + 4);
-        endpoints
-            .receive(
-                unrelated.scope(),
-                &packet(fresh, destination, 0, b"no-hot-fill"),
-                Instant::now(),
-            )
-            .unwrap();
+        inject(
+            &endpoints,
+            &unrelated,
+            fresh,
+            destination,
+            0,
+            b"no-hot-fill",
+        );
         let (n, _) = recv(&mut received).await;
         assert_eq!(&received[10..n], b"no-hot-fill");
         assert!(!bank.has_fills());
@@ -2068,10 +1979,7 @@ async fn fragmented_packet_udp_reaches_real_outbound_and_returns_every_byte() {
             let result = endpoints
                 .receive_with_source(scope.scope(), &packet, now, false, |_, _| true)
                 .unwrap();
-            assert!(
-                !result.qualified_rx,
-                "incomplete fragments and a new initializer never qualify"
-            );
+            assert!(!result.qualified_rx);
         }
         let mut received = [0; 8192];
         let (length, peer) = upstream.recv_from(&mut received).await.unwrap();
@@ -2109,10 +2017,7 @@ async fn fragmented_packet_udp_reaches_real_outbound_and_returns_every_byte() {
                 .unwrap();
             let complete = index + 1 == fragments.len();
             assert_eq!(result.source.is_some(), complete);
-            assert_eq!(
-                result.qualified_rx, complete,
-                "only Ready-owned completion qualifies"
-            );
+            assert_eq!(result.qualified_rx, complete);
         }
         let (length, _) = upstream.recv_from(&mut received).await.unwrap();
         assert_eq!(&received[..length], body);
@@ -2191,20 +2096,14 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
                 |_, _| true,
             )
             .unwrap();
-        assert!(
-            endpoints.retains(scope.scope(), source, destination, 17),
-            "ordinary UDP owns execution before any async dispatch"
-        );
+        assert!(endpoints.retains(scope.scope(), source, destination, 17));
         assert!(!endpoints.retains(ScopeId::HOST, source, destination, 17));
         assert!(!endpoints.retains(scope.scope(), destination, source, 17));
         let mut bytes = [0; 32];
         let (length, _) = upstream.recv_from(&mut bytes).await.unwrap();
         assert_eq!(&bytes[..length], b"admitted");
         endpoints.shutdown().await.unwrap();
-        assert!(
-            !endpoints.retains(scope.scope(), source, destination, 17),
-            "joined retirement releases tuple ownership"
-        );
+        assert!(!endpoints.retains(scope.scope(), source, destination, 17));
         owner.await.unwrap().unwrap();
     })
     .await
@@ -2377,7 +2276,7 @@ pub(in crate::control) mod unreachable {
     use crate::control::netstack::OutputLease;
     use honk_outbound::util::{ProtectPolicy, SocketProtector};
     use std::cell::RefCell;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Waker};
 
     // Only substitute a send to this test's loopback peer. Keep the real selector,
     // protected socket, executor, queue admission, settlement and output ledger.
@@ -2425,6 +2324,7 @@ pub(in crate::control) mod unreachable {
         }
     }
     struct Fixture {
+        poll: honk_io::epoll::Poller,
         ep: PacketEndpoints,
         owner: PacketEndpointOwner,
         scope: PacketScope,
@@ -2484,15 +2384,14 @@ pub(in crate::control) mod unreachable {
             };
             let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
                 &mut Some(plane),
+                &mut None,
                 (scope.clone(), owner),
                 (8, idle),
                 Arc::from([]),
             )
             .await
             .unwrap();
-            PacketDriver::prepare_bare_tun_direct(&mut drivers, &budget)
-                .unwrap()
-                .unwrap();
+            let poll = drivers[0].bind_bare(&budget);
             owner.bare_ready().await.unwrap();
             ep.capture_ready().unwrap();
             let src = if v6 {
@@ -2513,6 +2412,7 @@ pub(in crate::control) mod unreachable {
             Self {
                 ep,
                 owner,
+                poll,
                 scope,
                 driver: drivers.pop().unwrap(),
                 budget,
@@ -2545,28 +2445,21 @@ pub(in crate::control) mod unreachable {
             }
             pkt
         }
-        fn receive(&self, bytes: &[u8]) {
+        fn receive(&mut self, bytes: &[u8]) {
             let mut pump = bytes.to_vec();
             self.ep
-                .receive(self.scope.scope(), &pump, Instant::now())
+                .receive_local_tun_on(&mut self.driver, &pump, RxMeta::VERIFY, Instant::now())
                 .unwrap();
             pump.fill(0xaa);
         }
         fn turn(&mut self) {
             let mut cx = Context::from_waker(Waker::noop());
-            self.driver
-                .service_tun_direct(&mut cx, Instant::now())
-                .unwrap();
-            self.driver.service(&mut cx, Instant::now());
+            self.driver.poll_worker(&self.poll, &mut cx, Instant::now());
         }
-        fn output(&self) -> Option<OutputLease> {
-            match self
-                .scope
-                .poll_output(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Ready(out) => out,
-                Poll::Pending => None,
-            }
+        fn output(&mut self) -> Option<OutputLease> {
+            self.turn();
+            self.driver
+                .take_output(&mut Context::from_waker(Waker::noop()))
         }
         async fn sent(&mut self, count: usize) {
             while probe(|p| p.calls.len()) < count {
@@ -2586,7 +2479,7 @@ pub(in crate::control) mod unreachable {
             }
             self.turn();
         }
-        fn check(&self, original: &[u8]) {
+        fn check(&mut self, original: &[u8]) {
             let output = self
                 .output()
                 .expect("missing ICMP for failed direct UDP head");
@@ -2620,7 +2513,6 @@ pub(in crate::control) mod unreachable {
             assert!(self.output().is_none(), "unexpected ICMP output");
             PROBE.take();
             self.ep.close();
-            self.driver.close_tun_direct();
             let mut join = std::pin::pin!(self.owner.run());
             std::future::poll_fn(|cx| {
                 self.driver.service(cx, Instant::now());
@@ -2628,7 +2520,7 @@ pub(in crate::control) mod unreachable {
             })
             .await
             .unwrap();
-            drop((self.ep, self.scope, self.driver, self.published));
+            drop((self.ep, self.scope, self.driver, self.published, self.poll));
             assert_eq!(self.budget.used(), 0);
         }
     }
@@ -2778,10 +2670,7 @@ pub(in crate::control) mod unreachable {
                     }
                 );
                 assert!(probe(|p| p.registered.is_some()));
-                assert!(
-                    f.output().is_none(),
-                    "Group selecting Direct must not emit ICMP"
-                );
+                assert!(f.output().is_none());
                 f.finish().await;
             }
             // Fragmented or GSO-split packets without an original frame must not emit ICMP.
@@ -2798,13 +2687,11 @@ pub(in crate::control) mod unreachable {
                             }),
                             ..RxMeta::VERIFY
                         };
-                        f.ep.receive_with_meta_source(
-                            f.scope.scope(),
+                        f.ep.receive_local_tun_on(
+                            &mut f.driver,
                             &packet(f.src, f.dst, 0, &data),
                             meta,
                             Instant::now(),
-                            false,
-                            |_, _| true,
                         )
                         .unwrap();
                     } else {
@@ -3109,10 +2996,8 @@ pub(in crate::control) mod unreachable {
             f.receive(&f.packet(&query, 1));
             let mut response = [0; 1024];
             let (n, peer) = f.server.recv_from(&mut response).await.unwrap();
-            assert_eq!(
-                honk_dns::wire::parse_dns_question(&response[..n]),
-                Some(("a.com".to_owned(), 1))
-            );
+            let observed = honk_dns::wire::parse_dns_question(&response[..n]);
+            assert_eq!(observed, Some(("a.com".to_owned(), 1)));
             response[2] = 0x81;
             response[3] = 0x80;
             f.server.send_to(&response[..n], peer).await.unwrap();
@@ -3170,7 +3055,7 @@ pub(in crate::control) mod unreachable {
                     honk_outbound::util::current_network_epoch(),
                     original,
                     honk_netstack::UdpRefuse::HostUnreachable,
-                    || true,
+                    &f.ep.shared.shutdown,
                 )
             };
             refuse(&special, f.scope.scope(), f.scope.binding());
@@ -3182,10 +3067,8 @@ pub(in crate::control) mod unreachable {
             f.receive(&f.packet(b"tail", 2));
             f.sent(1).await;
             f.settled().await;
-            assert_eq!(
-                probe(|p| p.calls.clone()),
-                [("queue_direct", b"head".to_vec())]
-            );
+            let actual = probe(|p| p.calls.clone());
+            assert_eq!(actual, [("queue_direct", b"head".to_vec())]);
             assert_eq!(probe(|p| p.offered), 2);
             f.check(&pkt);
             f.finish().await;
@@ -3210,15 +3093,208 @@ pub(in crate::control) mod unreachable {
                 let n = f.server.recv(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], expected);
             }
-            assert_eq!(
-                f.server.try_recv(&mut buf).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
+            let kind = f.server.try_recv(&mut buf).unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::WouldBlock);
             let stats = f.ep.shared.stats.snapshot();
             assert_eq!((stats["direct"].tx_bytes, stats["direct"].rx_bytes), (8, 0));
             f.finish().await;
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod plain {
+    use super::*;
+    use crate::control::netstack::capture_tun_realm;
+    use honk_io::epoll::Poller;
+    use honk_netstack::{CongestionControl, Csum, GsoKind, GsoRx, TxCaps};
+
+    struct Plain {
+        ep: PacketEndpoints,
+        ingress: PacketEndpoints,
+        owner: PacketEndpointOwner,
+        driver: PacketDriver,
+        cold: mpsc::Receiver<QueuedInitializer>,
+        dns: mpsc::Receiver<Work>,
+        _floor: Option<MemoryReservation>,
+        _poller: Poller,
+        _health: TcpListener,
+    }
+
+    impl Plain {
+        async fn new() -> Self {
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, owners) = capture_tun_realm(
+                1280,
+                1,
+                TxCaps {
+                    uso4: true,
+                    ..TxCaps::NONE
+                },
+                CongestionControl::Cubic,
+                &budget,
+            )
+            .unwrap();
+            let gate = Arc::new(AtomicBool::new(false));
+            realm.install_admission_fence(gate.clone()).unwrap();
+            let (plane, health) = local_plane().await;
+            let id = realm.scope();
+            let (ep, mut owner, mut drivers) =
+                PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, id)
+                    .await
+                    .unwrap();
+            let mut driver = drivers.pop().unwrap();
+            let floor = Some(driver.make_local_tun(1).unwrap());
+            let poll = Poller::new(&budget, 1).unwrap();
+            driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
+            service_until_ready(&mut driver, &mut owner).await;
+            gate.store(true, Ordering::Release);
+            ep.capture_ready().unwrap();
+            let (initializers, cold) = mpsc::channel(4);
+            let (sender, dns) = mpsc::channel(4);
+            let ingress = PacketEndpoints {
+                shared: ep.shared.clone(),
+                sender,
+                initializers,
+            };
+            Self {
+                ep,
+                ingress,
+                owner,
+                driver,
+                cold,
+                dns,
+                _floor: floor,
+                _poller: poll,
+                _health: health,
+            }
+        }
+
+        fn split(&mut self, src: SocketAddr, dst: SocketAddr) -> PacketReceive {
+            let mut bytes = packet(src, dst, 0, b"abcDEFx");
+            bytes[26..28].fill(0);
+            let meta = RxMeta {
+                csum: Csum::Partial {
+                    start: 20,
+                    offset: 6,
+                },
+                gso: Some(GsoRx {
+                    kind: GsoKind::UdpL4,
+                    size: 3,
+                }),
+            };
+            let now = Instant::now();
+            let (rx, received, mut work) = self
+                .driver
+                .receive_tun_local(&bytes, meta, now, now)
+                .unwrap();
+            assert!(matches!(rx, Rx::TransparentSplit { .. }));
+            assert!(work.is_none(), "standalone split took an eager source hold");
+            self.ingress
+                .dispatch_received::<true>(
+                    self.driver.owner_scope(),
+                    &bytes,
+                    rx,
+                    received,
+                    &mut work,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        }
+
+        async fn finish(mut self) {
+            let budget = self.driver.owner_scope().budget();
+            self.ep.close();
+            let join = poll_fn(|cx| self.owner.poll_join_plane(cx));
+            let (_, result) =
+                tokio::time::timeout(Duration::from_secs(5), drive_close(&mut self.driver, join))
+                    .await
+                    .unwrap();
+            result.unwrap();
+            drop(self);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_plain_hits_borrow_but_dns_and_miss_hold() {
+        let mut f = Plain::new().await;
+        let scope = f.driver.owner_scope().clone();
+        let src: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let [dst, dns] = ["198.51.100.1:443", "198.51.100.53:53"].map(|s| s.parse().unwrap());
+        assert!(f.split(src, dst).taken_over);
+        let mut lease = f.cold.try_recv().unwrap().lease;
+        assert_eq!(lease.packet_source().unwrap().plain_client(), Some(src));
+        assert_eq!(&*lease.first_payload(), b"abc");
+        let mut queue = lease.take_queue_receiver().unwrap();
+        assert_eq!(queue.try_recv().unwrap().payload(), b"DEF");
+        assert_eq!(queue.try_recv().unwrap().payload(), b"x");
+        let mut endpoint = loopback_endpoint(dst).await;
+        endpoint
+            .bind_packet_source(lease.packet_source().cloned())
+            .unwrap();
+        assert!(lease.commit_ready(Arc::new(endpoint)));
+        drop(lease);
+        assert!(scope.retains_source(src.ip()));
+        let now = Instant::now();
+        let body = packet(src, dst, 0, b"hot");
+        let (rx, received, mut work) = f
+            .driver
+            .receive_tun_local(&body, RxMeta::VERIFY, now, now)
+            .unwrap();
+        assert!(work.is_none(), "Ready hit acquired SourceWork");
+        let report = f
+            .ingress
+            .dispatch_received::<true>(&scope, &body, rx, received, &mut work, None, None, None)
+            .unwrap();
+        assert!(report.qualified_rx && report.taken_over);
+        assert_eq!(queue.try_recv().unwrap().payload(), b"hot");
+        assert!(f.split(src, dst).qualified_rx);
+        let parts = [b"abc".as_slice(), b"DEF", b"x"];
+        for part in parts {
+            assert_eq!(queue.try_recv().unwrap().payload(), part);
+        }
+        assert!(f.cold.is_empty());
+        let client: SocketAddr = "192.0.2.11:41111".parse().unwrap();
+        assert!(f.split(client, dns).taken_over);
+        for part in parts {
+            assert!(scope.retains_source(client.ip()));
+            let Work::Udp(d) = f.dns.try_recv().unwrap() else {
+                panic!("not DNS")
+            };
+            assert_eq!(d.source_work.plain_client(), Some(client));
+            assert_eq!(&*d.bytes, part);
+        }
+        assert!(!scope.retains_source(client.ip()));
+
+        let cold = "198.51.100.2:443".parse().unwrap();
+        let mut send = |target, bytes: &[u8]| {
+            f.ingress
+                .receive_local_tun_on(
+                    &mut f.driver,
+                    &packet(src, target, 0, bytes),
+                    RxMeta::VERIFY,
+                    Instant::now(),
+                )
+                .unwrap()
+        };
+        // Pause at the custody unlock, before closing replies or waking the worker.
+        scope.begin_local_shutdown_for_test();
+        assert!(scope.local_source_work(src).unwrap().is_none());
+        assert!(!send(cold, b"cold").taken_over);
+        assert!(!send(dns, b"dns").taken_over);
+        assert!(f.cold.is_empty() && f.dns.is_empty());
+        let hot = send(dst, b"after-parked-close");
+        assert!(
+            !hot.qualified_rx && !hot.taken_over && queue.is_empty(),
+            "Ready admission bypassed parked.closing: {hot:?}"
+        );
+        scope.shutdown(false);
+        drop((queue, scope));
+        f.finish().await;
     }
 }

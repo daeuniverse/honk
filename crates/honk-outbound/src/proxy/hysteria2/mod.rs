@@ -58,10 +58,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::{
-    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
-    UDP_SESSION_QUEUE_CAP,
-};
+use crate::quic::defrag::{Defragmenter, ReceiveMutex, install_or_spawn, open_session};
 use crate::quic::{
     QuicClient, QuicConnState, QuicConnection, QuicSendStream, TrackedState, now_secs,
 };
@@ -102,7 +99,11 @@ pub(crate) fn test_hop_filter(ports: Vec<u16>) -> Box<dyn crate::quic::UdpFilter
     ))
 }
 
-type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, mpsc::Sender<UdpInbound>>>>;
+use crate::quic::{
+    bridge::{Codec, LocalBudget, LocalDatagramPort, Writer},
+    defrag::{Session, SessionSlot, remove},
+};
+type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, SessionSlot<UdpInbound>>>>;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
@@ -154,40 +155,19 @@ impl Hy2ConnState {
         if !udp_disabled {
             // Inbound QUIC datagrams demultiplexed by session id
             // (`client_packet.go:5-19`).
-            let recv_conn = conn.clone();
-            let recv_sessions = Arc::clone(&sessions);
-            let recv_health = Arc::clone(&path_health);
-            let _ = crate::runtime::spawn_owned(async move {
-                let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
-                let mut addr_cache = AddrCache::default();
-                let mut dispatch = SessionDispatch::default();
-                while recv_conn
-                    .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
-                    .await
-                    .is_ok()
-                {
-                    for data in batch.drain(..) {
-                        let Some(msg) = decode_udp_message_cached(data, Some(&mut addr_cache))
-                        else {
-                            continue;
-                        };
-                        let session_id = msg.session_id;
-                        match dispatch.dispatch(&recv_sessions, session_id, msg) {
-                            DispatchOutcome::Delivered => (),
-                            DispatchOutcome::DroppedFull => recv_health.record_session_rx_drop(),
-                            DispatchOutcome::UnknownSession => debug!(
-                                session_id,
-                                "Hysteria2 UDP: datagram for unknown session dropped"
-                            ),
-                        }
-                    }
-                }
-                // Connection died: drop all session senders so bridges end.
-                dispatch.clear();
-                recv_sessions.lock().clear();
-            });
-        }
-        if !udp_disabled {
+            let mut addr_cache = AddrCache::default();
+            install_or_spawn(
+                &conn,
+                sessions,
+                path_health.clone(),
+                move |data| decode_udp_message_cached(data, Some(&mut addr_cache)),
+                |session_id| {
+                    debug!(
+                        session_id,
+                        "Hysteria2 UDP: datagram for unknown session dropped"
+                    )
+                },
+            );
             crate::quic::spawn_quic_path_watchdog(conn, path_health);
         }
         crate::quic::spawn_conn_reaper(
@@ -201,8 +181,11 @@ impl Hy2ConnState {
         state
     }
 
-    fn alloc_session(&self) -> u32 {
-        self.next_session.fetch_add(1, Ordering::Relaxed)
+    fn open_udp(&self, id: u32) -> anyhow::Result<Session<UdpInbound>> {
+        let rx = open_session(&self.conn, &self.sessions, id)
+            .map_err(|e| self.path_health.carrier_fault.classify_error(e.into()))?;
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Ok(rx)
     }
 }
 
@@ -426,25 +409,6 @@ struct Hy2Client {
     tx_bytes_per_second: u64,
 }
 
-#[async_trait]
-impl crate::runtime::QuicRuntimeClient for Hy2Client {
-    fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
-    async fn enable_metrics(&self, quality: Arc<TransportQuality>) {
-        self.quic.enable_metrics(quality).await;
-    }
-
-    async fn force_close(&self) {
-        self.quic.force_close().await;
-    }
-
-    async fn release_warm(&self) {
-        self.quic.release_cached().await;
-    }
-}
-
 impl Hy2Client {
     fn connection(
         &self,
@@ -561,7 +525,7 @@ impl Hysteria2Handler {
     async fn build_client(
         &self,
         node: &Node,
-        slot: Option<&crate::runtime::QuicRuntime>,
+        slot: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> anyhow::Result<Arc<Hy2Client>> {
         let hy2 = node.hysteria2().unwrap();
         let obfs = hy2.obfs.as_deref().filter(|s| !s.is_empty());
@@ -620,16 +584,6 @@ impl Hysteria2Handler {
             rx_bytes_per_second: bytes_per_second(hy2.down_mbps),
             tx_bytes_per_second: bytes_per_second(hy2.up_mbps),
         }))
-    }
-
-    async fn client_for_runtime(
-        &self,
-        runtime: &crate::runtime::NodeRuntime,
-    ) -> anyhow::Result<Arc<Hy2Client>> {
-        let slot = runtime.quic()?;
-        runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
-            .await
     }
 }
 
@@ -690,77 +644,41 @@ impl Hysteria2Handler {
         connect_timeout: Duration,
         observe_request: bool,
     ) -> anyhow::Result<Arc<Hy2UdpTransport>> {
-        let (conn, state) = client.connection(connect_timeout).await?;
-        if state.udp_disabled {
-            anyhow::bail!("Hysteria2: UDP disabled by server");
-        }
-        conn.max_datagram_size()
-            .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
+        let (state, session_id) = loop {
+            let (conn, state) = client.connection(connect_timeout).await?;
+            if state.udp_disabled {
+                anyhow::bail!("Hysteria2: UDP disabled by server");
+            }
+            conn.max_datagram_size()
+                .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
+            if let Ok(id) =
+                state
+                    .next_session
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            {
+                break (state, id);
+            }
+            client.quic.invalidate(&conn).await;
+        };
         state.touch();
-        let session_id = state.alloc_session();
         let addr = target_string(target, target_domain);
         if addr.len() as u64 > MAX_ADDRESS_LENGTH {
             anyhow::bail!("Hysteria2: target address too long");
         }
-        let (tx, rx) = mpsc::channel::<UdpInbound>(UDP_SESSION_QUEUE_CAP);
-        state.sessions.lock().insert(session_id, tx);
-        state.open.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(Hy2UdpTransport {
+        let session = state.open_udp(session_id)?;
+        Ok(Hy2UdpTransport::session(
             state,
             session_id,
-            packet_id: AtomicU16::new(0),
-            rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
-            backlog: AtomicBool::new(false),
-            addr,
-            target_domain_len: target_domain.map(str::len),
-            reply_ports: Default::default(),
+            session,
             target,
-            request_observer: observe_request
-                .then(crate::runtime::flow_observation::target_observer)
-                .flatten(),
-        }))
+            observe_request,
+            addr,
+            target_domain.map(str::len),
+        ))
     }
 }
 
-super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport);
-
-#[async_trait]
-impl TcpOutbound for Hysteria2Handler {
-    async fn dial(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.build_client(node, None).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        let client = self.client_for_runtime(&runtime).await?;
-        self.dial_via_client(client, target, target_domain, connect_timeout)
-            .await
-    }
-
-    async fn dial_with_tcp(
-        &self,
-        _node: &Node,
-        _target: SocketAddr,
-        _target_domain: Option<&str>,
-        _tcp: tokio::net::TcpStream,
-        _connect_timeout: Duration,
-    ) -> anyhow::Result<ProxyStream> {
-        anyhow::bail!("Hysteria2 runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
+super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport, Hy2Client, "Hysteria2");
 
 #[async_trait]
 impl ProbeableOutbound for Hysteria2Handler {

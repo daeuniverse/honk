@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    Config, CongestionControl, ExcludeSet, FlowId, MemoryBudget, Mode, Refuse, Rx, Stack, TcpState,
-    UdpError, UdpRefuse,
+    Config, CongestionControl, ExcludeSet, FlowId, Mode, Refuse, Rx, Stack, TcpState, UdpError,
+    UdpRefuse,
 };
+use honk_quota::MemoryBudget;
 
 #[path = "alloc_free/accounted.rs"]
 mod accounted;

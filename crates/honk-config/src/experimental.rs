@@ -100,7 +100,8 @@ impl CacheFileConfig {
     }
 }
 
-/// Independent, opt-in native HTTP API. All settings require a restart.
+/// Independent, opt-in native HTTP API. All settings require a restart, except
+/// the geodata download URLs and route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NativeApiConfig {
@@ -155,6 +156,18 @@ impl NativeApiConfig {
     /// A bearer secret or password login protects the listener: administration may be enabled.
     pub fn credentialed(&self) -> bool {
         !self.secret.is_empty() || self.password_auth
+    }
+
+    /// Whether `other` differs at most in the geodata download URLs and route,
+    /// which a reload applies.
+    pub fn same_startup_settings(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                geosite_download_url: self.geosite_download_url.clone(),
+                geoip_download_url: self.geoip_download_url.clone(),
+                geodata_download_detour: self.geodata_download_detour.clone(),
+                ..other.clone()
+            }
     }
 
     pub(crate) fn validate_detailed(

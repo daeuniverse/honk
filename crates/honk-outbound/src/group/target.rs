@@ -110,40 +110,16 @@ impl OwnedTarget {
         outcome: super::ScoreOutcome,
         cause: &(dyn std::error::Error + 'static),
     ) -> super::ScoreOutcome {
-        use super::ScoreOutcome;
-        use crate::proxy::DialFailureScope;
-
         if !self.uses_route_evidence() && self.node.chain_hops().is_none() {
             return outcome;
         }
-        if matches!(
+        crate::fault::score_dial_failure(
             outcome,
-            ScoreOutcome::Cancelled | ScoreOutcome::Shutdown | ScoreOutcome::Rejected
-        ) {
-            return outcome;
-        }
-        let scope = crate::proxy::dial_failure_scope(cause);
-        match scope {
-            DialFailureScope::Target => ScoreOutcome::TargetFailure,
-            DialFailureScope::Hop(i) | DialFailureScope::Prefix(i)
-                if self.route().is_some_and(|route| i < route.leaf_hops()) =>
-            {
-                outcome
-            }
-            DialFailureScope::LocalRejection => ScoreOutcome::Rejected,
-            DialFailureScope::Hop(0) if self.collapse == ExitCollapse::Member => outcome,
-            DialFailureScope::Unattributed
-                if self.collapse == ExitCollapse::Member && outcome.is_node_failure() =>
-            {
-                outcome
-            }
-            _ if !self.uses_route_evidence() => outcome,
-            _ => crate::FaultOrigin::RouteFault {
-                scope,
-                collapse: self.collapse,
-            }
-            .to_score_outcome(),
-        }
+            dial_failure_scope(cause),
+            self.collapse,
+            self.uses_route_evidence()
+                .then(|| self.route().map_or(0, Route::leaf_hops)),
+        )
     }
 
     /// Return a UUID only when the failure identifies its owner; a stage alone is not proof.

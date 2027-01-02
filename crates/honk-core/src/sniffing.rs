@@ -129,7 +129,7 @@ pub async fn sniff_tcp(stream: &mut (impl AsyncRead + Unpin)) -> SniffResult {
 }
 
 /// Inspect the packet stack's prefix without consuming application bytes.
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) fn sniff_packet_tcp(data: &[u8], done: bool) -> Option<SniffResult> {
     let data = &data[..data.len().min(MAX_CLIENT_HELLO_SIZE)];
     if !done && data.len() < sniff_required_len(data) {

@@ -54,7 +54,7 @@ pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) decision: RoutingDecision,
     pub(in crate::control) published: Arc<PublishedGeneration>,
     pub(in crate::control) catalog: Option<Arc<crate::observe::catalog::CatalogIdentity>>,
-    pub(in crate::control) memory: Option<honk_netstack::MemoryReservation>,
+    pub(in crate::control) memory: Option<honk_quota::MemoryReservation>,
 }
 
 impl PacketRoutingSnapshot {
@@ -188,8 +188,8 @@ impl RoutingDecision {
 
     pub(in crate::control) fn fund_packet(
         &mut self,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
-        memory: &mut Option<honk_netstack::MemoryReservation>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
+        memory: &mut Option<honk_quota::MemoryReservation>,
         fixed: usize,
     ) -> std::io::Result<()> {
         let trace = self.native_route.retained_bytes();
@@ -415,7 +415,7 @@ impl ControlPlaneHandle {
         dscp: u8,
         packet_source: Option<&crate::control::netstack::SourceWork>,
         tcp: Option<&crate::control::netstack::FlowIo>,
-        (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
+        (record_route, budget): (bool, Option<&Arc<honk_quota::MemoryBudget>>),
     ) -> anyhow::Result<PacketRoutingSnapshot> {
         let published = self.published.load();
         #[cfg(test)]
@@ -514,7 +514,7 @@ impl ControlPlaneHandle {
         dial_mode: DialMode,
         conn_info: &ConnectionInfo,
         domain_verified: bool,
-        (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
+        (record_route, budget): (bool, Option<&Arc<honk_quota::MemoryBudget>>),
     ) -> anyhow::Result<()> {
         if snapshot.final_before_sniff()
             || !Self::should_route_with_sniffed_domain(
@@ -995,7 +995,7 @@ mod packet_mac_tests {
         config.ensure_builtin_nodes();
         let plane = crate::control::tests::support::control_plane(config);
         let handle = plane.spawn_handle();
-        let budget = honk_netstack::MemoryBudget::new(CAPTURE_MEMORY);
+        let budget = honk_quota::MemoryBudget::new(CAPTURE_MEMORY);
         let (scope, owner) = capture_scope(1280, 1, 16, &budget).unwrap();
         let client: SocketAddr = "192.0.2.1:40000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.1:443".parse().unwrap();

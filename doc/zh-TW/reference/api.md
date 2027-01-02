@@ -320,7 +320,7 @@ Media type 不區分大小寫。`Content-Type` 重複或不是文字時，回傳
 
 憑證任務最多同時執行一個，放在 Tokio worker 之外執行；重疊的請求回傳 429 與 `Retry-After: 1`。HTTP 請求取消不會釋放這個名額，也不會丟棄它已經算出的憑證處理結果。發現介面只讀取一份短時持有的憑證狀態，不會去等跨越 KDF 或資料庫 I/O 的鎖。
 
-session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。每個 session 固定有效 12 小時。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
+session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。每個 session 預設有效 12 小時。[執行時設定](#原生日誌與執行時設定)的 `auth.session_lifetime_seconds` 可調整之後簽發的 session 的有效期，已簽發的 session 仍依原來的 `expires_at` 到期。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
 
 簽發新 session 時會淘汰最早的 session，重啟則結束全部 session。session 因登出、過期或被淘汰而結束時，它開啟的 `/events` 與 `/logs` flow 也隨之關閉，用戶端要重新認證後再連。
 
@@ -429,7 +429,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `253c0830afb080be8d0c39841149a4ce6dad5904ec5361b7c7b9bf010d0f35d7`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `b880e6ce9496d5b7e3552e4c52713e7a794099f3d8afb06e09a55e9eb3b2bb0d`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -699,7 +699,7 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | `configuration_unavailable` | 設定協調器未執行 |
 | `listener_secret_source` | 該來源宣告了原生或 Clash listener secret，寫入後會宣告，或條目編輯會改變其宣告 |
 | `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值，或條目編輯提交、移動、複製、測試或增加了一處該值；資料庫模式下也包括來源路徑含有該值 |
-| `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api`、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
+| `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api`（geodata 下載 URL 和出口除外）、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次寫入，或上次 reload 後的磁碟編輯，改變了宣告 listener secret 的來源；reload honk 後重試 |
 | `import_entry_changed` | `-c` 入口不是資料庫目前修訂的入口 |
 | `unsafe_path` | 儲存拒絕目標路徑 |
@@ -860,7 +860,7 @@ admission 的結果是 `{operation_id,kind,status,href}`。輪詢 `href` 回傳�
 以及解析時間戳記，再嚴格比較設定值。節點派生身分、endpoint、群組定義與訂閱抓取設定仍
 然必須一致。
 
-監聽密鑰與修訂分開儲存，通過認證的 HTTP 封存匯出可還原密鑰。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。寫入後來源會含有已儲存的憑證值時，也會被拒絕。
+監聽密鑰與修訂分開儲存，通過認證的 HTTP 封存匯出可還原密鑰。寫入不能改 listener secret、`native_api` 設定（geodata 下載 URL 和出口除外）或 `global.data_dir`，否則回傳 403。寫入後來源會含有已儲存的憑證值時，也會被拒絕。
 
 一般來源讀取與 CLI 的 `--without-secrets` 匯出都會遮蔽這兩個已儲存的值。資料庫模式下來源省略 `absolute_path` 欄位，來源路徑只是標籤，不對應任何檔案。`If-Match` 比較的是資料庫中儲存的來源位元組。
 
@@ -894,7 +894,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 已放行的探索回應在 `links.x-honk` 列出這些連結。以下路徑皆相對於 `/api/v1/x-honk`。
 
 - `GET /config/export?kind=portable`（預設）合併已接受的來源，移除監聽密鑰宣告並遮蔽受保護的副本。省略密鑰宣告時，檔案以 `# listener secrets omitted` 開頭。`kind=archive` 在檔案模式保留來源宣告，在 DB 模式還原已儲存且生效的監聽密鑰。封存檔含有生效或曾被覆寫的監聽密鑰時，需要有效的 Bearer 憑證或密碼工作階段，匿名 loopback 會收到 `403 permission_denied`。兩種格式都回傳 `text/plain; charset=utf-8`、依實際回應位元組計算的強 ETag 及 `Cache-Control: no-store`。`Content-Disposition` 附件名稱在 DB 修訂已記錄時是 `honk-r<n>.dae`，其餘情況為 `honk.dae`。
-- `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定與 `data_dir` 不變，否則回傳 403。
+- `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定（geodata 下載 URL 和出口除外）與 `data_dir` 不變，否則回傳 403。
 - `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。`parent` 是上一個生效的修訂，`restored_from` 是還原時選用的歷史修訂。清理時先預扣 `active`，再於每層 `max_revisions` 與 16 MiB 儲存 JSON 預算內優先保留已命名修訂，最後保留未命名修訂。各自的目標被清除後，對應欄位會變為 `null`；舊紀錄與一般寫入沒有還原來源。
 - `GET /config/revisions/{number}` 在該修訂的中繼資料中增加 `files:[{path,parent,sha256,content}]`。檔案的 `parent` 是父檔案從 0 開始的索引，主檔案為 `null`。回應會遮蔽監聽密鑰。`PATCH` 接受 `{"name":"備份"}` 或 `{"name":null}`。名稱長 1–128 個字元，不含控制字元。成功後回傳更新的中繼資料，修訂編號與 head 維持原值。
 - `POST /config/revisions/{n}/activate` 僅在資料庫模式且可寫時可用。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。在嵌入式 recovery 中，啟用只會把 `head` 指向修訂 `n`，不會記錄新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
@@ -963,6 +963,8 @@ honk 不接受呼叫方指定的 URL。探測用途由 `kind` 決定，不用在
 HTTP 使用設定中的檢查 URL，不跟隨重新導向。DNS 執行真實的 UDP 交換或帶長度幀的 TCP 交換。探測目標只來自已接受的設定；honk 不對目標或節點伺服器施加位址、連接埠策略。
 
 探測目標和節點伺服器名稱使用接納探測時的 DNS 設定。若這份設定無法回答（例如使用 `asis` 路由），探測使用同一份設定的 bootstrap DNS，不會改用重載後的解析器。IPv4-mapped IPv6 會正規化成 IPv4；選中的 IP 保持固定，HTTP Host 與 TLS SNI 保留設定中的名稱。探測、geodata 和共用下載都使用設定中的目標，不設位址或連接埠白名單，私網、loopback 位址和非預設連接埠也無需額外放行。
+
+代理入口指定了 ECH 查詢名稱，但接納時的 DNS 設定缺少 `ech_upstream` 時，HTTP、DNS 探測與出口 IP 檢查回報 `local_refusal`，不解析實體入口或分流下載端，也不寫入健康樣本。同批其他候選與裸 `tcp_connect` 探測不受影響。
 
 能夠寫入設定或控制訂閱內容的人，決定這些目標是什麼。provider 內容屬於可信的設定。
 
@@ -1173,6 +1175,8 @@ reload 被拒絕時保留舊的表示式。歷史 flow 保留各自 generation �
 
 抓取失敗時，`last_error.code` 為 `fetch_failed`。訂閱的下載路由暫時沒有可用節點時為 `route_unavailable`，見[訂閱參考](./subscription.md#抓取持久化與恢復)。已分類的 `fetch_failed` 錯誤會用 `details` 給出失敗階段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及選中的節點 `node` 和選中該節點的群組 `group_id`。無效 URL 或未分類的重新導向錯誤回傳 `details: null`。允許 HTTP 訂閱。即使起始位址是 HTTP，只要上一步是 HTTPS，就會在連線至下一個 HTTP 位址前拒絕降級。訂閱與重新整理作業皆回傳 `fetch_failed`，`details.stage` 為 `redirect_downgrade`；作業詳情不含 URL 或通訊端錯誤。直連下載、選中節點之前就失敗，以及解析失敗到無法保留抓取歸屬時，`node` 為 null；沒有群組歸屬，或對應的群組已經不在目錄中時，`group_id` 為 null。設定驗證拒絕發布時，例如節點與靜態節點重複，`last_error.code` 為 `publication_rejected`，診斷程式碼寫在 `details.diagnostic_code` 中，例如 `duplicate-node-id`。
 
+下載成功但無法從正文解析出可用節點時，重新整理作業失敗，`error.code` 為 `fetch_failed`，`error.details` 僅為 `{"stage":"parse_failed"}`。訂閱的 `last_error.details` 仍為 `{"stage":"parse_failed","node":null,"group_id":null}`。目前生效的節點與 `updated_at` 維持不變。`supervisor_stopped` 與 `provider_replaced` 都不會沿用上次抓取的 `parse_failed` 階段。
+
 訂閱伺服器傳回不接受的 HTTP 狀態時，`last_error.details.http_status` 和重新整理操作的 `error.details.http_status` 都提供整數狀態碼（如 403、404、503）。404 的階段是 `http_not_found`，其他遭拒的狀態對應 `http_status_rejected`。其他失敗省略 `http_status`。兩處錯誤都不含 URL、憑證或回應正文。
 
 `Provider.last_error.details.socket_error` 是選擇性的第一跳實體通訊端證據，僅存於記憶體中，重新啟動後不保留。
@@ -1221,14 +1225,17 @@ reload 被拒絕時保留舊的表示式。歷史 flow 保留各自 generation �
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
-| `geodata` | 見 [Geodata 來源與自動更新](#geodata-來源與自動更新) | 單獨儲存，不因啟用重設 |
+| `geodata` | 見 [Geodata 來源與自動更新](#geodata-來源與自動更新) | 單獨儲存，啟用時只替換設定檔中改動過的 URL 和出口 |
 | `subscriptions.auto_update` | 布林值 | `true`；儲存在狀態資料庫中，不因重啟或啟用重設 |
+| `auth.session_lifetime_seconds` | 3600–7776000（1 小時到 90 天） | 43200；儲存在狀態資料庫中，不因重啟或啟用重設 |
 
-未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。匿名請求包含 `geodata` 或 `subscriptions` 時，會在解析這些設定之前回傳 `403 permission_denied`。以下欄位在未宣告支援時會回傳 `422 unsupported_value`，包括設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，或沒有狀態資料庫與 geodata owner 時的 `geodata`。
+未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。匿名請求包含 `geodata`、`subscriptions` 或 `auth` 時，會在解析這些設定之前回傳 `403 permission_denied`。以下欄位在未宣告支援時會回傳 `422 unsupported_value`，包括設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，沒有狀態資料庫與 geodata owner 時的 `geodata`，以及非密碼模式下的 `auth`。
 
 有狀態資料庫時，`resources.runtime_settings.fields` 包含 `subscriptions.auto_update`。提交 `{"subscriptions":{"auto_update":false}}` 可暫停自動抓取，訂閱管理器仍會還原快取節點、接受手動重新整理，各訂閱的間隔會保留。有憑證但沒有狀態資料庫時，寫入會回傳 `404 capability_not_supported`。
 
-GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。持久化的 geodata 與訂閱設定分開讀取，可能已反映並行更新。
+密碼模式支援 `auth.session_lifetime_seconds`。提交 `{"auth":{"session_lifetime_seconds":2592000}}` 後，下次首次設定或登入簽發的 session 有效 30 天。重啟後設定保留，session 不保留。
+
+GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。持久化的 geodata、訂閱與 session 設定分開讀取，可能已反映並行更新。
 
 整個合併結果通過驗證後，記錄器設定由同一個 owner 原子發布，`source` 為 `runtime`。只改 geodata 或訂閱設定時，頂層 `source` 保持不變。縮容會淘汰舊記錄，並讓受影響的游標失效。
 
@@ -1236,7 +1243,7 @@ capability 宣告的是取值範圍，不是目前值：`logs.min_buffered_recor
 
 這些記錄器覆寫值不會寫進 `.dae` 或快取資料庫。每次明確的設定啟用被接受時，包括 no-op 或提交後 degraded 的啟用，都會恢復設定中的等級、啟動時的主控台與日誌檔案過濾器、初始留存上限，並把記錄模式重設成 `"auto"`。啟用被拒絕、provider 重新整理或網路重新整理時，執行時設定保留。
 
-`resources.runtime_settings.log_level_if_match` 為真時，用戶端可以還原暫時的日誌層級，不會蓋掉較新的設定。每次成功寫入 `log.level`，即使層級相同，也會回傳新的 `log.level_version` UUID。變更其他欄位不影響版本，重新啟用設定後版本為 `null`。條件式更新請將 UUID 加上雙引號作為 `If-Match`，並在 PATCH 中包含 `log.level`，不可混用 `geodata` 或 `subscriptions`。僅強標籤能比對成功；`*` 要求目前已有覆寫值。過期或弱標籤回傳 `412 stale_revision`，語法有誤或不適用的條件回傳 `400 invalid_request`。設定回應不傳送 `ETag`。
+`resources.runtime_settings.log_level_if_match` 為真時，用戶端可以還原暫時的日誌層級，不會蓋掉較新的設定。每次成功寫入 `log.level`，即使層級相同，也會回傳新的 `log.level_version` UUID。變更其他欄位不影響版本，重新啟用設定後版本為 `null`。條件式更新請將 UUID 加上雙引號作為 `If-Match`，並在 PATCH 中包含 `log.level`，不可混用 `geodata`、`subscriptions` 或 `auth`。僅強標籤能比對成功；`*` 要求目前已有覆寫值。過期或弱標籤回傳 `412 stale_revision`，語法有誤或不適用的條件回傳 `400 invalid_request`。設定回應不傳送 `ETag`。
 
 在頂層記錄欄位中，`"on"` 讓已放行的記錄器一直開著，`"off"` 強制關閉。初始的 `"auto"` 讓 flow、日誌、DNS 日誌各自依對應的獨立診斷需求決定。省略的欄位保持不變。
 
@@ -1331,7 +1338,7 @@ HTTPS 會驗證憑證。直連請求只用設定中那個數字位址的 `global
 
 ### Geodata 來源與自動更新
 
-有狀態資料庫、且 geodata owner 已初始化時，`resources.geodata.configurable_sources` 為 true，`runtime_settings.fields` 中會列出 `geodata`。capability 還會回報 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}` 與 `lifecycle: {file_values: start, overrides_persist: true}`。在 cron 排程下，`interval_hours` 讀出來就是這個預設值。`lifecycle` 說明設定檔的值只在啟動時讀取，而 API 覆寫在重啟後仍然保留。不管有沒有狀態資料庫，`checksum` 都是 `sha256sum`。啟用原生 API 時，honk 總會嘗試開啟 `<data_dir>/state/honk.db`。
+有狀態資料庫、且 geodata owner 已初始化時，`resources.geodata.configurable_sources` 為 true，`runtime_settings.fields` 中會列出 `geodata`。capability 還會回報 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}` 與 `lifecycle: {file_values: activation, overrides_persist: true}`。在 cron 排程下，`interval_hours` 讀出來就是這個預設值。`lifecycle` 說明設定檔的值何時生效：啟動時全部讀取，之後的啟用只讀取改動過的 URL 和出口。API 覆寫在重啟後仍然保留。不管有沒有狀態資料庫，`checksum` 都是 `sha256sum`。啟用原生 API 時，honk 總會嘗試開啟 `<data_dir>/state/honk.db`。
 
 資料庫模式、啟用了 `password_auth`、資料庫裡是外來的 application ID 或更新的 schema、或者資料庫被另一個 honk 實例佔用時，開啟失敗會中止啟動。其他開啟失敗時，honk 可能以無持久化的模式繼續執行。開啟成功時，設定會存在其中一張嚴格表 `geodata_settings` 中，重啟與啟用之後都保留。
 
@@ -1339,9 +1346,9 @@ HTTPS 會驗證憑證。直連請求只用設定中那個數字位址的 `global
 
 這種情況下，`GET /runtime/settings` 中會含 `geodata`：`source`、`geosite.urls`、`geoip.urls`、`auto_update`（`enabled`、`interval_hours`、`cron`）、`download`（`route`、`group_id`）與 `verify_checksum`。只有已儲存的設定生效。啟動時，honk 會把 `assets.geodata` 中設定的下載 URL、出口、`auto_update`、`cron` 或 `checksum` 寫進已儲存的設定，覆寫透過 API 改過的值。
 
-如果設定檔沒有給某個資產設定 URL，之前由設定檔寫入的清單會被刪掉，改用內建 URL；透過 API 改過的清單則保留。更新排程與 `verify_checksum` 同理：設定檔不再設定時，之前由設定檔寫入的值會被刪掉，恢復預設值；API 改過的值保留。設定檔中的下載 URL、出口、更新排程與校驗開關，都由啟動階段持有。
+如果設定檔沒有給某個資產設定 URL，之前由設定檔寫入的清單會被刪掉，改用內建 URL；透過 API 改過的清單則保留。更新排程與 `verify_checksum` 同理：設定檔不再設定時，之前由設定檔寫入的值會被刪掉，恢復預設值；API 改過的值保留。
 
-reload 如果改變這些生效值，會因為需要重啟而被拒絕；因此其他啟用不會動到已儲存的設定，透過 API 改過的 URL 會保留到下次啟動。
+reload 對每個下載 URL 和出口也按這個規則處理，但只處理設定檔中生效值有變化的那幾項。其他啟用不會動到已儲存的設定，所以透過 API 改過的值會保留到設定檔修改該項或下次啟動為止。更新排程與校驗開關由啟動階段持有，reload 如果改變它們，會因為需要重啟而被拒絕。
 
 | `source` | 說明 |
 | --- | --- |
@@ -1361,7 +1368,7 @@ reload 如果改變這些生效值，會因為需要重啟而被拒絕；因此�
 
 之後 honk 會改試下一個 URL，不會退回直連。啟動後不久，如果路由或規則選中的群組還沒有可達節點，更新也依連線錯誤處理。經節點下載時，網域名稱由節點出口解析。
 
-啟動時，`assets.geodata.route` 優先於 `assets.route`，生效的出口會寫進已儲存的設定，覆寫 API 改過的值。設定檔沒有設定出口時，保留透過 API 改過的出口；否則遵循路由規則，並刪掉之前由設定檔寫入的出口。
+啟動時，以及 reload 改變了生效的出口時，`assets.geodata.route` 優先於 `assets.route`，生效的出口會寫進已儲存的設定，覆寫 API 改過的值。設定檔沒有設定出口時，保留透過 API 改過的出口；否則遵循路由規則，並刪掉之前由設定檔寫入的出口。
 
 出口不影響 `source`。見 [Assets 參考](./assets.md)。
 
@@ -1383,7 +1390,7 @@ cron 語法與日曆解析不依賴時區。geodata owner 啟動與 PATCH 還會
 
 ID 不對應目前任何群組時回傳 `409 state_conflict`。已儲存的群組被後續啟用刪掉後，`group_id` 讀出來是 null，下載以 `group_unavailable` 失敗，直到改動路由為止。`verify_checksum` 單獨儲存，`assets.geodata.checksum` 在啟動時寫進它。
 
-`"geodata": null` 刪除已儲存的設定。設定檔中的值會在下次啟動時重新寫入。頂層 `source` 不受影響。
+`"geodata": null` 刪除已儲存的設定。設定檔中的值會在下次啟動時重新寫入；reload 只寫入設定檔中改動過的 URL 或出口。頂層 `source` 不受影響。
 
 `geodata` 和其他欄位在同一個請求中一起驗證，任何一部分驗證失敗，全部都不改。匿名
 loopback 主體不能修改 `geodata`，會收到 `403 permission_denied`。所有已放行的呼
@@ -1475,8 +1482,8 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 | `.github/ci/pins.env` 中的固定項 | 值 |
 | --- | --- |
-| doona 版本 | `0.1.0-rc.7` |
-| 提交 | `4e8d50407298bb71338181607ea3f6ede5689124` |
+| doona 版本 | `0.1.0-rc.10` |
+| 提交 | `d620618db166a72e99c071fe06d8bedcf2bca705` |
 | 壓縮檔檢查碼 | `DOONA_SHA256`、`DOONA_LITE_SHA256` |
 
 在倉庫根目錄執行 `export HONK_DOONA_DIR=$(ci/fetch-doona.sh)`。指令碼依序執行：
@@ -1489,11 +1496,11 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 未設定該變數時，`just lint` 與 `just test-ci` 自動執行指令碼。
 
-完整發行產物包含內嵌 UI，精簡的 `-clash-api` 與 `-native-api` 產物不包含。二進位檔中內嵌兩個版本各自的宣告；每個完整發行壓縮檔也會在 `doona/` 與 `doona-lite/` 目錄中附帶這些檔案。lite 版使用系統字型。
+完整發行產物包含內嵌 UI，精簡的 `-clash-api` 與 `-native-api` 產物不包含。二進位檔中內嵌兩個版本各自的授權條款（AGPL-3.0-only）與宣告；每個完整發行壓縮檔也會在 `doona/` 與 `doona-lite/` 目錄中附帶這些檔案。lite 版使用系統字型。
 
-兩個版本共用的 GPL-3.0-only 原始碼，是 doona 標籤 [`v0.1.0-rc.7`](https://github.com/Zakkaus/doona/tree/v0.1.0-rc.7)。發行流程會把 `doona-source-0.1.0-rc.7.tar.gz` 附加到正式標籤發行與滾動 Debug 發行上。這個包由 `ci/fetch-doona.sh --source` 產生：先確認標籤仍指向固定的提交，再執行 `git archive --format=tar --prefix=doona/ v0.1.0-rc.7 | gzip -n`，使用 GNU gzip。
+兩個版本共用的 AGPL-3.0-only 原始碼，是 doona 標籤 [`v0.1.0-rc.10`](https://github.com/Zakkaus/doona/tree/v0.1.0-rc.10)。發行流程會把 `doona-source-0.1.0-rc.10.tar.gz` 附加到正式標籤發行與滾動 Debug 發行上。這個包由 `ci/fetch-doona.sh --source` 產生：先確認標籤仍指向固定的提交，再執行 `git archive --format=tar --prefix=doona/ v0.1.0-rc.10 | gzip -n`，使用 GNU gzip。
 
-再散布 `native-ui` 二進位檔時，要保留宣告，並依 GPL-3.0 第 6 條允許的方式提供對應的原始碼。
+再散布 `native-ui` 二進位檔時，要保留宣告，並依 AGPL-3.0 第 6 條允許的方式提供對應的原始碼。
 
 重現時，把原始碼包解壓到獨立目錄，使用符合 `^22.13.0 || ^24.0.0 || >=26.0.0` 的 Node 與 `pnpm@11.15.1`。在解壓後的原始碼目錄中依序執行：
 
@@ -1554,6 +1561,8 @@ DELETE 請求內容必須為空。重複 `Idempotency-Key` 仍檢查目前連線
 `GET /datapath` 回傳 `{observed_at,kind,state,visibility,ebpf,errors,x-honk}`。`kind` 不是 `ebpf` 時 `ebpf` 為 `null`；只有 `kind:"userspace"` 才有 `x-honk.routing`。`detail=full` 增加 `ebpf.attachments` 與 `ebpf.maps`，預設的 `summary` 省略二者。
 
 `kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
+
+Linux 一般 TUN 執行時，`GET /api/v1/datapath` 的兩種檢視都包含 `x-honk.tun.queues`。每個佇列各占一列，包含 `queue_id`（從 0 到 `queues - 1`）、`udp_io_backend`（預設 `epoll`，明確設定 `HONK_UDP_IO_BACKEND=io_uring` 時可為 `io_uring`）、`epoll` 等待計數及 `direct_udp` 提交與重試計數（可為 null）。計數均為十進位字串。各執行緒在啟動及結束時取樣，執行期間每秒最多取樣一次，不設定閒置計時器。停止後移除 `x-honk.tun`；TUN 和裸 TUN 的 `x-honk.tun_write_pressure_drops` 仍是獨立的十進位計數。
 
 只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。當 TUN 或嵌入式裸 TUN 處於作用中且 `kind:"userspace"` 時，`x-honk.tun_write_pressure_drops` 亦以 `UInt64` 十進位字串回報累計的 `ENOBUFS`/`ENOMEM` TUN 寫入捨棄。
 

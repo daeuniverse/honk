@@ -24,13 +24,13 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use futures_util::FutureExt as _;
 use honk_config::node::{Node, WireGuardConfig};
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use parking_lot::Mutex;
-use tokio::task::JoinHandle;
 
-use super::tunnel::{Failure, Shared, Tunnel};
+use super::tunnel::{self, Completion, Failure, Shared, Tunnel};
 use crate::proxy::PacketRejection;
 
 /// Everything that shapes one tunnel. UDP permission (`network`) is a flow policy, not tunnel state.
@@ -97,6 +97,8 @@ impl TunnelConfig {
 pub(super) struct AllowedIps {
     v4: Vec<Ipv4Net>,
     v6: Vec<Ipv6Net>,
+    all_v4: bool,
+    all_v6: bool,
 }
 
 impl AllowedIps {
@@ -104,33 +106,60 @@ impl AllowedIps {
         let mut allowed = Self::default();
         for network in IpNet::aggregate(&networks.to_vec()) {
             match network {
-                IpNet::V4(network) => allowed.v4.push(network),
-                IpNet::V6(network) => allowed.v6.push(network),
+                IpNet::V4(network) => {
+                    if network.prefix_len() == 0 {
+                        allowed.all_v4 = true;
+                    }
+                    allowed.v4.push(network);
+                }
+                IpNet::V6(network) => {
+                    if network.prefix_len() == 0 {
+                        allowed.all_v6 = true;
+                    }
+                    allowed.v6.push(network);
+                }
             }
         }
         allowed
     }
 
+    #[inline]
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
         match ip.to_canonical() {
             IpAddr::V4(ip) => {
-                let after = self.v4.partition_point(|network| network.network() <= ip);
-                after > 0 && self.v4[after - 1].contains(&ip)
+                if self.all_v4 {
+                    return true;
+                }
+                match self.v4.as_slice() {
+                    [] => false,
+                    [only] => only.contains(&ip),
+                    nets => {
+                        let after = nets.partition_point(|network| network.network() <= ip);
+                        after > 0 && nets[after - 1].contains(&ip)
+                    }
+                }
             }
             IpAddr::V6(ip) => {
-                let after = self.v6.partition_point(|network| network.network() <= ip);
-                after > 0 && self.v6[after - 1].contains(&ip)
+                if self.all_v6 {
+                    return true;
+                }
+                match self.v6.as_slice() {
+                    [] => false,
+                    [only] => only.contains(&ip),
+                    nets => {
+                        let after = nets.partition_point(|network| network.network() <= ip);
+                        after > 0 && nets[after - 1].contains(&ip)
+                    }
+                }
             }
         }
     }
 }
 
 /// Share when the process never set one: the netstack's own default limit.
-pub(super) const DEFAULT_SHARE: usize = 256 << 20;
-/// What one live tunnel costs outside the budget, rounded up. Measured from the code: the receive
-/// scratch (64 KiB), the GRO batch (8 x 64 KiB), the send batch (64 x 1.47 KiB) and the segment
-/// table add up to about 0.7 MiB; a stack with no flows holds nothing else. 4 MiB leaves room for
-/// the socket, the task and the tunnel state. The kernel receive queue (up to 64 MiB, see
+pub const DEFAULT_SHARE: usize = 256 << 20;
+/// Keep the conservative per-tunnel cap for scratch, the two output slabs, socket and state.
+/// The reactor now shares one GRO batch across tunnels. The kernel queue (up to 64 MiB, see
 /// `socket.rs`) is a limit that only fills when packets arrive faster than the owner drains them,
 /// and what honest peers put in flight is bounded by the budget, so it is not counted here.
 const TUNNEL_FIXED_BYTES: usize = 4 << 20;
@@ -173,7 +202,7 @@ pub fn init_memory_share(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// The live tunnels and their owner tasks. Every control plane owns one, shared by its generations
+/// The live tunnels and their owners. Every control plane owns one, shared by its generations
 /// and DNS forks, so two planes never see (or close) each other's tunnels; node-only dials share
 /// the process-wide [`standalone`](Registry::standalone) one. Tests build private ones so their
 /// limits never see each other's tunnels.
@@ -183,8 +212,17 @@ pub(crate) struct Registry {
     #[cfg(feature = "socket-protect")]
     replacement: tokio::sync::Mutex<()>,
     tunnels: Mutex<HashMap<[u8; 32], Arc<Shared>>>,
-    /// Every spawned tunnel with its owner task, replaced ones included, so shutdown joins them all.
-    owners: Mutex<Vec<(Arc<Shared>, JoinHandle<()>)>>,
+    /// Every spawned tunnel with its owner, replaced ones included, so shutdown joins them all.
+    owners: Mutex<Vec<(Arc<Shared>, Completion)>>,
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        // Losing the plane is an owner close, not a failure of every peer.
+        for (shared, _) in self.owners.get_mut() {
+            shared.fail(Failure::Closed);
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
@@ -223,6 +261,7 @@ impl Registry {
         limits: &Limits,
     ) -> anyhow::Result<Tunnel> {
         epoch.check()?;
+        tunnel::prepare().await?;
         let io = super::socket::OuterUdp::bind(&candidates, limits.budget.limit()).await?;
         #[cfg(feature = "socket-protect")]
         let _replace = self.replacement.lock().await;
@@ -253,7 +292,7 @@ impl Registry {
                 shared.fail(Failure::Idle);
             }
         }
-        let (shared, owner) = Shared::spawn(
+        let (shared, mut driver) = Shared::build(
             cfg,
             candidates,
             io,
@@ -263,8 +302,14 @@ impl Registry {
         )?;
         map.insert(key, Arc::clone(&shared));
         let mut owners = self.owners.lock();
-        owners.retain(|(_, owner)| !owner.is_finished());
+        let (owner, registered) = driver.completion();
+        // Poll abandoned joins without waiting. A dead tunnel may still own its socket.
+        owners.retain(|(shared, owner)| !shared.is_dead() || owner.join().now_or_never().is_none());
         owners.push((Arc::clone(&shared), owner));
+        drop(owners);
+        drop(map);
+        // A synchronous registration failure runs Finalize, which takes the map lock.
+        driver.register(registered)?;
         Ok(Tunnel(shared))
     }
 
@@ -286,10 +331,13 @@ impl Registry {
     }
 
     pub(super) async fn shutdown_where(&self, select: impl Fn(&Shared) -> bool) -> usize {
-        let (selected, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *self.owners.lock())
-            .into_iter()
-            .partition(|(shared, _)| select(shared));
-        self.owners.lock().extend(kept);
+        let selected: Vec<_> = self
+            .owners
+            .lock()
+            .iter()
+            .filter(|(shared, _)| select(shared))
+            .cloned()
+            .collect();
         let count = selected
             .iter()
             .filter(|(shared, _)| !shared.is_dead())
@@ -298,8 +346,9 @@ impl Registry {
             shared.fail(Failure::Closed);
         }
         for (_, owner) in selected {
-            let _ = owner.await;
+            owner.join().await;
         }
+        self.owners.lock().retain(|(_, owner)| !owner.finished());
         count
     }
 
@@ -347,13 +396,19 @@ impl Registry {
             .await;
     }
 
-    /// Close every tunnel of this registry and wait for their owner tasks, replaced ones included.
+    /// Close every tunnel of this registry and wait for their owners, replaced ones included.
     /// For teardown, after every runtime sharing the registry has been closed. Returns how many
     /// live tunnels it closed.
     pub(crate) async fn shutdown(&self) -> usize {
         #[cfg(feature = "socket-protect")]
         let _replace = self.replacement.lock().await;
         self.shutdown_where(|_| true).await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(super) fn stage(&self, shared: Arc<Shared>, owner: Completion) {
+        self.tunnels.lock().insert(shared.cfg.key(), shared.clone());
+        self.owners.lock().push((shared, owner));
     }
 
     #[cfg(test)]

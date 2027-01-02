@@ -281,6 +281,7 @@ fn dns_settings_changed(
         client_subnet,
         resolved_client_subnet: _,
         upstream: _,
+        ech_upstream,
         routing:
             honk_config::dns::DnsRouting {
                 request: _,
@@ -299,6 +300,7 @@ fn dns_settings_changed(
     *bind != after.bind
         || *hosts != after.hosts
         || *client_subnet != after.client_subnet
+        || *ech_upstream != after.ech_upstream
         || *flat != after.routing.flat
         || *strategy != after.strategy
         || *cache != after.cache

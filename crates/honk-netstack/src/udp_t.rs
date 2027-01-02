@@ -17,7 +17,8 @@ use crate::icmp_out::Reject;
 use crate::offload::{GsoKind, GsoTx, MAX_USO_RX, MAX_USO_TX, RxMeta, Transmit, TxCaps, TxCsum};
 use crate::tcp::output::Output;
 use crate::wire::{self, IpPacket, ipv4, ipv6};
-use crate::{DropReason, IovTransmit, MemoryBudget, Rx, SourceContext, Stack, UdpError};
+use crate::{DropReason, IovTransmit, Rx, SourceContext, Stack, UdpError};
+use honk_quota::{MemoryAccount, MemoryBudget};
 
 /// Why a transparent UDP datagram is refused (ICMP mapping of the design, §3.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub enum UdpRefuse {
 }
 
 /// Capacity of datagrams waiting for later fragments, also subject to the shared budget.
-pub(crate) const MAX_PENDING_BYTES: usize = 512 * 1024;
+pub const MAX_PENDING_BYTES: usize = 512 * 1024;
 const UDP_HEADER: usize = 8;
 
 struct Pending {
@@ -97,31 +98,16 @@ impl Pending {
 
 pub(crate) struct UdpTx {
     queue: VecDeque<Pending>,
-    bytes: usize,
-    budget: Option<Arc<MemoryBudget>>,
-    pending_budget: Option<Arc<MemoryBudget>>,
+    /// Charge pending before shared; refund in reverse order after `queue` drops.
+    account: MemoryAccount<2>,
     /// Next IP identification; sequential from a keyed start, so ids never repeat within 2^16
     /// datagrams (IPv4) while still not starting at a guessable value.
     ident: u32,
 }
 
-impl Drop for UdpTx {
-    fn drop(&mut self) {
-        self.queue.clear();
-        if let Some(budget) = &self.budget
-            && self.bytes != 0
-        {
-            budget.refund(self.bytes);
-        }
-        if let Some(budget) = &self.pending_budget {
-            budget.refund(self.bytes);
-        }
-    }
-}
-
 impl UdpTx {
     pub(crate) fn overhead_bound(mtu: usize) -> Option<usize> {
-        crate::budget::collection_peak::<Pending>(Self::pending_bound(mtu))
+        honk_quota::sizing::collection_peak::<Pending>(Self::pending_bound(mtu))
     }
 
     pub(crate) fn pending_bound(mtu: usize) -> usize {
@@ -134,9 +120,7 @@ impl UdpTx {
         let h = blake3::keyed_hash(secret, b"honk-netstack udp ident");
         UdpTx {
             queue: VecDeque::new(),
-            bytes: 0,
-            budget,
-            pending_budget: None,
+            account: MemoryAccount::new([None, budget]),
             ident: u32::from_le_bytes([
                 h.as_bytes()[0],
                 h.as_bytes()[1],
@@ -147,8 +131,8 @@ impl UdpTx {
     }
 
     pub(crate) fn with_pending_budget(&mut self, budget: Arc<MemoryBudget>) {
-        debug_assert_eq!(self.bytes, 0);
-        self.pending_budget = Some(budget);
+        assert_eq!(self.account.bytes(), 0);
+        self.account = MemoryAccount::new([Some(budget), self.account.budgets()[1].clone()]);
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -222,23 +206,13 @@ impl UdpTx {
         if chunk == 0 {
             return Err(UdpError::TooLarge);
         }
-        if !self.queue.is_empty() && self.bytes + udp_len > MAX_PENDING_BYTES {
+        if !self.queue.is_empty() && self.account.bytes() + udp_len > MAX_PENDING_BYTES {
             return Err(UdpError::Busy);
         }
         if out.len() < ip_len + frag_extra + chunk.min(udp_len) {
             return Err(UdpError::BufferTooSmall);
         }
-        if self
-            .pending_budget
-            .as_ref()
-            .is_some_and(|b| !b.try_charge(udp_len))
-        {
-            return Err(UdpError::Busy);
-        }
-        if self.budget.as_ref().is_some_and(|b| !b.try_charge(udp_len)) {
-            if let Some(budget) = &self.pending_budget {
-                budget.refund(udp_len);
-            }
+        if !self.account.try_grow(udp_len) {
             return Err(UdpError::Busy);
         }
         let mut datagram = vec![0u8; udp_len].into_boxed_slice().into_vec();
@@ -255,7 +229,6 @@ impl UdpTx {
         };
         let n = p.emit(out).expect("validated first fragment buffer");
         self.ident = self.ident.wrapping_add(1);
-        self.bytes += udp_len;
         self.queue.push_back(p);
         Ok(Transmit {
             source,
@@ -406,23 +379,17 @@ impl UdpTx {
         let p = self.queue.pop_front().expect("front");
         let freed = p.datagram.capacity();
         drop(p);
-        self.bytes -= freed;
-        if let Some(budget) = &self.budget {
-            budget.refund(freed);
-        }
-        if let Some(budget) = &self.pending_budget {
-            budget.refund(freed);
-        }
+        self.account.release(freed);
     }
 
     #[cfg(any(test, feature = "fuzz-checks"))]
     pub(crate) fn check(&self) {
         let sum: usize = self.queue.iter().map(|p| p.datagram.capacity()).sum();
-        assert_eq!(sum, self.bytes);
+        assert_eq!(sum, self.account.bytes());
         assert!(self.queue.iter().all(|p| !p.done()));
-        assert!(self.queue.len() <= 1 || self.bytes <= MAX_PENDING_BYTES);
-        if let Some(budget) = &self.pending_budget {
-            assert!(self.bytes <= budget.used());
+        assert!(self.queue.len() <= 1 || self.account.bytes() <= MAX_PENDING_BYTES);
+        if let Some(budget) = &self.account.budgets()[0] {
+            assert!(self.account.bytes() <= budget.used());
             assert!(budget.used() <= MAX_PENDING_BYTES);
         }
     }
@@ -1085,7 +1052,7 @@ mod tests {
                         });
                     assert_eq!(result.unwrap_err(), failure);
                     assert_eq!(offsets(&s), before);
-                    assert_eq!(s.udp_tx.bytes, charged.0);
+                    assert_eq!(s.udp_tx.account.bytes(), charged.0);
                     assert_eq!(budgets(), charged);
                     assert_eq!(s.stats().tx_packets, tx_packets);
                 }
@@ -1224,7 +1191,7 @@ mod tests {
             for len in [0, 7, 5000, 65_500] {
                 let mut cfg = Config::new([9; 32]);
                 cfg.mtu = 1280;
-                cfg.shared_budget = Some(crate::MemoryBudget::new(cfg.memory_limit));
+                cfg.shared_budget = Some(honk_quota::MemoryBudget::new(cfg.memory_limit));
                 let mut stack = Stack::new(cfg, Instant::now());
                 stack.prepare_source_context().unwrap();
                 let payload = Rng::new(19).bytes(len);

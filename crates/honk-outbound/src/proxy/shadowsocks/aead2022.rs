@@ -132,15 +132,15 @@ impl Ss2022Method {
 
     /// `blake3::derive_key("shadowsocks 2022 session subkey", psk || salt)`,
     /// truncated to the method key length.
-    fn session_subkey_with(&self, psk: &[u8], salt: &[u8]) -> Vec<u8> {
+    pub(super) fn session_subkey_with(psk: &[u8], salt: &[u8]) -> Vec<u8> {
         let mut material = Vec::with_capacity(psk.len() + salt.len());
         material.extend_from_slice(psk);
         material.extend_from_slice(salt);
-        blake3::derive_key("shadowsocks 2022 session subkey", &material)[..self.key_len].to_vec()
+        blake3::derive_key("shadowsocks 2022 session subkey", &material)[..psk.len()].to_vec()
     }
 
     pub(crate) fn session_subkey(&self, salt: &[u8]) -> Vec<u8> {
-        self.session_subkey_with(self.encryption_psk(), salt)
+        Self::session_subkey_with(self.encryption_psk(), salt)
     }
 
     pub(crate) fn aead(&self, subkey: &[u8]) -> anyhow::Result<AeadCipher> {
@@ -302,7 +302,7 @@ pub(crate) async fn dial_stream<T: super::stream::SsTransport>(
     rand::rng().fill_bytes(&mut request_salt);
     let send_subkey = method.session_subkey(&request_salt);
     let send_cipher = method.aead(&send_subkey)?;
-    let mut send_nonce = vec![0u8; NONCE_LEN];
+    let mut send_nonce = [0; NONCE_LEN];
 
     // No initial payload is available (the dial returns before the client
     // writes), so padding must be non-zero (SIP022 3.1.4).
@@ -346,16 +346,13 @@ pub(crate) async fn dial_stream<T: super::stream::SsTransport>(
     server.write_all(&request).await?;
     server.flush().await?;
 
-    let prologue = super::stream::Ss2022Prologue {
-        method,
-        request_salt,
-    };
-    Ok(super::stream::SsStream::new_2022(
-        server,
-        send_cipher,
-        send_nonce,
-        prologue,
-    ))
+    use super::stream::{SsStream, Stage, fixed_key};
+    let stage = Stage::Salt2022(
+        method.kind,
+        fixed_key(method.encryption_psk()),
+        fixed_key(&request_salt),
+    );
+    Ok(SsStream::initial(server, send_cipher, send_nonce, stage))
 }
 
 // SIP022 permits current + previous tracking when a third session is held off
@@ -437,7 +434,7 @@ impl Ss2022UdpSession {
 
     /// Padding policy from sing-shadowsocks2: only DNS packets (port 53)
     /// shorter than 900 bytes get random padding.
-    fn padding_len(target_port: u16, payload_len: usize) -> usize {
+    pub(super) fn padding_len(target_port: u16, payload_len: usize) -> usize {
         if target_port == 53 && payload_len < MAX_PADDING_LENGTH {
             rand::rng().random_range(1..=(MAX_PADDING_LENGTH - payload_len))
         } else {
@@ -455,11 +452,10 @@ impl Ss2022UdpSession {
 
     pub(super) fn tx_batch(
         &self,
-    ) -> impl FnMut(&mut Vec<u8>, &[u8], u16, &[u8]) -> io::Result<()> + '_ {
+    ) -> impl FnMut(&mut Vec<u8>, &[u8], usize, &[u8]) -> io::Result<()> + '_ {
         let mut tx = self.tx.lock();
         let now = unix_timestamp();
-        move |wire, socks, target_port, payload| {
-            let padding = Self::padding_len(target_port, payload.len());
+        move |wire, socks, padding, payload| {
             reserve_frame(
                 wire,
                 self.header_len() + padding + socks.len() + TAG_LEN,
@@ -524,7 +520,8 @@ impl Ss2022UdpSession {
         target_port: u16,
         payload: &[u8],
     ) -> io::Result<()> {
-        self.tx_batch()(wire, socks, target_port, payload)
+        let padding = Self::padding_len(target_port, payload.len());
+        self.tx_batch()(wire, socks, padding, payload)
     }
 
     pub(super) fn rx_batch(

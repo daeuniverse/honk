@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
@@ -857,6 +856,39 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
         .collect();
     assert!(names.contains(&"active"));
     assert!(!names.contains(&"cached"));
+}
+
+#[test]
+fn a_node_two_cached_subscriptions_serve_is_admitted_once() {
+    const SHARED: &str = "socks5://127.0.0.1:1080#shared";
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n first: 'https://example.invalid/first'\n second: 'https://example.invalid/second'\n}",
+    );
+    let mut active = loaded.config.clone();
+    let [first, second] = &loaded.config.subscriptions[..] else {
+        panic!("two subscriptions");
+    };
+    for subscription in [first, second] {
+        cache_body(Path::new(&active.global.data_dir), subscription, SHARED);
+    }
+    let owners = |active: &Config| {
+        admit(loaded.clone(), active)
+            .unwrap()
+            .config
+            .nodes
+            .iter()
+            .filter(|node| node.name == "shared")
+            .map(|node| node.subscription_id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owners(&active), [first.id]);
+
+    active.nodes.extend(
+        parse_subscription_content_with_diagnostics(second, SHARED, &mut Vec::new()).unwrap(),
+    );
+    assert_eq!(owners(&active), [second.id]);
 }
 
 #[test]

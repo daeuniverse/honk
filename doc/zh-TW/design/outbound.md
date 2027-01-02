@@ -162,7 +162,7 @@ capability 拒絕，呼叫方可以繼續回退到設定中的冷候選。顯式
 | `anytls` | AnyTLS 邏輯 stream | UoT v2 邏輯 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每個用戶端來源一條長度分幀 QUIC bi stream，承載所有目的地 |
-| `chain` | 各跳使用前綴提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；設定鏈的 Trojan 或 VMess UoT v2 出口也支援共用來源 |
+| `chain` | 後續各跳使用前一跳提供的串流或資料報，見[鏈式節點](#鏈式節點) | UDP 出口支援 Shadowsocks、Trojan、VMess UoT v2、原生 VLESS 和 QUIC。設定鏈使用 Shadowsocks、Trojan 或 VMess UoT v2 出口時支援共用來源關聯。 |
 
 Shadowsocks 的傳統 AEAD 和 2022 版本用一個 `MultiTargetTransport` 承載同一用戶端
 source 的所有目的地。它只有一個連到伺服器的帶 mark socket 和一份加密狀態。2022
@@ -372,7 +372,7 @@ idle maintenance 負責，沒有新增協定 janitor，也不產生逐包 teleme
 
 ### 帶 mark socket 與名稱解析
 
-`crates/honk-outbound/src/bootstrap.rs` 提供與 dae `bootstrap_resolver` 對應的行程級解析，`util::connect_marked` 和 QUIC 建立路徑都會呼叫它。ECH 的 raw-query 發現由 `tls::discover_ech_config` 呼叫 `query_ech_config`。
+`crates/honk-outbound/src/bootstrap.rs` 提供與 dae `bootstrap_resolver` 對應的行程級解析，`util::connect_marked` 和 QUIC 建立路徑都會呼叫它。僅盡力探索透過 `query_ech_config` 使用 bootstrap 解析。
 
 `util.rs` 集中建立出站 socket：
 
@@ -403,22 +403,24 @@ Basic Authorization header；顯式設定的 Authorization 優先。同源重新
 
 每輪查詢帶 bypass mark，在呼叫端截止時間內最多用 3 秒。UDP 在同一 socket 上於 0、400、1200 ms 送出封包。忽略不相符的封包，不延長等待。只有相符且明確截斷的回應才允許用剩餘時間改走 TCP。兩者都核對 ID、回應位元、opcode 和唯一的問題。只接受問題名稱或其 CNAME 鏈上的 IN 位址。首個非空答案抵達後，等次選族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 記錄查詢也走這條有時限的交換路徑。
 
-解析完成後，`src/address_race.rs` 為代理伺服器的 TCP `connect_marked` 和共享
-QUIC `QuicClient` 安排連線嘗試。IPv4 和 IPv6 穩定交錯，最多同時 race 兩個位址。
-首個位址立即開始，fallback 在 250 ms 後啟動。首個位址更早失敗時會提前 fallback，
-但實體嘗試之間仍至少相隔 10 ms。每個在途的位址嘗試分別持有 generation 和行程級撥
-號 permit；達到設定上限時，fallback 必須等先前的嘗試結束，所以
-`max_concurrent_dials: 1` 會序列嘗試位址。race 始終發生在已經選定的同一節點內部，
-socket mark 和安全設定保持一致。TCP TLS 建立與 QUIC 協定初始化，包括 QUIC 協定認
-證，只在勝出的 transport 上執行；QUIC TLS 握手也參與位址 race。錯誤按原始位址順
-序確定性地回報。
+解析完成後，`src/address_race.rs` 為代理伺服器的 TCP `connect_marked`、已解析位址
+的 `connect_marked_resolved`（含直連 HTTP 下載）、按位址族劃分的裸 TCP 健康探測和
+共享 QUIC `QuicClient` 安排連線嘗試。IPv4 和 IPv6 穩定交錯，最多同時 race 六個位
+址。首個位址立即開始，首次 fallback 在 250 ms 後啟動，後續仍有在途嘗試時每 150 ms
+追加一次 fallback。首個位址更早失敗時會提前 fallback，但實體嘗試之間仍至少相隔
+10 ms。每個在途的位址嘗試分別持有 generation 和行程級撥號 permit；達到設定上限時，
+fallback 必須等先前的嘗試結束，所以 `max_concurrent_dials: 1` 會序列嘗試位址。
+race 始終發生在已經選定的同一節點內部，socket mark 和安全設定保持一致。TCP TLS 建
+立與 QUIC 協定初始化，包括 QUIC 協定認證，只在勝出的 transport 上執行；QUIC TLS 握
+手也參與位址 race。錯誤按原始位址順序確定性地回報。
 
 `crates/honk-outbound/src/util.rs` 提供 `connect_marked`、`connect_outbound` 和 `udp_marked_bind`。`connect_marked` 與 `connect_outbound` 負責 TCP `SO_MARK`、keepalive 和逾時。`marked_udp_socket` 請求 8 MiB 的 `SO_RCVBUF`/`SO_SNDBUF`；Linux 會分別按 `rmem_max`/`wmem_max` 限制，並報告兩倍的記帳值。honk-core 在真實 TC 模式啟動時嘗試把 `net.core.rmem_max`/`wmem_max` 提高到 16 MiB，失敗時只記錄 warning。XDP 和 TUN 啟動不調整這兩個值。208 KiB 的預設視窗會讓 QUIC 在 1 ms RTT 下大約受限於 2 Gbps。必須遵守 runtime 的 Bypass mark 不變量，否則 `wan_egress` 會把 socket 繞回 `daens`。
 
 ## TLS、指紋、ECH 與 pin
 
-出站和 DNS transport 棧裡，正式環境的 TLS 全部使用 BoringSSL。TCP 用 `boring` 和
-`tokio-boring`；QUIC 用以同一 BoringSSL 為基礎的 quiche。信任庫由
+內建代理和 DNS 用戶端的 TCP TLS 與 REALITY 共用專案內的 BoringSSL BIO 橋接層（`src/tls/bridge.rs`）。
+這個橋接層透過 `boring` 支援非同步 I/O 和工作執行緒上的同步呼叫。`tokio-boring` 用於相容外部封裝的串流及測試。
+QUIC 透過 quiche 使用同一套 BoringSSL。信任庫由
 `webpki-root-certs` 建置。顯式 no-verify connector 只用於設定的不安全模式和
 REALITY；REALITY 用自己的握手後檢查替代 PKI。
 
@@ -447,18 +449,14 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 ### ECH 與證書 pin
 
 TCP 和 QUIC 在 BoringSSL 選擇設定前共用清單和已知項目的結構驗證，依長度略過未知版本。
-QUIC 在準備 TLS 前載入明確指定的設定，驗證有效伺服器名稱後才嘗試探索。IP 位址不觸發探索。
+QUIC 在準備 TLS 前載入明確指定的設定，驗證有效伺服器名稱後才嘗試探索。
 離線驗證只擷取交握實際使用的檔案。內嵌清單優先於檔案，REALITY 不授權讀取。
 
 節點可以內聯提供靜態 ECHConfigList，也可以透過檔案提供。顯式設定無效時，registry
 建置會失敗。伺服器返回 `ECH_REJECTED` 時 fail-closed；伺服器提供的 retry config
 會記錄日誌，但不持久化。
 
-只啟用 ECH discovery 時，connector 會在連線期間透過 bootstrap 路徑查詢 DNS HTTPS
-記錄。正結果採用受限的記錄 TTL，負結果快取五分鐘。discovery 是 best-effort，採用
-fail-open：查詢失敗時，這條連線不使用真實 ECH，Chrome 模式仍可傳送 ECH GREASE。
-
-HTTPS 記錄中的錯誤清單視為查無記錄並快取 300 秒。通訊端保護遭拒時會回報錯誤，不改走其他路徑。
+動態 [ECH 探索](../reference/dns.md#ech-探索ech_upstream) 查詢 TLS 伺服器名稱或 `ech_query_server_name`，不變更 TLS 身分。明確指定查詢名稱時，必須在端點 I/O 前已有 `dns.ech_upstream`。設定該直連加密上游後，TCP 與 QUIC 均要求對端接受 ECH；後續跳點不在本機查詢，即使 TLS 名稱為 IP 字面值也會拒絕探索。只有未設定該上游的預設探索才透過 bootstrap 解析盡力查詢。通訊端保護遭拒時一律回報錯誤。
 
 `pinSHA256`，對應 `tls_pin_sha256`，會比較葉證書的 SHA-256 digest，並替代 PKI
 chain 檢查碼主機名稱校驗。無效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -768,6 +766,14 @@ raw socket。random-mode Direct 每次 write 最多確認並複製 8 KiB。Heade
 0-RTT prewrite，用完即丟棄。flush 完成後釋放寫緩衝；讀取在 frame 邊界等待時釋放
 明文緩衝。所以閒置 stream 只保留 5 位元組 header 緩衝。
 
+## 連線建立後的封包 I/O
+
+Linux 和 Android 上，直連 QUIC 通訊端共用 `honk-io` 的 `honk-quic-io` 反應器。透過 `PacketTransport` 建立的 QUIC 連線仍由非同步工作驅動。TUN 資料報橋接將計入預算的封包排入佇列並喚醒本機處理端，不接管 QUIC 通訊端。
+
+符合條件的 TCP 串流沿用原通訊端。工作執行緒驅動協定編解碼器，TLS 或 REALITY 使用同步 BoringSSL 介面卡。讀取可能要等可寫入，寫入也可能要等可讀取。取用前拒絕接管時，原串流退回非同步轉送，不重播資料。Shadowsocks 的 TCP 記錄分幀與 VMess 的 UoT 分幀維持不變；就地加密省去一次密文複製，並非全程零複製。
+
+Linux 上，非實體 TUN 佇列可直接驅動 Shadowsocks 和 SOCKS5 的原生 UDP 來源，也能將 TUIC 和 Hysteria2 資料報橋接到對應的 QUIC 工作階段。僅 epoll TUN 路徑還會在連線建立後將符合條件的內建 Shadowsocks、Trojan、VLESS（含 Vision）和 VMess 串流交給 `DirectReactor`。實體 XDP 和 `io_uring` 佇列不接管這些 TCP 代理串流。`honk-quota` 計入額外的編解碼器與緩衝區開銷。
+
 ## QUIC 棧
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 與 BoringSSL。`DirectUdp` 透過 `honk-io` 驅動帶有 mark 的 socket；代理 DNS 使用選定的 `PacketTransport`。DoH3 使用內建的 `quiche::h3`。Hysteria2 保留專用的 `hysteria2/h3.rs` 認證交換，省略 `SETTINGS_H3_DATAGRAM`，以相容於官方 quic-go 伺服器。WireGuard 的外層 UDP 收送也使用 `honk-io`。
@@ -1007,7 +1013,15 @@ runtime 准入會驗證這些繫結。`build_reusing_with_admission` 先建置�
 
 只有經隧道撥號的一跳回傳 `RealityMaskCertificate` 才會觸發整條鏈重撥。從入口重試一次，關閉 hybrid key share。失敗的嘗試會交還載體和它持有的實體撥號額度，下次嘗試獨立取得和持有額度，並沿用原始撥號的准入範圍、固定位址、開始時間、進度和絕對期限。入口本身的 REALITY 重試仍由它的 `dial_runtime` 處理。
 
-UDP 出口可在串流上使用 Trojan、VMess UoT v2 或原生 VLESS 封裝，也可在前綴 QUIC 連線上建立協定本身的 UDP 關聯。純串流鏈保留對入口的原有限制。設定鏈的 Trojan 或 VMess UoT v2 出口可共用來源關聯；群組出口多跳路由依流建立傳輸，單跳折疊沿用節點本身的規則。
+2–4 跳的 UDP 鏈支援 Shadowsocks 出口，出口前還可串聯多個 Shadowsocks 節點。`descriptor::udp_carrier_index` 決定由哪一跳向這組節點中的第一台伺服器傳送 UDP。整條鏈都使用 Shadowsocks 時，由入口向第二跳傳送 UDP。傳送節點依本身的 UDP 原則檢查下一台伺服器的連接埠。
+
+honk 從出口開始，沿鏈反向逐層封裝資料報。最內層寫入應用程式的目標位址，其餘各層寫入下一台伺服器的位址。未固定 IP 的伺服器網域名稱由前一跳解析。封裝後的資料報總長度包含各層標頭和填充，需符合傳送節點的承載上限。
+
+收到回覆後，honk 從外向內逐層核對伺服器連接埠並驗證資料。伺服器使用 IP 位址或固定位址時，還會核對來源 IP。各層驗證通過後，honk 將最內層的來源位址和連接埠傳給應用程式。
+
+Trojan、VMess UoT v2 和原生 VLESS 出口在現有串流上封裝 UDP。整條鏈都使用串流時，入口也需支援在現有串流上撥號。QUIC 出口利用前面各跳提供的連線建立 UDP 關聯。
+
+設定鏈使用 Shadowsocks、Trojan 或 VMess UoT v2 出口時，同一用戶端來源存取多個目的地可共用一個 UDP 關聯。群組出口組成的多跳路由依流建立傳輸。合併為單一節點時，使用該節點本身的 UDP 傳輸方式。
 
 UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備及傳送完成都不會提供 UDP 成功證據，回覆送達後才能確認路徑。型別化傳輸故障可以定位到實體跳點或有序前綴，見[出口存活](../reference/groups.md#出口存活)。
 
@@ -1016,7 +1030,7 @@ UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備�
 群組的 [`exit`](../reference/groups.md#出口) 把選中的葉節點變成一條路由（`honk_config::route::Route`）。
 `group_graph::compose` 從葉節點本身或設定鏈的各跳開始，由內到外依序加入群組出口；只有相鄰且相同的跳點會合併。
 路由是選擇結果，不是設定中的節點，所以沒有 `NodeRuntime`。
-`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交給 `ChainHandler::dial_route_tcp`，`ProxyRegistry::dial_udp_route` 把 UDP 交給 `ChainHandler::dial_route_udp`，兩者都在 `RouteRuntime`（`src/runtime/route.rs`）上撥號，
+`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交給 `ChainHandler::dial_route_tcp`，`ProxyRegistry::prepare_udp_route` 把 UDP 交給 `ChainHandler::prepare_route_udp`，兩者都在 `RouteRuntime`（`src/runtime/route.rs`）上撥號，
 `RouteRuntime` 借用發起撥號的 generation 中各跳的 runtime。每個 generation 最多快取 `MAX_ROUTE_RUNTIMES`（4096）個，超出後用不快取的 runtime 撥號。
 上述逐跳規則同樣適用。路由不存入連線池，也不觸發補充。
 
@@ -1025,24 +1039,26 @@ UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備�
 WireGuard（`proxy/wireguard/`）是三層使用者態隧道：boringtun 0.7.1 提供 Noise 傳輸，`honk-netstack` 提供隧道內的 TCP/UDP 堆疊。
 兩者位於每條隧道一把的 `Mutex<Inner { stack, tunn, .. }>` 之後：應用流（TCP 為 `FlowIo`，
 UDP 為 `WgUdpTransport`）直接加鎖呼叫 `tcp_read`/`tcp_write`/`udp_send`，在同一把鎖內登記 waker，並在
-`take_tx_wakeup()` 表示產生了待傳送內容時透過 `Notify` 喚醒 owner 任務。
+`take_tx_wakeup()` 傳回真值時喚醒驅動程式。
 
 ### Driver
 
-每條隧道一個 owner 任務，負責外層 socket、解密、transmit 拉取與計時器：
+Linux 和 Android 由共用的 `honk_io::reactor::Reactor`（`honk-wg-io`）驅動各隧道，共用一組 16 槽的 `ReceiveBatch`。`ReactorWake` 通知就緒，`honk-wg-drop` 在反應器執行緒外釋放租約。其他平台仍為每條隧道分配工作與 `Notify`。驅動程式負責外層 socket、解密、transmit 拉取與計時器：
 
-- 外層 socket 是帶 bypass mark 的 UDP socket（`util::marked_udp_socket`），透過 `honk-io` 使用 `recvmmsg` 批次接收、GRO 接收與 GSO 傳送；
-  連續等長的密文合併為一次 GSO 傳送。
+- 外層 UDP 通訊端帶有旁路標記（`util::marked_udp_socket`）。在 Linux 和 Android 上，`honk-io` 透過 `recvmmsg` 批次接收，並在可用時使用 GRO 和 GSO。
+  GSO 可將連續等長的密文合併為一次傳送。其他平台每次收發一個資料報。
 - 接收佇列按行程記憶體份額申請，最多 64 MiB，也就是一條隧道的視窗最多能佔用的量（`SO_RCVBUFFORCE`，核心實際按兩倍即 128 MiB 執行；無
   `CAP_NET_ADMIN` 時退回普通選項，受 `rmem_max` 限制）。所有流共用這一個 socket，它們的接收視窗合計可遠超帶 mark socket
   初始的 8 MiB：200 個並行 16 MiB 下載曾使其溢位（丟棄 1.4–2.4 % 的資料報，每次都是針對隨機某條流的丟包訊號，丟 SYN 則停頓一秒），
   64 MiB 時僅丟 0–0.6 %。上限同時約束未認證垃圾封包能佔用的核心記憶體（`FORCE` 無視 `rmem_max`）與 owner 飽和時的常駐延遲
   （128 MiB 佇列滿時在 5 Gbit/s 下約 150 ms；請求 256 MiB 雖不丟包，但排隊 200 ms 以上）。生效大小以 debug 等級記錄。
-- 每個接收批次只取一次 `Instant`，該批次所有 `Stack::receive` 共用它。逐個資料報執行 `decapsulate`（遇到 `WriteToNetwork` 就迴圈），
-  內層來源位址必須落在 peer 的 allowed IPs 內，隨後進入堆疊。`Rx::Datagram` 酬載被複製到關聯自己的有界佇列（256 個資料報，滿則丟棄，緩衝重複使用）。
-  兩個方向每次持鎖最多處理 64 個封包。
-- 批次之後 owner 排空 `poll_event` 以喚醒流的 waker，拉取 `poll_transmit`（每輪最多 64 個），加密到同一塊連續輸出緩衝後傳送；
-  睡眠到堆疊的 `poll_timeout()` 與下一次 250 ms boringtun 計時器 tick 中較早者。
+- owner 每次持鎖期間，所有 `Stack::receive` 共用一個 `Instant`，接收、傳送、回覆和計時器產生的封包合計不超過 64 個。
+  處理每個接收區段前要為即時回覆保留額度，不足時先釋放鎖再重新取得。即使延後傳送回覆也要計數。
+- 逐一對資料報呼叫 `decapsulate`，內層來源位址必須落在 peer 的 allowed IPs 內才能進入堆疊。
+  每個關聯的佇列最多保留 256 個 `Rx::Datagram` 酬載，滿時丟棄，緩衝區重複使用。
+- owner 先處理暫存的回覆，再處理計時器和 boringtun 佇列中的輸出，將剩餘額度交給 `poll_transmit_scratch`。
+  在鎖內清空 `poll_event` 並交換輸出緩衝區，解鎖後喚醒流並傳送。沒有待處理的工作時，等待輸入、通知或最早的期限
+  （`poll_timeout()`、250 ms 的 boringtun 計時器或閒置逾時）。
 - WARP reserved 位元組在加密之後寫入每個外送資料報的標頭第 1..3 位元組，並在每個入站資料報 `decapsulate` 之前清零；Noise MAC 從不看到它們。
 - 來自新來源位址且通過認證的資料報會更新外層端點（漫遊）。握手 cookie reply（負載過高時對僅 mac1 有效的訊息回覆）既不回應，也不算認證。
 - 工作階段建立之前，owner 在第一次傳送後 1 秒、再過 2 秒重送 initiation，之後交給 boringtun（`REKEY_TIMEOUT` 5 秒，總共 90 秒）。
@@ -1062,14 +1078,14 @@ registry 歸 runtime 的所有者：control plane 的第一個 `OutboundRuntimeR
 上一代還在排空的流不應記到該節點上）。設定是除 `network`（只限制 UDP 流）以外的全部內容：端點、金鑰、位址、MTU、keepalive、reserved 位元組、allowed IPs 與 TCP 壅塞控制。
 
 這裡刻意包含重載後繼代與 DNS fork runtime（它們對其他協定擁有全新的協定狀態）：fork 另開工作階段會使業務 runtime 原有隧道的握手失效。
-owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是否啟用 `owned-tasks`）：它在失敗、被取代、該 plane 的 `shutdown_wireguard_tunnels`、
+隧道驅動程式屬於 registry 而不屬於任何節點的 task owner（無論是否啟用 `owned-tasks`）：它在失敗、被取代、該 plane 的 `shutdown_wireguard_tunnels`、
 最後一個使用它的 runtime 關閉且沒有可承載資料的流時（立即），或 120 秒內沒有流且沒有 warm 持有者時結束。
 `NodeRuntime` 持有快取隧道的 slot，並被記為該隧道的使用者。warm 保留會持有隧道（計數持有，因此把同一隧道再次裝入 slot 不會遺失釘選），
 閒置的 warm 隧道不會過期；最後一次保留釋放時丟棄持有與 slot，但不切斷流。關閉 runtime（包括丟棄臨時 runtime guard）只會以 `RuntimeClosed`
 使該 runtime 開啟的流失敗。為已在期間關閉的 runtime 取得的隧道會立即釋放。
 
 一個 plane 的終止流程（`ControlPlane::shutdown_runtime`，在 runtime registry 關閉之後）對其目前 runtime registry 呼叫 `OutboundRuntimeRegistry::shutdown_wireguard_tunnels()`：
-關閉該 plane 的 registry 中所有隧道，其上的流以 `RuntimeClosed` 失敗，並 join 全部 owner 任務（含被取代的）。只在終止路徑呼叫：候選 epoch 的清理不能結束正在執行的那一代的隧道；它也絕不會關閉或等待另一個 plane 的隧道。行程級的 standalone registry 沒有所有者，不會被關閉：其隧道靠閒置逾時結束，生產環境只有不帶 runtime 的撥號會用到它。
+關閉該 plane 的 registry 中所有隧道，其上的流以 `RuntimeClosed` 失敗，並 join 全部隧道驅動程式（含被取代的）。只在終止路徑呼叫：候選 epoch 的清理不能結束正在執行的那一代的隧道；它也絕不會關閉或等待另一個 plane 的隧道。行程級的 standalone registry 沒有所有者，不會被關閉：其隧道靠閒置逾時結束，生產環境只有不帶 runtime 的撥號會用到它。
 
 ### 流與失敗歸因
 
@@ -1081,7 +1097,7 @@ owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是�
   之後對其他不被允許目的地的逐封包傳送是 `Policy` 拒絕。`confirmed` 傳送會等到 owner 把資料報交給 socket 才完成，並在此時設定 `admitted`
   （非 confirmed 傳送在入佇時設定）。speculative preparation 會取得隧道，但只在 `commit` 時才把它發布到 runtime。
 - 等待者自己的預算在握手完成前耗盡時得到節點失敗，但隧道本身不失敗：它繼續為預算更長的等待者重試。同一次握手嘗試上逾時的等待者共享一個
-  `SharedError::fanout` episode（新嘗試開始或工作階段建立時清除）。有流、上次接收後送過資料且此後未收到認證封包時，boringtun 工作階段過期以及 owner 任務意外結束，都會讓隧道對所有等待者失敗。
+  `SharedError::fanout` episode（新嘗試開始或工作階段建立時清除）。有流、上次接收後送過資料且此後未收到認證封包時，boringtun 工作階段過期以及隧道驅動程式意外結束，都會讓隧道對所有等待者失敗。
   認證失敗的資料報被靜默丟棄，與核心一致（來源位址可偽造，大量垃圾封包不能結束隧道）。本機資源耗盡（`FlowLimit`、`Memory`、`AddrInUse`）是
   `Capacity` 拒絕而不是節點失敗。所有者關閉隧道（runtime 關閉、設定被取代、行程關閉）時，其上的流以 `RuntimeClosed`
   （`ConnectionAborted`，絕不是節點失敗）失敗。handler 自己不上報 Score 或健康狀態。
@@ -1089,17 +1105,26 @@ owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是�
 
 ### 限制
 
-每流限制沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝；閒置流每方向最多持有一個惰性配置的 chunk。堆疊的 `max_flows`（4096，TCP 與 UDP 共享）
-還受行程預算裡能放下的每流 floor（各約 33 KiB）數限制。外層輸出緩衝每輪最多承載 256 個資料報，並限制在 256 KiB，大 MTU 不會讓每條隧道固定佔用數 MB。
+TCP 沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝區；閒置流每個方向最多保留一個延遲配置的 chunk。
+每條隧道的 TCP 和 UDP 共用 4096 個槽位（`max_flows`）。每條 TCP 流還要從行程預算中預留約 33 KiB 的 floor。
 
-記憶體在行程級有界。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
-記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_netstack::MemoryBudget`，所有隧道的堆疊都使用它
+每個 `OutBuf` 的 258 個槽位中，應用程式的 UDP 最多使用 256 個。另留 2 個槽位和 2 × 148 位元組給控制封包：一個暫存的回覆和一個計時器封包或交握起始封包。
+接受下一個資料報還需 `MTU + 32` 位元組。若要繼續清空 boringtun 的佇列（如工作階段更新後），再保留 1 個槽位（應用程式最多用 255 個）和
+`MTU + 32` 位元組。槽位或位元組不足都會傳回 `WouldBlock`。
+
+行程預算限制的是堆疊承諾的記憶體，不是 RSS。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
+記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_quota::MemoryBudget`，所有隧道的堆疊都使用它
 （`Config::shared_budget`），每個堆疊自己的 `memory_limit` 也等於份額：流無論位於哪條隧道，都無鎖地向預算計費，因此一條繁忙的隧道可以用滿它，
 許多閒置隧道只佔各自的 floor，各堆疊的承諾之和永遠不會超過份額。預算內被接納的流保有自己的 floor，預算耗盡時仍能推進；
 此後的新流會以本機 `Capacity` 拒絕。
 
-隧道的固定開銷不計入預算，所以 registry 另把活動隧道數限制為 `share / 4 MiB`，並夾在 1 到 128 之間。該開銷按程式碼計算：接收 scratch（64 KiB）、
-GRO 批次（8 x 64 KiB）、輸出批次（64 x 約 1.5 KiB）與分段表合計約 0.7 MiB，沒有流的堆疊不再持有其他記憶體，4 MiB 為 socket、任務與隧道狀態留出餘量。
+在該預算之外，Linux 和 Android 上由同一個 `honk-io` 反應器驅動的所有隧道共用一組接收緩衝區（16 × 65,535 位元組），大小與是否啟用 GRO 無關。
+其他平台上，每條隧道的工作使用一個 65,535 位元組的接收緩衝區。
+
+每條隧道另有 65,567 位元組的解封裝暫存區和一個內層 MTU 大小的傳送端明文暫存區。只有密文輸出採用雙緩衝。
+每個 `OutBuf` 有 `min(64 × (MTU + 48), 256 KiB)` 位元組和一張含 258 個 `u32` 的長度表。
+
+每個 registry 的活動隧道上限為 `share / 4 MiB`，限制在 1 到 128 之間。4 MiB 是為通訊端、任務和隧道狀態保留餘裕的估計值，不是每條隧道的固定配額。
 即 64 MiB 最小份額下 16 條，256 MiB 下 64 條，512 MiB 起 128 條（設上限是因為每條隧道在控制面描述符分區之外佔用一個描述符）。
 核心接收佇列不計入：它是上限而不是分配，誠實 peer 的在途資料又受預算約束。來自網路的垃圾封包可以把它填滿，每條隧道最多 128 MiB 核心記憶體
 （64 MiB 的請求被核心按兩倍執行），這是不丟棄合法突發流量的代價。到達隧道上限時，registry 會回收最舊的未使用隧道（沒有還能承載資料的流、沒有 warm 持有者、

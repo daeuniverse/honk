@@ -1,9 +1,10 @@
 use super::*;
 use crate::control::netstack::{PacketOwner, PacketScope, capture_scope_with_output};
-use honk_netstack::{MemoryBudget, TxCaps};
+use honk_netstack::TxCaps;
 use honk_outbound::proxy::{
     MultiTargetTransport, PacketSend, PacketSlots, PacketTransport, RecvUdpFuture, SendUdpFuture,
 };
+use honk_quota::MemoryBudget;
 use std::collections::VecDeque;
 
 pub fn scope(mtu: u32, bulk: usize, uso: bool) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {

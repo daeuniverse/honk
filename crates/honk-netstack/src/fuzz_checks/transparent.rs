@@ -225,8 +225,9 @@ impl World {
         cfg.half_open_max = 6;
         cfg.half_open_per_source = 3;
         cfg.memory_limit = 2 * 1024 * 1024;
-        cfg.shared_budget = Some(crate::MemoryBudget::new(1024 * 1024));
+        cfg.shared_budget = Some(honk_quota::MemoryBudget::new(1024 * 1024));
         cfg.tcp_rcv_buf_max = 128 * 1024;
+        cfg.tcp_gro_flight_cap = Some(256 * 1024);
         cfg.tcp_snd_buf_max = 128 * 1024;
         let mut stack = Stack::new(cfg, base);
         stack.prepare_source_context().unwrap();

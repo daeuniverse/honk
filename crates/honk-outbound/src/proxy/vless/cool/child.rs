@@ -442,7 +442,7 @@ impl VlessXudpTransport {
             UdpSendCancellationGuard::new(&self.session, self.id, &mut state, admitted, first);
         let result = self
             .writer
-            .send_with_admission(frame, true, admitted, || {
+            .send_inner(frame, true, Some(admitted), || {
                 if first {
                     let _ = self.queue.destination.set(UdpDestination {
                         peer: target,

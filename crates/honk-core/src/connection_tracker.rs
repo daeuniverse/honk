@@ -39,6 +39,15 @@ enum ClosePhase {
     Closing,
     Closed,
     Failed,
+    Retired,
+    RetireFailed,
+}
+
+impl ClosePhase {
+    // A final output receipt can beat the relay result without a close request.
+    fn requested(&self) -> bool {
+        matches!(self, Self::Closing | Self::Closed | Self::Failed)
+    }
 }
 
 pub(crate) struct CloseSignal(watch::Sender<ClosePhase>);
@@ -58,27 +67,24 @@ impl CloseSignal {
         })
     }
 
-    #[cfg(all(feature = "embedded", packet_datapath))]
     pub(crate) fn is_closing(&self) -> bool {
-        *self.0.borrow() != ClosePhase::Active
+        self.0.borrow().requested()
     }
 
     pub(crate) async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
-        let _ = receiver
-            .wait_for(|phase| *phase != ClosePhase::Active)
-            .await;
+        let _ = receiver.wait_for(ClosePhase::requested).await;
     }
 
     pub(crate) fn finish(&self, success: bool) {
         self.0.send_if_modified(|phase| {
-            if matches!(*phase, ClosePhase::Closed | ClosePhase::Failed) {
-                return false;
-            }
-            *phase = if success {
-                ClosePhase::Closed
-            } else {
-                ClosePhase::Failed
+            use ClosePhase::*;
+            *phase = match (*phase, success) {
+                (Active, true) => Retired,
+                (Active, false) => RetireFailed,
+                (Closing, true) => Closed,
+                (Closing, false) => Failed,
+                _ => return false,
             };
             true
         });
@@ -87,10 +93,12 @@ impl CloseSignal {
     pub(crate) async fn completed(&self) -> CloseOutcome {
         let mut receiver = self.0.subscribe();
         match receiver
-            .wait_for(|phase| matches!(phase, ClosePhase::Closed | ClosePhase::Failed))
+            .wait_for(|phase| !matches!(phase, ClosePhase::Active | ClosePhase::Closing))
             .await
         {
-            Ok(phase) if *phase == ClosePhase::Closed => CloseOutcome::Closed,
+            Ok(phase) if matches!(*phase, ClosePhase::Closed | ClosePhase::Retired) => {
+                CloseOutcome::Closed
+            }
             _ => CloseOutcome::Failed,
         }
     }

@@ -990,3 +990,17 @@ fn auto_mode_resolves_to_stream_one_only_over_reality() {
     };
     assert!(XhttpOptions::default().resolved_mode(&incomplete).is_err());
 }
+
+#[test]
+fn download_does_not_inherit_explicit_ech_query_name() {
+    let node = download_link(
+        json!({"downloadSettings":download_settings()}),
+        "ech=UP.test",
+    )
+    .unwrap();
+    assert_eq!(node.ech_query_name().as_deref(), Some("up.test"));
+    let view = node.xhttp_download_view().unwrap();
+    assert!(view.tls().unwrap().ech_query_server_name.is_none());
+    assert!(view.ech_query_name().is_none());
+    assert_eq!(view.tls_server_name(), "down-sni.example");
+}

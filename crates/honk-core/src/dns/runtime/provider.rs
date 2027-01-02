@@ -20,6 +20,22 @@ struct ProviderState {
     failure: Option<DnsPauseError>,
 }
 
+impl ProviderState {
+    fn check_active(&self) -> Result<(), DnsUnavailable> {
+        if self.paused || self.stopped || self.current.state() != RuntimeState::Active {
+            return Err(DnsUnavailable {
+                reason: honk_outbound::proxy::PacketRejection::Cancelled,
+            });
+        }
+        Ok(())
+    }
+
+    fn try_acquire(&self) -> Result<RuntimeLease, DnsUnavailable> {
+        self.check_active()?;
+        Ok(DnsRuntime::acquire(&self.current))
+    }
+}
+
 /// Owns a retired generation's outbound shutdown after its supervisor has
 /// released the runtime, so reloads do not pin old forwarders and routers.
 struct RetiredRuntime {
@@ -99,6 +115,7 @@ impl PreparedPublication<'_> {
             }
         }
         let retired = std::mem::replace(&mut self.state.current, self.replacement);
+        honk_outbound::tls::invalidate_ech_cache();
         let needs_retirement =
             retired.state() != RuntimeState::Closed || retired.lease_count() != 0;
         retired.start_draining();
@@ -168,13 +185,24 @@ impl DnsServiceProvider {
     }
 
     pub(crate) fn try_acquire(&self) -> Result<RuntimeLease, DnsUnavailable> {
+        self.state.read().try_acquire()
+    }
+
+    pub(crate) fn ech_required(&self) -> Result<bool, DnsUnavailable> {
         let state = self.state.read();
-        if state.paused || state.stopped || state.current.state() != RuntimeState::Active {
-            return Err(DnsUnavailable {
-                reason: honk_outbound::proxy::PacketRejection::Cancelled,
-            });
+        if state.current.resources().ech_upstream.is_none() {
+            return Ok(false);
         }
-        Ok(DnsRuntime::acquire(&state.current))
+        state.check_active()?;
+        Ok(true)
+    }
+
+    pub(crate) fn try_acquire_ech(&self) -> Result<Option<RuntimeLease>, DnsUnavailable> {
+        let state = self.state.read();
+        if state.current.resources().ech_upstream.is_none() {
+            return Ok(None);
+        }
+        state.try_acquire().map(Some)
     }
 
     pub(crate) fn current(&self) -> Arc<DnsRuntime> {

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::tcp::{self, ACK, FIN, Header, Options, RST, SYN};
 use honk_netstack::{
-    AcceptOpts, AcceptWhen, Config, DropReason, ExcludeSet, FlowId, Keepalive, Mode, Ready,
-    ReceiveOptions, Refuse, Rx, Stack, StreamError, SynInfo, TcpState,
+    AcceptOpts, AcceptWhen, Config, CongestionControl, DropReason, ExcludeSet, FlowId, Keepalive,
+    Mode, Ready, ReceiveOptions, Refuse, Rx, Stack, StreamError, SynInfo, TcpState,
 };
 
 #[path = "transparent_tcp/admission.rs"]
@@ -304,7 +304,9 @@ fn immediate_accept_answers_from_the_original_destination() {
 
 #[test]
 fn passive_first_flight_is_paced_and_waits_for_reordering() {
-    let mut c = established(transparent(), AcceptOpts::default());
+    let mut cfg = transparent();
+    cfg.congestion_control = CongestionControl::Cubic;
+    let mut c = established(cfg, AcceptOpts::default());
     let rtt = Duration::from_millis(5);
     let now = c.t0 + rtt;
     let initial = c.stack.tcp_stats(c.id).unwrap();
@@ -1409,11 +1411,7 @@ fn a_reopened_tuple_gets_an_iss_beyond_the_old_incarnation() {
     // Send a flight longer than the ISN clock advances in the few milliseconds this test spans,
     // so the clock-based ISS alone would fall below the old incarnation's sequence space.
     assert_eq!(c.stack.tcp_write(c.id, &[1u8; 12_000]), Ok(12_000));
-    let mut out = drain(&mut c.stack, c.t0 + ms(6));
-    let due = c.stack.poll_timeout().expect("paced tail of first flight");
-    assert!(due < c.t0 + ms(7));
-    c.stack.handle_timeout(due);
-    out.extend(drain(&mut c.stack, due));
+    let out = drain(&mut c.stack, c.t0 + ms(6));
     let end = out
         .iter()
         .map(|p| p.h.seq.wrapping_add(p.payload.len() as u32))

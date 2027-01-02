@@ -15,17 +15,9 @@ async fn ready_and_pending_sends_keep_one_absolute_deadline() {
                 .unwrap(),
             result
         );
-        assert_eq!(
-            timer.deadline(),
-            sentinel,
-            "ready send touched the deadline"
-        );
+        assert_eq!(timer.deadline(), sentinel);
     }
-    assert_eq!(
-        SEND_TIMER_ARMS.get() - before,
-        0,
-        "ready sends armed the timer"
-    );
+    assert_eq!(SEND_TIMER_ARMS.get() - before, 0);
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
         let mut operation = std::pin::pin!(send_before_deadline(rx, timer.as_mut(), deadline));
@@ -34,11 +26,7 @@ async fn ready_and_pending_sends_keep_one_absolute_deadline() {
         assert!(futures::poll!(&mut operation).is_pending());
         advance(Duration::from_millis(8)).await;
         tx.send(42).unwrap();
-        assert_eq!(
-            operation.await.unwrap().unwrap(),
-            42,
-            "send wins simultaneous expiry"
-        );
+        assert_eq!(operation.await.unwrap().unwrap(), 42);
     }
     assert_eq!(SEND_TIMER_ARMS.get() - before, 1);
     assert_eq!(timer.deadline(), deadline);

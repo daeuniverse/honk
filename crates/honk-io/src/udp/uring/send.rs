@@ -61,7 +61,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
             for (s, p) in parts[..cap].iter_mut().zip(queue.iter()) {
                 *s = p.as_ref();
             }
-            n = honk_netstack::udp_gso_prefix(&parts[..cap], sys::gso_payload_cap(&meta.peer)).0;
+            n = crate::udp::gso_prefix(&parts[..cap], sys::gso_payload_cap(&meta.peer)).0;
         }
         self.target = Some(meta);
         self.base = base;
@@ -147,7 +147,7 @@ mod tests {
             let peer = address.parse::<std::net::SocketAddr>().unwrap().into();
             let parts = [part; 2];
             assert_eq!(
-                honk_netstack::udp_gso_prefix(&parts, sys::gso_payload_cap(&peer)).0,
+                crate::udp::gso_prefix(&parts, sys::gso_payload_cap(&peer)).0,
                 expected
             );
             let mut q = VecDeque::from(parts);

@@ -11,7 +11,6 @@ use honk_config::node::Node;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
 
 /// Validate the complete destination before acquiring a carrier. Only the
 /// magic-address header is sent at open; setup belongs to the first datagram.
@@ -44,6 +43,20 @@ impl UotRequest {
         })
     }
 
+    fn prepare(
+        self,
+        runtime: Option<&Arc<NodeRuntime>>,
+        carrier: Box<dyn AsyncReadWrite>,
+        handoff: Option<bool>,
+        exit: Option<chain::UdpExit>,
+        preparation: transport::TransportPreparation,
+    ) -> impl FnOnce() -> anyhow::Result<Arc<StreamUotTransport>> + use<> {
+        let commit = NodeRuntime::guard_preparation(runtime, move || {
+            self.start(carrier, handoff, exit, preparation)
+        });
+        move || commit().ok_or(PacketRejection::Cancelled)?
+    }
+
     fn start(
         self,
         carrier: Box<dyn AsyncReadWrite>,
@@ -52,14 +65,8 @@ impl UotRequest {
         preparation: transport::TransportPreparation,
     ) -> anyhow::Result<Arc<StreamUotTransport>> {
         let budget = Arc::new(FrameBudget::new(usize::from(u16::MAX) * CHUNK_MAX_LEN));
-        let (start, gate) = oneshot::channel();
-        let stream = VmessStream::spawn(carrier, self.header, Some(budget.clone()), Some(gate))?;
-        if start.is_closed() {
-            return Err(PacketRejection::Cancelled.into());
-        }
-        // A rejected publication drops both the start sender and the owned relay.
         preparation.commit()?;
-        start.send(()).map_err(|_| PacketRejection::Cancelled)?;
+        let stream = VmessStream::new(carrier, self.header, Some(budget.clone()))?;
         let mut stream: Box<dyn AsyncReadWrite> = Box::new(stream);
         if let Some(exit) = exit {
             stream = chain::hop_carrier(exit.index, stream, true, false);
@@ -94,27 +101,27 @@ impl VmessHandler {
         let (carrier, preparation) =
             transport::prepare_transport(node, runtime, None, timeout).await?;
         let handoff = chain::native_udp_writer_handoff(node);
-        Ok(PreparedUdpTransport::new(async move {
-            request
-                .start(carrier, handoff, None, preparation)
-                .map(project)
-        }))
+        let start = request.prepare(runtime, carrier, handoff, None, preparation);
+        Ok(PreparedUdpTransport::new(
+            async move { start().map(project) },
+        ))
     }
 
-    pub(in crate::proxy) async fn open_uot_over(
+    pub(in crate::proxy) async fn prepare_uot_over(
         node: &Node,
         carrier: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
         domain: Option<&str>,
         options: TunnelDialOptions,
         exit: Option<chain::UdpExit>,
-    ) -> anyhow::Result<Arc<StreamUotTransport>> {
+    ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<Arc<StreamUotTransport>> + use<>> {
         if !node.supports_tunneled_udp() {
             return Err(TunnelUnsupported("vmess udp").into());
         }
         let request = UotRequest::new(node, target, domain, true)?;
         let carrier = transport::wrap_tunnel(node, carrier, options).await?;
-        request.start(carrier, None, exit, transport::TransportPreparation::none())
+        let preparation = transport::TransportPreparation::none();
+        Ok(request.prepare(None, carrier, None, exit, preparation))
     }
 }
 
@@ -174,7 +181,9 @@ impl PacketOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
+        let start =
+            Self::prepare_uot_over(&runtime.node, carrier, target, domain, options, None).await?;
+        Ok(start()?)
     }
 }
 
@@ -208,6 +217,8 @@ impl SharedSourceOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
+        let start =
+            Self::prepare_uot_over(&runtime.node, carrier, target, domain, options, None).await?;
+        Ok(start()?)
     }
 }

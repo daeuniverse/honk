@@ -841,7 +841,14 @@ fn subscription_error(
         code,
         source,
         SettingPath::new("subscription"),
-        "subscription body could not be accepted",
+        match code {
+            "invalid-subscription-encoding" => "subscription body is not valid UTF-8",
+            "invalid-subscription-body" => {
+                "subscription body could not be parsed in a supported format"
+            }
+            "empty-subscription-body" => "subscription body contains no usable nodes",
+            _ => "subscription body could not be accepted",
+        },
     )
 }
 

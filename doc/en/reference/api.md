@@ -326,7 +326,7 @@ Only one credential job runs at a time, off Tokio workers. Overlapping attempts 
 
 Discovery reads short-lived credential state, not a lock held across KDF or database I/O.
 
-Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Each has a fixed 12-hour lifetime. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
+Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Each lasts 12 hours by default. `auth.session_lifetime_seconds` in [runtime settings](#native-logs-and-runtime-settings) changes the lifetime of sessions issued afterwards; a live session keeps its `expires_at`. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
 
 Restart ends every session. A session that ends by logout, expiry or eviction also closes the `/events` and `/logs` streams it opened. The client then reconnects and must authenticate again.
 
@@ -444,7 +444,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `253c0830afb080be8d0c39841149a4ce6dad5904ec5361b7c7b9bf010d0f35d7`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `b880e6ce9496d5b7e3552e4c52713e7a794099f3d8afb06e09a55e9eb3b2bb0d`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -736,7 +736,7 @@ Each response names the first failed check:
 | `configuration_unavailable` | the configuration coordinator is not running |
 | `listener_secret_source` | the source declares a native or Clash listener secret, the write would make it declare one, or a block edit would change its declarations |
 | `listener_secret_in_content` | the source or the written content contains a listener secret value, a block edit submits, moves, copies, tests or adds an occurrence of one, or in db mode a source path contains one |
-| `listener_settings_changed` | the candidate changes `experimental.native_api`, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
+| `listener_settings_changed` | the candidate changes `experimental.native_api` other than the geodata download URLs and route, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
 | `credential_sources_changed` | the write, or an edit on disk since the last reload, changes the sources that declare a listener secret; reload honk and retry |
 | `import_entry_changed` | the `-c` entry is not the entry of the db's active revision |
 | `unsafe_path` | the store refused the target path |
@@ -914,7 +914,7 @@ Db mode runs without the Clash API: a non-empty `experimental.clash_api.external
 
 Startup and API re-import compare configured values after restoring stripped credentials and reconciling parser-generated group and provider IDs and parse timestamps. Derived node identities, endpoints, group definitions and subscription fetch settings still participate in the strict comparison.
 
-Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A write that would leave a stored secret value in a source is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
+Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings other than the geodata download URLs and route, or `global.data_dir`; such a write returns 403. A write that would leave a stored secret value in a source is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
 
 In db mode source `absolute_path` is omitted, source paths are labels rather than files, and `If-Match` covers the stored source bytes.
 
@@ -950,7 +950,7 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
 
 - `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener secrets in db mode. An archive containing any effective or superseded listener secret requires a bearer credential or password session (`403 permission_denied` for anonymous loopback). Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded db revision or `honk.dae` otherwise.
-- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
+- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings other than the geodata download URLs and route, and `data_dir`. Otherwise the request returns 403.
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` is the previous head; `restored_from` is the historical revision selected for an activation. Pruning pre-accounts `active` first, then preserves named revisions ahead of unnamed ones within `max_revisions` per tier and the 16 MiB stored JSON budget. Each link becomes null if its target is pruned. Older revisions and ordinary writes have no recorded restoration source.
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. In the embedded recovery router, activation instead moves `head` to revision `n` without recording a new revision. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
@@ -1025,6 +1025,8 @@ Targets come only from accepted configuration:
 Requests accept no caller URL, and a probe never follows redirects. Probes apply no address or port policy checks to configured targets or node servers.
 
 Probe targets and node server names resolve with the DNS configuration captured at admission. If it cannot answer, for example under `asis` routing, the probe uses that configuration's bootstrap resolver, not one published by a later reload. IPv4-mapped IPv6 is normalized, and the selected IP is pinned while HTTP Host and TLS SNI keep the configured name. Probes, geodata and shared downloads use configured targets without an address or port allowlist, including private or loopback addresses and nondefault ports.
+
+If a proxy entry needs an explicit ECH query name but the captured DNS configuration has no `ech_upstream`, HTTP and DNS probes and exit-IP checks report `local_refusal` without resolving the physical entry or its split download peer. No health sample is published. Other batch members and raw `tcp_connect` probes are unaffected.
 
 Whoever can write the configuration or control subscription content decides those targets. Provider content is trusted configuration. Raw TCP permits only the actual configured node port, not an arbitrary caller port.
 
@@ -1260,6 +1262,8 @@ Inline rows report `download: null`. There is no file-provider kind.
 
 A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Invalid URLs and unclassified redirect refusals have `details: null`. HTTP subscriptions are allowed. A redirect from HTTPS to HTTP is refused before fetching the next URL, even if the subscription started on HTTP. Both the provider and the failed refresh report `fetch_failed` with `details.stage` set to `redirect_downgrade`; the operation carries no URL or socket error. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
 
+If the download succeeds but honk cannot parse any usable nodes from the body, the refresh operation fails with `error.code` set to `fetch_failed`. Its `error.details` is exactly `{"stage":"parse_failed"}`. The provider's `last_error.details` remains `{"stage":"parse_failed","node":null,"group_id":null}`. The active nodes and `updated_at` stay unchanged. Neither `supervisor_stopped` nor `provider_replaced` inherits `parse_failed` from a previous fetch.
+
 When the subscription server returns a rejected status, `last_error.details.http_status` and the failed refresh operation’s `error.details.http_status` carry the integer status (for example 403, 404 or 503). The stage is `http_not_found` for 404 and `http_status_rejected` otherwise. Other failures omit `http_status`. Neither error includes the URL, credentials or response body.
 
 `Provider.last_error.details.socket_error` is optional, in-memory evidence from a physical first-hop socket; it does not survive a restart.
@@ -1367,7 +1371,7 @@ An update that reaches activation sets `runtime.last_reload`. A failure before a
 
 ### Geodata sources and automatic updates
 
-With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true, and `runtime_settings.fields` lists `geodata`. The capability then reports `max_urls: 4` and `interval_hours: {min: 6, max: 168, default: 24}`. Under a cron schedule, `interval_hours` reads the default. It also reports `lifecycle: {file_values: start, overrides_persist: true}`: honk takes file values at startup only, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
+With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true, and `runtime_settings.fields` lists `geodata`. The capability then reports `max_urls: 4` and `interval_hours: {min: 6, max: 168, default: 24}`. Under a cron schedule, `interval_hours` reads the default. It also reports `lifecycle: {file_values: activation, overrides_persist: true}`: honk takes all file values at startup, a later activation takes only the URLs and the route that changed in the file, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
 
 The native API tries to open `<data_dir>/state/honk.db` whenever it is enabled. A failed open aborts startup in db mode. It also aborts startup when `password_auth` is set, when the application ID is foreign or the schema is newer, and when another honk instance holds the database. Other failures may continue without persistence.
 
@@ -1375,7 +1379,7 @@ When it opens, the settings live in its strict `geodata_settings` row and surviv
 
 `GET /runtime/settings` then carries `geodata`: `source`, `geosite.urls`, `geoip.urls`, `auto_update` (`enabled`, `interval_hours`, `cron`), `download` (`route`, `group_id`) and `verify_checksum`. The stored settings are the only ones in force. At startup, when `assets.geodata` names a download URL, a route, `auto_update`, `cron` or `checksum`, honk writes that value into the stored settings in place of a patched value.
 
-If the file names no URL for an asset, honk deletes a URL list from an earlier file and built-in URLs apply. A patched list is kept. The schedule and `verify_checksum` follow the same rule. When the file no longer names a value that an earlier file wrote, honk deletes it and the default applies. A patched value is kept. Configuration download URLs, routes, schedule and checksum switch are startup-owned. A reload that changes their effective values is rejected as restart-required. Other activations therefore never touch the stored settings, and a patch lasts until the next startup.
+If the file names no URL for an asset, honk deletes a URL list from an earlier file and built-in URLs apply. A patched list is kept. The schedule and `verify_checksum` follow the same rule. When the file no longer names a value that an earlier file wrote, honk deletes it and the default applies. A patched value is kept. A reload applies the same rule to each download URL and to the route, but only when its effective value in the file changed. Other activations never touch the stored settings, so a patch lasts until the file changes that value or until the next startup. The schedule and checksum switch are startup-owned. A reload that changes them is rejected as restart-required.
 
 | `source` | Meaning |
 | --- | --- |
@@ -1395,7 +1399,7 @@ Routed and group requests use the external UI download's route decision and tunn
 
 honk tries the next URL and never falls back to direct.
 
-The same failure applies just after startup, when the group selected by the route or rules has no reachable node. Through a node, a hostname is resolved at the node's egress. At startup, `assets.geodata.route` overrides `assets.route` and writes its effective route into the stored settings over an API patch.
+The same failure applies just after startup, when the group selected by the route or rules has no reachable node. Through a node, a hostname is resolved at the node's egress. At startup, and on a reload that changes the effective route, `assets.geodata.route` overrides `assets.route` and writes its effective route into the stored settings over an API patch.
 
 Without a file route, a patched route is retained. Otherwise the route follows routing and a previous file route is removed. The route does not affect `source`.
 
@@ -1419,7 +1423,7 @@ Cron grammar and calendar parsing are zone-independent. Geodata owner startup an
 
 A stored group that a later activation removes reads `group_id: null`, and its downloads fail with `group_unavailable` until the route changes. `verify_checksum` is stored on its own, and `assets.geodata.checksum` seeds it. `"geodata": null` deletes the stored row.
 
-The file's values are written again at the next startup. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
+The file's values are written again at the next startup; a reload writes only a URL or route that changed in the file. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
 
 The anonymous loopback principal cannot patch `geodata` (`403 permission_denied`). Every admitted caller reads the URLs as written, with listener secrets masked.
 
@@ -1521,8 +1525,8 @@ Both directories must contain `index.html`. `HONK_DOONA_DIR` is the only require
 
 | Pin in `.github/ci/pins.env` | Value |
 | --- | --- |
-| doona release | `0.1.0-rc.7` |
-| Commit | `4e8d50407298bb71338181607ea3f6ede5689124` |
+| doona release | `0.1.0-rc.10` |
+| Commit | `d620618db166a72e99c071fe06d8bedcf2bca705` |
 | Archive checksums | `DOONA_SHA256`, `DOONA_LITE_SHA256` |
 
 From the repository root, run `export HONK_DOONA_DIR=$(ci/fetch-doona.sh)`. The script:
@@ -1535,9 +1539,9 @@ From the repository root, run `export HONK_DOONA_DIR=$(ci/fetch-doona.sh)`. The 
 
 `just lint` and `just test-ci` run the script when the variable is unset.
 
-Full release builds include the embedded UI. The lean `-clash-api` and `-native-api` artifacts do not. The binary embeds each edition's own notices, and every full release tarball carries them under `doona/` and `doona-lite/`, respectively.
+Full release builds include the embedded UI. The lean `-clash-api` and `-native-api` artifacts do not. The binary embeds each edition's own AGPL-3.0-only license and notices, and every full release tarball carries them under `doona/` and `doona-lite/`, respectively.
 
-The release workflow attaches `doona-source-0.1.0-rc.7.tar.gz` to the tag release and to the rolling Debug release. `ci/fetch-doona.sh --source` checks that the tag still points at the pinned commit and generates it with `git archive --format=tar --prefix=doona/ v0.1.0-rc.7 | gzip -n` (GNU gzip). Redistributors of a `native-ui` binary must preserve the notices and provide corresponding source through a method permitted by GPL-3.0 section 6.
+The release workflow attaches `doona-source-0.1.0-rc.10.tar.gz` to the tag release and to the rolling Debug release. `ci/fetch-doona.sh --source` checks that the tag still points at the pinned commit and generates it with `git archive --format=tar --prefix=doona/ v0.1.0-rc.10 | gzip -n` (GNU gzip). Redistributors of a `native-ui` binary must preserve the notices and provide corresponding source through a method permitted by AGPL-3.0 section 6.
 
 To reproduce the assets, extract the source archive into its own directory, use Node matching `^22.13.0 || ^24.0.0 || >=26.0.0` and `pnpm@11.15.1`. From the extracted source directory:
 
@@ -1578,7 +1582,7 @@ Use `Last-Event-ID` for resume. Logs have independent stream- and filter-bound c
 
 A new stream while all 16 slots are taken returns `503 temporarily_unavailable` with `Retry-After`. Retention shrink invalidates evicted cursors.
 
-`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Persistent geodata and subscription settings are read separately and may reflect a concurrent update.
+`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Persistent geodata, subscription and session settings are read separately and may reflect a concurrent update.
 
 Supported fields are:
 
@@ -1590,20 +1594,23 @@ Supported fields are:
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
-| `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; not reset by activation |
+| `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; activation replaces only a URL or route that changed in the file |
 | `subscriptions.auto_update` | Boolean | `true`; stored in state db, not reset by activation |
+| `auth.session_lifetime_seconds` | 3600–7776000 (1 hour to 90 days) | 43200; stored in state db, not reset by activation |
 
-Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata` or `subscriptions` returns `403 permission_denied` before those settings are decoded.
+Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata`, `subscriptions` or `auth` returns `403 permission_denied` before those settings are decoded.
 
 With a state db, `resources.runtime_settings.fields` includes `subscriptions.auto_update`. `PATCH` with `{"subscriptions":{"auto_update":false}}` pauses automatic fetches while preserving subscription intervals, cached-node restore and manual refreshes. Without a db, an authenticated write returns `404 capability_not_supported`.
 
-`422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, and `geodata` without a state db or geodata owner. The full merge is validated before any store changes, and shrinking discards old records.
+`auth.session_lifetime_seconds` is available in password mode. `PATCH` with `{"auth":{"session_lifetime_seconds":2592000}}` makes the next setup or login issue a 30-day session. The setting survives a restart; sessions do not.
+
+`422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, `geodata` without a state db or geodata owner, and `auth` outside password mode. The full merge is validated before any store changes, and shrinking discards old records.
 
 The capabilities advertise the bounds, not the current values: `logs.min_buffered_records`, `dns_log.min_records` and `flows.min_flows` are 64, and the `flows` capability reports the largest `max_flows` (1024) and `retention_seconds` (300). A patched `log.level` also replaces the console and log file filters, including one from `RUST_LOG` or `--debug`. Clash `/logs` keeps its per-request level.
 
 Recorder overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
 
-When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata` or `subscriptions`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
+When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata`, `subscriptions` or `auth`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
 
 The top-level recorder fields accept `"on"` to keep a permitted recorder on, `"off"` to force it off, or `"auto"` to follow the corresponding independent flow, log or DNS-log demand. Omitted fields remain unchanged. Null is rejected.
 
@@ -1652,6 +1659,8 @@ Map capacity may be known while occupancy remains null. Attached hooks alone do 
 `GET /datapath` returns `{observed_at,kind,state,visibility,ebpf,errors,x-honk}`. `ebpf` is null unless `kind` is `ebpf`; `x-honk.routing` is present only for `kind:"userspace"`. `detail=full` adds `ebpf.attachments` and `ebpf.maps`; the default `summary` omits them.
 
 For `kind:"userspace"` (PacketUserspace), an unhealthy datapath or observation error yields `degraded`; otherwise closed admission yields `disabled`, open admission with a verified routing generation yields `active`, and incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
+
+While plain Linux TUN runs, `GET /api/v1/datapath` includes `x-honk.tun.queues` in both views. Each of the 1–8 queues has a row with `queue_id` (0 through `queues - 1`), `udp_io_backend` (`epoll` by default, or `io_uring` when explicitly opted in via `HONK_UDP_IO_BACKEND=io_uring`), `epoll` wait counters and `direct_udp` submission and retry counters (nullable). Counters are decimal strings. Each owner samples at startup, at most once a second on active turns and at exit, without an idle timer. Stopping removes `x-honk.tun`; `x-honk.tun_write_pressure_drops` remains a separate decimal counter for TUN and bare TUN.
 
 Only embedded bare TUN includes `x-honk.tcp_admission` in `GET /api/v1/datapath` (default, `summary` and `full`). `pre_accept_capacity_drops` counts new SYNs silently refused for capacity before SYN-ACK. `post_accept_budget_aborts` counts admitted flows aborted because a required local reservation failed. Both are cumulative `UInt64` decimal strings, without addresses or UIDs. Successful fallbacks count neither. `EmbeddedEngine::tcp_admission()` reads the same counters, which survive tunnel restarts on the same plane. When TUN or embedded bare TUN is active with `kind:"userspace"`, `x-honk.tun_write_pressure_drops` also reports cumulative `ENOBUFS`/`ENOMEM` TUN write drops as a `UInt64` decimal string.
 

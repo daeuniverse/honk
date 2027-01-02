@@ -240,9 +240,11 @@ subscription {
 | `unsupported-subscription-entry` | 跳过依赖不支持的协议或 feature 的条目。 |
 | `duplicate-subscription-entry` | 跳过节点身份重复的后续条目。 |
 | `subscription-profile-entry` | 忽略配置文件中的非代理内容。 |
-| `invalid-subscription-encoding` | 拒绝不是 UTF-8 的正文，包括 Base64 解码后的内容。 |
-| `invalid-subscription-body` | 拒绝无法解析的结构化正文。 |
-| `empty-subscription-body` | 拒绝没有可用节点的正文。 |
+| `invalid-subscription-encoding` | 原始正文或 Base64 解码后的正文不是有效的 UTF-8。 |
+| `invalid-subscription-body` | 无法按支持的订阅格式解析正文。 |
+| `empty-subscription-body` | 正文经解析和校验后没有可用节点。 |
+
+以上三种正文错误都会导致整份订阅被拒绝。[原生 API 刷新操作](./api.md#provider-观测与刷新)统一返回 `fetch_failed`，阶段为 `parse_failed`，不附带正文或逐条诊断。
 
 Clash、SIP008 和 sing-box 的凭据标量保留字符串的原始字节，原生有限数则转成来源格式的规范十进制文本。缺失或 null 表示未提供。布尔值、列表、映射和非有限数会让条目被拒绝。有效的别名掩盖不了已提供的无效凭据。数字 UUID 仍然过不了 UUID 校验；空密码仍要满足对应协议的要求。
 
@@ -258,13 +260,19 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 
 空行、注释和 Shadowrocket 的 `REMARKS=`、`STATUS=` 元信息行，honk 会忽略，也不产生节点 warning。其余每行交给 `Node::from_share_link` 解析；不支持或格式错误的行会跳过并记 warning。honk 不执行代理插件，所以带非空插件值的分享链接也跳过。正文里没有一个受支持的节点 URI 时，包括只有元信息的正文，honk 拒绝整个正文。规范的分享链接字段和协议见[节点参考](./nodes.md)。
 
+`ech=<domain>` 将 [HTTPS 记录查询名](./nodes.md#tls-指纹与-ech) 转为小写并写入 `ech_query_server_name`。查询名不同的节点保留不同 ID。仅在拨号时检查 `dns.ech_upstream`，导入时不检查。非 TLS 分享链接启用 ECH，或明文流、REALITY 节点指定显式查询名时，只拒绝该条目。
+
+`ech` 查询参数不支持解析器 URL。使用 `ech` 指定 ECH 时，如果解码后的值含有 `://`，分享链接解析器会报告 `invalid-config-value`。订阅导入时会报告 `malformed-subscription-entry`，不显示参数值，只跳过该链接。其他有效链接仍可导入。
+
+动态发现时，Clash 的 `query-server-name` 和 sing-box 的 `query_server_name` 将空字符串 `""` 视为省略。纯空白或名称前后带空白均无效，报告 `malformed-subscription-entry`，不显示原值。
+
 ### Clash YAML 与 JSON
 
 Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery`、`disablePathMTUDiscovery`。
 各布尔值必须一致，`null` 视为未指定。其他协议（含 WireGuard）拒绝启用该项，不影响 WireGuard 自身的 `mtu`。
 
 `ech-opts` 用 `enable: true` 而非 `enabled` 启用。未启用的块忽略。启用时必须使用 TLS，可提供 Base64 `config`，否则自动发现。
-静态列表优先于 `query-server-name`。仅发现时指定此覆盖项、未知活动设置或错误列表都只跳过当前条目。
+静态列表优先于 `query-server-name`。没有静态列表时，`ech-opts.query-server-name` 遵循 `ech=<domain>` 的规则。查询名无效、启用了未知选项或列表格式错误时，只跳过该条目。
 
 完整配置或 provider 正文必须包含顶层 `proxies` 序列。缺少受支持的 `type`、服务器地址、有效非零端口或必需凭据的条目，honk 会跳过。端口可以是整数，也可以是数字字符串。JSON 用原生解码，支持显示名称里的 UTF-16 代理对转义。
 
@@ -412,7 +420,7 @@ VLESS 字段会在派生节点身份前应用：
 Hysteria2、TUIC 和 Juicity 最多指定一个布尔键：`disable_path_mtu_discovery` 或 `disable_mtu_discovery`。同时指定即使同值也拒绝，字符串和 `null` 也拒绝。
 
 `tls.ech.enabled: true` 要求已启用 TLS。`config` 接受字符串或行数组形式的单个 `ECH CONFIGS` PEM 块。省略或留空表示自动发现。
-空块、头字段、多块、尾随数据、非空 `config_path`、未知活动选项或仅发现时的 `query_server_name` 会使该条目被拒。
+静态列表优先于 `query_server_name`。没有静态列表时，`tls.ech.query_server_name` 遵循 `ech=<domain>` 的规则。空 PEM 块、头字段、多块、尾随数据、非空 `config_path`、未知活动选项或无效查询名只会导致当前条目被拒。
 
 SIP008 和 sing-box 正文可以是 JSON，也可以是等价的 YAML。SIP008 的 `{"servers":[...]}` 封装和裸服务器数组会导入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封装里的 `version` 必须是整数 `1` 或 `2`。空的插件字段不会导致拒绝；有效的插件配置仍不受支持。
 

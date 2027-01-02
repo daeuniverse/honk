@@ -16,7 +16,7 @@ mod xhttp;
 pub use draft::{DraftError, NodeDraft};
 pub use ech::{
     MAX_ECH_CONFIG_BASE64_LEN, decode_and_validate_ech_config_list, ech_discovery_name,
-    validate_ech_config_list,
+    has_selectable_ech_v13, normalize_ech_query_name, validate_ech_config_list,
 };
 pub use protocol::*;
 pub(crate) use validation::bind_node_collection;
@@ -114,7 +114,8 @@ impl Default for Node {
 }
 
 impl Node {
-    /// Full configuration equality for runtime reuse, ignoring only the two parse timestamps.
+    /// Full configuration equality for runtime reuse, ignoring the two parse timestamps and
+    /// the nominal port of a hopping node, whose ID covers its host and hop set.
     pub fn semantic_eq(&self, other: &Self) -> bool {
         let Self {
             id,
@@ -132,9 +133,8 @@ impl Node {
         } = self;
         id == &other.id
             && name == &other.name
-            && address == &other.address
             && host == &other.host
-            && port == &other.port
+            && (address == &other.address && port == &other.port || self.hop_ranges().is_some())
             && outbound == &other.outbound
             && mark == &other.mark
             && tags == &other.tags
@@ -210,10 +210,26 @@ impl Node {
                 .is_some_and(|tls| tls.enabled && tls.effective_reality_public_key() == Ok(None))
     }
 
+    /// The HTTPS RR owner for dynamic ECH discovery, independent of the TLS identity.
+    pub fn ech_query_name(&self) -> Option<Cow<'_, str>> {
+        let tls = self.tls()?;
+        if !self.uses_tls() || !tls.uses_ech_discovery() {
+            return None;
+        }
+        if let Some(name) = tls.ech_query_server_name.as_deref() {
+            return Some(Cow::Borrowed(name));
+        }
+        match self.tls_server_name() {
+            Cow::Borrowed(name) => ech_discovery_name(name).map(Cow::Borrowed),
+            Cow::Owned(mut name) => {
+                name.truncate(ech_discovery_name(&name)?.len());
+                Some(Cow::Owned(name))
+            }
+        }
+    }
+
     fn tunnel_needs_dns(&self) -> bool {
-        self.uses_tls()
-            && self.tls().is_some_and(TlsOptions::uses_ech_discovery)
-            && ech_discovery_name(&self.tls_server_name()).is_some()
+        self.ech_query_name().is_some()
     }
 
     pub fn datagram_ingress(&self) -> bool {
@@ -564,25 +580,40 @@ impl Node {
         self.outbound.network()
     }
 
+    fn hop_ranges(&self) -> Option<Vec<(u16, u16)>> {
+        crate::options::vocab::port_hopping_ranges(self.hysteria2()?.port_hopping.as_deref()?)
+    }
+
     pub(crate) fn identity_material(&self) -> String {
         let host = if self.wireguard().is_some() {
             normalized_wireguard_host(self.host())
         } else {
             Cow::Borrowed(self.host())
         };
+        // Hopping never dials the nominal port, which some providers draw at
+        // random for each fetch, so the hop set stands in for it.
+        let port = match self.hop_ranges() {
+            Some(ranges) => ranges
+                .iter()
+                .map(|(low, high)| format!("{low}-{high}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            None => self.port.to_string(),
+        };
         format!(
             "{}|{}|{}|{}|{}",
             self.protocol().as_str(),
             identity_field(&host),
-            self.port,
+            port,
             self.outbound.credential_fingerprint(),
             self.outbound.dial_shape_fingerprint()
         )
     }
 
     /// Content-derived stable identity: UUID v5 over
-    /// `protocol|host|port|credential-fingerprint|dial-shape`.
-    /// Explicit ALPN derives a child UUID from the legacy ID and an ordered JSON list.
+    /// `protocol|host|port|credential-fingerprint|dial-shape`, with the hop set
+    /// as the port of a hopping Hysteria2 node.
+    /// Explicit ALPN and ECH query names derive successive child UUIDs from the legacy ID.
     /// Chains use their ordered physical hop IDs and have a nil derivation until bound.
     pub fn derive_id(&self) -> uuid::Uuid {
         if let OutboundConfig::Chain(chain) = &self.outbound {
@@ -602,14 +633,21 @@ impl Node {
             );
         }
         let material = self.identity_material();
-        let legacy_id = uuid::Uuid::new_v5(&NODE_ID_NAMESPACE, material.as_bytes());
-        if let Some(tls) = self.tls().filter(|tls| !tls.alpn.is_empty()) {
+        let mut id = uuid::Uuid::new_v5(&NODE_ID_NAMESPACE, material.as_bytes());
+        let Some(tls) = self.tls() else {
+            return id;
+        };
+        if !tls.alpn.is_empty() {
             let alpn = serde_json::to_vec(&("tls-alpn", &tls.alpn))
                 .expect("TLS ALPN strings are JSON serializable");
-            uuid::Uuid::new_v5(&legacy_id, &alpn)
-        } else {
-            legacy_id
+            id = uuid::Uuid::new_v5(&id, &alpn);
         }
+        if let Some(name) = &tls.ech_query_server_name {
+            let query = serde_json::to_vec(&("ech-query-server-name-v1", name))
+                .expect("ECH query names are JSON serializable");
+            id = uuid::Uuid::new_v5(&id, &query);
+        }
+        id
     }
 }
 

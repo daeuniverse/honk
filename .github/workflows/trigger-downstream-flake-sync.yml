@@ -1,0 +1,30 @@
+name: Trigger downstream flake sync
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: github.repository == 'daeuniverse/honk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create a token for the downstream repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: daeuniverse
+          repositories: flake.nix
+          permission-actions: write
+
+      - name: Sync honk-unstable
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          gh workflow run sync-upstream.yml --repo daeuniverse/flake.nix --ref main \
+            -f project=honk -f suffix=unstable

@@ -24,7 +24,7 @@ use tls::{InnerTls, Terminal};
 /// Reads return `None` to keep the ordinary outer stream. The concrete TLS
 /// impl switches to the raw TCP socket under the TLS session. EncryptedStream
 /// bypasses only AEAD and keeps its ordinary boxed outer stream.
-pub(super) trait DirectIo {
+pub(in crate::proxy) trait DirectIo {
     /// Without Direct writes the uplink ends padding with End, never Direct.
     const DIRECT_WRITE: bool = false;
 
@@ -103,15 +103,7 @@ impl DirectIo for crate::tls::TlsStream<ObservedTcp> {
     // both instead of writing a TLS record into the raw uplink. It sends no
     // close_notify and leaves the read half working.
     fn seal_outer_write(&mut self) {
-        use foreign_types::ForeignTypeRef as _;
-
-        let ssl = self.ssl_mut().as_ptr();
-        unsafe {
-            boring_sys::SSL_set_shutdown(
-                ssl,
-                boring_sys::SSL_get_shutdown(ssl) | boring_sys::SSL_SENT_SHUTDOWN,
-            );
-        }
+        self.mark_sent();
     }
 
     fn has_buffered_input(&self) -> bool {
@@ -154,21 +146,34 @@ impl DirectIo for Box<dyn AsyncReadWrite> {}
 /// bytes. Stripping it on the first read avoids deadlocking targets that wait
 /// for client data before responding.
 #[derive(Debug)]
-pub(super) struct ResponseHeaderStrip<S> {
-    inner: S,
-    state: StripState,
+pub(in crate::proxy) struct ResponseHeaderStrip<S> {
+    pub(in crate::proxy) inner: S,
+    pub(in crate::proxy) state: StripState,
+    pub(in crate::proxy) arm: bool,
 }
 
-#[derive(Debug)]
-enum StripState {
-    Header { filled: usize, buf: [u8; 2] },
-    Addon { remaining: usize },
-    Body,
+use crate::proxy::{RuntimeOwnedIo, steady::StripState};
+pub(in crate::proxy) type Plain =
+    RuntimeOwnedIo<Box<ObservedTcp>, Option<tokio::sync::OwnedSemaphorePermit>>;
+
+impl ProxyStream {
+    pub fn is_plain_vless(&self) -> bool {
+        self._owner.is_none()
+            && (*self.stream)
+                .as_any()
+                .downcast_ref::<ResponseHeaderStrip<Plain>>()
+                .is_some_and(|io| io.inner._owner.is_none())
+    }
 }
 
-impl<S: AsyncRead + Unpin> ResponseHeaderStrip<S> {
-    pub(super) fn new(inner: S) -> Self {
+impl<S: 'static> ResponseHeaderStrip<S> {
+    pub(super) fn new(mut inner: S) -> Self {
+        // Keep the dial baseline but suspend both directions through framing.
+        let arm = (&mut inner as &mut dyn std::any::Any)
+            .downcast_mut::<Plain>()
+            .is_some_and(|io| std::mem::take(&mut io.inner.active));
         Self {
+            arm,
             inner,
             state: StripState::Header {
                 filled: 0,
@@ -178,67 +183,35 @@ impl<S: AsyncRead + Unpin> ResponseHeaderStrip<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ResponseHeaderStrip<S> {
+impl<S: AsyncRead + Unpin + 'static> AsyncRead for ResponseHeaderStrip<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { inner, state, .. } = &mut *self;
-        loop {
-            match state {
-                StripState::Header { filled, buf: hdr } => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut hdr[*filled..]);
-                        match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                            Poll::Ready(Ok(())) => {
-                                if rb.filled().is_empty() {
-                                    return Poll::Ready(Ok(()));
-                                }
-                                *filled += rb.filled().len();
-                            }
-                        }
-                    }
-                    let [version, addon_len] = *hdr;
-                    if version != 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            crate::proxy::NodeFailure(anyhow::anyhow!(
-                                "VLESS: server rejected request (code 0x{version:02x})"
-                            )),
-                        )));
-                    }
-                    *state = if addon_len > 0 {
-                        StripState::Addon {
-                            remaining: addon_len as usize,
-                        }
-                    } else {
-                        StripState::Body
-                    };
-                }
-                StripState::Addon { remaining } => {
-                    let mut scratch = [0u8; 256];
-                    let count = (*remaining).min(scratch.len());
-                    let mut rb = ReadBuf::new(&mut scratch[..count]);
-                    match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                        Poll::Ready(Ok(())) => {
-                            if rb.filled().is_empty() {
-                                return Poll::Ready(Ok(()));
-                            }
-                            *remaining -= rb.filled().len();
-                            if *remaining == 0 {
-                                *state = StripState::Body;
-                            }
-                        }
-                    }
-                }
-                StripState::Body => return Pin::new(&mut *inner).poll_read(cx, buf),
+        let Self { inner, state, arm } = &mut *self;
+        while !matches!(state, StripState::Body) {
+            let n = ready!(state.step(|part| {
+                let mut rb = ReadBuf::new(part);
+                Pin::new(&mut *inner)
+                    .poll_read(cx, &mut rb)
+                    .map_ok(|()| rb.filled().len())
+            }))?;
+            if n == 0 {
+                return Poll::Ready(Ok(()));
             }
         }
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut *inner).poll_read(cx, buf))?;
+        if *arm && buf.filled().len() > before {
+            *arm = false;
+            (inner as &mut dyn std::any::Any)
+                .downcast_mut::<Plain>()
+                .unwrap()
+                .inner
+                .activate();
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -299,8 +272,8 @@ impl<S: DirectIo + Unpin> DirectIo for ResponseHeaderStrip<S> {
 /// writes. Bytes already accepted through Vision and the outer codec always
 /// leave before the switched path carries anything.
 #[derive(Debug)]
-pub(super) struct VisionStream<S> {
-    inner: S,
+pub(in crate::proxy) struct VisionStream<S> {
+    pub(in crate::proxy) inner: S,
     uuid: [u8; 16],
     inbox: BytesMut,
     state: VisionState,
@@ -351,12 +324,13 @@ impl ProxyStream {
 }
 
 pub(super) async fn start_plain<S: AsyncReadWrite + 'static>(
-    mut stream: S,
+    stream: S,
     header: &[u8],
 ) -> io::Result<Box<dyn AsyncReadWrite>> {
+    let mut stream = ResponseHeaderStrip::new(stream);
     stream.write_all(header).await?;
     stream.flush().await?;
-    Ok(Box::new(ResponseHeaderStrip::new(stream)))
+    Ok(Box::new(stream))
 }
 
 /// Sends the VLESS request before the carrier is handed out, so its failures
@@ -412,6 +386,44 @@ fn encode_frame(out: &mut BytesMut, terminal: Terminal, content: &[u8], long_pad
 }
 
 impl<S> VisionStream<S> {
+    fn queue(&mut self, buf: &[u8], direct: bool) -> usize {
+        let frame = self.tls.plan_uplink(buf, direct);
+        encode_frame(
+            &mut self.outbox,
+            frame.terminal,
+            &buf[..frame.take],
+            frame.long_padding,
+        );
+        if frame.terminal != Terminal::Continue {
+            self.write = WriteState::Draining {
+                direct: frame.terminal == Terminal::Direct,
+            };
+        }
+        frame.take
+    }
+    pub(in crate::proxy) fn map<T>(self, f: impl FnOnce(S) -> T) -> VisionStream<T> {
+        let Self {
+            inner,
+            uuid,
+            inbox,
+            state,
+            inner_eof,
+            tls,
+            write,
+            outbox,
+        } = self;
+        VisionStream {
+            inner: f(inner),
+            uuid,
+            inbox,
+            state,
+            inner_eof,
+            tls,
+            write,
+            outbox,
+        }
+    }
+
     /// Wraps a stream for Vision framing. [`start`] writes the request and
     /// first Vision frame, including the UUID prefix, before calling this.
     pub(super) fn new(inner: S, uuid: [u8; 16]) -> Self {
@@ -483,24 +495,13 @@ impl<S: AsyncWrite + DirectIo + Unpin> AsyncWrite for VisionStream<S> {
                 Poll::Ready(Ok(0))
             }
             WriteState::Padding | WriteState::Draining { .. } => {
-                let frame = this.tls.plan_uplink(buf, S::DIRECT_WRITE);
-                encode_frame(
-                    &mut this.outbox,
-                    frame.terminal,
-                    &buf[..frame.take],
-                    frame.long_padding,
-                );
-                if frame.terminal != Terminal::Continue {
-                    this.write = WriteState::Draining {
-                        direct: frame.terminal == Terminal::Direct,
-                    };
-                }
+                let take = this.queue(buf, S::DIRECT_WRITE);
                 // The frame is accepted either way; a Pending drain resumes
                 // on the next write or flush.
                 if let Poll::Ready(Err(error)) = this.poll_drain(cx) {
                     return Poll::Ready(Err(error));
                 }
-                Poll::Ready(Ok(frame.take))
+                Poll::Ready(Ok(take))
             }
         }
     }
@@ -531,7 +532,13 @@ impl<S: AsyncRead + DirectIo + Unpin> AsyncRead for VisionStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let start = buf.filled().len();
-        let poll = Pin::new(&mut *this).poll_unpadded(cx, buf);
+        let poll = this.poll_unpadded(buf, |io, direct, out| {
+            if direct {
+                Pin::new(io).poll_direct_read(cx, out)
+            } else {
+                Some(Pin::new(io).poll_read(cx, out))
+            }
+        });
         if let Poll::Ready(Ok(())) = poll {
             this.tls.observe_downlink(&buf.filled()[start..]);
         }
@@ -539,11 +546,20 @@ impl<S: AsyncRead + DirectIo + Unpin> AsyncRead for VisionStream<S> {
     }
 }
 
-impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
+impl<S> VisionStream<S> {
+    pub(in crate::proxy) fn check_error(&self) -> io::Result<()> {
+        if matches!(self.state, VisionState::Failed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::proxy::NodeFailure(anyhow::anyhow!("vision: unknown padding command")),
+            ));
+        }
+        Ok(())
+    }
     fn poll_unpadded(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        &mut self,
         buf: &mut ReadBuf<'_>,
+        mut read: impl FnMut(&mut S, bool, &mut ReadBuf<'_>) -> Option<Poll<io::Result<()>>>,
     ) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -679,7 +695,7 @@ impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
                         if buf.filled().len() > initial_filled {
                             return Poll::Ready(Ok(()));
                         }
-                        return Pin::new(&mut this.inner).poll_read(cx, buf);
+                        return read(&mut this.inner, false, buf).unwrap();
                     }
                     VisionState::Direct => {
                         this.state = VisionState::Direct;
@@ -692,7 +708,7 @@ impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
                         if buf.filled().len() > initial_filled {
                             return Poll::Ready(Ok(()));
                         }
-                        if let Some(poll) = Pin::new(&mut this.inner).poll_direct_read(cx, buf) {
+                        if let Some(poll) = read(&mut this.inner, true, buf) {
                             return poll;
                         }
                         this.state = VisionState::Raw;
@@ -703,12 +719,7 @@ impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
                         if buf.filled().len() > initial_filled {
                             return Poll::Ready(Ok(()));
                         }
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            crate::proxy::NodeFailure(anyhow::anyhow!(
-                                "vision: unknown padding command"
-                            )),
-                        )));
+                        return Poll::Ready(this.check_error());
                     }
                 }
             };
@@ -719,7 +730,7 @@ impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
             this.inbox.resize(old_len + 8192, 0);
             let (poll, filled) = {
                 let mut read_buf = ReadBuf::new(&mut this.inbox[old_len..]);
-                let poll = Pin::new(&mut this.inner).poll_read(cx, &mut read_buf);
+                let poll = read(&mut this.inner, false, &mut read_buf).unwrap();
                 (poll, read_buf.filled().len())
             };
             match poll {
@@ -742,7 +753,116 @@ impl<S: AsyncRead + DirectIo + Unpin> VisionStream<S> {
     }
 }
 
-type VisionTls = VisionStream<ResponseHeaderStrip<crate::tls::TlsStream<ObservedTcp>>>;
+use crate::proxy::steady::{Step, SyncCarrier, Tls};
+pub(in crate::proxy) type VisionCodec = VisionStream<StripState>;
+impl VisionTls {
+    pub(in crate::proxy) fn fresh(&self) -> bool {
+        self.inbox.capacity() == 0
+            && self.outbox.capacity() == 0
+            && !self.inner_eof
+            && self.write == WriteState::Padding
+            && matches!(self.state, VisionState::Detect)
+    }
+}
+impl VisionCodec {
+    // An 8 KiB fill can follow up to 20 detector bytes. Reclaim the consumed
+    // prefix before each fill so BytesMut never needs to double the arena.
+    pub(in crate::proxy) const BYTES: usize =
+        size_of::<Self>() + 2 * FRAME_LIMIT + 20 + 2 * (tls::MAX_SERVER_HELLO + 4);
+    pub(in crate::proxy) fn reserve(&mut self) {
+        self.inbox.reserve(FRAME_LIMIT + 20);
+        self.outbox.reserve(FRAME_LIMIT);
+    }
+    pub(in crate::proxy) fn direct(&self) -> bool {
+        self.write == WriteState::Direct
+    }
+    pub(in crate::proxy) fn tail(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+    pub(in crate::proxy) fn has_runnable_input(&self) -> bool {
+        !self.inbox.is_empty() || self.inner_eof || matches!(self.state, VisionState::Failed)
+    }
+    pub(in crate::proxy) fn ready(&self, t: &Tls) -> bool {
+        self.direct()
+            && matches!(self.state, VisionState::Direct)
+            && self.inbox.is_empty()
+            && !self.inner_eof
+            && !t.has_buffered_input()
+            && !t.get_ref().has_flight()
+    }
+    pub(in crate::proxy) fn write_step(
+        &mut self,
+        carrier: &mut SyncCarrier,
+        src: &[u8],
+    ) -> io::Result<(usize, Option<Step>)> {
+        if !self.tail() {
+            if self.write != WriteState::Padding {
+                return carrier.send(src, self.direct());
+            }
+            let n = self.queue(src, true);
+            let (_, want) = self.write_step(carrier, &[])?;
+            return Ok((n, want));
+        }
+        let (n, want) = carrier.send(&self.outbox, false)?;
+        self.outbox.advance(n);
+        if !self.tail()
+            && let WriteState::Draining { direct } = self.write
+        {
+            self.write = if direct {
+                carrier.tls().mark_sent();
+                WriteState::Direct
+            } else {
+                WriteState::Outer
+            };
+        }
+        Ok((0, want))
+    }
+    pub(in crate::proxy) fn read_step(
+        &mut self,
+        carrier: &mut SyncCarrier,
+        dst: &mut [u8],
+    ) -> io::Result<Step> {
+        let mut out = ReadBuf::new(dst);
+        let mut want = Step::Bytes(0);
+        let mut reads = 0;
+        let mut read = |state: &mut StripState, direct: bool, b: &mut ReadBuf<'_>| {
+            // A long run of padding-only frames must yield to other slots. The
+            // pump counts Interrupted against its turn, without losing the edge.
+            if reads == 8 {
+                return Some(Poll::Ready(Err(io::ErrorKind::Interrupted.into())));
+            }
+            reads += 1;
+            let dst = b.initialize_unfilled();
+            let step = if direct && carrier.tls().ssl().pending() == 0 {
+                carrier.tls().get_mut().sync_read(dst).map(Step::Bytes)
+            } else {
+                state.read(carrier, dst)
+            };
+            Some(match step {
+                Ok(Step::Bytes(n)) => {
+                    b.advance(n);
+                    Poll::Ready(Ok(()))
+                }
+                Ok(Step::Eof) => Poll::Ready(Ok(())),
+                Ok(step) => {
+                    want = step;
+                    Poll::Pending
+                }
+                Err(e) => Poll::Ready(Err(e)),
+            })
+        };
+        Ok(match self.poll_unpadded(&mut out, &mut read)? {
+            Poll::Pending => want,
+            Poll::Ready(()) if out.filled().is_empty() => Step::Eof,
+            Poll::Ready(()) => {
+                self.tls.observe_downlink(out.filled());
+                Step::Bytes(out.filled().len())
+            }
+        })
+    }
+}
+pub(in crate::proxy) type VisionTls =
+    VisionStream<ResponseHeaderStrip<crate::tls::TlsStream<ObservedTcp>>>;
 
 /// An unencrypted Vision TLS/REALITY carrier whose TCP socket a relay may
 /// borrow once both directions are Direct.
@@ -852,10 +972,11 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn raw_parts_wait_for_unread_lower_bytes() {
+    async fn tls_pair() -> (
+        crate::tls::TlsStream<ObservedTcp>,
+        tokio_boring::SslStream<TcpStream>,
+    ) {
         use boring::ssl::{SslAcceptor, SslMethod, SslVersion};
-        use tokio::io::AsyncBufReadExt;
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
@@ -884,8 +1005,71 @@ mod tests {
             connector.connect("localhost", ObservedTcp::new(tcp)),
             tokio_boring::accept(&acceptor, peer)
         );
-        let mut server = server.unwrap();
-        let mut tls = client.unwrap();
+        (client.unwrap(), server.unwrap())
+    }
+
+    #[tokio::test]
+    async fn t2br_vision_buffer_order_and_guard() -> anyhow::Result<()> {
+        use tokio::io::AsyncBufReadExt;
+        let (mut t, mut server) = tls_pair().await;
+        let mut c = VisionCodec::new(StripState::Body, [0; 16]);
+        c.state = VisionState::Direct;
+        assert!(!c.ready(&t));
+        c.write = WriteState::Direct;
+        c.state = VisionState::Raw;
+        assert!(!c.ready(&t));
+        c.state = VisionState::Direct;
+        assert!(c.ready(&t));
+        c.inner_eof = true;
+        assert!(c.has_runnable_input() && !c.ready(&t));
+        c.inner_eof = false;
+        assert!(!c.has_runnable_input());
+        c.state = VisionState::Failed;
+        assert!(c.has_runnable_input());
+        c.state = VisionState::Direct;
+        c.inbox.extend_from_slice(b"a");
+        assert!(!c.ready(&t));
+        server.write_all(b"xb").await?;
+        assert_eq!(t.read_u8().await?, b'x');
+        server.get_mut().write_all(b"c").await?;
+        assert_eq!(t.get_mut().fill_buf().await?, b"c");
+        server.get_mut().write_all(b"d").await?;
+        let tls = t
+            .into_sync(|tcp| (tcp.inner, ObservedTcp::new))
+            .map_err(|(_, e)| e)?;
+        let mut carrier = SyncCarrier::Tls(Box::new(tls));
+        for (i, byte) in b"abcd".iter().enumerate() {
+            assert_eq!(c.ready(carrier.tls()), i == 3);
+            let mut b = [0];
+            assert_eq!(c.read_step(&mut carrier, &mut b)?, Step::Bytes(1));
+            assert_eq!(*byte, b[0]);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn vision_seal_suppresses_outer_alert_and_close_notify() {
+        for malformed in [false, true] {
+            let (mut tls, mut server) = tls_pair().await;
+            tls.seal_outer_write();
+            if malformed {
+                server.get_mut().write_all(b"invalid record").await.unwrap();
+                assert!(tls.read_u8().await.is_err());
+            } else {
+                server.write_all(b"x").await.unwrap();
+                assert_eq!(tls.read_u8().await.unwrap(), b'x');
+            }
+            tls.get_mut().write_all(b"raw").await.unwrap();
+            tls.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            server.get_mut().read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"raw", "outer TLS leaked into Direct");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_parts_wait_for_unread_lower_bytes() {
+        use tokio::io::AsyncBufReadExt;
+        let (mut tls, mut server) = tls_pair().await;
         // Emulate lower-layer lookahead at the Direct boundary, without SSL plaintext.
         server.get_mut().write_all(b"x").await.unwrap();
         assert_eq!(tls.get_mut().fill_buf().await.unwrap(), b"x");
@@ -898,10 +1082,7 @@ mod tests {
             ready: Arc::default(),
         };
         splice.flush().await.unwrap();
-        assert!(
-            splice.raw_parts().is_none(),
-            "unread raw suffix must block handoff"
-        );
+        assert!(splice.raw_parts().is_none());
         assert!(!splice.ready_signal().load(Ordering::Relaxed));
         assert_eq!(splice.read_u8().await.unwrap(), b'x');
         assert!(splice.ready_signal().load(Ordering::Relaxed));

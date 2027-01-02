@@ -718,6 +718,10 @@ impl TrojanUdpTransport {
 }
 
 impl PacketTransport for TrojanUdpTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
         Some(self)
     }
@@ -778,10 +782,6 @@ impl PacketTransport for TrojanUdpTransport {
 impl MultiTargetTransport for TrojanUdpTransport {
     fn enable_dialed_domain_reply_ports(&self) {
         self.reply_ports.enable();
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
     }
 }
 

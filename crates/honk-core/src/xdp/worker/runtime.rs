@@ -1,6 +1,5 @@
-use super::epoll::WorkerEpoll;
 use super::*;
-use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
+use crate::control::direct_io::tcp::TOKEN_DIRECT_BIT;
 use honk_xsk::TxBatchWake;
 use std::task::Waker;
 
@@ -75,7 +74,7 @@ impl WorkerRuntime {
         let watches: usize = self.devices.iter().map(|device| device.queues.len()).sum();
         #[cfg(test)]
         let watches = watches + 1;
-        let epoll = WorkerEpoll::new(&self.polling_budget, watches)?;
+        let epoll = Poller::new(&self.polling_budget, watches)?;
         #[cfg(test)]
         self.shared
             .test_control(self.owner_id)
@@ -121,7 +120,7 @@ impl WorkerRuntime {
 
     fn drive(
         &mut self,
-        epoll: &WorkerEpoll,
+        epoll: &Poller,
         cx: &mut Context<'_>,
         startup: oneshot::Receiver<StartupGrant>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,

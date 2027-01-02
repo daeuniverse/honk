@@ -7,8 +7,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, ReadBuf};
 
+/// The counters cover the whole process, and libtest's main thread still
+/// allocates after it has spawned the test thread. Wait until it has parked.
+fn wait_for_libtest() {
+    let futex = format!("{} ", libc::SYS_futex);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_to_string("/proc/self/syscall")
+        .unwrap()
+        .starts_with(&futex)
+    {
+        assert!(std::time::Instant::now() < deadline, "libtest did not park");
+        std::thread::yield_now();
+    }
+}
+
 /// The measured future may also construct an operation on its first poll.
+/// Call this in a child process that runs only the measuring test.
 pub(crate) async fn measure<T>(f: impl Future<Output = T>) -> (T, (usize, usize)) {
+    wait_for_libtest();
     let region = stats_alloc::Region::new(ALLOCATOR);
     let value = f.await;
     let delta = region.change();

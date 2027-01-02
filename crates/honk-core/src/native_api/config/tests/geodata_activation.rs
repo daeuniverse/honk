@@ -78,6 +78,42 @@ async fn the_download_route_names_a_current_group_by_id() {
 }
 
 #[tokio::test]
+async fn a_saved_route_applies_and_an_unrelated_save_keeps_a_patched_one() {
+    const ROUTE: &str = "assets { geodata { route: ai } }\n";
+    let fixture = Fixture::new_with_state(Access::Admin, |root, files| {
+        setup_rules(root, files);
+        let main = files.get_mut("main.dae").unwrap();
+        main.push_str("group { ai { policy: fallback } }\n");
+        main.push_str(ROUTE);
+    })
+    .await;
+    let download = async || fixture.get(SETTINGS).await["geodata"]["download"]["route"].clone();
+    let save = async |old: &str, new: &str| {
+        let config = fixture.get(CONFIG).await;
+        let main = source(&config, old);
+        let operation = accepted(fixture.replace(main, new).send().await.unwrap()).await;
+        let terminal = fixture.terminal(&operation).await;
+        assert_eq!(terminal["status"], "succeeded", "{terminal}");
+    };
+    assert_eq!(download().await, "group");
+    let original = &fixture.originals["main.dae"];
+    let direct = original.replace(ROUTE, "assets { geodata { route: direct } }\n");
+    save(original, &direct).await;
+    assert_eq!(download().await, "direct");
+    ok(patch_settings(
+        &fixture,
+        json!({"geodata": {"download": {"route": "routing"}}}),
+    )
+    .await)
+    .await;
+    let unrelated = direct.replace(" fallback: direct", " fallback: block");
+    assert_ne!(unrelated, direct);
+    save(&direct, &unrelated).await;
+    assert_eq!(download().await, "routing");
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn rejected_activation_records_failed_last_reload() {
     let server = AssetServer::new(geosite("new.example"), geoip(203), false).await;
     let fixture = fixture(server.address, false).await;

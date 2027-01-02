@@ -26,10 +26,12 @@
 //! <https://shadowsocks.org/doc/sip022.html>
 
 mod aead2022;
+mod chain;
+pub(super) use chain::SsExit;
 mod datagram;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod gro;
-mod stream;
+pub(super) mod stream;
 
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
@@ -42,7 +44,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -112,6 +113,7 @@ impl CipherKind {
 pub(crate) struct CipherConf {
     pub(crate) key_len: usize,
     pub(crate) salt_len: usize,
+    #[cfg(test)]
     pub(crate) nonce_len: usize,
     #[cfg(test)]
     pub(crate) tag_len: usize,
@@ -123,7 +125,8 @@ impl CipherConf {
         Ok(Self {
             key_len,
             salt_len: key_len,
-            nonce_len: 12,
+            #[cfg(test)]
+            nonce_len: aead2022::NONCE_LEN,
             #[cfg(test)]
             tag_len: aead2022::TAG_LEN,
         })
@@ -185,27 +188,16 @@ impl AeadCipher {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, aes_gcm::aead::Error> {
-        use aes_gcm::aead::Aead;
-        match self {
-            AeadCipher::Aes128Gcm(_)
-            | AeadCipher::Aes256Gcm(_)
-            | AeadCipher::ChaCha20Poly1305(_) => {
-                let mut buf = ciphertext.to_vec();
-                let n = self.open_in_place(nonce, &mut buf)?;
-                buf.truncate(n);
-                Ok(buf)
-            }
-            AeadCipher::XChaCha20Poly1305(c) => {
-                let nonce: &chacha20poly1305::XNonce =
-                    nonce.try_into().map_err(|_| aes_gcm::aead::Error)?;
-                c.decrypt(nonce, ciphertext)
-            }
-        }
+        let mut buf = ciphertext.to_vec();
+        let n = self.open_in_place(nonce, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 
     /// Encrypt `plaintext`, appending ciphertext+tag to `out` (no allocation
@@ -376,16 +368,15 @@ impl ShadowsocksHandler {
             let send_cipher = AeadCipher::new(method, &send_subkey)?;
             server.write_all(&send_salt).await?;
 
-            let mut send_nonce = vec![0u8; conf.nonce_len];
+            let mut send_nonce = [0; aead2022::NONCE_LEN];
             stream::write_all_sealed(&mut server, &send_cipher, &mut send_nonce, &header).await?;
             server.flush().await?;
 
-            let prologue = stream::LegacyPrologue {
-                conf,
-                master_key,
-                method: method.to_string(),
-            };
-            stream::SsStream::new_legacy(server, send_cipher, send_nonce, prologue)
+            let stage = stream::Stage::LegacySalt(
+                CipherKind::parse(method)?,
+                stream::fixed_key(&master_key),
+            );
+            stream::SsStream::initial(server, send_cipher, send_nonce, stage)
         };
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TargetRequestSent,
@@ -503,24 +494,24 @@ impl PacketOutbound for ShadowsocksHandler {
 impl ProbeableOutbound for ShadowsocksHandler {}
 
 impl ShadowsocksHandler {
-    async fn udp_transport(
+    pub(super) async fn udp_transport(
         node: &Node,
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<SsUdpTransport> {
-        let config = node.shadowsocks().unwrap();
-        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
-        let password = config.password.as_deref().unwrap_or("");
+        let ((socket, _), codec) =
+            Self::connect_udp(node, target, target_domain, connect_timeout).await?;
+        codec.transport(socket).map_err(Into::into)
+    }
+    pub(super) async fn connect_udp(
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: std::time::Duration,
+    ) -> anyhow::Result<(wire::Bound, SsUdpCodec)> {
         let socks = addr::encode_address(target, target_domain)?;
-
-        let crypto = if is_2022_method(method) {
-            SsUdpCrypto::V2022(Box::new(Ss2022UdpSession::new(Ss2022Method::new(
-                method, password,
-            )?)?))
-        } else {
-            SsUdpCrypto::Legacy(LegacyUdpCrypto::new(method, password)?)
-        };
+        let crypto = SsUdpCrypto::new(node)?;
 
         // Resolve the server address up front: the session socket is
         // connected, which also pins the reply peer.
@@ -542,7 +533,7 @@ impl ShadowsocksHandler {
         let (outbound, server_addr) = 'connect: {
             for ip in ips {
                 let addr = SocketAddr::new(ip, node.port);
-                let sock = match crate::util::udp_bind_tokio_for_peer(addr, epoch).await {
+                let sock = match wire::bind(addr, epoch).await {
                     Ok(sock) => sock,
                     Err(e) if crate::fault::is_local_refusal(&e) => return Err(e.into()),
                     Err(e) => {
@@ -550,7 +541,7 @@ impl ShadowsocksHandler {
                         continue;
                     }
                 };
-                match sock.connect(addr).await {
+                match sock.0.connect(addr) {
                     Ok(()) => {
                         epoch.check()?;
                         if let Some(s) = selection {
@@ -576,20 +567,19 @@ impl ShadowsocksHandler {
             "Shadowsocks UDP: session to {} for target {}",
             server_addr, target
         );
-        Ok(SsUdpTransport {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            gro: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            gso_refused: Default::default(),
-            socket: outbound,
-            crypto,
-            recv_buf: Default::default(),
-            socks,
-            target,
-            target_domain: target_domain.map(Box::from),
-            reply_ports: Default::default(),
-            server_addr,
-        })
+        Ok((
+            outbound,
+            SsUdpCodec {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                gso_refused: Default::default(),
+                crypto,
+                socks,
+                target,
+                target_domain: target_domain.map(Box::from),
+                reply_ports: Default::default(),
+                server_addr,
+            },
+        ))
     }
 }
 
@@ -599,14 +589,18 @@ impl ShadowsocksHandler {
 /// salts, SS2022 session id, packet counter and server replay windows) is
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
-struct SsUdpTransport {
+pub(super) struct SsUdpTransport {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
+    socket: wire::UdpSocket,
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
+    codec: SsUdpCodec,
+}
+
+pub(super) struct SsUdpCodec {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_refused: std::sync::atomic::AtomicBool,
-    socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
-    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Pre-encoded address of the default `target`.
     socks: Vec<u8>,
     target: SocketAddr,
@@ -618,62 +612,49 @@ struct SsUdpTransport {
 impl fmt::Debug for SsUdpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SsUdpTransport")
-            .field("target", &self.target)
+            .field("target", &self.codec.target)
             .finish()
     }
 }
 
-/// Longest SOCKS address: ATYP, length, 255-byte domain, port.
-const MAX_SOCKS_ADDR_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
+use addr::{MAX_SOCKS_ADDR_LEN, encode_socks_addr};
 
-/// Encode `target` (or its dialed `domain`) into `out`, returning the length.
-fn encode_socks_addr(
-    target: SocketAddr,
-    domain: Option<&str>,
-    out: &mut [u8; MAX_SOCKS_ADDR_LEN],
-) -> std::io::Result<usize> {
-    let port = target.port().to_be_bytes();
-    let len = match (domain, target) {
-        (Some(domain), _) => {
-            if domain.is_empty() || domain.len() > u8::MAX as usize {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "proxy target domain must contain 1..=255 bytes",
-                ));
-            }
-            out[0] = addr::ATYP_DOMAIN;
-            out[1] = domain.len() as u8;
-            out[2..2 + domain.len()].copy_from_slice(domain.as_bytes());
-            out[2 + domain.len()..4 + domain.len()].copy_from_slice(&port);
-            4 + domain.len()
-        }
-        (None, SocketAddr::V4(v4)) => {
-            out[0] = addr::ATYP_IPV4;
-            out[1..5].copy_from_slice(&v4.ip().octets());
-            out[5..7].copy_from_slice(&port);
-            7
-        }
-        (None, SocketAddr::V6(v6)) => {
-            out[0] = addr::ATYP_IPV6;
-            out[1..17].copy_from_slice(&v6.ip().octets());
-            out[17..19].copy_from_slice(&port);
-            19
-        }
-    };
-    Ok(len)
-}
+impl SsUdpCrypto {
+    fn new(node: &Node) -> anyhow::Result<Self> {
+        let config = node.shadowsocks().unwrap();
+        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
+        let password = config.password.as_deref().unwrap_or("");
 
-impl SsUdpTransport {
-    fn decoder(
-        &self,
-    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
-        let mut batch = match &self.crypto {
+        Ok(if is_2022_method(method) {
+            SsUdpCrypto::V2022(Box::new(Ss2022UdpSession::new(Ss2022Method::new(
+                method, password,
+            )?)?))
+        } else {
+            SsUdpCrypto::Legacy(LegacyUdpCrypto::new(method, password)?)
+        })
+    }
+
+    fn overhead(&self) -> usize {
+        let header = match self {
+            Self::Legacy(c) => c.master_key.len(),
+            Self::V2022(s) => s.header_len(),
+        };
+        header + aead2022::TAG_LEN
+    }
+
+    fn decoder<'a>(
+        &'a self,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        ports: &'a addr::ReplyPorts,
+    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + 'a {
+        let mut batch = match self {
             SsUdpCrypto::V2022(session) => Some(session.rx_batch()),
             SsUdpCrypto::Legacy(_) => None,
         };
         move |wire| {
             let n = wire.len();
-            let result = match (&self.crypto, &mut batch) {
+            let result = match (self, &mut batch) {
                 (_, Some(open)) => open(wire),
                 (SsUdpCrypto::Legacy(c), None) => c.open(wire),
                 _ => unreachable!(),
@@ -691,14 +672,39 @@ impl SsUdpTransport {
                     SocketAddr::new(v6.ip().to_canonical(), v6.port())
                 }
                 addr::WireAddr::Ip(peer) => peer,
-                addr::WireAddr::Domain(name, port) => self
-                    .reply_ports
-                    .bind(self.target_domain.as_deref())
-                    .peer(self.target, name, port)?,
+                addr::WireAddr::Domain(name, port) => {
+                    ports.bind(domain).peer(target, name, port)?
+                }
             };
             let end = n - aead2022::TAG_LEN;
             Some((end - datagram.payload.len()..end, peer))
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn padding_len(port: u16, n: usize) -> usize {
+    Ss2022UdpSession::padding_len(port, n)
+}
+
+impl SsUdpCodec {
+    pub(super) fn transport(self, socket: std::net::UdpSocket) -> io::Result<SsUdpTransport> {
+        Ok(SsUdpTransport {
+            socket: wire::register(socket)?,
+            codec: self,
+            recv_buf: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            gro: Default::default(),
+        })
+    }
+    pub(super) fn decoder(
+        &self,
+    ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
+        self.crypto.decoder(
+            self.target,
+            self.target_domain.as_deref(),
+            &self.reply_ports,
+        )
     }
 }
 
@@ -707,16 +713,12 @@ impl PacketTransport for SsUdpTransport {
         Some(self)
     }
     fn max_payload_size(&self) -> u16 {
-        let header = match &self.crypto {
-            SsUdpCrypto::Legacy(c) => c.master_key.len(),
-            SsUdpCrypto::V2022(s) => s.header_len(),
-        };
-        65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
+        65_507usize.saturating_sub(self.codec.crypto.overhead() + self.codec.socks.len()) as u16
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn continue_receive_burst(&self) -> bool {
-        self.gro.take_full() || self.receive_backlog()
+        self.gro.take_full() || self.gro.pending()
     }
 
     fn receive_backlog(&self) -> bool {
@@ -724,15 +726,11 @@ impl PacketTransport for SsUdpTransport {
         if self.gro.pending() {
             return true;
         }
-        wire::backlog(&self.socket)
+        wire::pending(&self.socket)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
+    fn receive_batch_width(&self, funded: usize, credit: &Arc<honk_quota::MemoryCharge>) -> usize {
         if funded == honk_io::udp::MAX_RECEIVE {
             self.gro.promote(&self.socket);
         }
@@ -749,7 +747,7 @@ impl PacketTransport for SsUdpTransport {
         self.gro.release()
     }
     fn relay_addr(&self) -> SocketAddr {
-        self.target
+        self.codec.target
     }
     fn allows_full_cone_replies(&self) -> bool {
         true
@@ -762,7 +760,7 @@ impl PacketTransport for SsUdpTransport {
         if send.current.is_some() && send.destination.is_none() {
             return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
-        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let (target, domain) = send.target(self.codec.target, self.codec.target_domain.as_deref());
         SendUdpFuture::Atomic(self, target, domain, send)
     }
 
@@ -776,35 +774,27 @@ impl PacketTransport for SsUdpTransport {
         {
             return self.gro.receive(self, slots);
         }
-        if let PacketSlots::Batch(slots) = slots {
-            return RecvUdpFuture::new(std::future::poll_fn(move |cx| {
-                if slots.is_empty() {
-                    return std::task::Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-                }
-                wire::poll_readable(&self.socket, cx, &|_| Ok(()), || {
-                    let mut decode = self.decoder();
-                    wire::receive(&self.socket, slots, |packet| Ok(decode(packet))).map(|n| {
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        self.gro.record_batch(n == slots.len());
-                        (n, None)
-                    })
-                })
-            }));
-        }
-        wire::receive_packets(
+        wire::receive_batch(
             &self.socket,
             &self.recv_buf,
             slots,
             |_| Ok(()),
-            |wire| Ok(self.decoder()(wire)),
-            || Ok(()),
+            || {
+                let mut decode = self.codec.decoder();
+                move |wire: &mut [u8]| Ok(decode(wire))
+            },
+            |_full| {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                self.gro.record_batch(_full);
+            },
+            None,
         )
     }
 }
 
 impl MultiTargetTransport for SsUdpTransport {
     fn enable_dialed_domain_reply_ports(&self) {
-        self.reply_ports.enable();
+        self.codec.reply_ports.enable();
     }
 
     fn atomic_datagrams(&self) -> Option<&dyn super::AtomicDatagrams> {
@@ -812,11 +802,11 @@ impl MultiTargetTransport for SsUdpTransport {
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
-        Some(self.server_addr)
+        Some(self.codec.server_addr)
     }
 }
 
-/// Steady-state relay read batch (64KB = 4 chunks): batched seal/decrypt
+/// Steady-state relay read batch (64 KiB spans up to five chunks): batched seal/decrypt
 /// without the per-connection memory cost of the old 256KB draft — see
 /// stream.rs for why it is not larger.
 pub(crate) const RELAY_BATCH: usize = 64 * 1024;
@@ -859,51 +849,65 @@ fn decrypt_batch<const STAGED: bool>(
     pending_len: &mut Option<u16>,
     buf: &mut [u8],
     tag_len: usize,
+    recv_err: &mut Option<io::Error>,
 ) -> anyhow::Result<(usize, usize, usize, usize)> {
     let total = buf.len();
     let len_field = 2 + tag_len;
     let mut pos = 0;
     let (mut plain_start, mut plain_end) = (0, 0);
-    loop {
-        let len = match *pending_len {
-            Some(len) => len as usize,
-            None => {
-                if pos + len_field > total {
-                    break; // no complete length field yet
+    let result = (|| -> anyhow::Result<()> {
+        loop {
+            let len = match *pending_len {
+                Some(len) => len as usize,
+                None => {
+                    if pos + len_field > total {
+                        break; // no complete length field yet
+                    }
+                    cipher
+                        .open_in_place(nonce, &mut buf[pos..pos + len_field])
+                        .map_err(|e| anyhow::anyhow!("decrypt length failed: {:?}", e))?;
+                    increment_nonce(nonce);
+                    let len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                    *pending_len = Some(len as u16);
+                    len
                 }
-                cipher
-                    .open_in_place(nonce, &mut buf[pos..pos + len_field])
-                    .map_err(|e| anyhow::anyhow!("decrypt length failed: {:?}", e))?;
-                increment_nonce(nonce);
-                let len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                *pending_len = Some(len as u16);
-                len
+            };
+            let chunk_end = pos + len_field + len + tag_len;
+            if chunk_end > total {
+                break; // incomplete chunk: wait for more data (len kept pending)
             }
-        };
-        let chunk_end = pos + len_field + len + tag_len;
-        if chunk_end > total {
-            break; // incomplete chunk: wait for more data (len kept pending)
-        }
-        cipher
-            .open_in_place(nonce, &mut buf[pos + len_field..chunk_end])
-            .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
-        increment_nonce(nonce);
-        *pending_len = None;
-        if len != 0 {
-            let start = pos + len_field;
-            if STAGED && plain_end == 0 {
-                plain_start = start;
-                plain_end = start;
-            } else {
-                buf.copy_within(start..start + len, plain_end);
-                #[cfg(test)]
-                if STAGED {
-                    tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+            cipher
+                .open_in_place(nonce, &mut buf[pos + len_field..chunk_end])
+                .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
+            increment_nonce(nonce);
+            *pending_len = None;
+            if len != 0 {
+                let start = pos + len_field;
+                if STAGED && plain_end == 0 {
+                    plain_start = start;
+                    plain_end = start;
+                } else {
+                    buf.copy_within(start..start + len, plain_end);
+                    #[cfg(test)]
+                    if STAGED {
+                        tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+                    }
                 }
+                plain_end += len;
             }
-            plain_end += len;
+            pos = chunk_end;
         }
-        pos = chunk_end;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if plain_end == 0 {
+            return Err(error);
+        }
+        *recv_err = Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::proxy::NodeFailure(error),
+        ));
+        pos = total;
     }
     Ok((plain_start, plain_end, pos, total - pos))
 }

@@ -333,3 +333,164 @@ fn subtag_rules_need_a_direct_upstream_and_only_qname() {
         assert_eq!(error.diagnostic.setting.to_string(), setting);
     }
 }
+
+#[test]
+fn ech_upstream_requires_one_direct_encrypted_leaf_in_every_tier() {
+    use honk_config::parser::parse_dae_config_with_detailed_diagnostics as parse;
+    for routing in [
+        "routing { request { fallback: asis } }",
+        "resolver { pipeline { upstream: safe } }\n routing { request { fallback: asis } }",
+        "routing { qtype(https,svcb) -> reject\n fallback: safe }",
+    ] {
+        let source = |name: &str, servers: &str| {
+            format!(
+                "dns {{\n ech_upstream: {name}\n upstream {{\n {servers}\n }}\n {routing}\n}}\n"
+            )
+        };
+        let direct = "SaFE: 'tls://192.0.2.1' -> direct";
+        for scheme in ["https", "tls", "quic", "h3"] {
+            let config =
+                parse(&source("SAFE", &direct.replace("tls", scheme)), &mut vec![]).unwrap();
+            assert_eq!(config.dns.ech_upstream.as_deref(), Some("safe"));
+        }
+        for (name, servers) in [
+            ("safe", "safe: 'udp://192.0.2.1' -> direct"),
+            ("safe", "safe: 'tcp://192.0.2.1' -> direct"),
+            ("safe", "safe: 'tcp+udp://192.0.2.1' -> direct"),
+            ("safe", "safe: 'https://192.0.2.1'"),
+            ("safe", "safe: 'tls://192.0.2.1' -> proxy"),
+            (
+                "safe",
+                "safe: 'tls://192.0.2.1' -> direct\n SAFE: 'quic://192.0.2.1' -> direct",
+            ),
+            (
+                "safe",
+                "safe: 'tls://192.0.2.1' -> direct\n safe: 'quic://192.0.2.1' -> direct",
+            ),
+            ("pipeline", direct),
+            ("missing", direct),
+            ("''", direct),
+            ("'   '", direct),
+            ("", direct),
+        ] {
+            let error = parse(&source(name, servers), &mut vec![]).unwrap_err();
+            assert_eq!(
+                error.diagnostic.code, "invalid-ech-upstream",
+                "{name}: {servers}"
+            );
+            assert_eq!(error.diagnostic.setting.to_string(), "dns.ech_upstream");
+            assert_eq!(error.diagnostic.line, Some(2));
+            assert!(error.diagnostic.span.is_some());
+        }
+    }
+}
+
+#[test]
+fn structured_ech_upstream_folds_names_and_rejects_empty_or_unsafe_leaves() {
+    use honk_config::dns::DnsConfig;
+    let value = serde_json::json!({"ech_upstream":"SECURE", "upstream":[{"name":"Secure","protocol":"https","address":"192.0.2.1","outbound":"direct"}]});
+    for dns in [
+        serde_json::from_value::<DnsConfig>(value.clone()).unwrap(),
+        serde_yaml::from_str(&serde_yaml::to_string(&value).unwrap()).unwrap(),
+        toml::from_str(&toml::to_string(&value).unwrap()).unwrap(),
+    ] {
+        assert_eq!(dns.ech_upstream.as_deref(), Some("secure"));
+        assert_eq!(dns.upstream[0].name, "secure");
+    }
+    assert!(
+        serde_json::to_value(DnsConfig::default())
+            .unwrap()
+            .get("ech_upstream")
+            .is_none()
+    );
+    for name in ["", "  ", "other", "secure"] {
+        let mut input = value.clone();
+        input["ech_upstream"] = name.into();
+        if name == "secure" {
+            input["upstream"][0]["protocol"] = "udp".into();
+        }
+        assert!(serde_json::from_value::<DnsConfig>(input.clone()).is_err());
+        assert!(
+            serde_yaml::from_str::<DnsConfig>(&serde_yaml::to_string(&input).unwrap()).is_err()
+        );
+        assert!(toml::from_str::<DnsConfig>(&toml::to_string(&input).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn tier_zero_ech_rejects_reserved_empty_and_mismatched_leaf_names() {
+    use honk_config::parser::parse_dae_config_with_detailed_diagnostics as parse;
+    let source = |name: &str| {
+        format!(
+            "dns {{\n ech_upstream: '{name}'\n upstream {{ {name}: 'tls://192.0.2.1' -> direct }}\n}}\n"
+        )
+    };
+    let mut config = parse(&source("safe"), &mut vec![]).unwrap();
+    assert!(config.dns.pipeline_field().is_none());
+    for name in ["reject", "Direct", "ASIS", "forward"] {
+        let error = parse(&source(name), &mut vec![]).unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-ech-upstream");
+        assert!(error.diagnostic.message.contains("reserved"));
+    }
+    let blank = source("safe").replace("'safe'", "'  '");
+    let error = parse(&blank, &mut vec![]).unwrap_err();
+    assert!(error.diagnostic.message.contains("empty"));
+    config.dns.ech_upstream = Some("SAFE".into());
+    assert_eq!(
+        config.validate_detailed().unwrap_err().diagnostic.code,
+        "invalid-ech-upstream"
+    );
+}
+
+#[test]
+fn duplicate_ech_upstream_is_rejected_across_sections_and_includes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.dae");
+    let leaf = "upstream { safe: 'tls://192.0.2.1' -> direct }";
+    std::fs::write(
+        dir.path().join("child.dae"),
+        "dns {\n ech_upstream: safe\n}\n",
+    )
+    .unwrap();
+    for src in [
+        format!("dns {{\n ech_upstream: safe\n ech_upstream: safe\n {leaf}\n}}"),
+        format!("dns {{\n ech_upstream: safe\n {leaf}\n}}\ninclude {{ child.dae }}"),
+    ] {
+        std::fs::write(&root, &src).unwrap();
+        let error =
+            Config::from_file_with_detailed_diagnostics(root.to_str().unwrap(), &mut vec![])
+                .unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-ech-upstream");
+        assert_eq!(error.diagnostic.setting.to_string(), "dns.ech_upstream");
+        assert_eq!(
+            error.diagnostic.line,
+            Some(if src.contains("include") { 2 } else { 3 })
+        );
+    }
+}
+
+#[test]
+fn structured_files_keep_invalid_ech_upstream_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, input) in [
+        ("toml", "[dns]\nech_upstream = 'missing'\n"),
+        ("yaml", "dns:\n  ech_upstream: missing\n"),
+        ("json", r#"{"dns":{"ech_upstream":"missing"}}"#),
+    ] {
+        let path = dir.path().join(format!("config.{ext}"));
+        std::fs::write(&path, input).unwrap();
+        let error =
+            Config::from_file_with_detailed_diagnostics(path.to_str().unwrap(), &mut vec![])
+                .unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-ech-upstream", "{ext}");
+        assert_eq!(error.diagnostic.setting.to_string(), "dns.ech_upstream");
+        assert!(
+            !Config::from_file(path.to_str().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid JSON syntax")
+        );
+    }
+    let err = toml::from_str::<Config>("[dns]\nech_upstream = 'missing'\n").unwrap_err();
+    assert!(err.to_string().contains("invalid-ech-upstream"));
+}

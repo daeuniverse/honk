@@ -545,7 +545,7 @@ fn tun_device_restart_identity_compares_every_setting() {
         ("rule_priority", serde_json::json!(10001)),
         ("host_facts", serde_json::json!(true)),
         ("capture", serde_json::json!(["10.0.0.0/8", "::/0"])),
-        ("tcp_congestion_control", serde_json::json!("bbr")),
+        ("tcp_congestion_control", serde_json::json!("cubic")),
     ] {
         let mut value = value.clone();
         value[key] = changed;
@@ -668,7 +668,7 @@ fn tun_tcp_congestion_control_contract() {
     let base = tun_parameters();
     let omitted = parse_dae_config(&tun_source(&base)).unwrap();
     let omitted_dp = omitted.datapath.as_ref().unwrap();
-    assert_eq!(omitted_dp.tun().unwrap().tcp_congestion_control, Cubic);
+    assert_eq!(omitted_dp.tun().unwrap().tcp_congestion_control, Bbr);
     assert!(
         serde_json::to_value(&omitted).unwrap()["datapath"]["tun"]
             .get("tcp_congestion_control")
@@ -690,7 +690,7 @@ fn tun_tcp_congestion_control_contract() {
         let wire = serde_json::to_value(&dae).unwrap()["datapath"]["tun"]
             .get("tcp_congestion_control")
             .cloned();
-        assert_eq!(wire, (exp == Bbr).then(|| serde_json::json!("bbr")));
+        assert_eq!(wire, (exp == Cubic).then(|| serde_json::json!("cubic")));
 
         let rtj = Config::from_json_str(&serde_json::to_string(&dae).unwrap())
             .unwrap()
@@ -713,8 +713,8 @@ fn tun_tcp_congestion_control_contract() {
             &rtt,
         ] {
             assert_eq!(other, dp);
-            assert_eq!(omitted_dp.same_device_setup(other), exp == Cubic);
-            assert_eq!(other.same_device_setup(omitted_dp), exp == Cubic);
+            assert_eq!(omitted_dp.same_device_setup(other), exp == Bbr);
+            assert_eq!(other.same_device_setup(omitted_dp), exp == Bbr);
         }
     }
 

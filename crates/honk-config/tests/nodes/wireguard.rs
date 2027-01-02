@@ -398,7 +398,7 @@ fn wireguard_tcp_congestion_control_contract() {
     let cc_of = |n: &Node| n.wireguard().unwrap().tcp_congestion_control;
 
     let def = flat(flat_value()).unwrap();
-    assert_eq!((cc_of(&def), wire_cc(&def)), (Cubic, None));
+    assert_eq!((cc_of(&def), wire_cc(&def)), (Bbr, None));
     assert!(
         !def.to_share_link()
             .unwrap()
@@ -410,18 +410,18 @@ fn wireguard_tcp_congestion_control_contract() {
         val["wg_tcp_congestion_control"] = json!(raw);
         let node = flat(val.clone()).unwrap();
         assert_eq!((cc_of(&node), node.derive_id()), (exp, def.derive_id()));
-        assert_eq!(node.outbound == def.outbound, exp == Cubic);
-        assert_eq!(node.wireguard() == def.wireguard(), exp == Cubic);
-        assert_eq!(wire_cc(&node), (exp == Bbr).then(|| json!("bbr")));
+        assert_eq!(node.outbound == def.outbound, exp == Bbr);
+        assert_eq!(node.wireguard() == def.wireguard(), exp == Bbr);
+        assert_eq!(wire_cc(&node), (exp == Cubic).then(|| json!("cubic")));
 
-        if exp == Bbr {
+        if exp == Cubic {
             let cj = Config::from_json_str(&json!({ "nodes": [val] }).to_string()).unwrap();
             let cy: Config = serde_yaml::from_str(&serde_yaml::to_string(&cj).unwrap()).unwrap();
             let ct: Config = toml::from_str(&toml::to_string(&cj).unwrap()).unwrap();
             assert!(
                 [&cj, &cy, &ct]
                     .into_iter()
-                    .all(|c| cc_of(&c.nodes[0]) == Bbr)
+                    .all(|c| cc_of(&c.nodes[0]) == Cubic)
             );
         }
     }
@@ -444,11 +444,15 @@ fn wireguard_tcp_congestion_control_contract() {
         assert_eq!((cc_of(&parsed), parsed.id), (exp, def.derive_id()));
         let enc = parsed.to_share_link().unwrap();
         assert_eq!(
-            enc.contains("tcp_congestion_control=bbr"),
-            exp == Bbr,
+            enc.contains("tcp_congestion_control=cubic"),
+            exp == Cubic,
             "{enc}"
         );
-        assert_eq!(enc.contains("tcp_congestion_control"), exp == Bbr, "{enc}");
+        assert_eq!(
+            enc.contains("tcp_congestion_control"),
+            exp == Cubic,
+            "{enc}"
+        );
         assert_eq!(
             Node::from_share_link(&enc).unwrap().outbound,
             parsed.outbound

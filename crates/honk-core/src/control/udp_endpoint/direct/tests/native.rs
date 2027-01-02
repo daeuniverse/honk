@@ -37,9 +37,9 @@ impl Fixture {
                 crate::control::netstack::capture_realm(1280, 64, 64, 1, 1, &budget).unwrap();
             let mut driver = owners[0].hand_off();
             driver.make_local(1).unwrap();
-            let epoll = WorkerEpoll::new(&budget, 0).unwrap();
+            let epoll = Poller::new(&budget, 0).unwrap();
             driver.enable_generated_udp();
-            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0, None).unwrap();
             Self::bound_device(driver, epoll, owners, dst)
         })
         .await?;
@@ -49,7 +49,7 @@ impl Fixture {
 
     fn bound_device(
         driver: PacketDriver,
-        epoll: WorkerEpoll,
+        epoll: Poller,
         owners: Vec<PacketOwner>,
         dst: SocketAddr,
     ) -> (Device, DatagramSender) {
@@ -107,7 +107,7 @@ impl Fixture {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 (8, None),
-                Arc::new(Reply(sender, dst)),
+                Arc::new(Reply::Peer(sender, dst)),
                 scope.budget(),
             )
             .unwrap(),
@@ -140,10 +140,8 @@ impl Fixture {
 
     #[track_caller]
     fn enqueue_ready(&self, flow: &Flow, data: &[u8]) {
-        assert!(matches!(
-            self.enqueue(flow.client, data),
-            EndpointReservation::Enqueued
-        ));
+        let observed = self.enqueue(flow.client, data);
+        assert!(matches!(observed, EndpointReservation::Enqueued));
     }
 
     fn reactor(&mut self) -> &mut DirectUdpReactor {
@@ -253,6 +251,7 @@ impl Fixture {
             &mut Context::from_waker(Waker::noop()),
             Instant::now(),
             &mut Default::default(),
+            None,
         )
     }
 
@@ -266,7 +265,7 @@ impl Fixture {
             .flow
             .as_deref_mut()
             .unwrap()
-            .borrow_mut()
+            .direct_mut()
             .selected_count();
         (count, self.place().with(|n| n.entry(socket).received))
     }
@@ -274,7 +273,7 @@ impl Fixture {
     // Split the issuer's normal turn at the harvest boundary so a real CQE can arrive
     // before the deadline but be consumed after it. No timer or syscall sleeps 5 seconds.
     fn service_ready(&mut self, socket: &Socket, now: Instant) {
-        socket.wake();
+        socket.watch.wake();
         let place = self.place();
         place.with(|n| {
             self.reactor().service_ready(
@@ -282,6 +281,7 @@ impl Fixture {
                 now,
                 &mut Default::default(),
                 Some(n),
+                None,
             )
         });
     }
@@ -360,7 +360,7 @@ impl Fixture {
 impl PacketDriver {
     pub(crate) async fn check_bound_udp_exchange(
         self,
-        epoll: WorkerEpoll,
+        epoll: Poller,
         endpoints: &crate::control::packet_endpoint::PacketEndpoints,
     ) {
         let mut f = Fixture::with_device(|dst| Fixture::bound_device(self, epoll, vec![], dst))
@@ -421,7 +421,7 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
             .as_mut()
             .unwrap()
             .as_mut()
-            .borrow_mut()
+            .direct_mut()
             .selected_count()
     };
     assert_eq!(resident(), 4);
@@ -468,7 +468,7 @@ async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
     assert_eq!(f.rx_counts(&a).0, 4);
 
     f.enqueue_ready(&a, b"tx");
-    a.socket.wake();
+    a.socket.watch.wake();
     f.burst(ba, 1);
     f.turn();
     assert_eq!(f.queued(), 2, "B must deliver in the borrowing turn");
@@ -488,6 +488,43 @@ async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
     drop(scope);
     f.close(vec![a, b]).await;
     println!("HOST_URING_CARRIED_TAIL_EXECUTED");
+}
+
+#[tokio::test]
+async fn tun_harvest_leaves_the_unfunded_suffix_on_the_cq() {
+    let Some(mut f) = Fixture::wide().await else {
+        return;
+    };
+    let (a, aa) = f.active(41000).await;
+    f.burst(aa, 1);
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.turn();
+    let (b, ba) = f.active(41001).await;
+    // Reproduce a TX-heavy turn with 24 of 32 TUN RX credits already spoken for.
+    f.burst(aa, 24);
+    let q = &a.socket.watch.queue;
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.rx_counts(&a), (24, 24));
+    f.burst(ba, 24);
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.rx_counts(&b), (8, 8), "overharvested the carried batch");
+    assert_eq!(f.cqes(), 16);
+    // A full credit window still permits CQ progress past an RX record.
+    f.place().with(|n| n.harvest(q, true));
+    assert_eq!(f.cqes(), 15);
+    let mut next = [0u8; 2];
+    for _ in 0..4 {
+        f.turn();
+        while f.queued() != 0 {
+            let (port, data) = f.publish();
+            let seq = &mut next[usize::from(port - 41000)];
+            assert_eq!(data, [*seq]);
+            *seq += 1;
+        }
+    }
+    assert_eq!(next, [24, 24]);
+    f.close(vec![a, b]).await;
 }
 
 #[tokio::test]
@@ -537,10 +574,12 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
         f.enqueue_ready(flow, &[0]);
     }
     let mut counts = DirectUdpCounters::default();
-    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    f.reactor()
+        .service(&mut cx, Instant::now(), &mut counts, None);
     assert_eq!(counts.submitted_packets, 0, "pending SQEs are not receipts");
     assert!(f.reactor().queue.table.lock().ready.is_empty());
-    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    f.reactor()
+        .service(&mut cx, Instant::now(), &mut counts, None);
     assert_eq!((counts.send_batches, counts.submitted_packets), (8, 8));
 
     let mut counts = DirectUdpCounters::default();
@@ -555,7 +594,10 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
             f.enqueue_ready(&flows[7], &[seq]);
             f.burst(addr, 1);
         }
-        assert!(f.reactor().service(&mut cx, Instant::now(), &mut counts));
+        assert!(
+            f.reactor()
+                .service(&mut cx, Instant::now(), &mut counts, None)
+        );
     }
     // The turn budget covers both collected receipts and still-pending prefixes.
     f.place().with(|n| {
@@ -629,7 +671,7 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
     f.turn();
     assert_eq!(f.rx_counts(&b), (16, 16), "carry only the oldest prefix");
     f.burst(ba, 2);
-    f.place().with(|n| n.harvest(&b.socket.watch.queue));
+    f.place().with(|n| n.harvest(&b.socket.watch.queue, false));
     assert_eq!(f.rx_counts(&b), (16, 16), "carried flow used the reserve");
     f.burst(ca, 4);
     f.turn();
@@ -639,7 +681,7 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
     for _ in 0..TURN {
         f.enqueue_ready(&d, b"u");
     }
-    d.socket.wake();
+    d.socket.watch.wake();
     f.burst(ca, 4);
     assert!(f.turn());
     assert_eq!(f.place().with(|n| n.entry(&d.socket).offered), TURN);
@@ -711,11 +753,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
         assert!(place.with(|n| n.entry(&a.socket).timed_out));
         let first = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
         f.service_ready(&a.socket, due);
-        assert_eq!(
-            place.with(|n| n.entry(&a.socket).offered),
-            1,
-            "one CQE cannot settle the timeout"
-        );
+        assert_eq!(place.with(|n| n.entry(&a.socket).offered), 1);
         let second = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
         assert_eq!(if receipt_first { second } else { first }, -libc::ECANCELED);
         f.service_ready(&a.socket, due);
@@ -789,8 +827,9 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
             assert_eq!(&wire[..n], b"next");
         } else {
             assert_eq!(target, -libc::EMSGSIZE);
+            let observed = ack.unwrap_err().kind();
             assert_eq!(
-                ack.unwrap_err().kind(),
+                observed,
                 io::Error::from_raw_os_error(libc::EMSGSIZE).kind()
             );
         }
@@ -818,7 +857,7 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
         while !n.send_drained(&a.socket) {
             assert!(Instant::now() < end);
             n.flush(None, Instant::now(), &mut None, &mut Default::default());
-            n.harvest(&q);
+            n.harvest(&q, false);
         }
     });
     let mut flow = {
@@ -840,32 +879,30 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
     };
     {
         let mut ack = std::pin::pin!(a.handle.wait_first_ack());
-        let state = flow.as_mut().borrow_mut();
-        let deadline = state.deadline();
+        let state = flow.as_mut().direct_mut();
+        assert_eq!(state.deadline(), Some(due));
         assert!(futures::poll!(&mut ack).is_pending());
         assert!(f.pool.global_payload_bytes.available_permits() < permits);
         let mut counts = DirectUdpCounters::default();
         for _ in 0..2 {
             place.with(|n| state.settle_closing(n, &turn, &mut counts));
             assert_eq!((counts.send_batches, counts.submitted_packets), (1, 1));
-            assert_eq!(
-                a.endpoint.byte_counters().0.load(Ordering::Relaxed),
-                FIRST.len() as u64
-            );
+            assert!(a.endpoint.has_sent_datagram.load(Ordering::Acquire));
+            let observed = a.endpoint.byte_counters().0.load(Ordering::Relaxed);
+            assert_eq!(observed, FIRST.len() as u64);
             assert_eq!(tracker.tx_bytes.load(Ordering::Relaxed), FIRST.len() as u64);
-            assert_eq!(
-                a.endpoint.expires_at.load(Ordering::Relaxed),
-                nat,
-                "late receipt refreshed NAT"
-            );
-            assert_eq!(state.deadline(), deadline);
+            let actual = a.endpoint.expires_at.load(Ordering::Relaxed);
+            assert_eq!(actual, nat, "late receipt refreshed NAT");
+            let observed = state.deadline();
+            assert_eq!(observed, None, "late CQE retained the send deadline");
+            assert_eq!(f.stats.udp_snapshot().first_send_latency.count, 1);
             assert!(!q.table.lock().slots[i].queued);
             assert!(futures::poll!(&mut ack).is_pending());
             assert_eq!(f.pool.global_payload_bytes.available_permits(), permits);
         }
     }
     q.table.lock().slots[i].flow = Some(flow);
-    a.socket.wake();
+    a.socket.watch.wake();
     drop(q);
     f.close(vec![a]).await;
 }
@@ -887,7 +924,7 @@ pub(super) async fn allocations() {
             assert!(now < until, "warmed ring stalled");
             let reactor = f.reactor();
             let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
-            let more = reactor.service(&mut cx, now, &mut Default::default());
+            let more = reactor.service(&mut cx, now, &mut Default::default(), None);
             let delta = region.change();
             if seq != 0 {
                 assert_eq!(
@@ -909,12 +946,18 @@ pub(super) async fn allocations() {
             }
             if !more {
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
-                let n = f.device.epoll.as_ref().unwrap().wait_driver(
-                    Instant::now(),
-                    until,
-                    &mut events,
-                    &mut Default::default(),
-                );
+                let n = f
+                    .device
+                    .epoll
+                    .as_ref()
+                    .unwrap()
+                    .wait(
+                        Some((until, WaitCause::Driver)),
+                        Instant::now(),
+                        &mut events,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
                 for e in &events[..n] {
                     f.device.drivers[0].direct_socket_ready(e.u64, e.events);
                 }

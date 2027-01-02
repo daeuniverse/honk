@@ -6,8 +6,8 @@
 //! stack-owned rings, so a driver may recycle any buffer as soon as a call returns.
 //!
 //! TCP supports active open (including simultaneous open), SACK/DSACK, timestamps,
-//! scaled/autotuned receive windows, CUBIC with HyStart++ and PRR (default) or opt-in
-//! BBRv3 (see [`Config::congestion_control`]), RACK-TLP loss detection,
+//! scaled/autotuned receive windows, BBRv3 (default, see [`Config::congestion_control`])
+//! or opt-in CUBIC with HyStart++ and PRR, RACK-TLP loss detection,
 //! spurious-loss undo (DSACK, Eifel, F-RTO), pacing, delayed ACKs, RTO and zero-window
 //! probes. In [`Mode::Endpoint`] (the default) there is no listen API, IP reassembly or ICMP
 //! emission; ECN and urgent data are never supported. See "Transparent termination" below.
@@ -129,10 +129,16 @@
 //! packet that carries offload metadata as [`DropReason::Unsupported`]. The IP header, ICMP and
 //! datagrams reassembled from fragments are always verified, and a `Partial` that does not
 //! point at the L4 checksum field is [`DropReason::Malformed`]. A TCP super-packet
-//! ([`GsoRx`]) is ingested as one contiguous segment; `ceil(len / size)` counts only the
-//! full frames of the delayed-ACK cadence (two or more are acknowledged at once, with one ACK),
-//! while dupACK, SACK, RACK, PAWS and timestamps see it as the single segment it is. A UDP
-//! super-packet is [`Rx::TransparentSplit`]: chunks of `size` bytes are the datagrams.
+//! ([`GsoRx`]) enters as one contiguous segment. The ACK cadence counts the represented
+//! frames, including a short last frame, without replaying the header. A UDP super-packet is
+//! [`Rx::TransparentSplit`]: chunks of `size` bytes are the datagrams.
+//!
+//! [`Config::tcp_gro_flight_cap`] optionally limits window growth across transparent TCP
+//! readers on one [`Stack`]. With `None` (default), flows use only their own buffer limits
+//! and the memory pool. With `Some(bytes)`, accepted in-order data spanning multiple GSO
+//! segments enrolls the flow. Reads renew its share for the current and next 200 ms intervals,
+//! even on scalar traffic. Peer FIN or closure releases it. The one-chunk floor and previously
+//! advertised right edge survive even a zero limit.
 //!
 //! [`Stack::poll_transmit_with`] and [`TxCaps`] let a TCP flow emit one TSO packet of up to 64
 //! KiB: one header, MSS-sized segments, the checksum field holding the pseudo-header sum
@@ -170,7 +176,7 @@
 //! [`Stack::new_accounted`] also reserves conservative metadata/growth/cache capacity and bounds
 //! slab slots before construction. [`Stack::overhead_reserved`] is not resident memory or RSS.
 //! [`Stack::set_accepting`] closes new passive admission without disabling existing delivery.
-//! Completed reassembly returns [`OwnedPacket`], whose [`MemoryReservation`] remains owned
+//! Completed reassembly returns [`OwnedPacket`], whose [`honk_quota::MemoryReservation`] remains owned
 //! through consumer release, even if the Stack has already been dropped.
 //! [`Stack::new_accounted_shard`] enables the concrete accounted capture embedding: split control
 //! capacity, one caller-supplied 512 KiB UDP pending budget, borrowed realm [`IcmpState`],
@@ -197,7 +203,6 @@
 pub mod wire;
 
 mod accept;
-mod budget;
 mod flow;
 mod fragment;
 mod icmp;
@@ -211,7 +216,6 @@ mod udp;
 mod udp_t;
 
 pub use accept::{AcceptOpts, AcceptWhen, Keepalive, MAX_DEFERRED, Refuse, SynInfo};
-pub use budget::{MemoryBudget, MemoryReservation};
 pub use fragment::{
     FragmentError, FragmentIdentity, FragmentInfo, FragmentLimits, OwnedPacket, ReassemblyReport,
 };
@@ -219,13 +223,12 @@ pub use icmp_out::{IcmpLimits, IcmpOut as IcmpState};
 pub use mode::{ExcludeSet, Mode};
 pub use offload::{
     Csum, GsoKind, GsoRx, GsoTx, MAX_USO_TX, RxMeta, SourceContext, Transmit, TxCaps, TxCsum,
-    udp_gso_prefix,
 };
 pub use stack::{
     AccountedTransmit, BindError, BurstStop, Config, CongestionControl, ConnectError,
-    ConstructionError, DropReason, FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready,
-    ReceiveOptions, ReceiveOutcome, ReceiveReport, Rx, Stack, StackStats, StreamError,
-    TcpConsumeError, UdpError, ValidatedSource,
+    ConstructionError, DEFAULT_HALF_OPEN_MAX, DEFAULT_HALF_OPEN_PER_SOURCE, DropReason, FlowId,
+    IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,
+    ReceiveReport, Rx, Stack, StackStats, StreamError, TcpConsumeError, UdpError, ValidatedSource,
 };
 pub use tcp::ring::{MAX_PARTS as TCP_PAYLOAD_PARTS, TcpPayload};
 
@@ -237,7 +240,7 @@ pub enum TcpChunk<'a> {
 }
 
 pub use tcp::{TcpState, TcpStats};
-pub use udp_t::UdpRefuse;
+pub use udp_t::{MAX_PENDING_BYTES as MAX_UDP_PENDING_BYTES, UdpRefuse};
 
 /// Property checks behind the `fuzz/` targets and `tests/fuzz_replay.rs`; not part of the API.
 #[cfg(feature = "fuzz-checks")]

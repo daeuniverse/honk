@@ -190,16 +190,30 @@ fn probe(src: &TcpStream, pipe: &Pipe, client_side: bool) -> Result<usize, Splic
 /// the destination (waiting for writability). EOF is only observed with an
 /// empty pipe, so `shutdown(Write)` on the destination propagates a clean
 /// half-close after all staged bytes; the reverse direction keeps running.
-async fn pump(
+fn pump(
     src: &TcpStream,
     dst: &TcpStream,
     pipe: &Pipe,
-    mut staged: usize,
+    staged: usize,
     progress: &super::RelayProgress,
     upload: bool,
-) -> Result<u64, super::RelayError> {
-    let mut total = 0u64;
+) -> impl Future<Output = Result<u64, super::RelayError>> {
     let mut direction = super::RelayIo::direction(src, Some(progress), upload);
+    // The probe read precedes either pump's first write.
+    if staged != 0 {
+        direction.arrived(staged as u64);
+    }
+    pump_pipe(direction, dst, pipe, staged)
+}
+
+async fn pump_pipe(
+    mut direction: super::RelayIo<&TcpStream>,
+    dst: &TcpStream,
+    pipe: &Pipe,
+    mut staged: usize,
+) -> Result<u64, super::RelayError> {
+    let upload = direction.upload;
+    let mut total = 0u64;
     loop {
         if staged == 0 {
             staged = direction
@@ -214,10 +228,8 @@ async fn pump(
                 shutdown_write(dst);
                 return Ok(total);
             }
+            direction.arrived(staged as u64);
         } else {
-            if let Some(callback) = direction.on_progress.take() {
-                callback();
-            }
             let n = dst
                 .async_io(Interest::WRITABLE, || {
                     #[cfg(test)]
@@ -242,7 +254,7 @@ async fn pump(
             }
             staged -= n;
             total += n as u64;
-            direction.read_bytes(n as u64);
+            direction.count(n as u64);
             direction.transferred(n);
         }
     }
@@ -286,7 +298,7 @@ pub(super) async fn run(
 
     // Byte counters double as final stats when the drain deadline cancels
     // the surviving pump before it can return its own total.
-    let mut progress = progress.unwrap_or_else(|| super::RelayProgress {
+    let progress = progress.unwrap_or_else(|| super::RelayProgress {
         upload: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         download: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         outbound: None,
@@ -297,11 +309,6 @@ pub(super) async fn run(
         progress.upload.load(Ordering::Relaxed),
         progress.download.load(Ordering::Relaxed),
     );
-    if staged_p2c > 0
-        && let Some(callback) = progress.first_response.take()
-    {
-        callback();
-    }
     let c2p = pump(client, upstream, &pipe_c2p, staged_c2p, &progress, true);
     let p2c = pump(upstream, client, &pipe_p2c, staged_p2c, &progress, false);
     tokio::pin!(c2p);
@@ -435,7 +442,7 @@ pub async fn relay_auto<S1, S2>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: super::OptionalRelayProgress,
-    budget: Option<&std::sync::Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&std::sync::Arc<honk_quota::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats>
 where
     S1: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,

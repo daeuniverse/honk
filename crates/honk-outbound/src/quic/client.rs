@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter, canonical_direct_peer};
@@ -36,20 +37,20 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         server_host: impl Into<String>,
         server_port: u16,
         config: Arc<QuicClientConfig>,
-        runtime: Option<&crate::runtime::QuicRuntime>,
+        runtime: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> Self {
         Self {
             server_host: server_host.into(),
             server_port,
             config,
-            prefix: runtime.and_then(|r| r.prefix.clone()),
+            prefix: runtime
+                .and_then(|(r, detached)| r.prefix.clone().map(|p| (p, detached.into()))),
             udp_filter_factory: None,
             flow_control_profiles: runtime.map_or_else(
                 || Arc::new(AdaptiveFlowProfiles::default()),
-                |r| r.flow_control_profiles(),
+                |(r, _)| r.flow_control_profiles(),
             ),
             task_scope: crate::runtime::TaskScope::capture(),
-            #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
             connections: Default::default(),
             state: Mutex::new(State {
@@ -59,6 +60,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 quality: None,
                 closed: false,
             }),
+        }
+    }
+
+    pub(crate) fn promote(&self) {
+        if let Some((_, detached)) = &self.prefix {
+            detached.store(false, Ordering::Release);
         }
     }
 
@@ -138,7 +145,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         Fut: Future<Output = anyhow::Result<C>>,
         H: FnMut(&C, &QuicConnection),
     {
-        #[cfg(feature = "socket-protect")]
         let _setup = self
             .setup
             .acquire()
@@ -171,15 +177,24 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             return Ok((conn, ctx));
         }
         state.conn = None;
-        #[cfg(feature = "socket-protect")]
         drop(state);
 
         // Box the cold dial path so cached connection reuse does not copy it.
         Box::pin(async {
-            let (conn, socket, ipv6) = if let Some(prefix) = &self.prefix {
+            let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
+                self.config.check_packet_ech()?;
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
-                let packet = prefix.open(remote, domain, connect_timeout).await?;
+                crate::runtime::yield_if_physical_dial_fenced().await;
+                let packet = prefix
+                    .open(
+                        remote,
+                        domain,
+                        connect_timeout,
+                        detached.load(Ordering::Acquire),
+                    )
+                    .await?;
                 prefix.live()?;
+                crate::runtime::yield_if_physical_dial_fenced().await;
                 let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
                 let conn = QuicConnection::start_packet(
                     packet,
@@ -194,6 +209,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 .map_err(crate::proxy::quic_carrier_error)?;
                 (conn, None, remote.is_ipv6())
             } else {
+                let discovery = self.config.discover_ech().await?;
+                epoch.check()?;
                 let host = format!("{}:{}", self.server_host, self.server_port);
                 let resolution = crate::bootstrap::resolve(&self.server_host);
                 let (resolved, selection) =
@@ -207,12 +224,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     anyhow::bail!("resolve {host}: no addresses");
                 }
 
+                epoch.check()?;
                 let raced = crate::address_race::race_resolved_addrs(
             &addrs,
             |e: &anyhow::Error| crate::util::socket_protection_terminal(e.as_ref()),
             |server_addr| {
                 let ipv6 = server_addr.is_ipv6();
                 let dial_config = self.config.clone();
+                let discovery = &discovery;
                 let selection = selection.as_ref();
                 let resolved = &resolved;
                 async move {
@@ -234,6 +253,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     // Keep retries inside one address job: the shared scheduler
                     // races addresses for this node, never protocol attempts or nodes.
                     for attempt in 1..=3u8 {
+                        // Retries share the socket and bypass physical admission.
+                        crate::runtime::yield_if_physical_dial_fenced().await;
                         let mut observation =
                             crate::runtime::flow_observation::TransportAttempt::start(
                                 Some(server_addr),
@@ -243,6 +264,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                             socket.clone(),
                             server_addr,
                             dial_config.clone(),
+                            discovery,
                             admission,
                             self.udp_filter_factory.as_ref().map(|factory| factory()),
                         )
@@ -308,10 +330,9 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     crate::runtime::flow_observation::Milestone::TransportReady,
                 );
             }
-            #[cfg(feature = "socket-protect")]
             let mut state = self.state.lock().await;
             epoch.check()?;
-            if let Some(prefix) = &self.prefix {
+            if let Some((prefix, _)) = &self.prefix {
                 prefix.live()?;
             }
             state.network_epoch = epoch;
@@ -375,7 +396,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// in-flight dial's single-flight section so its late connection is also
     /// closed; a try-lock skip would leak that connection and endpoint driver.
     pub async fn force_close(&self) {
-        #[cfg(feature = "socket-protect")]
         let _setup = self
             .setup
             .acquire()

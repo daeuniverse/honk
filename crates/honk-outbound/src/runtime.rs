@@ -52,8 +52,15 @@ pub(crate) use admission::pinned_server_address;
 pub(crate) use admission::{
     CapturedDialAdmission, admit_physical_dial, admit_replacement_dial, capture_dial_admission,
     capture_dial_scope, start_scoped_dial, try_capture_dial_admission,
+    yield_if_physical_dial_fenced,
 };
-pub use admission::{DialPermit, DialScope};
+pub use admission::{DialPermit, DialScope, fence_new_physical_dials};
+
+/// Whether this poll is draining ready results rather than starting new dials.
+pub fn is_physical_dial_fenced() -> bool {
+    admission::is_physical_dial_fenced()
+}
+
 #[cfg(feature = "rprx")]
 pub use vless::VlessRuntime;
 
@@ -225,7 +232,11 @@ impl QuicRuntime {
     /// the winning transport already owns its connection/state clones. There
     /// is no await after slot mutation, so cancellation cannot publish a
     /// client without completing the commit.
-    pub(crate) async fn publish_client<T>(&self, client: Arc<T>) -> anyhow::Result<()>
+    pub(crate) async fn publish_client<T>(
+        &self,
+        client: Arc<T>,
+        on_publish: fn(&T),
+    ) -> anyhow::Result<()>
     where
         T: QuicRuntimeClient,
     {
@@ -244,19 +255,17 @@ impl QuicRuntime {
                 .into_erased()
                 .downcast::<T>()
                 .map_err(|_| anyhow::anyhow!("QUIC client slot type mismatch"))?;
-            if state.metrics_enabled {
-                client
-                    .enable_metrics(Arc::clone(&self.transport_quality))
-                    .await;
-            }
-            return Ok(());
         }
         if state.metrics_enabled {
             client
                 .enable_metrics(Arc::clone(&self.transport_quality))
                 .await;
         }
-        state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        // The slot lock keeps reconnects from observing a still-detached winner.
+        if state.client.is_none() {
+            on_publish(&client);
+            state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        }
         Ok(())
     }
 
@@ -400,6 +409,17 @@ impl WarmRetention {
     }
 }
 
+#[derive(Debug, Default)]
+struct NodeTransport {
+    quality: Arc<crate::transport_quality::TransportQuality>,
+    closed: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "rprx")]
+tokio::task_local! {
+    static RUNTIME_CLOSED: Arc<AtomicBool>;
+}
+
 /// Immutable configuration and reusable protocol state for one node.
 #[derive(Debug)]
 pub struct NodeRuntime {
@@ -410,7 +430,7 @@ pub struct NodeRuntime {
     pub runtime: ProtocolRuntime,
     /// Transport-owned physical H2 sessions, independent of protocol UDP/mux state.
     pub(crate) xhttp: Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>>,
-    transport_quality: Arc<crate::transport_quality::TransportQuality>,
+    transport_quality: NodeTransport,
     /// One-shot runtime outside any generation (see [`Self::ephemeral`]).
     /// Session protocols skip their standby janitor for these: there is no
     /// long-lived owner to keep warm state for, only [`Self::close`] to
@@ -451,7 +471,7 @@ impl NodeRuntime {
         vless_carriers: vless::Carriers,
         hops: Option<RouteRuntime>,
     ) -> Arc<Self> {
-        let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
+        let transport = NodeTransport::default();
         let build = || {
             Arc::new(Self {
                 node: Arc::new(node.clone()),
@@ -463,11 +483,11 @@ impl NodeRuntime {
                     Some(path) => ProtocolRuntime::Chain(path),
                     None => crate::descriptor::descriptor(node.protocol())
                         .generation_runtime
-                        .build(node, !ephemeral, Arc::clone(&transport_quality), &wireguard),
+                        .build(node, !ephemeral, transport.quality.clone(), &wireguard),
                 },
                 xhttp: Self::build_xhttp(node),
                 ephemeral,
-                transport_quality,
+                transport_quality: transport,
                 task_owner: task_owner.clone(),
                 warm_retention: Arc::new(tokio::sync::Mutex::new(0)),
 
@@ -478,15 +498,15 @@ impl NodeRuntime {
     }
 
     fn quic_over(&self, prefix: crate::proxy::PacketPrefix, owner: Arc<TaskOwner>) -> Arc<Self> {
-        let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
-        let mut quic = QuicRuntime::new(!self.ephemeral, Arc::clone(&transport_quality));
+        let transport = NodeTransport::default();
+        let mut quic = QuicRuntime::new(!self.ephemeral, transport.quality.clone());
         quic.prefix = Some(Arc::new(prefix));
         Arc::new(Self {
             node: self.node.clone(),
             udp_capable: self.udp_capable,
             runtime: ProtocolRuntime::Quic(quic),
             xhttp: None,
-            transport_quality,
+            transport_quality: transport,
             ephemeral: self.ephemeral,
             task_owner: Some(owner),
             warm_retention: Default::default(),
@@ -580,7 +600,38 @@ impl NodeRuntime {
     {
         match &self.task_owner {
             Some(owner) => futures_util::future::Either::Left(owner.scope(future)),
-            None => futures_util::future::Either::Right(tasks::scope_owner(None, future)),
+            None => {
+                let future = tasks::scope_owner(None, future);
+                #[cfg(feature = "rprx")]
+                let future = RUNTIME_CLOSED.scope(self.transport_quality.closed.clone(), future);
+                futures_util::future::Either::Right(future)
+            }
+        }
+    }
+
+    // A shared source can supply its node directly. A tunneled exit runs
+    // under the hop's scope instead. Neither needs to own background tasks.
+    #[cfg(feature = "rprx")]
+    pub(crate) fn guard_preparation<T, F: FnOnce() -> T>(
+        runtime: Option<&Arc<Self>>,
+        commit: F,
+    ) -> impl FnOnce() -> Option<T> + use<T, F> {
+        let owner =
+            tasks::capture_owner().or_else(|| runtime?.task_owner.as_ref().map(Arc::downgrade));
+        let closed = runtime
+            .map(|r| r.transport_quality.closed.clone())
+            .or_else(|| RUNTIME_CLOSED.try_with(Arc::clone).ok());
+        move || {
+            let flag = closed.as_deref();
+            let live = || flag.is_none_or(|c| !c.load(Ordering::Acquire));
+            if !live() {
+                return None;
+            }
+            let result = match owner {
+                Some(owner) => owner.upgrade()?.run_sync(commit)?,
+                None => commit(),
+            };
+            live().then_some(result)
         }
     }
 
@@ -613,7 +664,7 @@ impl NodeRuntime {
 
     /// Advisory evidence belongs to this runtime, not merely its reusable node ID.
     pub fn transport_quality(&self) -> Arc<crate::transport_quality::TransportQuality> {
-        Arc::clone(&self.transport_quality)
+        Arc::clone(&self.transport_quality.quality)
     }
 
     /// Whether an owned protocol task panicked, including already reaped tasks.
@@ -1180,10 +1231,8 @@ impl OutboundRuntimeRegistry {
                     return None;
                 }
                 let runtime = previous.get(&node.id)?;
-                if runtime
-                    .task_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.is_closed())
+                if runtime.transport_quality.closed.load(Ordering::Acquire)
+                    || runtime.task_owner.as_ref().is_some_and(|o| o.is_closed())
                 {
                     return None;
                 }
@@ -1431,23 +1480,15 @@ impl OutboundRuntimeRegistry {
         self.begin_retirement();
         self.routes.prefixes.close(true).await;
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
-        {
-            for (id, runtime) in &self.nodes {
-                if !moved_out.contains(id)
-                    && let Some(owner) = &runtime.task_owner
-                {
-                    owner.abort();
-                }
-            }
+        let owned = self.nodes.iter().filter(|(id, _)| !moved_out.contains(*id));
+        for (_, runtime) in owned.clone() {
+            runtime.request_close();
         }
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.close().await;
         }
-        for (id, runtime) in &self.nodes {
-            if moved_out.contains(id) {
-                continue;
-            }
-            runtime.close().await;
+        for (_, runtime) in owned {
+            runtime.finish_close().await;
         }
     }
 }

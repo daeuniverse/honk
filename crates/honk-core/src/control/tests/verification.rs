@@ -505,7 +505,7 @@ async fn verification_udp_debug_reports_auxiliary_pause_without_success_or_error
                 .map(ReplySocketFd::Packet)
         }
     }
-    let root = honk_netstack::MemoryBudget::new(32 << 20);
+    let root = honk_quota::MemoryBudget::new(32 << 20);
     let (scope, owner) = crate::control::netstack::auxiliary_scope(
         1500,
         honk_netstack::CongestionControl::Cubic,

@@ -16,7 +16,7 @@ impl InterfaceRole {
     }
 }
 use honk_ebpf_common::xdp_gateway::CaptureRealmKey;
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use honk_xsk::{
     TopologyDrain,
     device::DeviceInfo,

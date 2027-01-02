@@ -745,6 +745,10 @@ impl Drop for VlessMuxUdpTransport {
 }
 
 impl PacketTransport for VlessMuxUdpTransport {
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+
     fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
         Some(self)
     }
@@ -800,10 +804,6 @@ impl PacketTransport for VlessMuxUdpTransport {
 impl MultiTargetTransport for VlessMuxUdpTransport {
     fn enable_dialed_domain_reply_ports(&self) {
         self.reply_ports.enable();
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
     }
 }
 

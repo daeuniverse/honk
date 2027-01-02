@@ -2938,6 +2938,11 @@ paths:
         A full bounded queue returns 503 temporarily_unavailable with Retry-After.
         A successful provider_refresh operation returns the refreshed Provider in result;
         failure uses SafeError and leaves the last successfully loaded nodes intact.
+        If the download succeeds but no usable nodes can be parsed from the body,
+        the operation fails with error.code fetch_failed and error.details exactly
+        {"stage":"parse_failed"}. The error includes no route, node, group, URL,
+        credentials, body or raw cause. Other error codes never inherit this stage
+        from an earlier fetch. The provider's updated_at does not change.
         The fetch takes the provider's download route. When that route has no usable
         node yet, as when the routing rules send a subscription to a group of the nodes
         it has not delivered, the fetch fails with route_unavailable and never falls
@@ -5760,7 +5765,7 @@ paths:
         is not written to the configuration file.
 
         If-Match is optional and applies only to log.level, not the settings representation.
-        It requires log.level in the body and forbids geodata and subscriptions (400).
+        It requires log.level in the body and forbids geodata, subscriptions and auth (400).
         A strong match, or * with a current override, permits the change. Otherwise the
         server returns 412 stale_revision without applying any part of the patch.
         Malformed If-Match is 400; the credential requirement for persistent settings still applies.
@@ -5768,6 +5773,10 @@ paths:
         subscriptions.auto_update requires a credential and a state database. An anonymous
         loopback caller receives 403 and a credentialed caller without storage receives 404.
         A successful change takes effect immediately and survives restart.
+
+        auth.session_lifetime_seconds is listed only in password mode and requires a
+        credential. It sets how long the sessions issued afterwards last; a live session
+        keeps its expires_at. The change survives restart.
 
         geodata requires resources.geodata.configurable_sources,
         control and a credential; an anonymous loopback caller gets 403
@@ -11202,7 +11211,7 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/SafeError'
-          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. A rejected HTTP status sets details.http_status here and on the failed refresh operation. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
+          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. When a downloaded body yields no usable nodes, fetch_failed has details.stage parse_failed with node and group_id both null; the refresh operation reports only the stage in its error details. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. A rejected HTTP status sets details.http_status here and on the failed refresh operation. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
         download:
           description: The route a subscription's fetches take, with the values of the geodata download route. routing follows the routing rules like user traffic, group always goes through the group in group_id, and direct connects straight to the host. group_id is null for routing and direct and for a group that no longer exists. Null for file and inline providers. Engines that fetch subscriptions only directly omit it.
           oneOf:
@@ -15409,6 +15418,18 @@ components:
         - record_dns_log
         - geodata
         - subscriptions.auto_update
+        - auth.session_lifetime_seconds
+    PasswordSessionSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - session_lifetime_seconds
+      properties:
+        session_lifetime_seconds:
+          type: integer
+          minimum: 3600
+          maximum: 7776000
+          description: Seconds a password session issued by setup or login lasts, from 1 hour to 90 days. A live session keeps its expires_at.
     HonkSubscriptionSettings:
       type: object
       additionalProperties: false
@@ -15497,6 +15518,8 @@ components:
               description: Seconds left in the engine's attachment grace after the last client left, 0 while a client is attached or once the grace has run out. Which recorders follow this grace is engine-defined, and a recorder may keep its own demand timer that this value does not count. Absent when the engine keeps no attachment grace.
         subscriptions:
           $ref: '#/components/schemas/HonkSubscriptionSettings'
+        auth:
+          $ref: '#/components/schemas/PasswordSessionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettings'
           description: Geodata download sources and automatic updates. Present when resources.geodata.configurable_sources is true. URLs are returned as written, with only listener-secret values masked, to every admitted caller.
@@ -15542,6 +15565,8 @@ components:
               minimum: 1
         subscriptions:
           $ref: '#/components/schemas/HonkSubscriptionSettings'
+        auth:
+          $ref: '#/components/schemas/PasswordSessionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettingsPatch'
     RecorderMode:

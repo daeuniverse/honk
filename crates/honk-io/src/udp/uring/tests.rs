@@ -1,6 +1,6 @@
 use super::*;
 use crate::udp::BackendKind;
-use honk_netstack::MemoryBudget;
+use honk_quota::{MemoryBudget, reserve_with_cap};
 use std::sync::Arc;
 use std::{
     net::UdpSocket,
@@ -13,7 +13,7 @@ mod support;
 type Ring = UdpRing<Arc<UdpSocket>, Box<[u8]>>;
 
 fn open(b: &Arc<MemoryBudget>, n: usize, p: usize) -> Option<Ring> {
-    match Ring::new(|bytes| b.reserve(bytes).map(|r| (r, None)), n, p, 2048) {
+    match Ring::new(|bytes| reserve_with_cap(b, None, bytes), n, p, 2048) {
         Ok(r) => Some(r),
         Err(e) if support::host_unavailable(&e) => {
             eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
@@ -94,9 +94,61 @@ fn retiring_before_or_after_tx_completion_requires_collecting_the_send() {
 fn unfunded_ring_does_not_consume_any_credit() {
     let b = MemoryBudget::new(1024);
     assert!(
-        matches!(Ring::new(|n| b.reserve(n).map(|r| (r, None)),4,4,2048),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+        matches!(Ring::new(|n| reserve_with_cap(&b, None, n),4,4,2048),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
     );
     assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn required_bytes_matches_initial_reservations_and_rejects_invalid_params() {
+    for (slots, buffers, capacity) in [
+        (0, 8, 2048),
+        (257, 8, 2048),
+        (4, 0, 2048),
+        (4, 3, 2048),
+        (4, 512, 2048),
+        (4, 8, 0),
+        (4, 8, 65537),
+    ] {
+        assert_eq!(
+            Ring::required_bytes(slots, buffers, capacity)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for (slots, buffers, capacity) in [(1, 8, 2048), (16, 16, 4096), (64, 64, 2048)] {
+        let expected = Ring::required_bytes(slots, buffers, capacity).unwrap();
+        let budget = MemoryBudget::new(expected);
+        let reserved = std::cell::RefCell::new(Vec::new());
+        match Ring::new(
+            |bytes| {
+                reserved.borrow_mut().push(bytes);
+                reserve_with_cap(&budget, None, bytes)
+            },
+            slots,
+            buffers,
+            capacity,
+        ) {
+            Ok(ring) => {
+                let calls = reserved.into_inner();
+                assert_eq!(calls.len(), 3);
+                assert_eq!(calls.iter().sum::<usize>(), expected);
+                drop(ring);
+            }
+            Err(e) if support::host_unavailable(&e) => {
+                eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
+                let calls = reserved.into_inner();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls.iter().sum::<usize>() + Pool::required_bytes(buffers, capacity),
+                    expected
+                );
+            }
+            Err(e) => panic!("unexpected ring setup failure: {e}"),
+        }
+        assert_eq!(budget.used(), 0);
+    }
 }
 
 #[test]

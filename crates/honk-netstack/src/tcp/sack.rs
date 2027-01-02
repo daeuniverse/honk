@@ -29,7 +29,7 @@ pub struct OooTable {
 
 impl OooTable {
     pub(super) fn overhead_bound() -> Option<usize> {
-        crate::budget::collection_peak::<Range>(MAX_RANGES)
+        honk_quota::sizing::collection_peak::<Range>(MAX_RANGES)
     }
 
     pub fn is_empty(&self) -> bool {

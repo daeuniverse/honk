@@ -7,7 +7,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     /// Link the next SENDMSG to a failing cancel of a nonexistent request. The kernel
     /// cancels that SENDMSG without putting bytes on the wire, even on fast loopback.
     pub fn test_link_cancelled_send(&mut self) {
-        let mut e = kernel::cancel(PREDECESSOR - 1, PREDECESSOR);
+        let mut e = cancel(PREDECESSOR - 1, PREDECESSOR);
         e.flags = 1 << u::io_uring_sqe_flags_bit::IOSQE_IO_LINK_BIT as u8;
         self.state().k.push(e);
     }

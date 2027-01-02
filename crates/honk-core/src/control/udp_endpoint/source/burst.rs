@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::udp_endpoint::driver::{
-    QUEUED_PACKET_MAX_AGE, accepted_send, finish_attempt, send_before_deadline, settle_send,
+    Prefix, QUEUED_PACKET_MAX_AGE, ViewTx, send_before_deadline,
 };
 use honk_outbound::proxy::{BatchSendError, MAX_NATIVE_DATAGRAMS as CAP, QuicSendAttempt};
 use std::collections::VecDeque;
@@ -40,7 +40,7 @@ impl<'a> SourceBurst<'a> {
         Some(Self {
             view,
             io,
-            quic: view.packet_transport().quic_path().is_some(),
+            quic: view.owner.tokio().quic_path().is_some(),
             refresh_on_send: pool.bare_idle.is_none(),
             packets: VecDeque::with_capacity(CAP),
             _credit: credit,
@@ -86,7 +86,7 @@ impl<'a> SourceBurst<'a> {
         }
         let started = endpoint.record_send_start().then(Instant::now);
         if self.quic {
-            attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.packet_transport()));
+            attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.owner.tokio()));
         }
         let n = match std::task::ready!(self.io.poll_send_batch(
             cx,
@@ -137,15 +137,12 @@ impl<'a> SourceBurst<'a> {
     }
     pub(in crate::control::udp_endpoint) async fn send(
         &mut self,
-        endpoint: &UdpEndpoint,
+        tx: &mut ViewTx<'_>,
         first: QueuedDatagram,
         queue: &mut mpsc::Receiver<QueuedDatagram>,
-        stats: &StatsManager,
-        tracker: &OutboundTracker,
-        mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
     ) -> io::Result<()> {
-        let deadline =
-            tokio::time::Instant::now() + endpoint.send_timeout().max(Duration::from_millis(1));
+        let endpoint = tx.endpoint;
+        let deadline = tx.deadline();
         let mut bytes = first.data.len();
         self.packets.push_back(first);
         // Leave enough room for the next maximum-size wire datagram without taking a lookahead permit.
@@ -156,80 +153,45 @@ impl<'a> SourceBurst<'a> {
         }
         let mut first_attempt = true;
         while !self.packets.is_empty() {
-            let result = if !first_attempt && tokio::time::Instant::now() >= deadline {
+            if !first_attempt && tokio::time::Instant::now() >= deadline {
                 if endpoint.retired() || !self.view.reply_admitted(self.view.owner.id) {
                     return Err(retired_send(
                         self.view.packet_source(),
                         "UDP endpoint retired while sending",
                     ));
                 }
-                Err(driver::PacketSendFailure::Congestion(
-                    io::ErrorKind::TimedOut.into(),
-                ))
-            } else {
-                let mut attempt = None;
-                let admitted = AtomicBool::new(false);
-                let sent = send_before_deadline(
-                    self.attempt(endpoint, &admitted, &mut attempt),
-                    timer.as_mut(),
-                    deadline,
-                )
-                .await;
-                if matches!(sent, Ok(Ok(Submitted::Expired))) {
+                self.packets.pop_front();
+                endpoint.native.dropped("send_failed", Some("congestion"));
+                continue;
+            };
+            first_attempt = false;
+            let mut attempt = None;
+            let admitted = AtomicBool::new(false);
+            let sent = send_before_deadline(
+                self.attempt(endpoint, &admitted, &mut attempt),
+                tx.timer.as_mut(),
+                deadline,
+            )
+            .await;
+            let sent = match sent {
+                Ok(Ok(Submitted::Expired)) => {
                     endpoint
                         .native
                         .dropped("queue_expired", Some("queue_expired"));
                     self.packets.pop_front();
-                    first_attempt = false;
                     continue;
                 }
-                if matches!(sent, Ok(Ok(Submitted::Sent(..)))) {
-                    accepted_send(endpoint);
-                }
-                finish_attempt(endpoint, attempt, Some(&admitted), sent)
+                Ok(Ok(Submitted::Fragmented)) => unreachable!("fragmented head handled in attempt"),
+                Ok(Ok(Submitted::Sent(n, start))) => Ok(Ok((n, start))),
+                Ok(Err(e)) => Ok(Err(e)),
+                Err(e) => Err(e),
             };
-            first_attempt = false;
-            let now = monotonic_nanos();
-            let failure = match result {
-                Ok(Submitted::Sent(n, mut started)) => {
-                    for _ in 0..n {
-                        let packet = self.packets.pop_front().unwrap();
-                        let len = packet.data.len();
-                        let start = started.take();
-                        settle_send(
-                            endpoint,
-                            stats,
-                            tracker,
-                            len,
-                            false,
-                            None,
-                            Ok(start),
-                            now,
-                            self.refresh_on_send,
-                        )
-                        .expect("successful native submission");
-                    }
-                    continue;
-                }
-                Ok(Submitted::Expired | Submitted::Fragmented) => {
-                    unreachable!("not a submitted prefix")
-                }
-                Err(driver::PacketSendFailure::Transport(e)) if is_auxiliary_retirement(&e) => {
-                    return Err(e);
-                }
-                Err(failure) => failure,
-            };
-            let packet = self.packets.pop_front().unwrap();
-            if let Err(failure) = settle_send(
-                endpoint,
-                stats,
-                tracker,
-                packet.data.len(),
-                false,
+            if let Err(failure) = tx.settle(
+                Prefix::Burst(&mut self.packets, self.refresh_on_send),
                 None,
-                Err(failure),
-                now,
-                self.refresh_on_send,
+                attempt,
+                Some(&admitted),
+                sent,
             ) {
                 failure.follower(!self.quic)?;
             }

@@ -28,12 +28,16 @@ pub(super) async fn bounded<T>(
     }
 }
 
+// A refused physical entry must stay refused across a reload, never dial unpinned.
+pub(super) type ServerPins = Result<PinnedServers, honk_outbound::fault::LocalRefusal>;
+
 pub(super) async fn pinned_operation<T>(
     runtime: &NodeRuntime,
     generation: &OutboundRuntimeRegistry,
-    pins: PinnedServers,
+    pins: ServerPins,
     operation: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    let pins = pins?;
     let operation = std::pin::pin!(operation);
     runtime
         .scope_tasks(generation.scope_server_pins(pins, operation))

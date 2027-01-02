@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{CapturedDialAdmission, NodeRuntime, ProtocolRuntime, WarmRetention};
+use super::{CapturedDialAdmission, NodeRuntime, Ordering, ProtocolRuntime, WarmRetention};
 
 macro_rules! protocol_pool {
     ($slot:expr, $v:ident => $vless:expr, $($rest:tt)*) => {
@@ -13,6 +13,45 @@ macro_rules! protocol_pool {
 }
 
 impl NodeRuntime {
+    /// QUIC handshakes need a live prefix before selection. Lease the original
+    /// pools' capacity and keep the plane's single WireGuard peer.
+    pub(crate) fn private_prefix(
+        &self,
+        speculative: bool,
+    ) -> anyhow::Result<Option<super::EphemeralRuntimeGuard>> {
+        if !speculative
+            || self.node.datagram_ingress()
+            || (matches!(self.runtime, ProtocolRuntime::None) && self.xhttp.is_none())
+        {
+            return Ok(None);
+        }
+        let owner = Arc::new(super::TaskOwner::default());
+        super::tasks::sync_scope_owner(Some(Arc::downgrade(&owner)), || {
+            let runtime = protocol_pool!(&self.runtime, v => ProtocolRuntime::Vless(v.private()?),
+                ProtocolRuntime::AnyTls(v) => ProtocolRuntime::AnyTls(super::AnyTlsRuntime {
+                    pool: Arc::new(v.pool.private()?), tls: Default::default(),
+                }),
+                ProtocolRuntime::WireGuard(wg) => ProtocolRuntime::WireGuard(super::WireGuardRuntime::new(wg.registry().clone())),
+                ProtocolRuntime::None => ProtocolRuntime::None,
+                ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => unreachable!(),
+            );
+            let runtime = Arc::new(Self {
+                node: self.node.clone(),
+                udp_capable: self.udp_capable,
+                runtime,
+                xhttp: self.xhttp.as_ref().map(|x| x.private()).transpose()?,
+                transport_quality: Default::default(),
+                ephemeral: true,
+                task_owner: Some(owner),
+                warm_retention: Default::default(),
+                vless_carriers: self.vless_carriers.clone(),
+            });
+            Ok(Some(super::EphemeralRuntimeGuard {
+                runtime: Some(runtime),
+            }))
+        })
+    }
+
     fn sync_pooled_retention(&self, retention: u8, was_unretained: bool) {
         if let Some(xhttp) = &self.xhttp {
             xhttp.set_warm_retained(retention != 0);
@@ -172,8 +211,9 @@ impl NodeRuntime {
         if let Some(owner) = &self.task_owner {
             owner.abort();
         }
-        for runtime in self.owned_runtimes() {
-            runtime.shutdown_pools();
+        for node in self.owned_runtimes() {
+            node.transport_quality.closed.store(true, Ordering::Release);
+            node.shutdown_pools();
         }
     }
 
@@ -182,6 +222,10 @@ impl NodeRuntime {
     /// (connection + endpoint driver). Terminal for the runtime; idempotent.
     pub async fn close(&self) {
         self.request_close();
+        self.finish_close().await;
+    }
+
+    pub(super) async fn finish_close(&self) {
         for runtime in self.owned_runtimes() {
             match &runtime.runtime {
                 ProtocolRuntime::AnyTls(runtime) => runtime.tls.close(),

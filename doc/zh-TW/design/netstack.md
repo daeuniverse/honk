@@ -1,8 +1,16 @@
 # 使用者空間網路堆疊
 
+`honk-netstack` 只依賴 `blake3`、`thiserror` 和 `honk-quota`。`honk-io` 與 `honk-datapath` 直接使用 `honk-quota` 的記憶體預算，不依賴網路堆疊。`honk-io` 選出可合併傳送的 UDP 前綴，堆疊則獨立驗證每個封包的長度與分段數。
+
+Linux 上，非實體 TUN 佇列可直接驅動 Shadowsocks 和 SOCKS5 的原生 UDP 來源，也能將 TUIC 和 Hysteria2 資料報橋接到對應的 QUIC 工作階段。僅 epoll TUN 路徑還會在連線建立後將符合條件的內建 Shadowsocks、Trojan、VLESS（含 Vision）和 VMess 串流交給 `DirectReactor`。實體 XDP 和 `io_uring` 佇列不接管這些 TCP 代理串流。`honk-quota` 計入額外的編解碼器與緩衝區開銷。
+
 `embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算（透過 `PacketScope::bare_tun` 適配 24–32 MiB 預算檔位），單個堆疊取得其中一半並啟用 15 秒 `FIN_WAIT_2` 孤兒逾時；所有計帳堆疊（`Stack::new_accounted`，涵蓋 XDP、獨立 TUN 與裸 TUN）在槽位壓力下均會按 O(1) 淘汰最舊的未耗盡 `TIME_WAIT` 墓碑。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 使用 `capture_scope_with_output`，嵌入式裸 TUN 使用 `PacketScope::bare_tun`（`max_slots = live * 7 / 2`，`mtu > 4096` 時 `bulk_frames = 16` 否則 `64`，`fin_wait2_timeout = 15 s`），XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。`ScopeFrameLayout` 將控制訊框上限固定為 `MAX_CONTROL_FRAME = 1500` 位元組，獨立單佇列 TUN 預留 32 個控制訊框與 128 個 `65,535` 位元組 bulk 訊框（共 `8,436,480` 位元組）；嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。發往已設定虛擬 TUN DNS IP 的 `AppDirect` UDP/53 與 TCP/53 查詢會直接轉發至實體備援 DNS（非 53 埠流量於本機拒絕）。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
 
-嵌入式啟動會忽略常駐程式監聽器的密碼和 UI 設定。裸 TUN 讀取執行緒意外結束時，引擎會回報 `failed` 並撤銷通訊端保護。停止通道仍會等待該執行緒結束並回傳錯誤。
+裸 TUN 依照活躍流數預留 Direct TCP 槽位，`TIME_WAIT` 別名不占這些槽位。24 MiB 預算下有 256 個槽位。每個佇列最多容納 64 筆、共 512 KiB 的 UDP 回覆，以及 64 筆待處理的 ICMP 拒絕請求。回覆緩衝區和串流分塊的快取上限分別為 128 KiB 和 256 KiB。本機 TCP 直接嗅探接收緩衝區，每條流為下載預讀預留 4,144 位元組。
+
+佇列執行緒在提交 SYN 前核對網路世代和 UID 決策。延遲確認的 Direct 連線從原始 SYN 開始計時，收到最終 ACK 才掛接通訊端。正常 EOF 且接收資料全部讀完後，應用槽位可先釋放。原始流仍負責未完成的輸出和協定退役。
+
+嵌入式啟動會忽略常駐程式監聽器的密碼和 UI 設定。裸 TUN 讀取執行緒意外結束時，引擎會先撤銷通訊端保護，再回報 `failed`。停止通道仍會等待該執行緒結束並回傳錯誤。
 
 Endpoint 最多快取 256 個 TCP 區塊，全部歸還後最多保留 1 個。透明模式最多快取 1 MiB（256 × 4 KiB 或 64 × 16 KiB）。最後一條 TCP 連線結束或連續 100 ms 沒有使用中的區塊時，最多保留 1 個。`poll_timeout` 和 `handle_timeout` 負責計時。擴充描述符儲存空間時可提早釋放快取，以免超過 `memory_limit`。
 
@@ -17,6 +25,8 @@ Endpoint 最多快取 256 個 TCP 區塊，全部歸還後最多保留 1 個。�
 | `poll_transmit_with(now, out, TxCaps) -> Option<Transmit>` | 同一排程器，透明模式下可選用 TCP 分段卸載；回傳 `len`、`gso`、`csum`、`source` 和原始已知 TCP `flow` 控制代碼。回傳 `None` 表示沒有輸出；`flow` 為 `None` 表示無狀態或未知流；`source` 保留原始來源。Endpoint 模式忽略卸載能力。`poll_transmit` 是使用 `TxCaps::NONE` 的普通封包包裝，會丟棄這些中繼資料。 |
 
 只有透明模式可採用裝置提供的檢查碼資訊。Endpoint 模式遇到 `RxMeta::VERIFY` 以外的中繼資料會回傳 `DropReason::Unsupported`。
+
+每個原生 XDP 工作執行緒都會建立限該執行緒使用的 `honk_io::epoll::Poller`。本機 Direct 反應器先預留監聽容量，再繫結至工作執行緒的 epoll，無須建立暫用的 epoll。只有休眠期間的喚醒才會寫入 `eventfd`，執行期間的喚醒則在記憶體中合併。工作執行緒決定何時輪詢、處理哪些佇列。
 
 XDP 工作執行緒以奈秒精度將剩餘等待時間傳給 `epoll_pwait2`。若核心回傳 `ENOSYS`，則改用 `epoll_wait`，將大於零的等待時間無條件進位至整毫秒。改用後只計一次等待。
 
@@ -52,11 +62,11 @@ honk 先繫結連接埠再嘗試擴充視窗，不會因此降低 RX 級距。�
 
 即使 TCP/DNS 入口槽已滿，已就緒且非 53 埠的 UDP 流量仍可使用自己的佇列；新流量與 53 埠資料包仍須取得入口槽。關閉時先停止後續入列，再排空端點池。
 
-Packet UDP 池最多接納 1,024 個端點，同時受設定的資源上限與記憶體限制。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值（`map_shards(<=256) = 2`，其餘為 `8`）與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB）；裸模式下 `ReceiveSlots` 在連續 2 次滿載積壓讀取後最多擴至 4 槽，閒置 10 秒後縮回 1 槽。未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
+Packet UDP 池同時受設定的資源上限與靜態預算限制。靜態預算不超過 24 MiB 時，端點上限為 1,024；超過 24 MiB 時，依 `static_bytes_for` 擴充，最多 32,768 個端點。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值（`map_shards(<=256) = 2`，其餘為 `8`）與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB）；裸模式下 `ReceiveSlots` 在連續 2 次滿載積壓讀取後最多擴至 4 槽，閒置 10 秒後縮回 1 槽。未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
 
 函式庫的 `AcceptOpts::default()` 不啟用保活。守護程式接受透明 XDP/TUN 連線時與 Linux TPROXY 相同：用戶端靜默 3600 秒後，每隔 15 秒探測一次，共 4 次。若均無回應且計時器準時執行，連線在第 3660 秒逾時；這不是出站錯誤。
 
-`tcp.activeFlows` 從中繼成功准入計到退場。各接收佇列持續飽和時只記一次容量拒絕，不按封包累加。Packet UDP 只在首次查找端點時記錄命中或未命中，端點已關閉或身分不符均不計。共用 UDP 來源成功遞送陌生對端的回覆後，只給最近傳送的有效路由記一次下載量。超過 16 個不同的路由計數器時繼續遞送，但不分攤位元組，直到溢出的繫結退場。收到應用資料後的連線重設不計出站錯誤；首次回覆前的重設與真正的上游逾時仍計錯。
+`tcp.activeFlows` 從中繼成功准入計到退場，只有一種例外。獨立執行且未啟用 HostFacts 的 Linux TUN 上，未取消的內建 Direct 中繼在工作執行緒確認雙向 EOF、釋放上游通訊端並關閉應用端後歸還許可，停止計數。半關閉逾時不符合條件。收尾工作在雙向 EOF 後檢查時，如果原執行階段世代已關閉，或連線追蹤器已接手關閉要求，中繼仍保留許可。收尾工作保留預留記憶體和排空守衛，直到原連線結束 `TIME_WAIT` 並收齊輸出回執，完成退場。各接收佇列持續飽和時只記一次容量拒絕，不按封包累加。Packet UDP 只在首次查找端點時記錄命中或未命中，端點已關閉或身分不符均不計。共用 UDP 來源成功遞送陌生對端的回覆後，只給最近傳送的有效路由記一次下載量。超過 16 個不同的路由計數器時繼續遞送，但不分攤位元組，直到溢出的繫結退場。收到應用資料後的連線重設不計出站錯誤；首次回覆前的重設與真正的上游逾時仍計錯。
 
 每個實體本機擁有者有 256 個可重複使用的 UDP 回覆槽，待傳內容上限為 2 MiB。取消尚未領取的傳送會立即歸還額度；領取後取消不會重送。回程路徑已驗證的 Direct 與代理回覆（含空資料包）可直接寫入單一 UMEM 訊框。先前的 bulk 輸出和 UDP 分片優先；超過 MTU 的資料包仍在已計費的 CPU 訊框中產生首片。TX 生產者索引發布後才確認傳送，之後的喚醒錯誤不會提早歸還 CQ 資源。
 
@@ -80,9 +90,13 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 未啟用 HostFacts 時，TUN 可從共用擷取預算為每個佇列配置一個 Direct TCP reactor，容量等於該佇列設定的 TCP 槽位數。嗅探緩衝區為空且不必回報路由流量時，內建 Direct 和上述單跳 SOCKS5 都可交由佇列處理。註冊遭拒時，共用中繼沿用同一個通訊端，不再傳送 CONNECT。當預算無法涵蓋所有佇列時，整個裝置使用共用中繼。啟用 HostFacts 時，兩個 scope 都使用共用中繼。
 
-一般 TUN 在啟動時協商成對的 USO4/6；核心拒絕這項選用能力時，兩個位址族都維持原有模式。一般 TUN 啟用 `udp_csum4` 與 `udp_csum6`：未分片 UDP 回覆在偏移 6 的檢查碼欄位填入虛擬標頭總和，不請求分段。分片、HostFacts 的兩個範圍、WireGuard 和 `udp_send_from` 仍使用完整檢查碼。實體 XDP 只有在 realm 已協商 TX 檢查碼中繼資料且封包符合條件時才要求補算。一般 TUN 以佇列的 epoll 驅動符合條件的私有 Direct 通訊端。可直接產生輸出的原生 XDP Endpoint 工作執行緒會為自己持有的每個域分片嘗試建立一個 `io_uring`。共用接收緩衝區數 `B` 為 8、16、32 或 64 時，每條流量最多持有 4、8、16 或 32 塊，即 `(B / 2).clamp(4, 32)`。每輪最多接納相同數量的緩衝區，其餘完成項目留在環內，等下一輪讀取。所有流量合計最多跨輪保留 `B - max(B / 4, 4)` 塊；沒有積壓的流量可在本輪借用預留緩衝區交付，超額且未消耗的緩衝區從佇列尾端捨棄。註冊遭拒時，一般驅動程式沿用同一個帶標記的未連線通訊端，不重送已接受的資料包。
+Linux 上的 `honk-io` 環狀佇列核心分別追蹤目標操作的完成事件與 `ASYNC_CANCEL` 回執。僅收到回執不會釋出目標操作的緩衝區。UDP 層持有預先註冊的緩衝區集區與傳送訊息。
 
-實體 XDP 的 UDP 端點池最多接納 256 個端點，TUN 與嵌入式封包端點的上限為 64，均受資源預算限制。這些數值不是接收緩衝區或實體回覆槽的數量。
+一般 TUN 在啟動時協商成對的 USO4/6；核心拒絕這項選用能力時，兩個位址族都維持原有模式。一般 TUN 啟用 `udp_csum4` 與 `udp_csum6`：未分片 UDP 回覆在偏移 6 的檢查碼欄位填入虛擬標頭總和，不請求分段。分片、HostFacts 的兩個範圍、WireGuard 和 `udp_send_from` 仍使用完整檢查碼。實體 XDP 只有在 realm 已協商 TX 檢查碼中繼資料且封包符合條件時才要求補算。每個一般 TUN 佇列的本機執行緒處理 RX 中繼資料、TCP 計時器及分散寫入。Direct UDP 在同一執行緒發布回覆並等待 Bulk 訊框額度。同一流量的代理回覆可將連續前綴合併至一個已預留的 USO 訊框，短段只能放在末尾。未設定或設為 `auto` 時，Linux 一般 TUN（1 到 8 個佇列）的 Direct UDP 預設使用 epoll。僅在明確設定 `HONK_UDP_IO_BACKEND=io_uring` 時，協調器才會先為所有佇列保留 TCP 所需的最低記憶體，再統一決定環形佇列大小。如果每個佇列 8 個接收緩衝區仍超出預算，協調器只記錄一次警告，所有佇列都使用 epoll。初始化時退回 epoll 不會重送傳輸中的封包。
+
+可直接產生輸出的原生 XDP Endpoint 工作執行緒會為自己持有的每個域分片嘗試建立一個 `io_uring`。共用接收緩衝區數 `B` 為 8、16、32 或 64 時，每條流量最多持有 4、8、16 或 32 塊，即 `(B / 2).clamp(4, 32)`。每輪最多接納相同數量的緩衝區，其餘完成項目留在環內，等下一輪讀取。所有流量合計最多跨輪保留 `B - max(B / 4, 4)` 塊；沒有積壓的流量可在本輪借用預留緩衝區交付，超額且未消耗的緩衝區從佇列尾端捨棄。註冊遭拒時，一般驅動程式沿用同一個帶標記的未連線通訊端，不重送已接受的資料包。
+
+XDP 和 TUN 的 UDP 端點池容量受設定的 `ResourceBudget.udp_endpoints` 限制，也受靜態額度 `min(capture_limit / 16, remaining / 4)` 依 `static_bytes_for` 計價所能容納的端點數限制。靜態額度不超過 24 MiB 時，搜尋上限為 1,024，超過時為 32,768。裸 TUN 則在資源上限內要求確切數量，啟動時必須全額支付，否則啟動失敗。例如，24 MiB 的擷取預算足以供裸 TUN 使用 256 個端點。端點數與接收緩衝區或實體回覆槽的數量無關。
 
 由佇列接手的 Direct 通訊端每輪最多處理 32 個邏輯資料報或 256 KiB。Linux 通訊端可選用 GRO：每一段各自保留對端並分別交付，末段可以較短。連續傳給同一對端的等長資料報可使用通訊端 GSO。核心拒絕分段時，同一通訊端會立即改以一般批次傳送，只提交尚未接受的資料報。一般 TUN 協商成功後，Direct 回覆可將同一流量已備妥的資料報直接裝入一個已計費訊框，不等待湊批。較短的非空末段結束該批；空資料報及超長資料報沿用原路徑。以實際接受的資料報計數，不改變 XDP 完成歸屬。
 
@@ -92,6 +106,20 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。執行範圍仍決定佇列與緩衝區歸屬，獨立或透明 DNS 都使用控制面共用的路由事實。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。
 
-傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 CUBIC（RFC 9438 + HyStart++），可選用 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN）。`Cc::Bbr(Box<Bbr>)` 僅在啟用 BBR 時為每條 TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），維持預設 CUBIC 的 `Tcb` 大小與閒置 RSS 零回退。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
+**接收視窗自動調校（DRS）。** 每經過一個量測到的接收 RTT，每條 TCP 連線就依 `2 × 應用程式讀取的位元組數 + 16 × MSS` 更新目標視窗。目標只增不減，上限為 `tcp_rcv_buf_max`。堆疊先從記憶體池預留空間，再通告較大的視窗。
+
+**共用 GRO 接收額度。** `Config::tcp_gro_flight_cap` 預設為 `None`，不登記連線，也不設共用上限。只要記憶體池允許，單一連線的視窗就能擴充到 `tcp_rcv_buf_max`（預設 8 MiB）。設為 `Some(bytes)` 後，透明模式的 TCP 連線只有在依序接收的有效資料跨越多個 [GSO 區段](../../en/design/netstack.md#segmentation-offload)時才會參與分配。每次讀取後，堆疊先扣除其他活躍連線已承諾的空間，再取剩餘額度與平均分配額度中的較小值來限制視窗成長。即使設為 `Some(0)`，也會保留 1 個接收區塊、DRS 目標及已通告的視窗右界。
+
+**Linux TUN。** 對於啟用分段卸載的 TUN，`honk-core` 為每個佇列設定 6 MiB 的額度，包括 XDP Host 與輔助 L3 介面的私有 TUN。此時即使只有一條 GRO 連線，視窗也只能擴充到 6 MiB。以每個彙整封包 16 KiB 計算，500 個欄位中用掉 384 個，剩下 116 個供尾端封包與小封包使用。實體 XDP、裸 TUN 與 WireGuard 維持 `None`。
+
+堆疊只計入目前與前一個 200 ms 時段。連線加入後，即使只從一般封包讀取少量資料，也會延續分配資格。依序收到對端 FIN 或進入 `Closed` 時立即歸還額度，不必等到送出 RST。關閉後讀完緩衝區的資料不會重新擴充視窗。Endpoint 連線不參與分配。`tests/offload/offload_memory.rs` [驗證](../../en/design/netstack.md#validation)有無共用上限、封包長度突變、單一區段、一般封包讀取與連線重設時的額度。
+
+傳送端 TCP 壅塞控制透過 `Config::congestion_control`（`CongestionControl::{Cubic, Bbr}`）依堆疊選擇，全程採用定點運算且不使用浮點。預設為 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN），可選用 CUBIC（RFC 9438 + HyStart++）。`Cc::Bbr(Box<Bbr>)` 為每條 BBR TCP 流配置固定大小的 `Box<Bbr>`（並納入 `Tcb::overhead_bound` 計帳），而選用 CUBIC 則維持內聯且零額外堆積配置。統一的交付速率取樣器（`tcp/delivery.rs`）同時驅動 BBRv3、pacing 速率與 `TcpStats`（`delivery_rate`、`pacing_rate`、`estimated_bw`、`ssthresh`）。
+
+**[WireGuard 隧道](./outbound.md#wireguard-隧道)。** Linux 和 Android 由共用的 `honk_io::reactor::Reactor`（`honk-wg-io`）驅動各隧道，共用一組 16 槽的 `ReceiveBatch`。`ReactorWake` 通知就緒，`honk-wg-drop` 在反應器執行緒外釋放租約。其他平台仍為每條隧道分配工作與 `Notify`。擁有者每次持鎖期間，所有 `receive` 共用一個 `Instant`。接收區段、傳送端取出的封包、回覆和計時器產生的封包合計不超過 64 個。Linux 和 Android 透過 `honk-io` 批次接收（`recvmmsg`，可選用 GRO），將等長密文組成 GSO 批次傳送。每輪最多接收 4 批 `recvmmsg`，多次持鎖期間產生的 ACK 可以合併。
+
+擁有者交換兩個密文緩衝區（每個最多 256 KiB），解鎖後傳送。每個緩衝區中，應用程式的 UDP 最多使用 256 個槽位，為控制封包保留 2 個槽位和 2 × 148 位元組。工作階段更新後若仍有待送出的資料，還要從應用程式額度中保留 1 個槽位和 `MTU + 32` 位元組。位元組額度可能比槽位先用完。
+
+所有隧道的堆疊共用一份行程預算，限制的是堆疊承諾的記憶體，不是 RSS。每個 registry 另行限制活動隧道數（`share / 4 MiB`，介於 1 到 128 之間）。
 
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。

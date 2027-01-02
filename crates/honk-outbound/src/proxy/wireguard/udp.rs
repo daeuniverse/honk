@@ -9,7 +9,7 @@ use std::task::Poll;
 
 use honk_netstack::{BindError, FlowId};
 
-use super::tunnel::{Gone, Slot, Tunnel, UdpQueue};
+use super::tunnel::{Gone, RuntimeClosed, Slot, State, Tunnel, UdpQueue};
 use crate::proxy::{MultiTargetTransport, PacketRejection, PacketTransport};
 use crate::runtime::flow_observation::{FlowObserver, Milestone};
 
@@ -119,12 +119,80 @@ impl WgUdpTransport {
         }
         let dst = SocketAddr::new(target.ip().to_canonical(), target.port());
         let id = self.id;
-        let seq = self.tunnel.0.with(|inner| inner.udp_send(id, dst, data))?;
+        let seq = loop {
+            let attempt = self.tunnel.0.with(|inner| {
+                if let Some(error) = inner.forced(id) {
+                    return Err(error);
+                }
+                if inner.dead() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "WireGuard tunnel closed",
+                    ));
+                }
+                if !inner.fresh_session() {
+                    inner.mark_session_connecting(&self.tunnel.0);
+                    return Ok(None);
+                }
+                match inner.udp_send(id, dst, data)? {
+                    Some(seq) => Ok(Some(seq)),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "WireGuard session renewing",
+                    )),
+                }
+            })?;
+            if let Some(seq) = attempt {
+                break seq;
+            }
+            self.tunnel.0.wake_owner();
+            let mut state = self.tunnel.0.state.subscribe();
+            let settled = tokio::select! {
+                biased;
+                error = self.tunnel.wait_forced(id) => return Err(error),
+                settled = async {
+                    state
+                        .wait_for(|s| !matches!(s, State::Connecting))
+                        .await
+                        .map(|s| s.clone())
+                } => settled,
+            };
+            if let Some(error) = self.tunnel.0.with(|inner| inner.forced(id)) {
+                return Err(error);
+            }
+            match settled {
+                Ok(State::Established | State::Connecting) => continue,
+                Ok(State::Closed) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        RuntimeClosed,
+                    ));
+                }
+                Ok(State::Idle) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "WireGuard tunnel retired",
+                    ));
+                }
+                Ok(State::Failed(error)) => return Err(io::Error::other(error)),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "WireGuard tunnel closed",
+                    ));
+                }
+            }
+        };
         self.tunnel.0.wake_owner();
-        self.tunnel.flushed(seq).await;
+        let flushed = tokio::select! {
+            biased;
+            error = self.tunnel.wait_forced(id) => return Err(error),
+            flushed = self.tunnel.flushed(seq) => flushed,
+        };
         if let Some(error) = self.tunnel.0.with(|inner| inner.forced(id)) {
             return Err(error);
         }
+        flushed?;
         if let Some(admitted) = admitted {
             admitted.store(true, Ordering::Release);
         }
@@ -176,7 +244,8 @@ impl PacketTransport for WgUdpTransport {
         self.target
     }
 
-    /// Cancelling a send wait cannot damage the association: the datagram is already queued.
+    /// Cancelling a send wait cannot damage the association: before renewal it has not sealed,
+    /// and afterward the datagram is already queued in the outer batch.
     fn send_timeout_is_congestion(&self) -> bool {
         true
     }

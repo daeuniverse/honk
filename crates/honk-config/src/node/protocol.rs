@@ -14,6 +14,8 @@ pub struct TlsOptions {
     pub ech_enabled: bool,
     pub ech_config: Option<String>,
     pub ech_config_path: Option<String>,
+    /// Explicit HTTPS RR owner. Never replaces the TLS verification name.
+    pub ech_query_server_name: Option<String>,
     pub reality_public_key: Option<String>,
     pub reality_short_id: Option<String>,
     pub reality_spider_x: Option<String>,

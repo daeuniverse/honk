@@ -67,7 +67,7 @@ impl<'de> DeserializeSeed<'de> for ConfigSeed<'_> {
                     REMOVED_DATAPATH_CODE
                     | REMOVED_HOST_XSK_MODE_CODE
                     | "invalid-datapath-config" => Some(d.message),
-                    "dns-name-conflict" => Some(d.code),
+                    "dns-name-conflict" | "invalid-ech-upstream" => Some(d.code),
                     _ => None,
                 })
                 .unwrap_or("invalid configuration fields");

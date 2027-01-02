@@ -240,9 +240,11 @@ subscription {
 | `unsupported-subscription-entry` | 略過依賴不支援的協定或 feature 的條目。 |
 | `duplicate-subscription-entry` | 略過節點身分重複的後續條目。 |
 | `subscription-profile-entry` | 忽略設定檔中的非代理內容。 |
-| `invalid-subscription-encoding` | 拒絕不是 UTF-8 的正文，包括 Base64 解碼後的內容。 |
-| `invalid-subscription-body` | 拒絕無法解析的結構化正文。 |
-| `empty-subscription-body` | 拒絕沒有可用節點的正文。 |
+| `invalid-subscription-encoding` | 原始正文或 Base64 解碼後的正文不是有效的 UTF-8。 |
+| `invalid-subscription-body` | 無法依支援的訂閱格式解析正文。 |
+| `empty-subscription-body` | 正文經解析與驗證後沒有可用節點。 |
+
+以上三種正文錯誤都會導致整份訂閱遭拒。[原生 API 重新整理作業](./api.md#provider-觀測與重新整理)一律回傳 `fetch_failed`，階段為 `parse_failed`，不附帶正文或個別項目的診斷資訊。
 
 Clash、SIP008 和 sing-box 的憑據純量保留字串的原始位元組，原生有限數則轉成來源格式的標準十進位文字。缺失或 null 表示未提供。布林值、清單、對映和非有限數會讓條目被拒絕。有效的別名掩蓋不了已提供的無效憑據。數字 UUID 仍然過不了 UUID 驗證；空密碼仍要滿足對應協定的要求。
 
@@ -258,13 +260,19 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 
 空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
 
+`ech=<domain>` 會將 [HTTPS 記錄查詢名稱](./nodes.md#tls-指紋與-ech) 轉為小寫並寫入 `ech_query_server_name`。查詢名稱不同的節點會保留不同 ID。只有撥號時才檢查 `dns.ech_upstream`，匯入時不檢查。非 TLS 分享連結啟用 ECH，或明文串流、REALITY 節點明確指定查詢名稱時，只拒絕該項目。
+
+`ech` 查詢參數不支援解析器 URL。使用 `ech` 指定 ECH 時，若解碼後的值含有 `://`，分享連結剖析器會回報 `invalid-config-value`。匯入訂閱時會回報 `malformed-subscription-entry`，不顯示參數值，只略過該連結。其他有效連結仍可匯入。
+
+動態探索時，Clash 的 `query-server-name` 與 sing-box 的 `query_server_name` 會將空字串 `""` 視為省略。只有空白或名稱前後帶有空白均無效，回報 `malformed-subscription-entry`，不顯示原值。
+
 ### Clash YAML 與 JSON
 
 Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery`、`disablePathMTUDiscovery`。
 各布林值必須一致，`null` 視為未指定。其他協定（含 WireGuard）拒絕啟用此項，不影響 WireGuard 自身的 `mtu`。
 
 `ech-opts` 使用 `enable: true` 而非 `enabled` 啟用。未啟用的區塊會略過。啟用時必須使用 TLS，可提供 Base64 `config`，否則自動探索。
-靜態清單優先於 `query-server-name`。僅探索時指定此覆寫項、未知的啟用設定或錯誤清單都只略過該筆資料。
+靜態清單優先於 `query-server-name`。沒有靜態清單時，`ech-opts.query-server-name` 遵循 `ech=<domain>` 的規則。查詢名稱無效、啟用了未知選項或清單格式錯誤時，只略過該項目。
 
 完整設定或 provider 正文必須包含頂層 `proxies` 序列。缺少受支援的 `type`、伺服器位址、有效非零埠或必需憑據的條目，honk 會略過。埠可以是整數，也可以是數字字串。JSON 用原生解碼，支援顯示名稱裡的 UTF-16 代理對跳脫。
 
@@ -412,7 +420,7 @@ VLESS 欄位會在派生節點身分前應用：
 Hysteria2、TUIC 和 Juicity 最多指定一個布林鍵：`disable_path_mtu_discovery` 或 `disable_mtu_discovery`。同時指定即使同值也會遭拒，字串和 `null` 也會遭拒。
 
 `tls.ech.enabled: true` 要求已啟用 TLS。`config` 接受字串或逐行陣列形式的單一 `ECH CONFIGS` PEM 區塊。省略或留空表示自動探索。
-空區塊、標頭欄位、多個區塊、尾隨資料、非空的 `config_path`、未知的啟用選項或僅探索時的 `query_server_name` 會使該筆資料遭拒。
+靜態清單優先於 `query_server_name`。沒有靜態清單時，`tls.ech.query_server_name` 遵循 `ech=<domain>` 的規則。空白 PEM 區塊、標頭欄位、多個區塊、尾隨資料、非空的 `config_path`、未知的啟用選項或無效的查詢名稱只會使該項目遭拒。
 
 SIP008 和 sing-box 正文可以是 JSON，也可以是等價的 YAML。SIP008 的 `{"servers":[...]}` 封裝和裸伺服器陣列會匯入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封裝裡的 `version` 必須是整數 `1` 或 `2`。空的外掛欄位不會導致拒絕；有效的外掛設定仍不受支援。
 

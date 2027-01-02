@@ -33,7 +33,8 @@ async fn start_packet_owner(
         netstack::{PacketScope, RuntimeLimits},
         packet_endpoint::PacketEndpoints,
     };
-    use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
+    use honk_netstack::{ExcludeSet, Mode};
+    use honk_quota::MemoryBudget;
     let mut stack = honk_netstack::Config::new([1; 32]);
     stack.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),

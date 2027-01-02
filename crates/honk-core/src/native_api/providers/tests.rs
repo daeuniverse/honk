@@ -9,8 +9,9 @@ use crate::{
     subscription::{SubscriptionStore, SubscriptionSupervisor},
 };
 use honk_config::{Config, node::Node};
+use honk_outbound::socket_error::{PhysicalSocketError, SocketOsError};
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime},
 };
@@ -25,9 +26,14 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(5);
 const OLD: &str = "socks5://127.0.0.1:11080#old";
 const NEW: &str = "socks5://127.0.0.1:11081#new";
+const SOCKET_ERROR: PhysicalSocketError = PhysicalSocketError {
+    dialed_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    os_error: SocketOsError::HostUnreachable,
+};
+const REFRESH_FAILED: &str = "Provider refresh did not complete successfully.";
 
 mod support;
-use support::{Fixture, Origin, respond};
+use support::{Fixture, Origin, operation_frame, respond};
 
 #[tokio::test]
 async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_names() {
@@ -151,22 +157,7 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     let mut config = Config::default();
     config.subscriptions.push(subscription.clone());
     let mut fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
-    use futures::StreamExt as _;
-    let request = Request::builder()
-        .uri("/api/v1/events?kinds=operation.updated")
-        .header("accept", "text/event-stream")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let mut events = crate::native_api::events::http::serve(
-        &fixture.state,
-        request,
-        &RequestId("refresh".into()),
-    )
-    .await
-    .unwrap()
-    .into_body()
-    .into_data_stream();
-    events.next().await.unwrap().unwrap();
+    let mut events = fixture.operation_events().await;
     let accepted = fixture.refresh(subscription.id, "same").await;
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     let accepted: Value = accepted.json().await.unwrap();
@@ -291,22 +282,7 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
         assert_eq!(provider.get("refresh_operation_id"), Some(&Value::Null));
     }
     for status in ["queued", "running", "succeeded"] {
-        let frame = timeout(WAIT, events.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let data: Value = serde_json::from_str(
-            std::str::from_utf8(&frame)
-                .unwrap()
-                .lines()
-                .find_map(|s| s.strip_prefix("data: "))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(data["resource_id"], accepted["operation_id"]);
-        assert_eq!(data["target_id"], subscription.id.to_string());
-        assert_eq!(data["status"], status);
+        operation_frame(&mut events, &accepted, subscription.id, status, |_| {}).await;
     }
     drop(events);
     assert_eq!(terminal["result"]["url_redacted"], subscription.url);
@@ -322,6 +298,82 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
             .any(|node| node.name == "new")
     );
     assert_eq!(origin.count.load(Ordering::SeqCst), 2);
+    fixture.stop().await;
+    origin.stop().await;
+}
+
+#[tokio::test]
+async fn downloaded_but_unusable_body_reports_only_the_parse_stage_on_refresh() {
+    let mut origin = Origin::new().await;
+    let subscription = origin.subscription();
+    let config = Config {
+        subscriptions: vec![subscription.clone()],
+        ..Default::default()
+    };
+    let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    let path = format!("/api/v1/providers/{}", subscription.id);
+    let mut expected = fixture.get(&path).await;
+    assert!(expected["updated_at"].is_string());
+    assert_eq!(expected["node_count"], 1);
+    let mut events = fixture.operation_events().await;
+    let accepted = fixture.refresh(subscription.id, "bad-ech").await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let accepted: Value = accepted.json().await.unwrap();
+    respond(
+        origin.next().await,
+        "trojan://secret-password@secret-host.test:443?ech=https://secret-resolver.test/secret-path#secret-node",
+    )
+    .await;
+    let operation = fixture.terminal(&accepted).await;
+    assert_eq!(operation["status"], "failed");
+    assert_eq!(
+        operation["error"],
+        json!({
+            "code": "fetch_failed",
+            "message": "The subscription was downloaded, but no usable nodes could be parsed from the response body.",
+            "details": {"stage": "parse_failed"}
+        })
+    );
+    let provider = fixture.get(&path).await;
+    expected["status"] = json!("stale");
+    expected["last_error"] = json!({
+        "code":"fetch_failed",
+        "message":"Provider loading or runtime publication did not complete successfully.",
+        "details":{"stage":"parse_failed", "node":null, "group_id":null}
+    });
+    assert_eq!(provider, expected);
+    assert!(
+        fixture
+            .state
+            .published
+            .load()
+            .config
+            .nodes
+            .iter()
+            .any(|node| node.name == "old" && node.subscription_id == Some(subscription.id))
+    );
+    let assert_no_source = |text: &str| {
+        for secret in [
+            "secret-",
+            "private-",
+            "credential-path",
+            "://",
+            "provider-admin-token",
+        ] {
+            assert!(!text.contains(secret), "unexpected {secret} in {text}");
+        }
+    };
+    assert_no_source(&accepted.to_string());
+    assert_no_source(&operation.to_string());
+    assert_no_source(&provider["last_error"].to_string());
+    let display = provider.to_string();
+    assert!(!display.contains("secret-") && !display.contains("private-origin-token"));
+    let id = subscription.id;
+    for status in ["queued", "running", "failed"] {
+        let data = operation_frame(&mut events, &accepted, id, status, assert_no_source).await;
+        assert!(data.get("error").is_none());
+    }
+    drop(events);
     fixture.stop().await;
     origin.stop().await;
 }
@@ -471,7 +523,10 @@ async fn removed_provider_late_fetch_is_rejected_and_retained_replay_remains_ava
     fixture.reload(replacement).await;
     respond(socket, NEW).await;
     fixture.publish().await;
-    assert_eq!(fixture.terminal(&accepted).await["status"], "failed");
+    let operation = fixture.terminal(&accepted).await;
+    assert_eq!(operation["status"], "failed");
+    assert_eq!(operation["error"]["code"], "provider_replaced");
+    assert_eq!(operation["error"].get("details"), Some(&Value::Null));
     assert!(
         fixture
             .state
@@ -551,6 +606,7 @@ async fn rejected_http_status_reaches_provider_list_and_refresh_without_private_
             operation["error"]["details"],
             json!({"stage":stage, "http_status":status})
         );
+        assert_eq!(operation["error"]["message"], REFRESH_FAILED);
         let list = fixture.get("/api/v1/providers").await;
         let row = list["providers"]
             .as_array()
@@ -941,26 +997,13 @@ async fn download_through_environment_proxy_reports_only_its_physical_ip() {
     );
 }
 
-#[tokio::test]
-async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operation() {
+async fn failed_refresh(code: &'static str, load: ProviderLoad) -> Value {
     let state = crate::native_api::tests::state().await;
     let operations = &state.observation.operations;
     let subscription = Subscription {
         url: "https://secret.invalid/token".into(),
         ..Default::default()
     };
-    let failure = FetchFailure {
-        stage: "redirect_downgrade",
-        http_status: None,
-        via: None,
-        socket_error: None,
-    };
-    let provider = failed_fetch(&Config::default(), Some(failure.clone()));
-    assert_eq!(provider["last_error"]["code"], "fetch_failed");
-    assert_eq!(
-        provider["last_error"]["details"],
-        json!({"stage":"redirect_downgrade", "node":null, "group_id":null})
-    );
     let reservation = operations
         .reserve(
             state.principal(),
@@ -983,15 +1026,7 @@ async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operatio
     });
     operation.accept(subscription.id);
     operation.running();
-    operation.finish(
-        &subscription,
-        ProviderLoad {
-            error: Some("fetch_failed"),
-            fetch: Some(failure),
-            ..Default::default()
-        },
-        Err("fetch_failed"),
-    );
+    operation.finish(&subscription, load, Err(code));
     let response = operations.get(&id).unwrap();
     let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 65536)
@@ -999,12 +1034,119 @@ async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operatio
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(body["status"], "failed");
+    assert!(!body.to_string().contains("secret.invalid"));
+    body
+}
+
+#[tokio::test]
+async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operation() {
+    let failure = FetchFailure {
+        stage: "redirect_downgrade",
+        http_status: None,
+        via: None,
+        socket_error: None,
+    };
+    let provider = failed_fetch(&Config::default(), Some(failure.clone()));
+    assert_eq!(provider["last_error"]["code"], "fetch_failed");
+    assert_eq!(
+        provider["last_error"]["details"],
+        json!({"stage":"redirect_downgrade", "node":null, "group_id":null})
+    );
+    let body = failed_refresh(
+        "fetch_failed",
+        ProviderLoad {
+            error: Some("fetch_failed"),
+            fetch: Some(failure),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(body["error"]["message"], REFRESH_FAILED);
     assert_eq!(body["error"]["code"], "fetch_failed");
     assert_eq!(
         body["error"]["details"],
         json!({"stage":"redirect_downgrade"})
     );
-    assert!(!body.to_string().contains("secret.invalid"));
+}
+
+#[tokio::test]
+async fn refresh_ignores_previous_fetch_details_when_stopped_or_replaced() {
+    for (stage, http_status, socket_error) in [
+        ("parse_failed", None, None),
+        ("http_status_rejected", Some(503), None),
+        ("redirect_downgrade", None, None),
+        ("connection_failed", None, Some(SOCKET_ERROR)),
+    ] {
+        let previous = ProviderLoad {
+            error: Some("fetch_failed"),
+            fetch: Some(FetchFailure {
+                stage,
+                http_status,
+                socket_error,
+                via: None,
+            }),
+            ..Default::default()
+        };
+        for code in ["supervisor_stopped", "provider_replaced"] {
+            let operation = failed_refresh(code, previous.clone()).await;
+            assert_eq!(
+                operation["error"],
+                json!({"code":code, "details":null, "message":REFRESH_FAILED}),
+                "{code} after {stage}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_keeps_unclassified_route_and_socket_errors_distinct() {
+    for (code, message) in [
+        ("fetch_failed", REFRESH_FAILED),
+        (
+            "route_unavailable",
+            "The subscription's download route has no usable node yet, so it cannot carry the download. Set route to direct for this subscription.",
+        ),
+    ] {
+        let body = failed_refresh(
+            code,
+            ProviderLoad {
+                error: Some(code),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            body["error"],
+            json!({"code":code, "message":message, "details":null})
+        );
+    }
+    let connection_failed = |socket_error| ProviderLoad {
+        error: Some("fetch_failed"),
+        fetch: Some(FetchFailure {
+            stage: "connection_failed",
+            http_status: None,
+            via: Some(Via {
+                node: "secret-node".into(),
+                group: Some("secret-group".into()),
+            }),
+            socket_error,
+        }),
+        ..Default::default()
+    };
+    let body = failed_refresh("fetch_failed", connection_failed(None)).await;
+    assert_eq!(
+        body["error"],
+        json!({"code":"fetch_failed", "message":REFRESH_FAILED, "details":null})
+    );
+    let body = failed_refresh("fetch_failed", connection_failed(Some(SOCKET_ERROR))).await;
+    assert_eq!(
+        body["error"],
+        json!({
+            "code":"fetch_failed", "message":REFRESH_FAILED,
+            "details":{"stage":"connection_failed", "socket_error":{"dialed_ip":"192.0.2.1", "os_error":"host_unreachable"}}
+        })
+    );
 }
 
 #[test]

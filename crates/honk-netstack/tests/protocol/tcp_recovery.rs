@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
-use honk_netstack::{Config, FlowId, Rx, Stack, TcpState, TcpStats};
+use honk_netstack::{Config, CongestionControl, FlowId, Rx, Stack, TcpState, TcpStats};
 
 use super::packet::pattern;
 
@@ -165,6 +165,12 @@ impl Peer {
 /// With `syn_lost` the first SYN is lost, so the handshake yields no RTT sample.
 fn connect(sack: bool, timestamps: bool, syn_lost: bool) -> (Stack, Instant, Peer) {
     connect_with(config(), sack, timestamps, syn_lost)
+}
+
+fn connect_cubic(sack: bool, timestamps: bool, syn_lost: bool) -> (Stack, Instant, Peer) {
+    let mut cfg = config();
+    cfg.congestion_control = CongestionControl::Cubic;
+    connect_with(cfg, sack, timestamps, syn_lost)
 }
 
 fn connect_with(
@@ -387,7 +393,7 @@ fn rack_rechecks_a_retransmission_sent_in_the_same_tick_as_the_sacked_tail() {
 
 #[test]
 fn three_sacked_segments_skip_the_reorder_window() {
-    let (mut stack, mut now, peer) = connect(true, false, false);
+    let (mut stack, mut now, peer) = connect_cubic(true, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(6000)), Ok(6000));
     let packets = drain(&mut stack, &mut now);
     now += 10 * MS;
@@ -415,7 +421,7 @@ fn three_sacked_segments_skip_the_reorder_window() {
 
 #[test]
 fn prr_sends_ssthresh_over_flight_of_what_is_delivered() {
-    let (mut stack, mut now, mut peer) = connect(true, false, false);
+    let (mut stack, mut now, mut peer) = connect_cubic(true, false, false);
     grow(&mut stack, &mut now, &mut peer, 40);
     let cwnd = stats(&stack, &peer).cwnd;
     // Enough data that new segments are waiting while the loss is repaired.
@@ -463,7 +469,7 @@ fn prr_sends_ssthresh_over_flight_of_what_is_delivered() {
 
 #[test]
 fn dsack_of_the_retransmission_undoes_the_reduction_and_widens_the_reorder_window() {
-    let (mut stack, mut now, peer) = connect(true, false, false);
+    let (mut stack, mut now, peer) = connect_cubic(true, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(10_000)), Ok(10_000));
     let packets = drain(&mut stack, &mut now);
     let before = stats(&stack, &peer);
@@ -510,7 +516,7 @@ fn dsack_of_the_retransmission_undoes_the_reduction_and_widens_the_reorder_windo
 
 #[test]
 fn retransmission_that_was_needed_is_not_undone() {
-    let (mut stack, mut now, peer) = connect(true, false, false);
+    let (mut stack, mut now, peer) = connect_cubic(true, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(10_000)), Ok(10_000));
     let packets = drain(&mut stack, &mut now);
     now += 10 * MS;
@@ -537,7 +543,7 @@ fn retransmission_that_was_needed_is_not_undone() {
 #[test]
 fn timestamp_echo_older_than_the_retransmission_proves_it_spurious_without_dsack() {
     for echo_original in [true, false] {
-        let (mut stack, mut now, mut peer) = connect(true, true, false);
+        let (mut stack, mut now, mut peer) = connect_cubic(true, true, false);
         assert_eq!(stack.tcp_write(peer.id, &pattern(5000)), Ok(5000));
         let packets = drain(&mut stack, &mut now);
         let before = stats(&stack, &peer);
@@ -578,7 +584,7 @@ fn timestamp_echo_older_than_the_retransmission_proves_it_spurious_without_dsack
 
 #[test]
 fn rto_whose_delayed_acks_cover_original_data_is_undone_by_frto() {
-    let (mut stack, mut now, peer) = connect(false, false, false);
+    let (mut stack, mut now, peer) = connect_cubic(false, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(4000)), Ok(4000));
     let packets = drain(&mut stack, &mut now);
     let before = stats(&stack, &peer);
@@ -638,7 +644,7 @@ fn frto_sends_new_data_after_the_first_ack_and_a_hole_report_confirms_the_loss()
 
 #[test]
 fn pacing_releases_a_bounded_burst_then_one_segment_per_gap() {
-    let (mut stack, now, peer) = connect(false, false, false);
+    let (mut stack, now, peer) = connect_cubic(false, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(10_000)), Ok(10_000));
     let mut sent = Vec::new();
     while let Some(p) = pull(&mut stack, now) {
@@ -829,7 +835,7 @@ fn zero_window_probes_back_off_even_when_each_probe_is_answered() {
 
 #[test]
 fn rto_keeps_sacked_data_and_a_second_loss_of_the_hole_is_not_undone() {
-    let (mut stack, mut now, peer) = connect(true, false, false);
+    let (mut stack, mut now, peer) = connect_cubic(true, false, false);
     assert_eq!(stack.tcp_write(peer.id, &pattern(5000)), Ok(5000));
     let packets = drain(&mut stack, &mut now);
     assert_eq!(packets.len(), 5);
@@ -915,7 +921,7 @@ fn a_sub_microsecond_ack_turnaround_without_an_rtt_sample_does_not_divide_by_zer
 
 #[test]
 fn acks_do_not_count_as_activity_for_the_idle_restart() {
-    let (mut stack, mut now, mut peer) = connect(false, false, false);
+    let (mut stack, mut now, mut peer) = connect_cubic(false, false, false);
     grow(&mut stack, &mut now, &mut peer, 40);
     assert!(stats(&stack, &peer).cwnd >= 40 * MSS);
     let snd_nxt = round(&mut stack, &mut now, &mut peer, MSS as usize)
@@ -947,10 +953,10 @@ fn control_at_pacing_deadline(iov: bool, ack_all: bool) {
     let mut out = [0; 2048];
     // Initialize the independent control queue before bulk drains ordinary readiness.
     assert!(stack.poll_control_transmit(now, &mut out).is_none());
-    let data = pattern(5_000);
+    let data = pattern(6_000);
     assert_eq!(stack.tcp_write(peer.id, &data), Ok(data.len()));
     let sent = pull_all(&mut stack, now);
-    assert_eq!(sent.len(), 4);
+    assert_eq!(sent.len(), 5);
     let next = sent.last().unwrap().end();
     if ack_all {
         peer.ack(&mut stack, now, next, &[]);
@@ -977,7 +983,7 @@ fn control_at_pacing_deadline(iov: bool, ack_all: bool) {
     stack.handle_timeout(due);
     let last = pull(&mut stack, due).expect("pacing wakeup resumes bulk output");
     assert_eq!(last.h.seq, next);
-    assert_eq!(last.data, &data[4_000..]);
+    assert_eq!(last.data, &data[5_000..]);
 }
 
 #[test]

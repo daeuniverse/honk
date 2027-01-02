@@ -9,7 +9,7 @@ use aya::{
     Ebpf, EbpfLoader,
     maps::{Array, MapData, Queue},
     programs::{
-        CgroupAttachMode, CgroupSock, CgroupSockAddr, Lsm,
+        CgroupSock, CgroupSockAddr, Lsm,
         links::{FdLink, PinnedLink},
     },
 };
@@ -24,6 +24,7 @@ use std::path::Path;
 pub(super) struct Object {
     pub bpf: Ebpf,
     pub links: Vec<PinnedLink>,
+    pub cgroup_links: Vec<OwnedFd>,
     pub hooks: Vec<(u32, u32)>,
     pub cgroup: File,
     mode: PnameCaptureMode,
@@ -169,7 +170,8 @@ impl Object {
         let cgroup = File::open(root)?;
         Ok(Self {
             bpf,
-            links: Vec::with_capacity(6),
+            links: Vec::with_capacity(1),
+            cgroup_links: Vec::with_capacity(5),
             hooks: Vec::with_capacity(6),
             cgroup,
             mode,
@@ -256,12 +258,13 @@ impl Object {
             let info = MapData::from_pin(&path)?.info()?;
             receipt.acknowledge(entry, serde_json::json!({"name":name,"pin_path":path,"id":info.id(),"key_size":info.key_size(),"value_size":info.value_size(),"entries":info.max_entries()}))?;
         }
+        use aya_obj::generated::{bpf_attach_type::*, bpf_link_type::BPF_LINK_TYPE_CGROUP};
         for (base, attach_type) in [
-            ("tproxy_wan_cg_sock_create", 2u32),
-            ("tproxy_wan_cg_connect4", 10),
-            ("tproxy_wan_cg_connect6", 11),
-            ("tproxy_wan_cg_sendmsg4", 14),
-            ("tproxy_wan_cg_sendmsg6", 15),
+            ("tproxy_wan_cg_sock_create", BPF_CGROUP_INET_SOCK_CREATE),
+            ("tproxy_wan_cg_connect4", BPF_CGROUP_INET4_CONNECT),
+            ("tproxy_wan_cg_connect6", BPF_CGROUP_INET6_CONNECT),
+            ("tproxy_wan_cg_sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+            ("tproxy_wan_cg_sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
         ] {
             let name = if self.mode == PnameCaptureMode::Comm {
                 format!("{base}_comm")
@@ -269,37 +272,53 @@ impl Object {
                 base.to_owned()
             };
             let path = pins.join(&name);
+            let attach_type_raw = attach_type as u32;
             let entry = receipt.intent(
                 "cgroup_link",
-                serde_json::json!({"name":name,"attach_type":attach_type,"pin_path":path}),
+                serde_json::json!({"name":name,"attach_type":attach_type_raw,"pin_path":path}),
             )?;
             let program = self
                 .bpf
                 .program_mut(&name)
                 .context("mandatory TUN identity program")?;
-            let (link, program_id): (FdLink, u32) = if attach_type == 2 {
+            let (link, program_id) = if attach_type == BPF_CGROUP_INET_SOCK_CREATE {
                 let program: &mut CgroupSock = program.try_into()?;
                 if program.fd().is_err() {
                     program.load()?;
                 }
                 let id = program.info()?.id();
-                let link = program.attach(&self.cgroup, CgroupAttachMode::Single)?;
-                (program.take_link(link)?.try_into()?, id)
+                let link = syscall::attach_cgroup_link(
+                    program.fd()?.as_fd(),
+                    self.cgroup.as_fd(),
+                    attach_type,
+                )?;
+                (link, id)
             } else {
                 let program: &mut CgroupSockAddr = program.try_into()?;
                 if program.fd().is_err() {
                     program.load()?;
                 }
                 let id = program.info()?.id();
-                let link = program.attach(&self.cgroup, CgroupAttachMode::Single)?;
-                (program.take_link(link)?.try_into()?, id)
+                let link = syscall::attach_cgroup_link(
+                    program.fd()?.as_fd(),
+                    self.cgroup.as_fd(),
+                    attach_type,
+                )?;
+                (link, id)
             };
-            let id = link.info()?.id();
-            self.links.push(link.pin(&path)?);
-            self.hooks.push((attach_type, program_id));
+            let link_info = syscall::raw_link_info(link.as_raw_fd())?;
+            ensure!(
+                link_info.type_ == BPF_LINK_TYPE_CGROUP as u32
+                    && link_info.id != 0
+                    && link_info.prog_id == program_id,
+                "TUN cgroup link identity"
+            );
+            sys::pin(link.as_fd(), &path)?;
+            self.cgroup_links.push(link);
+            self.hooks.push((attach_type_raw, program_id));
             receipt.acknowledge(
                 entry,
-                serde_json::json!({"link_id":id,"program_id":program_id,"pin_path":path}),
+                serde_json::json!({"link_id":link_info.id,"program_id":program_id,"pin_path":path}),
             )?;
         }
         let path = pins.join("sk_free_security");
@@ -517,9 +536,11 @@ impl Object {
                 add(program_allocation(fd)?)?;
             }
         }
-        add((self.links.len() + self.raw_links.len())
-            .checked_mul(65536)
-            .context("TUN link allocation bound")?)?;
+        add(
+            (self.links.len() + self.cgroup_links.len() + self.raw_links.len())
+                .checked_mul(65536)
+                .context("TUN link allocation bound")?,
+        )?;
         add(self
             .btf_bytes
             .checked_mul(4)

@@ -223,6 +223,7 @@ Tier 2 的平鋪 `routing`、`node_host` 和 `response` 表只接受 `fallback:`
 | `bind` | 新版 / 舊版 | `省略`（`""`） | 可選的獨立 DNS listener；空值只關閉這個 listener。**修改需重啟。**見 [`bind`](#獨立-listenerbind)。 |
 | `use_host` | 新版 / 舊版 | `省略`（`false`） | 可重複設定的 hosts 來源：`true` 或路徑 `/etc/hosts` 按標準 hosts 語法讀取，其他路徑按 OxiDNS 相容的規則檔案讀取。見 [`use_host`](#hosts-快照use_host)。 |
 | `client_subnet` | 新版 / 舊版 | `省略`（`""`） | 命名上游使用的可選 EDNS Client Subnet 預設值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。見 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
+| `ech_upstream` | 新版 / 舊版 | `省略` | 用於嚴格 ECH 探索的直連加密 DNS 上游。見 [ECH 探索](#ech-探索ech_upstream)。 |
 | `upstream { ... }` | 新版 / 舊版 | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游伺服器，即 Clash 設定中的 `nameserver`；第一個明確 `upstream` 區塊會替換內建條目。見[上游](#上游)。 |
 | `routing { ... }` | 新版 / 舊版 | `省略`（無規則；request fallback 為 `default`；response fallback 為 `accept`） | 新版 Tier 2 平鋪用戶端規則，或舊版 Tier 0/1 `request` 和 `response` 表；第一條匹配的規則生效。見[解析器管線](#解析器管線)和[DNS 路由](#dns-路由)。 |
 | `resolver { ... }` | **新版** | `省略` | 具名解析器管線，可用於 Tier 2 規則、Tier 1 請求路由和其他解析器。見[解析器管線](#解析器管線)。 |
@@ -336,6 +337,22 @@ dns {
 - 查詢沒有 ECS、又發往合格的命名上游時，honk 在 cache/singleflight admission 之後加上設定的選項，驗證上游回傳的 ECS，並在快取或回覆之前只移除自己注入的狀態。
 - 有效字首參與 DNS 策略身分，所以自動字首變化前後的應答不會交叉重用。`asis` 請求保持逐位元組不變。
 
+## ECH 探索（`ech_upstream`）
+
+在 `dns { ... }` 中設定 `ech_upstream: secure`，即可要求使用動態探索（`ech=1`）的節點必須啟用加密用戶端交握訊息（ECH）。在 `upstream { ... }` 中宣告 `secure: 'https://dns.example/dns-query' -> direct`。Tier 0、1、2 和結構化設定的字串欄位 `dns.ech_upstream` 均適用相同規則。
+
+名稱不區分 ASCII 大小寫，不得為空白或管線保留關鍵字（如 `direct`、`reject`、`forward`）。必須唯一指向明確指定 `-> direct` 的 DoH、DoT、DoQ 或 DoH3 上游，不能使用 `resolver` 管線、隱含路由、代理或明文傳輸。即使在 Tier 0，所選上游名稱重複也會報錯，不採用最後一條宣告。上游使用網域名稱時須設定 bootstrap 解析；取代內建的 `default` 後仍須為用戶端設定有效的備援目標。
+
+內部 HTTPS 記錄查詢（類型 65）直接送至該上游，不附帶 ECS，略過包括 `qtype(https, svcb) -> reject` 在內的用戶端規則。DNS 連線程式本身不執行 ECH 探索。查詢失敗、缺少記錄、設定清單格式錯誤或沒有可選設定時，連線會在送出 ClientHello 前終止。TCP 要求 TLS 1.3。TCP 和 QUIC 均拒絕未接受 ECH 的交握，不退回明文。
+
+設定 `ech_upstream` 時，若 `ech=1` 且生效的 TLS 伺服器名稱為 IP 字面值，就沒有可查詢的網域名稱。直連與鏈式 TCP、QUIC 均在本機拒絕，不退回未使用 ECH 的交握。後續跳點不發出本機探索查詢。在最終查詢名稱下的 HTTPS 記錄中，honk 選擇含可用 ECH 設定且正優先順序值最小的記錄。若其中有優先順序值為零的記錄（AliasMode），honk 不追蹤該別名，也不使用這組記錄中的 ECH 設定。
+
+明確指定 `ech_query_server_name`（`ech=<domain>`、Clash 的 `query-server-name` 或 sing-box 的 `query_server_name`）時，必須搭配 `dns.ech_upstream`。它只變更 HTTPS 記錄查詢名稱，不變更 SNI 或憑證驗證名稱。匯入時不檢查目前的 DNS 設定。若撥號時生效的設定缺少此上游，honk 會在 DNS 查詢、TCP 連線、UDP 繫結或送出 ClientHello 前拒絕新連線。這是本機能力限制，不影響 Score 評分或節點健康狀態。
+
+省略 `ech_upstream` 時，只有 `ech=1` 這類預設探索才透過 bootstrap 解析盡力查詢。靜態清單不使用此查詢。直連 QUIC 建立新連線時，各個位址與重試共用一次探索結果；重複使用連線時不查詢。正向快取採用 CNAME 鏈與選取的 HTTPS 記錄中最短的 TTL，最長一天。TTL 為 0 時僅供此次連線使用。僅盡力探索模式會將空白回應或無法使用的答案快取五分鐘，暫時性 DNS 錯誤不快取。重新載入 DNS 設定或清空 DNS 快取會使探索快取失效。
+
+嵌入模式下，若主機解析器只支援位址查詢，honk 會略過盡力探索，不改用其他網路。
+
 ## 上游
 
 每行寫 `name: 'uri'`，後面可選 `-> node-or-group`：
@@ -351,7 +368,7 @@ upstream {
 
 啟動和 reload 時，完整設定驗證會檢查生效的請求規則、應答規則，以及 `fallback` 引用的每個上游名稱。只解析設定的 API 不做這項驗證。第一個明確 `upstream` 區塊會替換內建條目，所以必須保留名為 `default` 的宣告，或者選一個已宣告的回退上游，或者把請求 `fallback` 設為 `reject`、`asis`。即使請求規則覆蓋了所有查詢，`fallback` 驗證也免不掉。
 
-後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。沒有解析器管線時，重複名稱使用最後一條宣告。使用 `resolver`、`node_host`、平鋪 `routing` 或 `cache {}` 時，重複的上游或解析器名稱，以及與管線保留關鍵字同名的上游名稱，都是 `dns-name-conflict` 錯誤。
+後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。沒有解析器管線時，除了 `ech_upstream` 指向的名稱外，重複名稱使用最後一條宣告。使用 `resolver`、`node_host`、平鋪 `routing` 或 `cache {}` 時，重複的上游或解析器名稱，以及與管線保留關鍵字同名的上游名稱，都是 `dns-name-conflict` 錯誤。
 
 ### URI scheme 與預設值
 
@@ -511,9 +528,9 @@ dns {
 - 接管按網域生效，不是端到端的下載目標解析策略。下載時為選路而預先解析 URL 網域，只是盡力而為；代理下載的 URL 網域仍由代理解析，而承載代理自身的節點伺服器解析遵守這條規則。明確使用 bootstrap 解析器的下載繞過這個 hook。
 - tag 屬於主機名，不屬於節點：不同訂閱裡共用同一主機名的節點，各自的 tag 會合併，所以第一條匹配的規則就為這個主機名選定一個上游。
 - 舊 `subtag` 規則只能與 `qname` 組合。`node_host` 目標可達的每個葉端上游都必須明確宣告 `-> direct`，可用 ECS、逾時、並行與備援分支，不接受快取、檢視、hosts、合成回應及回應階段。
-- 上游自身的網域、ECH 發現和離線 `delay` 子命令仍使用 bootstrap 解析器。
+- 上游本身的網域名稱與離線 `delay` 子命令仍使用 bootstrap 解析器。只有省略 `ech_upstream` 時，ECH 探索才會使用 bootstrap 解析器。
 - 網域匹配到 `use_host` 中的[別名](#hosts-快照use_host)時，honk 改為解析別名目標。別名鏈停在位址條目上，就直接用這些位址；否則把目標網域當作節點網域解析，也就是交給接管該目標的 `subtag()` 規則，沒有接管就走 bootstrap。直接匹配原始網域的位址條目不會經這個 hook 接管；honk 用的是別名鏈終點的位址條目。所有被接管的查詢，包括本機位址結果和 bootstrap 目標，都遵守 DNS 執行時 admission 與取消機制。目標或 subtag 路徑一旦選定，該路徑失敗就是最終結果。查詢執行前 reload 刪掉了這個別名時，原網域按沒有別名的情況解析。
-- 別名匹配所有交給 bootstrap 解析器的網域，不限於節點伺服器網域：沒有指定明確 bootstrap 解析器的訂閱、Geo 資料和外部 UI 下載的 URL 網域，SOCKS5 節點的 UDP 中繼網域，以及健康檢查、延遲測試、連通性探測和內部解析回退到 bootstrap 時的網域。DNS 上游自身的網域和 ECH 發現不走這個 hook。
+- 別名匹配所有交給 bootstrap 解析器的網域，不限於節點伺服器網域：沒有指定明確 bootstrap 解析器的訂閱、Geo 資料和外部 UI 下載的 URL 網域，SOCKS5 節點的 UDP 中繼網域，以及健康檢查、延遲測試、連通性探測和內部解析回退到 bootstrap 時的網域。DNS 上游自身的網域和 ECH 探索不走這個 hook。
 - 流量記錄顯示該世代實際採用的節點規則、索引未命中、別名或權威失敗。`bootstrap::query_ech_config` 直接使用全域 bootstrap 解析器，不查此表。
 
 ### Request 動作

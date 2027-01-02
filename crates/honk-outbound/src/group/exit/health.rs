@@ -3,7 +3,7 @@ use crate::alive::route_health::{
 };
 use crate::alive::{
     IpVersion, ProbeDomain, RouteHealthRevision, RouteHealthStamp, UdpBareReply,
-    UdpHealthNotifications, UdpHopRole, UdpRouteAdmission,
+    UdpHealthNotifications, UdpHopRole, UdpProofOutcome, UdpRouteAdmission,
 };
 use crate::group::{
     DialKey, GroupManager, GroupMember, MAX_GROUP_DEPTH, OwnedTarget, SelectionNetwork,
@@ -337,18 +337,26 @@ impl GroupManager {
     }
 
     pub fn report_udp_bare_reply(&self, proof: &UdpBareReply) {
-        if let Some(notifications) = self.settle_udp_bare_reply(proof) {
+        if let UdpProofOutcome::Applied(notifications) =
+            self.settle_udp_bare_reply(proof, || true, || ())
+        {
             notifications.notify();
         }
     }
 
-    /// Settles the physical proof and legacy state once for this source.
-    /// `None` leaves ordinary traffic accounting to the caller.
-    pub fn settle_udp_bare_reply<'a>(
+    /// Check the generation and commit the heartbeat under route authority.
+    /// Return notification work to the caller; never run observers under the lock.
+    pub fn settle_udp_bare_reply<'a, T>(
         &'a self,
         proof: &'a UdpBareReply,
-    ) -> Option<UdpHealthNotifications<'a>> {
-        proof.settle(self.alive_set.as_deref()?, self)
+        current: impl FnOnce() -> bool,
+        heartbeat: impl FnOnce() -> T,
+    ) -> UdpProofOutcome<'a, T> {
+        self.alive_set
+            .as_ref()
+            .map_or(UdpProofOutcome::Stale, |alive| {
+                proof.settle(alive, self, current, heartbeat)
+            })
     }
 
     /// Explicit node resolution has no group Selector. Its bound hops still belong to a generation.

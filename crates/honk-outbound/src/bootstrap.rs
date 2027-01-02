@@ -22,6 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
+pub(crate) use wire::parse_https_rr_ech;
 use wire::*;
 
 /// A direct DNS server used to resolve proxy-server hostnames.
@@ -52,7 +53,9 @@ static FALLBACK: parking_lot::RwLock<Option<Arc<[SocketAddr]>>> = parking_lot::R
 
 #[cfg(feature = "socket-protect")]
 pub fn set_fallback_resolvers(resolvers: Vec<SocketAddr>) {
-    *FALLBACK.write() = (!resolvers.is_empty()).then(|| resolvers.into());
+    let mut fallback = FALLBACK.write();
+    *fallback = (!resolvers.is_empty()).then(|| resolvers.into());
+    crate::tls::invalidate_ech_cache();
 }
 
 /// Active physical fallback DNS servers, IPv4-filtered when `disable_ipv6` is set.
@@ -74,7 +77,9 @@ static GLOBAL: RwLock<Option<BootstrapResolver>> = RwLock::new(None);
 /// Install (or clear) the process-wide bootstrap resolver. Called by
 /// honk-core at startup and on config reload.
 pub fn set_global(resolver: Option<BootstrapResolver>) {
-    *GLOBAL.write().unwrap() = resolver;
+    let mut current = GLOBAL.write().unwrap();
+    *current = resolver;
+    crate::tls::invalidate_ech_cache();
 }
 
 /// Snapshot the process-wide resolver for compatibility callers that do not
@@ -180,6 +185,40 @@ pub trait NodeHostResolver: Send + Sync {
     /// `None` leaves `host` to the bootstrap resolver. A returned lookup is
     /// authoritative: its failure is the dial's failure.
     fn lookup(&self, host: &str) -> Option<NodeHostLookup>;
+}
+
+/// A matched HTTPS response from the configured encrypted DNS leaf.
+pub type EchLookup = futures_util::future::BoxFuture<'static, io::Result<Vec<u8>>>;
+
+/// Only an unconfigured generation may decline. Admission failures are terminal.
+pub trait EchResolver: Send + Sync {
+    /// Check policy without allocating a lookup or querying a later hop's name.
+    fn required(&self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn lookup(&self, host: &str) -> io::Result<Option<EchLookup>>;
+}
+
+static ECH_RESOLVER: parking_lot::RwLock<Option<Arc<dyn EchResolver>>> =
+    parking_lot::RwLock::new(None);
+
+pub fn set_ech_resolver(resolver: Option<Arc<dyn EchResolver>>) {
+    let mut current = ECH_RESOLVER.write();
+    let old = std::mem::replace(&mut *current, resolver);
+    crate::tls::invalidate_ech_cache();
+    drop(current);
+    drop(old);
+}
+
+pub(crate) fn ech_required() -> io::Result<bool> {
+    let resolver = ECH_RESOLVER.read().clone();
+    resolver.map_or(Ok(false), |resolver| resolver.required())
+}
+
+pub(crate) fn ech_lookup(host: &str) -> io::Result<Option<EchLookup>> {
+    let resolver = ECH_RESOLVER.read().clone();
+    resolver.map_or(Ok(None), |resolver| resolver.lookup(host))
 }
 
 static NODE_HOSTS: RwLock<Option<Arc<dyn NodeHostResolver>>> = RwLock::new(None);
@@ -687,6 +726,7 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
     let ipv4_only = crate::util::ProtectPolicy::ipv4_only();
     #[cfg(not(feature = "socket-protect"))]
     let ipv4_only = false;
+    let mut last_error = None;
     if let Some(servers) = fallback {
         for resolver in configured
             .into_iter()
@@ -694,9 +734,9 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
             .filter(|s| !ipv4_only || s.server.is_ipv4())
         {
             match query_ech_with(resolver, host).await {
-                Ok(Some(answer)) => return Ok(Some(answer)),
+                Ok(answer) => return Ok(answer),
                 Err(e) if terminal(&e) => return Err(e),
-                _ => {}
+                Err(e) => last_error = Some(e),
             }
         }
     } else if let Some(resolver) = configured.filter(|s| !ipv4_only || s.server.is_ipv4()) {
@@ -704,7 +744,9 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
     }
     match system_nameserver().await {
         Some(server) => query_ech_with(server, host).await,
-        None => Ok(None),
+        None => Err(last_error.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no ECH bootstrap resolver")
+        })),
     }
 }
 
@@ -723,7 +765,7 @@ async fn query_ech_with(
     if let Some(observation) = &mut observation {
         observation.finish(result.as_ref().map(|_| std::iter::empty()));
     }
-    Ok(parse_https_rr_ech(&result?))
+    parse_https_rr_ech(&result?)
 }
 
 /// Human-readable qtype name for logs and flow observations.

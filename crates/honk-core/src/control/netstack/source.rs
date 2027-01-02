@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use honk_ebpf_common::host::HostSourceFacts;
 use honk_ebpf_common::{ROUTING_PROCESS_MAX_LEN, normalize_process_name};
 use honk_netstack::SourceContext;
+use honk_quota::sizing::map_peak;
 
 use super::*;
 
@@ -129,19 +130,8 @@ impl Sources {
             .ok_or_else(capacity)?;
         let max_generation = u64::MAX.checked_shr(index_bits).ok_or_else(capacity)?;
         let index_capacity = count.checked_mul(2).ok_or_else(capacity)?;
-        let buckets = index_capacity
-            .max(4)
-            .checked_next_power_of_two()
-            .ok_or_else(capacity)?;
-        // At most N live entries in 2N reserved capacity; the existing 3B bound covers cold backing.
-        let map_bytes = buckets
-            .checked_mul(
-                size_of::<(HostSourceFacts, SourceContext)>()
-                    + size_of::<(SourceKey, Lineage)>()
-                    + 2,
-            )
-            .and_then(|n| n.checked_add(32))
-            .and_then(|n| n.checked_mul(3))
+        let map_bytes = map_peak::<HostSourceFacts, SourceContext>(count)
+            .and_then(|n| n.checked_add(map_peak::<SourceKey, Lineage>(count)?))
             .ok_or_else(capacity)?;
         let bytes = count
             .checked_mul(size_of::<SourceCell>())
@@ -858,8 +848,23 @@ impl SourceWork {
         if matches!(self.origin, SourceOrigin::Physical(_)) {
             return self.scope.0.local.get().is_some();
         }
-        matches!(self.origin, SourceOrigin::Plain)
-            && inner.active().is_some_and(|s| s.tun_direct.is_some())
+        if !matches!(self.origin, SourceOrigin::Plain) {
+            return false;
+        }
+        self.scope
+            .0
+            .local
+            .get()
+            .is_some_and(|local| !local.physical)
+    }
+    pub(in crate::control) fn tun_udp_queue(
+        &self,
+        client: SocketAddr,
+    ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
+        if self.scope.0.local.get()?.physical {
+            return None;
+        }
+        self.udp_queue(client)
     }
     pub(in crate::control) fn udp_queue(
         &self,
@@ -1092,6 +1097,10 @@ impl ScopeState {
             .and_then(|r| r.retains_tcp_on(self.worker, source, destination))
         {
             return lineage.is_none() && retained;
+        }
+        #[cfg(packet_datapath)]
+        if let Some(tcp) = &self.local_tcp {
+            return lineage.is_none() && tcp.lock().contains_key(&(source, destination));
         }
         let Some(core) = self.active() else {
             return false;

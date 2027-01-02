@@ -844,10 +844,8 @@ async fn cleared_stale_readiness_arms_the_next_wake() {
     let (reader, writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
     writer.set_nonblocking(true).unwrap();
-    let watch = crate::control::direct_io::epoll::register_readable(
-        reader.as_fd().try_clone_to_owned().unwrap(),
-    )
-    .unwrap();
+    let watch = super::coordinator::register_readable(reader.as_fd().try_clone_to_owned().unwrap())
+        .unwrap();
     writer.send(b"drained").unwrap();
     watch.readable().await.unwrap().clear_ready();
     assert_eq!(reader.recv(&mut [0; 16]).unwrap(), 7);

@@ -1,5 +1,6 @@
 use super::*;
-use honk_netstack::{BindError, ConnectError, ConstructionError, MemoryBudget};
+use honk_netstack::{BindError, ConnectError, ConstructionError};
+use honk_quota::MemoryBudget;
 
 fn config(budget: &std::sync::Arc<MemoryBudget>) -> Config {
     let mut cfg = transparent();

@@ -81,10 +81,8 @@ async fn staged_lease_without_tc_is_rejected_before_routing() -> anyhow::Result<
         panic!("expected a fresh lease")
     };
     let error = handle.serve_udp_connection(lease).await.unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "staged UDP lease requires the ebpf feature"
-    );
+    let observed = error.to_string();
+    assert_eq!(observed, "staged UDP lease requires the ebpf feature");
     Ok(())
 }
 
@@ -153,8 +151,9 @@ fn source_path_selects_shared_exactly_for_the_registered_slots() {
         (NodeProtocol::Direct, false),
         (NodeProtocol::Block, false),
     ] {
+        let observed = source_path(&registry, &node(protocol), 443);
         assert_eq!(
-            source_path(&registry, &node(protocol), 443),
+            observed,
             shared.then_some(SharedSourceKey::Shared),
             "{protocol:?}"
         );
@@ -170,30 +169,23 @@ fn vmess_shared_source_requires_uot_and_permission() {
         v.udp_over_tcp = enabled;
         v.network = network.map(Into::into);
         let expected = enabled && network.is_none() && cfg!(feature = "rprx");
-        assert_eq!(
-            source_path(&registry, &n, 53),
-            expected.then_some(SharedSourceKey::Shared)
-        );
+        let observed = source_path(&registry, &n, 53);
+        assert_eq!(observed, expected.then_some(SharedSourceKey::Shared));
     }
 }
 
 #[test]
 fn the_registered_slot_alone_selects_the_shared_path() {
     let socks5 = node(NodeProtocol::Socks5);
+    let observed = source_path(&socks5_registry(false), &socks5, 443);
     assert_eq!(
-        source_path(&socks5_registry(false), &socks5, 443),
-        None,
+        observed, None,
         "a registry without the slot keeps the ordinary path"
     );
-    assert_eq!(
-        source_path(&socks5_registry(true), &socks5, 443),
-        Some(SharedSourceKey::Shared)
-    );
-    assert_eq!(
-        source_path(&ProxyRegistry::new(), &socks5, 443),
-        None,
-        "an unregistered protocol has no slot"
-    );
+    let observed = source_path(&socks5_registry(true), &socks5, 443);
+    assert_eq!(observed, Some(SharedSourceKey::Shared));
+    let observed = source_path(&ProxyRegistry::new(), &socks5, 443);
+    assert_eq!(observed, None, "an unregistered protocol has no slot");
 }
 
 #[cfg(feature = "rprx")]
@@ -228,34 +220,25 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
                 None,
             ),
         ] {
-            assert_eq!(
-                source_path(&registry, &node, port),
-                Some(SharedSourceKey::Shared),
-                "{port}"
-            );
+            let observed = source_path(&registry, &node, port);
+            assert_eq!(observed, Some(SharedSourceKey::Shared), "{port}");
         }
     }
+    let observed = source_path(
+        &ProxyRegistry::new(),
+        &vless(VlessUdpEncoding::UotV2, off, None),
+        5301,
+    );
     assert_eq!(
-        source_path(
-            &ProxyRegistry::new(),
-            &vless(VlessUdpEncoding::UotV2, off, None),
-            5301
-        ),
-        None,
+        observed, None,
         "without a registered slot UoT stays on the ordinary path"
     );
-    assert_eq!(
-        source_path(&registry, &vless(VlessUdpEncoding::Auto, off, None), 53),
-        None
-    );
-    assert_eq!(
-        source_path(&registry, &vless(VlessUdpEncoding::Native, off, None), 5301),
-        None
-    );
-    assert_eq!(
-        source_path(&registry, &vless(VlessUdpEncoding::Xudp, off, None), 5301),
-        Some(SharedSourceKey::Vless(VlessUdpPath::Xudp))
-    );
+    let observed = source_path(&registry, &vless(VlessUdpEncoding::Auto, off, None), 53);
+    assert_eq!(observed, None);
+    let observed = source_path(&registry, &vless(VlessUdpEncoding::Native, off, None), 5301);
+    assert_eq!(observed, None);
+    let observed = source_path(&registry, &vless(VlessUdpEncoding::Xudp, off, None), 5301);
+    assert_eq!(observed, Some(SharedSourceKey::Vless(VlessUdpPath::Xudp)));
     // Reject and the capability gate keep their terminal meaning.
     let rejecting = vless(
         VlessUdpEncoding::UotV2,
@@ -263,30 +246,22 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
         None,
     );
     assert_eq!(source_path(&registry, &rejecting, 443), None);
-    assert_eq!(
-        source_path(&registry, &rejecting, 5301),
-        Some(SharedSourceKey::Shared)
+    let observed = source_path(&registry, &rejecting, 5301);
+    assert_eq!(observed, Some(SharedSourceKey::Shared));
+    let observed = source_path(
+        &registry,
+        &vless(VlessUdpEncoding::UotV2, off, Some("tcp")),
+        5301,
     );
-    assert_eq!(
-        source_path(
-            &registry,
-            &vless(VlessUdpEncoding::UotV2, off, Some("tcp")),
-            5301
-        ),
-        None
-    );
+    assert_eq!(observed, None);
 }
 
 #[test]
 fn quic_sources_use_the_shared_registry_path() {
-    assert_eq!(
-        source_path(&production(), &node(NodeProtocol::Hysteria2), 443),
-        Some(SharedSourceKey::Shared)
-    );
-    assert_eq!(
-        source_path(&production(), &node(NodeProtocol::Tuic), 443),
-        Some(SharedSourceKey::Shared)
-    );
+    let observed = source_path(&production(), &node(NodeProtocol::Hysteria2), 443);
+    assert_eq!(observed, Some(SharedSourceKey::Shared));
+    let observed = source_path(&production(), &node(NodeProtocol::Tuic), 443);
+    assert_eq!(observed, Some(SharedSourceKey::Shared));
 }
 
 fn chain_node(name: &str, hops: &[&Node]) -> Node {
@@ -350,12 +325,8 @@ fn a_chain_shares_a_source_only_when_configured_with_a_shared_exit() {
         (&via_trojan, Some(SharedSourceKey::Shared)),
         (&via_vless, None),
     ] {
-        assert_eq!(
-            source_path_in(&registry, &generation, node, 443),
-            path,
-            "{}",
-            node.name
-        );
+        let observed = source_path_in(&registry, &generation, node, 443);
+        assert_eq!(observed, path, "{}", node.name);
     }
 }
 
@@ -503,14 +474,12 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
             let owned = handle.published.load().config.clone();
             let backend = handle.ebpf.read().await;
             assert_eq!(backend.routing_policy_generation(), generation);
-            assert_eq!(
-                handle.staged_udp_outbound(&owned, &manager, "north", OutboundConstraint::Group)?,
-                base
-            );
-            assert_eq!(
-                handle.staged_udp_outbound(&owned, &manager, "south", OutboundConstraint::Group)?,
-                base + 1
-            );
+            let observed =
+                handle.staged_udp_outbound(&owned, &manager, "north", OutboundConstraint::Group)?;
+            assert_eq!(observed, base);
+            let observed =
+                handle.staged_udp_outbound(&owned, &manager, "south", OutboundConstraint::Group)?;
+            assert_eq!(observed, base + 1);
             handle.resolve_udp_handoff_group(backend.tc().unwrap(), base, generation)?
         };
         assert_eq!(name, "north");
@@ -601,11 +570,10 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         .write()
         .await
         .inject_routing_fault(crate::ebpf::RoutingPushPhase::Root, 1)?;
-    assert_eq!(
-        cp.apply_runtime_config(config.clone(), Default::default(), &DrainTracker::new())
-            .await,
-        ReloadOutcome::Rejected
-    );
+    let observed = cp
+        .apply_runtime_config(config.clone(), Default::default(), &DrainTracker::new())
+        .await;
+    assert_eq!(observed, ReloadOutcome::Rejected);
     check(generation + 1).await?;
     config.groups.retain(|group| group.name != "north");
     cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
@@ -676,6 +644,9 @@ async fn reload_udp_slot_manager(cp: &ControlPlane, config: &Config) -> anyhow::
         .await
 }
 
+async fn owner_generations(h: &ControlPlaneHandle, ok: &[u64], rejected: &[u64]) {
+    assert_udp_handoff_generations(h, OWNER_SLOT, "owner", ok, rejected).await;
+}
 async fn assert_udp_handoff_generations(
     handle: &ControlPlaneHandle,
     slot: u8,
@@ -787,72 +758,43 @@ async fn udp_handoff_full_capability_flips_publish_fresh_roots() -> anyhow::Resu
     apply_udp_slot_config(&cp, &chained).await;
     let (chain_root, chain_floor) = udp_routing_root(&handle).await;
     assert_eq!((chain_root, chain_floor), (root ^ 1, initial + 2));
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[chain_floor],
-        &[0, initial, chain_floor - 1],
-    )
-    .await;
+    owner_generations(&handle, &[chain_floor], &[0, initial, chain_floor - 1]).await;
 
     cp.ebpf
         .write()
         .await
         .inject_routing_fault(crate::ebpf::RoutingPushPhase::Root, 1)?;
-    assert_eq!(
-        cp.apply_runtime_config(flat.clone(), Default::default(), &DrainTracker::new())
-            .await,
-        ReloadOutcome::Rejected
-    );
+    let observed = cp
+        .apply_runtime_config(flat.clone(), Default::default(), &DrainTracker::new())
+        .await;
+    assert_eq!(observed, ReloadOutcome::Rejected);
     let rejected_fence = chain_floor + 1;
-    assert_eq!(
-        udp_routing_root(&handle).await,
-        (chain_root, rejected_fence)
-    );
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[chain_floor, rejected_fence],
-        &[0, initial],
-    )
-    .await;
+    let observed = udp_routing_root(&handle).await;
+    assert_eq!(observed, (chain_root, rejected_fence));
+    owner_generations(&handle, &[chain_floor, rejected_fence], &[0, initial]).await;
 
     chained.groups[0].policy = GroupPolicy::Fallback;
     flat.groups[0].policy = GroupPolicy::Fallback;
     apply_udp_slot_config(&cp, &chained).await;
     let unrelated_fence = rejected_fence + 1;
-    assert_eq!(
-        udp_routing_root(&handle).await,
-        (chain_root, unrelated_fence)
-    );
-    assert_udp_handoff_generations(
+    let observed = udp_routing_root(&handle).await;
+    assert_eq!(observed, (chain_root, unrelated_fence));
+    owner_generations(
         &handle,
-        OWNER_SLOT,
-        "owner",
         &[chain_floor, rejected_fence, unrelated_fence],
         &[0, initial],
     )
     .await;
 
     reload_udp_slot_manager(&cp, &flat).await?;
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[chain_floor], &[0, initial])
-        .await;
+    owner_generations(&handle, &[chain_floor], &[0, initial]).await;
     apply_udp_slot_config(&cp, &chained).await;
     let (restored_root, restored_floor) = udp_routing_root(&handle).await;
     assert_eq!(
         (restored_root, restored_floor),
         (chain_root ^ 1, unrelated_fence + 2)
     );
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[restored_floor],
-        &[chain_floor, unrelated_fence],
-    )
-    .await;
+    owner_generations(&handle, &[restored_floor], &[chain_floor, unrelated_fence]).await;
 
     apply_udp_slot_config(&cp, &flat).await;
     let (flat_root, flat_floor) = udp_routing_root(&handle).await;
@@ -860,14 +802,7 @@ async fn udp_handoff_full_capability_flips_publish_fresh_roots() -> anyhow::Resu
         (flat_root, flat_floor),
         (restored_root ^ 1, restored_floor + 2)
     );
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[flat_floor],
-        &[0, restored_floor, flat_floor - 1],
-    )
-    .await;
+    owner_generations(&handle, &[flat_floor], &[0, restored_floor, flat_floor - 1]).await;
 
     flat.groups[1].name = "replacement".into();
     apply_udp_slot_config(&cp, &flat).await;
@@ -892,19 +827,18 @@ async fn udp_handoff_affected_slot_reuse_requires_full_publication() -> anyhow::
     let cp = control_plane(config.clone());
     let handle = cp.spawn_handle();
     let (root, initial) = udp_routing_root(&handle).await;
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[0, initial], &[initial + 1])
-        .await;
+    owner_generations(&handle, &[0, initial], &[initial + 1]).await;
 
     config.groups[0].policy = GroupPolicy::Fallback;
     apply_udp_slot_config(&cp, &config).await;
     let fenced = initial + 1;
     assert_eq!(udp_routing_root(&handle).await, (root, fenced));
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[0, initial, fenced], &[]).await;
+    owner_generations(&handle, &[0, initial, fenced], &[]).await;
 
     config.groups[1].nodes[0] = flat;
     reload_udp_slot_manager(&cp, &config).await?;
     assert_eq!(udp_routing_root(&handle).await, (root, fenced));
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[initial, fenced], &[0]).await;
+    owner_generations(&handle, &[initial, fenced], &[0]).await;
 
     let mut absent = config.clone();
     absent.groups.pop().unwrap();
@@ -912,21 +846,20 @@ async fn udp_handoff_affected_slot_reuse_requires_full_publication() -> anyhow::
     rebound.groups[1].name = "replacement".into();
     for candidate in [&absent, &rebound, &config] {
         reload_udp_slot_manager(&cp, candidate).await?;
-        assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[], &[fenced]).await;
+        owner_generations(&handle, &[], &[fenced]).await;
     }
 
     cp.ebpf
         .write()
         .await
         .inject_routing_fault(crate::ebpf::RoutingPushPhase::Root, 1)?;
-    assert_eq!(
-        cp.apply_runtime_config(config.clone(), Default::default(), &DrainTracker::new())
-            .await,
-        ReloadOutcome::Rejected
-    );
+    let observed = cp
+        .apply_runtime_config(config.clone(), Default::default(), &DrainTracker::new())
+        .await;
+    assert_eq!(observed, ReloadOutcome::Rejected);
     let rejected_fence = fenced + 1;
     assert_eq!(udp_routing_root(&handle).await, (root, rejected_fence));
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[], &[rejected_fence]).await;
+    owner_generations(&handle, &[], &[rejected_fence]).await;
 
     apply_udp_slot_config(&cp, &config).await;
     let (restored_root, restored_floor) = udp_routing_root(&handle).await;
@@ -934,28 +867,14 @@ async fn udp_handoff_affected_slot_reuse_requires_full_publication() -> anyhow::
         (restored_root, restored_floor),
         (root ^ 1, rejected_fence + 2)
     );
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[restored_floor],
-        &[0, initial, rejected_fence],
-    )
-    .await;
+    owner_generations(&handle, &[restored_floor], &[0, initial, rejected_fence]).await;
 
     apply_udp_slot_config(&cp, &absent).await;
     let (_, removed) = udp_routing_root(&handle).await;
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[], &[removed]).await;
+    owner_generations(&handle, &[], &[removed]).await;
     apply_udp_slot_config(&cp, &config).await;
     let (_, reused) = udp_routing_root(&handle).await;
-    assert_udp_handoff_generations(
-        &handle,
-        OWNER_SLOT,
-        "owner",
-        &[reused],
-        &[0, restored_floor, removed],
-    )
-    .await;
+    owner_generations(&handle, &[reused], &[0, restored_floor, removed]).await;
     assert_udp_handoff_generations(
         &handle,
         NEIGHBOR_SLOT,
@@ -980,18 +899,18 @@ async fn udp_handoff_partial_flat_aba_cannot_inherit_chain_owner_age() -> anyhow
     reload_udp_slot_manager(&cp, &config).await?;
     config.groups.push(owner);
     reload_udp_slot_manager(&cp, &config).await?;
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[0, initial], &[]).await;
+    owner_generations(&handle, &[0, initial], &[]).await;
 
     config.groups[1].nodes[0] = chain;
     reload_udp_slot_manager(&cp, &config).await?;
     assert_eq!(udp_routing_root(&handle).await, (root, initial));
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[], &[0, initial]).await;
+    owner_generations(&handle, &[], &[0, initial]).await;
     assert_udp_handoff_generations(&handle, NEIGHBOR_SLOT, "neighbor", &[0, initial], &[]).await;
 
     apply_udp_slot_config(&cp, &config).await;
     let (published, floor) = udp_routing_root(&handle).await;
     assert_eq!((published, floor), (root ^ 1, initial + 2));
-    assert_udp_handoff_generations(&handle, OWNER_SLOT, "owner", &[floor], &[0, initial]).await;
+    owner_generations(&handle, &[floor], &[0, initial]).await;
     Ok(())
 }
 
@@ -1058,10 +977,8 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
         .err()
         .expect("expired group proof");
     assert!(honk_outbound::proxy::is_packet_rejection(&refused));
-    assert!(matches!(
-        lookup(53001, Some(53001)).await?,
-        (None, None, Some([2, 0, 0, 0, 0, 17]))
-    ));
+    let observed = lookup(53001, Some(53001)).await?;
+    assert!(matches!(observed, (None, None, Some([2, 0, 0, 0, 0, 17]))));
     let (handoff, group, mac) = lookup(53002, Some(53002)).await?;
     assert!(handoff.is_none());
     assert_eq!(mac, Some([2, 0, 0, 0, 0, 17]));
@@ -1341,8 +1258,9 @@ async fn group_exit_routes_never_get_a_shared_source() {
         .await
         .unwrap()
         .unwrap();
+    let observed = prepared.transport;
     assert!(matches!(
-        prepared.transport,
+        observed,
         super::dial::PreparedEndpointTransport::Flow(_)
     ));
 }
@@ -1382,10 +1300,8 @@ async fn cold_udp_tries_distinct_routes_and_keeps_the_winner_path() {
         let (_, other) = RouteFixture::plan(&handle, root).await;
         plan.candidates.extend(other.candidates);
     }
-    assert_eq!(
-        plan.candidates[0].target.key(),
-        plan.candidates[1].target.key()
-    );
+    let observed = plan.candidates[0].target.key();
+    assert_eq!(observed, plan.candidates[1].target.key());
     let expected = &plan.candidates[2];
     let expected = (expected.target.key(), expected.selection_chain.clone());
     let (winner, _) = prepare_plan(&handle, plan, &manager, &fixture.generation, "192.0.2.1:53")
@@ -1522,8 +1438,9 @@ async fn a_route_checks_the_port_policy_of_its_exit() {
         .await
         .err()
         .expect("collapsed native UDP/443 policy");
+    let observed = honk_outbound::proxy::packet_rejection(&refused);
     assert_eq!(
-        honk_outbound::proxy::packet_rejection(&refused),
+        observed,
         Some(honk_outbound::proxy::PacketRejection::Policy)
     );
     assert!(
@@ -1598,7 +1515,8 @@ async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
             Err(PacketRejection::Capacity.into())
         }
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let hold = Arc::new(Hold {
         addr: listener.local_addr().unwrap(),
         entered: Notify::new(),
@@ -1644,9 +1562,10 @@ async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
     }
     assert_eq!(winner(), "b", "two waves must promote the UDP canary");
     let generation = &fixture.generation;
-    for case in ["queued", "ready refusal", "pending"] {
+    for case in ["queued", "late permit", "ready refusal", "pending"] {
+        let queued = matches!(case, "queued" | "late permit");
         let mut held = Vec::new();
-        if case == "queued" {
+        if queued {
             for _ in 0..generation.dial_limit() {
                 held.push(generation.acquire_dial_permit().await);
             }
@@ -1661,7 +1580,7 @@ async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
             generation,
             "192.0.2.1:53"
         ));
-        if case == "queued" {
+        if queued {
             assert!(futures::poll!(&mut op).is_pending());
         } else {
             tokio::select! {
@@ -1670,7 +1589,11 @@ async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
             }
         }
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(Duration::from_millis(5001)).await;
+        if case == "late permit" {
+            held.pop().unwrap();
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
         if case == "ready refusal" {
             hold.release.notify_one();
         }
@@ -1685,13 +1608,16 @@ async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
             assert!(result.unwrap().is_none());
         }
         let expired = case == "pending";
-        assert_eq!(
-            manager
-                .score_runtime_telemetry("score", std::time::Instant::now())
-                .canary_rollbacks,
-            u64::from(expired),
-            "deadline settlement: {case}"
-        );
+        let observed = manager
+            .score_runtime_telemetry("score", std::time::Instant::now())
+            .canary_rollbacks;
+        assert_eq!(observed, u64::from(expired), "deadline settlement: {case}");
         assert_eq!(winner(), if expired { "a" } else { "b" });
+        if queued {
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "late physical start: {case}"
+            );
+        }
     }
 }

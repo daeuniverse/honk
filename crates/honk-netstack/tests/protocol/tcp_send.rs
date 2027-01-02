@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{
-    Config, ConnectError, DropReason, FlowId, Ready, Rx, Stack, StreamError, TcpState, UdpError,
+    Config, CongestionControl, ConnectError, DropReason, FlowId, Ready, Rx, Stack, StreamError,
+    TcpState, UdpError,
 };
 
 use super::packet::{checksum, pattern};
@@ -360,8 +361,10 @@ fn cumulative_ack_releases_buffer_and_rearms_writable_after_would_block() {
 
 #[test]
 fn newreno_third_duplicate_ack_retransmits_first_loss() {
+    let mut cfg = config();
+    cfg.congestion_control = CongestionControl::Cubic;
     let mut now = Instant::now();
-    let mut stack = Stack::new(config(), now);
+    let mut stack = Stack::new(cfg, now);
     let peer = open(&mut stack, &mut now, remote(false), false, false);
     let bytes = pattern(10 * usize::from(MSS));
     assert_eq!(stack.tcp_write(peer.id, &bytes), Ok(bytes.len()));
@@ -384,8 +387,10 @@ fn newreno_third_duplicate_ack_retransmits_first_loss() {
 
 #[test]
 fn newreno_partial_ack_retransmits_next_hole_and_full_ack_exits_once() {
+    let mut cfg = config();
+    cfg.congestion_control = CongestionControl::Cubic;
     let mut now = Instant::now();
-    let mut stack = Stack::new(config(), now);
+    let mut stack = Stack::new(cfg, now);
     let peer = open(&mut stack, &mut now, remote(false), false, false);
     let bytes = pattern(5000);
     assert_eq!(stack.tcp_write(peer.id, &bytes), Ok(bytes.len()));
@@ -1422,4 +1427,41 @@ fn data_and_fin_queued_behind_a_zero_window_still_leave_after_the_peers_fin() {
     let data = pull(&mut stack, now).expect("the queued data leaves once the window opens");
     assert_eq!(data.data(), b"queued");
     assert!(data.h.flags & tcp::FIN != 0, "with the FIN behind it");
+}
+
+#[test]
+fn poll_transmit_scratch_emits_burst_and_stops_when_emit_returns_false() {
+    let mut now = Instant::now();
+    let mut stack = Stack::new(config(), now);
+    let peer = open(&mut stack, &mut now, remote(false), true, true);
+    let payload = pattern(32 * 1024);
+    assert_eq!(stack.tcp_write(peer.id, &payload), Ok(payload.len()));
+
+    let mut scratch = vec![0u8; 1500];
+    let mut emitted = Vec::new();
+    let (count, stop) = stack.poll_transmit_scratch(now, 8, &mut scratch, |pkt| {
+        emitted.push(pkt.to_vec());
+        emitted.len() < 4
+    });
+    assert_eq!(count, 4);
+    assert_eq!(emitted.len(), 4);
+    assert!(matches!(stop, honk_netstack::BurstStop::Limit));
+
+    // Remaining queued segments are still emitted on the next pull without loss or duplication.
+    let (more, _) = stack.poll_transmit_scratch(now, 8, &mut scratch, |pkt| {
+        emitted.push(pkt.to_vec());
+        true
+    });
+    assert!(more > 0);
+    assert_eq!(emitted.len(), count + more);
+    let mut offset = 0;
+    for bytes in emitted {
+        assert!(bytes.len() > 40);
+        let pkt = Packet::decode(bytes);
+        assert_eq!(pkt.h.seq, peer.start.wrapping_add(offset as u32));
+        assert!(!pkt.data().is_empty());
+        let end = offset + pkt.data().len();
+        assert_eq!(pkt.data(), &payload[offset..end]);
+        offset = end;
+    }
 }

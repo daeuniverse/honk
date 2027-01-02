@@ -225,7 +225,62 @@ struct StoredUrls {
     from_config: bool,
 }
 
+/// The configuration file's download URLs, one per entry of `KINDS`, and
+/// route; empty where it names none.
+#[derive(PartialEq, Eq)]
+struct FileValues {
+    urls: [String; 2],
+    detour: String,
+}
+
+impl From<&NativeApiConfig> for FileValues {
+    fn from(settings: &NativeApiConfig) -> Self {
+        Self {
+            urls: [
+                settings.geosite_download_url.clone(),
+                settings.geoip_download_url.clone(),
+            ],
+            detour: settings.geodata_download_detour.clone(),
+        }
+    }
+}
+
 impl Stored {
+    /// Takes each value of `file` that differs from `applied`, or every one
+    /// without it. A named value replaces whatever is stored. One the file does
+    /// not name is kept when a patch stored it and deleted when an earlier file
+    /// wrote it, so its default applies again.
+    fn follow(&mut self, file: &FileValues, applied: Option<&FileValues>) {
+        for (index, (list, url)) in self.urls.iter_mut().zip(&file.urls).enumerate() {
+            if applied.is_some_and(|applied| applied.urls[index] == *url) {
+                continue;
+            }
+            if !url.is_empty() {
+                *list = Some(StoredUrls {
+                    urls: vec![url.clone()],
+                    from_config: true,
+                });
+            } else if list.as_ref().is_some_and(|list| list.from_config) {
+                *list = None;
+            }
+        }
+        if applied.is_some_and(|applied| applied.detour == file.detour) {
+            return;
+        }
+        if let Some(route) = Route::from_detour(&file.detour) {
+            self.download = Some(StoredRoute {
+                route,
+                from_config: true,
+            });
+        } else if self
+            .download
+            .as_ref()
+            .is_some_and(|route| route.from_config)
+        {
+            self.download = None;
+        }
+    }
+
     fn valid(&self) -> bool {
         self.urls
             .iter()
@@ -407,6 +462,41 @@ impl Patch {
             _ => true,
         }
     }
+
+    /// `stored` with this patch's values in place of its own.
+    fn over(&self, stored: &Stored) -> Stored {
+        let mut next = stored.clone();
+        for (list, patch) in next.urls.iter_mut().zip([&self.geosite, &self.geoip]) {
+            if let Some(patch) = patch {
+                *list = Some(StoredUrls {
+                    urls: patch.urls.clone(),
+                    from_config: false,
+                });
+            }
+        }
+        if let Some(auto) = &self.auto_update {
+            let mut value = effective(stored).auto_update;
+            value.enabled = auto.enabled.unwrap_or(value.enabled);
+            if let Some(hours) = auto.interval_hours {
+                value.schedule = Schedule::Interval(hours);
+            }
+            if let Some(cron) = &auto.cron {
+                value.schedule = Schedule::Cron(cron.clone());
+            }
+            next.auto_update = Some(StoredAutoUpdate::new(value, false));
+        }
+        if let Some(route) = &self.download {
+            next.download = Some(StoredRoute {
+                route: route.clone(),
+                from_config: false,
+            });
+        }
+        if let Some(verify) = self.verify_checksum {
+            next.verify_checksum = Some(verify);
+            next.verify_checksum_from_config = false;
+        }
+        next
+    }
 }
 
 fn contains_null(value: &Value) -> bool {
@@ -522,7 +612,9 @@ fn read_status(db: &StateDb) -> Status {
 pub(crate) struct Sources {
     db: Arc<StateDb>,
     stored: Mutex<Stored>,
-    /// Serializes `apply`, which stores without holding `stored`.
+    /// The file values `stored` last took.
+    file: Mutex<FileValues>,
+    /// Serializes `apply` and `persist`, which store without holding `stored`.
     writer: Mutex<()>,
     status: Mutex<Status>,
     changed: tokio::sync::Notify,
@@ -561,12 +653,13 @@ impl Sources {
         let sources = Self {
             db,
             stored: Mutex::new(stored),
+            file: Mutex::new(settings.into()),
             writer: Mutex::new(()),
             status: Mutex::new(status),
             changed: tokio::sync::Notify::new(),
         };
         let now = SystemTime::now();
-        sources.seed(settings, file, now)?;
+        sources.seed(file, now)?;
         sources.reschedule(now);
         Ok(sources)
     }
@@ -580,46 +673,13 @@ impl Sources {
         Arc::clone(&self.db)
     }
 
-    /// Stores each URL, the route, the schedule and the checksum switch the
-    /// configuration file names, over whatever a patch stored. A value the
-    /// file does not name is kept when a patch stored it and deleted when an
-    /// earlier file wrote it, so its default applies again. The file's
-    /// `auto_update` and `cron` form one schedule, each defaulting on its own.
-    fn seed(
-        &self,
-        settings: &NativeApiConfig,
-        file: &GeodataDefaults,
-        now: SystemTime,
-    ) -> Result<(), Error> {
-        let urls = [&settings.geosite_download_url, &settings.geoip_download_url];
+    /// Stores the URLs, the route, the schedule and the checksum switch by the
+    /// rule of [`Stored::follow`]. The file's `auto_update` and `cron` form one
+    /// schedule, each defaulting on its own.
+    fn seed(&self, file: &GeodataDefaults, now: SystemTime) -> Result<(), Error> {
         let mut stored = self.stored.lock();
         let mut next = stored.clone();
-        for (list, url) in next.urls.iter_mut().zip(urls) {
-            if !url.is_empty() {
-                *list = Some(StoredUrls {
-                    urls: vec![url.clone()],
-                    from_config: true,
-                });
-            } else if list.as_ref().is_some_and(|list| list.from_config) {
-                *list = None;
-            }
-        }
-        match Route::from_detour(&settings.geodata_download_detour) {
-            Some(route) => {
-                next.download = Some(StoredRoute {
-                    route,
-                    from_config: true,
-                })
-            }
-            None if next
-                .download
-                .as_ref()
-                .is_some_and(|route| route.from_config) =>
-            {
-                next.download = None;
-            }
-            None => {}
-        }
+        next.follow(&self.file.lock(), None);
         if file.auto_update.is_some() || file.cron.is_some() {
             let default = AutoUpdate::default();
             let auto = AutoUpdate {
@@ -657,60 +717,60 @@ impl Sources {
     /// so readers of `stored` never wait on the state db.
     pub(crate) fn apply(&self, patch: Option<Patch>) -> Result<Effective, Error> {
         let _writer = self.writer.lock();
-        let stored = self.stored.lock().clone();
-        let current = effective(&stored);
         let explicit_cron = patch
             .as_ref()
             .and_then(|patch| patch.auto_update.as_ref())
             .is_some_and(|auto| auto.cron.is_some());
-        let next = match patch {
-            None => Stored::default(),
-            Some(patch) => {
-                let mut next = stored.clone();
-                for (list, patch) in next.urls.iter_mut().zip([patch.geosite, patch.geoip]) {
-                    if let Some(patch) = patch {
-                        *list = Some(StoredUrls {
-                            urls: patch.urls,
-                            from_config: false,
-                        });
-                    }
-                }
-                if let Some(auto) = patch.auto_update {
-                    let mut value = current.auto_update;
-                    value.enabled = auto.enabled.unwrap_or(value.enabled);
-                    if let Some(hours) = auto.interval_hours {
-                        value.schedule = Schedule::Interval(hours);
-                    }
-                    if let Some(cron) = auto.cron {
-                        value.schedule = Schedule::Cron(cron);
-                    }
-                    next.auto_update = Some(StoredAutoUpdate::new(value, false));
-                }
-                if let Some(route) = patch.download {
-                    next.download = Some(StoredRoute {
-                        route,
-                        from_config: false,
-                    });
-                }
-                if let Some(verify) = patch.verify_checksum {
-                    next.verify_checksum = Some(verify);
-                    next.verify_checksum_from_config = false;
-                }
-                next
-            }
+        let patched = |stored: &Stored| {
+            patch
+                .as_ref()
+                .map_or_else(Stored::default, |patch| patch.over(stored))
         };
+        let next = patched(&self.stored.lock());
         let auto = effective(&next).auto_update;
         if explicit_cron || auto.enabled {
             validate_schedule(&auto.schedule, SystemTime::now(), &chrono::Local)?;
         }
         self.write(&next)?;
+        let mut stored = self.stored.lock();
+        // A reload during the write changed `stored`; its `persist` waits for `writer`.
+        let next = patched(&stored);
         let schedule_changed = next.auto_update != stored.auto_update;
         let effective = effective(&next);
-        *self.stored.lock() = next;
+        *stored = next;
+        drop(stored);
         if schedule_changed {
             self.reschedule(SystemTime::now());
         }
         Ok(effective)
+    }
+
+    /// Takes the file's URLs and route that changed since the last reload, for
+    /// readers at once and for the state db on a blocking thread. Never waits on
+    /// the state db.
+    pub(crate) fn reload(self: &Arc<Self>, settings: &NativeApiConfig) {
+        let next = FileValues::from(settings);
+        let mut file = self.file.lock();
+        if *file == next {
+            return;
+        }
+        self.stored.lock().follow(&next, Some(&file));
+        *file = next;
+        drop(file);
+        let sources = Arc::clone(self);
+        tokio::task::spawn_blocking(move || sources.persist());
+    }
+
+    /// Writes `stored` as it is once earlier writes are done, so the last of
+    /// several reloads is what stays. Settings the state db cannot store are
+    /// kept in memory and logged.
+    fn persist(&self) {
+        let _writer = self.writer.lock();
+        let stored = self.stored.lock().clone();
+        if let Err(error) = self.write(&stored) {
+            crate::state::log_sql(&error);
+            tracing::warn!("reloaded geodata settings could not be stored; they apply from memory");
+        }
     }
 
     fn write(&self, stored: &Stored) -> rusqlite::Result<()> {

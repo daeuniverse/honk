@@ -330,6 +330,7 @@ impl UpstreamPool {
     }
 
     pub async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
+        honk_outbound::tls::invalidate_ech_cache();
         let reset = self
             .admission
             .acquire(false)

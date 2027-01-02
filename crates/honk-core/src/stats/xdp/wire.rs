@@ -56,6 +56,18 @@ impl Serialize for IngressEdges {
     }
 }
 
+macro_rules! worker_counters {
+    ($row:ident, $sample:expr) => {
+        fields! { $row;
+            epoll: numbers!($sample.epoll; sleep_aborted, service_retry_1ms, driver_due, driver_deadline_sub_ms,
+                driver_deadline_ms_or_more, pressure_1s, drain_deadline, idle_infinite,
+                timeout, wake_eventfd, fd_events, eintr),
+            direct_udp: $sample.direct_udp.map(|c| numbers!(c; send_batches, submitted_packets, gso_batches,
+                gso_packets, retry_1ms_eagain, retry_1ms_ebusy, retry_skipped)),
+        }
+    };
+}
+
 impl Serialize for WorkerEdges {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut row = s.serialize_map(None)?;
@@ -66,12 +78,21 @@ impl Serialize for WorkerEdges {
         fields! { row;
             ingress: self.ingress,
             tx: Fields([("control", control), ("bulk", bulk)]),
-            epoll: numbers!(self.epoll; sleep_aborted, service_retry_1ms, driver_due, driver_deadline_sub_ms,
-                driver_deadline_ms_or_more, pressure_1s, drain_deadline, idle_infinite,
-                timeout, wake_eventfd, fd_events, eintr),
-            direct_udp: self.direct_udp.map(|c| numbers!(c; send_batches, submitted_packets, gso_batches,
-                gso_packets, retry_1ms_eagain, retry_1ms_ebusy, retry_skipped)),
         }
+        worker_counters!(row, self);
+        row.end()
+    }
+}
+
+impl Serialize for crate::stats::read::TunQueue {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut row = s.serialize_map(None)?;
+        let backend = match self.backend {
+            Some(honk_io::BackendKind::IoUring) => "io_uring",
+            _ => "epoll",
+        };
+        fields! { row; queue_id: self.queue_id, udp_io_backend: backend }
+        worker_counters!(row, self);
         row.end()
     }
 }

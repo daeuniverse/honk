@@ -387,3 +387,38 @@ fn project_diagnostic_emits_static_field_and_omits_non_static() {
         crate::native_api::config::project_diagnostic(&indexed_diag, &[], &HashMap::new(), None);
     assert!(projected.get("field").is_none(), "{projected}");
 }
+
+#[test]
+fn ech_upstream_only_changes_live_dns_not_restart_requirements() {
+    let before = honk_config::parser::parse_dae_config(
+        "dns {\n upstream { default: 'tls://192.0.2.1' -> direct }\n}",
+    )
+    .unwrap();
+    let mut after = before.clone();
+    after.dns.ech_upstream = Some("default".into());
+    after.validate_detailed().unwrap();
+    let diff = crate::native_api::config::diff::compare(
+        &before,
+        &after,
+        &crate::native_api::secrets::ListenerSecrets::empty(),
+        &[],
+        "instance:1",
+        None,
+    );
+    assert_eq!(diff["dns"]["changed"], true);
+    assert_eq!(diff["changed"], true);
+    assert_eq!(diff["dns_upstreams"]["changed_count"], 0);
+    let files = crate::control::LogFiles {
+        effective: crate::resolved_log_file_path(&before, None),
+        cli_override: None,
+    };
+    assert!(
+        crate::control::reload::restart_required_fields(
+            &before,
+            &after,
+            &files,
+            &Default::default()
+        )
+        .is_empty()
+    );
+}

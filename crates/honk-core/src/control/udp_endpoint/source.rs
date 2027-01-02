@@ -1,3 +1,5 @@
+#[cfg(all(test, target_os = "linux"))]
+use super::source_shared_tests::ReceiptStep;
 mod burst;
 mod coalesce;
 pub(super) use coalesce::ReplyBurst;
@@ -7,12 +9,16 @@ mod preparation;
 mod reply;
 mod uplink_stall;
 pub(in crate::control) use honk_outbound::proxy::SharedSourceKey;
-pub(in crate::control) use preparation::SourcePreparation;
-#[cfg(all(test, feature = "rprx"))]
+pub(in crate::control) use preparation::{SourceCarrier, SourcePreparation};
+#[cfg(any(packet_datapath, all(test, feature = "rprx")))]
 pub(super) use reply::SourceReplyTarget;
+#[cfg(packet_datapath)]
+pub(super) use reply::{DeliveryRun, ReplyId};
 use reply::{SourceReplyDisposition, deliver_source_reply_batch};
 pub(in crate::control) use uplink_stall::UplinkStall;
 
+#[cfg(packet_datapath)]
+use super::driver::proxy_source::Inbox;
 use super::driver::{REPLY_IDLE_TIMEOUT, TRANSPORT_SEND_TIMEOUT};
 use super::*;
 use honk_outbound::PacketTransport;
@@ -203,21 +209,50 @@ impl SourceState {
     }
 }
 
+enum SourceTransport {
+    Tokio(Arc<dyn MultiTargetTransport>),
+    #[cfg(packet_datapath)]
+    Native(Inbox),
+    #[cfg(packet_datapath)]
+    Bridge(
+        Inbox,
+        Arc<dyn MultiTargetTransport>,
+        Arc<honk_outbound::proxy::BindingClock>,
+    ),
+}
+impl SourceTransport {
+    fn runs_tokio(&self) -> bool {
+        matches!(self, Self::Tokio(_))
+    }
+    fn packet(&self) -> Option<&dyn MultiTargetTransport> {
+        match self {
+            Self::Tokio(t) => Some(t.as_ref()),
+            #[cfg(packet_datapath)]
+            Self::Native(_) => None,
+            #[cfg(packet_datapath)]
+            Self::Bridge(_, t, _) => Some(t.as_ref()),
+        }
+    }
+}
+
 pub(super) struct SourceOwner {
+    reply_base: tokio::time::Instant,
+    reply_runtime: Option<tokio::runtime::Handle>,
     id: u64,
     scope: SourceScope,
-    transport: Arc<dyn MultiTargetTransport>,
+    transport: SourceTransport,
     packet_source: Option<SourceWork>,
     _runtime: Arc<NodeRuntime>,
     state: Mutex<SourceState>,
     ready: AtomicBool,
     retire_notify: Notify,
-    sent: AtomicBool,
+    pub(super) sent: AtomicBool,
     receive_started: AtomicBool,
+    valid_rx: AtomicBool,
     has_reply: AtomicBool,
     receive_slots: AtomicU8,
-    send_gate: tokio::sync::Mutex<()>,
-    next_view: AtomicU64,
+    pub(super) send_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(super) binding_seq: AtomicU64,
     receive_notify: Notify,
     next_alive_report_at: AtomicI64,
     pub(super) uplink_stall: UplinkStall,
@@ -236,6 +271,37 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
+    #[cfg(packet_datapath)]
+    fn native_peer(&self) -> bool {
+        self.inbox().is_some() && matches!(self.scope.reply, ReplyProjection::ActualPeer)
+    }
+    fn tokio(&self) -> &dyn MultiTargetTransport {
+        self.transport.packet().expect("Tokio source driver")
+    }
+    #[cfg(packet_datapath)]
+    pub(super) fn inbox(&self) -> Option<&Inbox> {
+        match &self.transport {
+            SourceTransport::Native(i) | SourceTransport::Bridge(i, ..) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn advance(&self) -> u64 {
+        #[cfg(packet_datapath)]
+        if let SourceTransport::Bridge(_, _, clock) = &self.transport {
+            let seq = clock.advance();
+            self.binding_seq.fetch_max(seq, Ordering::Release);
+            return seq;
+        }
+        self.binding_seq.fetch_add(1, Ordering::Release) + 1
+    }
+    fn wake(&self) {
+        #[cfg(packet_datapath)]
+        if let Some(i) = self.inbox() {
+            i.waker.wake_by_ref();
+        }
+    }
+
     pub(super) fn set_receive_slots(&self, slots: u8) {
         self.receive_slots.store(slots, Ordering::Relaxed);
     }
@@ -247,7 +313,11 @@ impl SourceOwner {
     fn observe_reuse(&self) {
         use honk_outbound::runtime::flow_observation::{self, FlowEvent, ResolutionLocation};
         if let Some(observer) = flow_observation::current()
-            && let Some(server_addr) = self.transport.reuse_attachment()
+            && let Some(server_addr) = (match &self.transport {
+                SourceTransport::Tokio(t) => t.reuse_attachment(),
+                #[cfg(packet_datapath)]
+                SourceTransport::Native(i) | SourceTransport::Bridge(i, ..) => Some(Some(i.peer)),
+            })
         {
             observer.publish(FlowEvent::TransportAttached {
                 server_addr,
@@ -272,7 +342,7 @@ impl SourceOwner {
     fn new(
         id: u64,
         scope: SourceScope,
-        transport: Arc<dyn MultiTargetTransport>,
+        transport: SourceTransport,
         runtime: Arc<NodeRuntime>,
         pool: &Arc<UdpEndpointPool>,
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
@@ -289,7 +359,8 @@ impl SourceOwner {
                     budget,
                     pool.live_cap.as_ref(),
                     size_of::<Self>()
-                        + 2 * size_of::<usize>()
+                        + 4 * size_of::<usize>()
+                        + size_of::<tokio::sync::Mutex<()>>()
                         + MAX_ACTIVE_TRACKERS * size_of::<(Arc<OutboundTracker>, usize)>()
                         + 2 * MAX_RETIRED_REPLY_PEERS * size_of::<SocketAddr>(),
                 )
@@ -298,6 +369,8 @@ impl SourceOwner {
             None => None,
         };
         Ok(Arc::new(Self {
+            reply_base: tokio::time::Instant::now(),
+            reply_runtime: tokio::runtime::Handle::try_current().ok(),
             id,
             scope,
             transport,
@@ -320,14 +393,15 @@ impl SourceOwner {
             retire_notify: Notify::new(),
             sent: AtomicBool::new(false),
             receive_started: AtomicBool::new(false),
+            valid_rx: AtomicBool::new(false),
             has_reply: AtomicBool::new(false),
             receive_slots: AtomicU8::new(1),
             receive_notify: Notify::new(),
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
             pool: Arc::downgrade(pool),
-            send_gate: tokio::sync::Mutex::new(()),
-            next_view: AtomicU64::new(1),
+            send_gate: Default::default(),
+            binding_seq: AtomicU64::new(0),
             alive_set,
             node_id,
             health_family,
@@ -345,7 +419,11 @@ impl SourceOwner {
     // Called outside the owner state lock and source map guards. Withdrawal
     // wakes the receiver, whose lease removes only this owner from the index.
     fn retire_if_drained(&self) -> bool {
-        if !self.transport.budget_exhausted() {
+        if !self
+            .transport
+            .packet()
+            .is_some_and(|t| t.budget_exhausted())
+        {
             return false;
         }
         if let Some(pool) = self.pool.upgrade() {
@@ -394,60 +472,40 @@ impl SourceOwner {
     }
 
     fn drop_attachment(&self) {
-        let retire = {
-            let mut state = self.state.lock();
-            debug_assert_ne!(state.attachments, 0);
-            state.attachments -= 1;
-            if state.retirement.is_none() && state.bindings == 0 && state.attachments == 0 {
-                state.retirement = Some(SourceRetirement::Neutral(ScoreOutcome::Cancelled));
-                true
-            } else {
-                false
-            }
-        };
-        if retire {
-            self.signal_retiring();
+        let mut state = self.state.lock();
+        debug_assert_ne!(state.attachments, 0);
+        state.attachments -= 1;
+        self.retire_if_unused(state);
+    }
+
+    fn retire_if_unused(&self, state: parking_lot::MutexGuard<'_, SourceState>) {
+        if state.bindings == 0 && state.attachments == 0 {
+            self.retire_locked(state, SourceRetirement::Neutral(ScoreOutcome::Cancelled));
         }
     }
 
-    fn release_binding(state: &mut SourceState, endpoint_permit: OwnedSemaphorePermit) -> bool {
-        debug_assert_ne!(state.bindings, 0);
-        state.bindings -= 1;
-        let retire = state.retirement.is_none() && state.bindings == 0 && state.attachments == 0;
-        if retire {
-            state.retirement = Some(SourceRetirement::Neutral(ScoreOutcome::Cancelled));
-        }
-        // Covers the source's descriptors while no view is bound, including a
-        // pending attachment that may still be cancelled: the next bound view
-        // brings its own permit.
-        if state.bindings == 0 {
-            state.retained_endpoint_permit = Some(endpoint_permit);
-        }
-        retire
+    pub(super) fn start_retiring(&self, retirement: SourceRetirement) -> bool {
+        self.retire_locked(self.state.lock(), retirement)
     }
 
-    fn signal_retiring(&self) {
+    fn retire_locked(
+        &self,
+        mut state: parking_lot::MutexGuard<'_, SourceState>,
+        retirement: SourceRetirement,
+    ) -> bool {
+        if state.retirement.is_some() {
+            return false;
+        }
+        state.retirement = Some(retirement);
+        // Fence send credit before the receiver wakes or the pool sweeps individual views.
         self.ready.store(false, Ordering::Release);
+        drop(state);
         self.retire_notify.notify_waiters();
+        self.wake();
+        true
     }
 
-    fn start_retiring(&self, retirement: SourceRetirement) -> bool {
-        let changed = {
-            let mut state = self.state.lock();
-            if state.retirement.is_some() {
-                false
-            } else {
-                state.retirement = Some(retirement);
-                true
-            }
-        };
-        if changed {
-            self.signal_retiring();
-        }
-        changed
-    }
-
-    fn is_ready(&self) -> bool {
+    pub(super) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
 
@@ -460,7 +518,7 @@ impl SourceOwner {
     pub(super) fn fail(&self, error: &io::Error) {
         if let Some(pool) = self.pool.upgrade() {
             let origin = match super::driver::transport_fault(
-                Some(self.transport.as_ref()),
+                self.transport.packet().map(|t| t as &dyn PacketTransport),
                 error,
                 self.has_reply.load(Ordering::Acquire),
             ) {
@@ -487,7 +545,7 @@ impl SourceOwner {
         // A simultaneous carrier fault must retain its original attribution.
         if !honk_outbound::proxy::is_source_drained(error) {
             let mut state = self.state.lock();
-            if !self.transport.is_interruption(error) {
+            if !self.tokio().is_interruption(error) {
                 state.intentional_sender = 0;
                 return false;
             }
@@ -501,7 +559,17 @@ impl SourceOwner {
         }
         true
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn reply_state_for_test(&self) -> (bool, i64) {
+        (
+            self.has_reply.load(Ordering::Acquire),
+            self.next_alive_report_at.load(Ordering::Acquire),
+        )
+    }
+
     fn note_reply(&self) {
+        #[cfg(test)]
+        RUN_EVENTS.with(|e| e[2].set(e[2].get() + 1));
         if self.has_reply.load(Ordering::Acquire) {
             return;
         }
@@ -512,56 +580,54 @@ impl SourceOwner {
     }
 
     fn report_available(&self, now: i64) {
-        // Only publication needs serialization against retirement and other receipts.
-        if self.has_reply.load(Ordering::Acquire)
-            && now < self.next_alive_report_at.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        let state = self.state.lock();
-        if state.retirement.is_some() {
-            return;
-        }
-        self.has_reply.store(true, Ordering::Release);
-        if now < self.next_alive_report_at.load(Ordering::Relaxed) {
-            return;
-        }
-        self.next_alive_report_at.store(
-            now + nanos_from_dur(TRAFFIC_ALIVE_REPORT_INTERVAL),
-            Ordering::Relaxed,
-        );
-        let evidence = self.evidence.as_deref();
-        let scoped = evidence.and_then(UdpTrafficEvidence::settle_reply);
-        // An accepted bare proof already resets the native health state.
-        // Later bare replies still use ordinary traffic accounting.
-        let ordinary = if scoped.is_none() && evidence.is_none_or(|evidence| !evidence.is_route()) {
-            self.alive_set.settle_available_traffic(
-                self.node_id,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                self.health_family,
-            )
-        } else {
-            None
-        };
-        // The state changes precede any retirement this notification may trigger.
-        drop(state);
-        if let Some(notifications) = scoped {
-            notifications.notify();
-        }
-        if let Some(notify) = ordinary {
+        if let Some(notify) = self.settle_available(now) {
             notify();
         }
     }
 
+    fn settle_available(&self, now: i64) -> Option<impl FnOnce() + '_> {
+        // A future deadline certifies a completed report, not just a reserved slot.
+        let due = &self.next_alive_report_at;
+        if now < due.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        ReceiptStep::WaitHealth.hit();
+        let state = self.state.lock();
+        if state.retirement.is_some() || now < due.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        ReceiptStep::Health.hit();
+        let notify = UdpTrafficEvidence::settle_reply(
+            self.evidence.as_deref(),
+            &self.alive_set,
+            self.node_id,
+            self.health_family,
+        );
+        self.has_reply.store(true, Ordering::Release);
+        due.store(
+            now + nanos_from_dur(TRAFFIC_ALIVE_REPORT_INTERVAL),
+            Ordering::Release,
+        );
+        // Observers may re-enter retirement. The caller publishes the view before notifying.
+        Some(notify)
+    }
+
     fn no_reply_origin(&self) -> FaultOrigin {
         self.transport
-            .quic_stall_episode()
+            .packet()
+            .and_then(|t| t.quic_stall_episode())
             .map_or(NO_REPLY_TIMEOUT, |ep| FaultOrigin::NodeFault {
                 episode: Some(ep),
             })
     }
 
-    fn idle_expired(&self) {
+    fn observed_reply(&self) -> bool {
+        self.valid_rx.load(Ordering::Acquire) || self.has_reply.load(Ordering::Acquire)
+    }
+
+    pub(super) fn idle_expired(&self) {
         if self.retire_if_drained() {
             return;
         }
@@ -570,8 +636,8 @@ impl SourceOwner {
                 || !self.sent.load(Ordering::Acquire)
             {
                 pool.retire_source_neutral(self, ScoreOutcome::Cancelled);
-            } else if self.has_reply.load(Ordering::Acquire) {
-                pool.retire_replied_source(self);
+            } else if self.observed_reply() {
+                pool.retire_source_neutral(self, ScoreOutcome::Timeout);
             } else {
                 pool.fail_source(self, self.no_reply_origin(), None);
             }
@@ -610,11 +676,11 @@ impl Drop for SourceAttachment {
 }
 
 pub(super) struct SourceEndpoint {
-    owner: Arc<SourceOwner>,
-    view: u64,
+    pub(super) owner: Arc<SourceOwner>,
+    view: AtomicU64,
     retired: AtomicBool,
-    target: SocketAddr,
-    target_domain: Option<Box<str>>,
+    pub(super) target: SocketAddr,
+    pub(super) target_domain: Option<Box<str>>,
     reply_socket: Arc<ReplySocket>,
     flow_tracker: Arc<OutboundTracker>,
     binding: Mutex<SourceEndpointBinding>,
@@ -627,6 +693,33 @@ struct SourceEndpointBinding {
 }
 
 impl SourceEndpoint {
+    pub(super) fn publish(&self) {
+        if self.id() != 0 {
+            return;
+        }
+        let seq = self.owner.advance();
+        self.view.store(seq, Ordering::Relaxed);
+    }
+    pub(super) fn id(&self) -> u64 {
+        self.view.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn reply_stamp(&self) -> u64 {
+        // Detached physical receipts can settle outside Tokio, even on another clock.
+        let _clock = self.owner.reply_runtime.as_ref().map(|rt| rt.enter());
+        let elapsed = self.owner.reply_base.elapsed();
+        u64::try_from(elapsed.as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    pub(super) fn reply_due(&self, stamp: u64, window: Duration) -> Option<tokio::time::Instant> {
+        self.owner
+            .reply_base
+            .checked_add(Duration::from_nanos(stamp - 1))?
+            .checked_add(window)
+    }
+
     pub(super) fn packet_source(&self) -> Option<&SourceWork> {
         self.owner.packet_source.as_ref()
     }
@@ -642,10 +735,15 @@ impl SourceEndpoint {
         reply_socket: Arc<ReplySocket>,
         flow_tracker: Arc<OutboundTracker>,
     ) -> Self {
-        let view = attachment.owner.next_view.fetch_add(1, Ordering::Relaxed);
+        let owner = &attachment.owner;
+        let id = if owner.transport.runs_tokio() {
+            owner.advance()
+        } else {
+            0
+        };
         Self {
-            owner: Arc::clone(&attachment.owner),
-            view,
+            owner: owner.clone(),
+            view: AtomicU64::new(id),
             retired: AtomicBool::new(false),
             target,
             target_domain: target_domain.map(Box::from),
@@ -680,7 +778,7 @@ impl SourceEndpoint {
 
     #[cfg(all(test, feature = "rprx"))]
     pub(super) fn mark_send_active_for_test(&self) {
-        self.owner.state.lock().active_sender = self.view;
+        self.owner.state.lock().active_sender = self.id();
     }
 
     pub(super) fn scope(&self) -> ScopeId {
@@ -719,15 +817,24 @@ impl SourceEndpoint {
             dead.store(true, Ordering::Release);
         }
         if let Some((permit, tracker)) = binding.endpoint_permit.take() {
-            state.mark_intentional_sender(self.view);
+            // An old undecoded tail cannot become foreign after this binding leaves.
+            self.owner.advance();
+            state.mark_intentional_sender(self.id());
             binding.retirement = state.retirement;
             state.untrack(&self.flow_tracker, tracker);
-            let retire = SourceOwner::release_binding(&mut state, permit);
-            drop(state);
-            if retire {
-                self.owner.signal_retiring();
+            debug_assert_ne!(state.bindings, 0);
+            state.bindings -= 1;
+            // Keep the last slot until another view binds or the receiver exits.
+            if state.bindings == 0 {
+                state.retained_endpoint_permit = Some(permit);
             }
+            self.owner.retire_if_unused(state);
         }
+        self.owner.wake();
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire) || !self.owner.is_ready()
     }
 
     pub(super) fn reply_admitted(&self, owner_id: u64) -> bool {
@@ -746,13 +853,13 @@ impl SourceEndpoint {
     }
 
     pub(super) fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
-        self.owner.transport.atomic_datagrams()
+        self.owner.transport.packet()?.atomic_datagrams()
     }
     pub(super) async fn lock_sender(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.owner.send_gate.lock().await
     }
 
-    fn note_sent(&self) {
+    pub(super) fn note_sent(&self) {
         let binding = self.binding.lock();
         if matches!(binding.endpoint_permit, Some((_, BindingTracker::Tracked))) {
             self.owner.state.lock().note_sender(&self.flow_tracker);
@@ -771,7 +878,7 @@ impl SourceEndpoint {
         attempt: &mut Option<QuicSendAttempt<'a>>,
     ) -> io::Result<Option<Instant>> {
         let first_send = endpoint.evidence.as_deref().filter(|_| confirmed);
-        let reusable = self.owner.transport.send_usable().await;
+        let reusable = self.owner.tokio().send_usable().await;
         if !reusable && self.owner.retire_if_drained() {
             return Err(honk_outbound::proxy::source_drained());
         }
@@ -789,7 +896,7 @@ impl SourceEndpoint {
                     "UDP source retired before send",
                 ));
             }
-            if self.owner.transport.rejects_empty_first_datagram()
+            if self.owner.tokio().rejects_empty_first_datagram()
                 && !self.owner.sent.load(Ordering::Acquire)
                 && data.is_empty()
             {
@@ -801,28 +908,24 @@ impl SourceEndpoint {
             if reusable {
                 state.intentional_sender = 0;
             }
-            state.active_sender = self.view;
+            state.active_sender = self.id();
             ActiveSourceSend {
                 owner: &self.owner,
-                view: self.view,
+                view: self.id(),
                 clear_intent: false,
             }
         };
         // A fragmented head may already own the batch attempt's ACK baseline.
-        attempt.get_or_insert_with(|| QuicSendAttempt::new(self.packet_transport()));
+        attempt.get_or_insert_with(|| QuicSendAttempt::new(self.owner.tokio()));
         let started_at = endpoint.record_send_start().then(Instant::now);
         self.owner.begin_receive();
-        let current = || {
-            !self.retired.load(Ordering::Acquire)
-                && self.owner.is_ready()
-                && first_send.is_some_and(UdpTrafficEvidence::current)
-        };
+        let current = || !self.retired() && first_send.is_some_and(UdpTrafficEvidence::current);
         let current = first_send
             .filter(|evidence| evidence.is_route())
             .map(|_| &current as &(dyn Fn() -> bool + Send + Sync));
         let result = if let Some(current) = current {
             self.owner
-                .transport
+                .tokio()
                 .send_to_checked(
                     self.target,
                     self.target_domain.as_deref(),
@@ -833,7 +936,7 @@ impl SourceEndpoint {
                 .await
         } else {
             self.owner
-                .transport
+                .tokio()
                 .send_to(
                     self.target,
                     self.target_domain.as_deref(),
@@ -860,11 +963,14 @@ impl SourceEndpoint {
                 return Duration::from_nanos(timeout);
             }
         }
-        self.packet_transport().send_timeout()
+        self.owner
+            .transport
+            .packet()
+            .map_or(TRANSPORT_SEND_TIMEOUT, |t| t.send_timeout())
     }
 
-    pub(super) fn packet_transport(&self) -> &dyn PacketTransport {
-        self.owner.transport.as_ref()
+    pub(super) fn packet_transport(&self) -> Option<&dyn PacketTransport> {
+        Some(self.owner.transport.packet()?)
     }
 
     pub(super) fn fail(&self, error: &io::Error) {
@@ -884,12 +990,12 @@ impl SourceEndpoint {
             return;
         };
         let origin = owner.no_reply_origin();
-        let mut state = owner.state.lock();
+        let state = owner.state.lock();
         // Only a still-bound last bare view can expire its unanswered carrier.
         if state.retirement.is_some()
             || !packet_binding_active(owner.packet_source.as_ref())
             || !owner.sent.load(Ordering::Acquire)
-            || owner.has_reply.load(Ordering::Acquire)
+            || owner.observed_reply()
             || (pool.bare_idle.is_some()
                 && (self.retired.load(Ordering::Acquire)
                     || state.bindings != 1
@@ -897,13 +1003,11 @@ impl SourceEndpoint {
         {
             return;
         }
-        state.retirement = Some(SourceRetirement::Failure(
-            origin.to_score_outcome(),
-            DialFailureScope::Unattributed,
-        ));
-        drop(state);
-        owner.signal_retiring();
-        pool.finish_source_failure(owner, origin, None);
+        let reason =
+            SourceRetirement::Failure(origin.to_score_outcome(), DialFailureScope::Unattributed);
+        if owner.retire_locked(state, reason) {
+            pool.finish_source_failure(owner, origin, None);
+        }
     }
 }
 
@@ -931,9 +1035,9 @@ impl Drop for SourceEndpoint {
     }
 }
 
-struct SourceReplyLease {
-    pool: Arc<UdpEndpointPool>,
-    owner: Arc<SourceOwner>,
+pub(super) struct SourceReplyLease {
+    pub(super) pool: Arc<UdpEndpointPool>,
+    pub(super) owner: Arc<SourceOwner>,
 }
 
 impl Drop for SourceReplyLease {
@@ -943,6 +1047,10 @@ impl Drop for SourceReplyLease {
         match self.pool.sources.entry(self.owner.scope.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().id == self.owner.id => {
                 entry.remove();
+                #[cfg(packet_datapath)]
+                if self.owner.native_peer() {
+                    self.pool.native_peers.fetch_sub(1, Ordering::Release);
+                }
             }
             _ => {}
         }
@@ -965,6 +1073,7 @@ fn packet_source_id(source: Option<&SourceWork>) -> Option<[u8; 16]> {
 }
 
 async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>) {
+    // Rejected task admission still holds the vacant shard; only a running receiver can remove it.
     let lease = SourceReplyLease { pool, owner };
     run_while_bound(
         lease.owner.packet_source.as_ref(),
@@ -1012,7 +1121,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         let received = 'read: {
             let mut read = std::pin::pin!(
                 owner
-                    .transport
+                    .tokio()
                     .receive(honk_outbound::proxy::PacketSlots::Batch(slots.buffers()))
             );
             if burst.pending() {
@@ -1034,7 +1143,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                     biased;
                     _ = retired.as_mut() => return,
                     result = std::future::poll_fn(|cx| read.as_mut().poll_recv_batch(cx)) => break result.map(|(n, _)| n),
-                    ready = pipe.wait_ready(), if pipe.has_pending() => { pipe.settle(ready); }
+                    ready = pipe.wait_ready(), if pipe.pending_endpoint().is_some() => { pipe.settle(ready); }
                     // Bare views own independent deadlines. The last binding retires the carrier.
                     _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), pipe.last_reply + REPLY_IDLE_TIMEOUT), if pool.bare_idle.is_none() => {
                         pipe.flush_all().await;
@@ -1049,6 +1158,8 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         };
         let result = match received {
             Ok(n) if (1..=width).contains(&n) => {
+                #[cfg(all(test, target_os = "linux"))]
+                ReceiptStep::Decoded(n).hit();
                 let burst_candidate = n > 1 && slots.full_tier();
                 receive::deliver(
                     pool,
@@ -1065,13 +1176,11 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         };
         match result {
             Ok(n) => {
-                if let Some(funded) = slots.after_receive(
-                    pool,
-                    owner.transport.as_ref(),
-                    n,
-                    pool.bare_idle.is_some(),
-                    || owner.transport.receive_backlog(),
-                ) {
+                if let Some(funded) =
+                    slots.after_receive(pool, owner.tokio(), n, pool.bare_idle.is_some(), || {
+                        owner.tokio().receive_backlog()
+                    })
+                {
                     owner.set_receive_slots(funded);
                 }
             }
@@ -1168,19 +1277,41 @@ impl UdpEndpointPool {
                     anyhow::Error::new(honk_outbound::proxy::PacketRejection::Capacity)
                 })?;
             let prepared = {
-                let operation = std::pin::pin!(registry.prepare_shared_source(
-                    Arc::clone(&runtime),
-                    target,
-                    target_domain,
-                    connect_timeout,
-                    speculative,
-                    honk_outbound::proxy::SharedSourceContext {
-                        domain_id: domain.as_u64(),
-                        client: scope.client,
-                        reply_destination,
-                        packet_source: packet_source_id(packet_source.as_ref()),
+                let operation = std::pin::pin!(async {
+                    #[cfg(packet_datapath)]
+                    if self.foreign_replies.packet_only()
+                        && packet_source
+                            .as_ref()
+                            .is_some_and(|p| p.tun_udp_queue(scope.client).is_some())
+                        && let Some(socket) = registry
+                            .prepare_native_shared_source(
+                                generation.clone(),
+                                &runtime,
+                                target,
+                                target_domain,
+                                connect_timeout,
+                            )
+                            .await?
+                    {
+                        return Ok::<_, anyhow::Error>(SourceCarrier::Native(socket));
                     }
-                ));
+                    registry
+                        .prepare_shared_source(
+                            Arc::clone(&runtime),
+                            target,
+                            target_domain,
+                            connect_timeout,
+                            speculative,
+                            honk_outbound::proxy::SharedSourceContext {
+                                domain_id: domain.as_u64(),
+                                client: scope.client,
+                                reply_destination,
+                                packet_source: packet_source_id(packet_source.as_ref()),
+                            },
+                        )
+                        .await
+                        .map(SourceCarrier::Tokio)
+                });
                 generation
                     .scope_dials(runtime.scope_tasks(runtime.transport_quality().scope(operation)))
                     .await?
@@ -1219,10 +1350,6 @@ impl UdpEndpointPool {
         for owner in stale {
             self.retire_source_neutral(&owner, ScoreOutcome::Cancelled);
         }
-    }
-
-    fn retire_replied_source(&self, owner: &SourceOwner) {
-        self.retire_source_neutral(owner, ScoreOutcome::Timeout);
     }
 
     fn retire_interrupted_source(&self, owner: &SourceOwner) {
