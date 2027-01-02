@@ -54,7 +54,7 @@ struct Bio<S> {
     blocked: Option<ErrorCode>,
 }
 
-pub(crate) fn tcp_io(mut op: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+pub(crate) fn tcp_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match op() {
             Err(e) if bare_transient(&e) && e.kind() == ErrorKind::Interrupted => continue,
@@ -237,7 +237,7 @@ enum Close {
 #[derive(Debug)]
 pub struct TlsStream<S> {
     inner: SslStream<Bio<S>>,
-    pub(super) pending_write: Option<usize>,
+    pub(crate) pending_write: Option<usize>,
     fatal: bool,
     close: Close,
 }

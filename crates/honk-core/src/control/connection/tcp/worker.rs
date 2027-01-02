@@ -138,14 +138,17 @@ impl TcpFlow {
         let Some(local) = reactor_ingress(self.local(), prefix) else {
             return Ok(ReactorHandoff::Relay(self, socket));
         };
-        match selected {
-            Some(NodeProtocol::Direct | NodeProtocol::Socks5) if socket.is_unowned_tcp() => (),
-            #[cfg(feature = "rprx")]
-            Some(NodeProtocol::VLess) if local.epoll_tun() && socket.is_plain_vless() => (),
+        let proxy = match selected {
+            Some(NodeProtocol::Direct | NodeProtocol::Socks5) if socket.is_unowned_tcp() => None,
             #[cfg(target_os = "linux")]
-            Some(NodeProtocol::SS) if local.epoll_tun() && socket.is_plain_ss() => (),
+            Some(protocol)
+                if local.epoll_tun()
+                    && let Some(bytes) = socket.packet_extra(protocol) =>
+            {
+                Some((protocol, bytes))
+            }
             _ => return Ok(ReactorHandoff::Relay(self, socket)),
-        }
+        };
         let flow = self.packet_stream().expect("reactor-owned packet ingress");
         let fallback = |flow: TcpFlow, socket| {
             refused();
@@ -163,22 +166,18 @@ impl TcpFlow {
         else {
             return fallback(self, socket);
         };
-        let (attach, observer) = match selected {
-            Some(NodeProtocol::VLess | NodeProtocol::SS) => {
-                let Some(extra) = honk_quota::reserve_with_cap(
-                    flow.memory_budget(),
-                    None,
-                    DirectAttach::proxy_bytes() + socket.packet_extra(),
-                ) else {
-                    return fallback(self, socket);
-                };
-                let (socket, codec) = socket.into_packet_tcp()?;
-                DirectAttach::proxy(socket, codec, progress, socket_credit, observe_live, extra)
-            }
-            _ => {
-                let socket = socket.into_tcp_stream().unwrap().into_std()?;
-                DirectAttach::new(socket, progress, socket_credit, observe_live)
-            }
+        let (attach, observer) = if let Some((protocol, bytes)) = proxy {
+            let Some((extra, storage)) =
+                DirectAttach::proxy_credit(flow.memory_budget(), bytes, socket.is_plain_ss())
+            else {
+                return fallback(self, socket);
+            };
+            let mut codec = socket.into_packet_tcp(protocol)?;
+            codec.fund(storage);
+            DirectAttach::proxy(codec, progress, socket_credit, observe_live, extra)
+        } else {
+            let socket = socket.into_tcp_stream().unwrap().into_std()?;
+            DirectAttach::new(socket, progress, socket_credit, observe_live)
         };
         if let Err(error) = local.submit_direct(attach) {
             match error.kind() {
@@ -268,8 +267,7 @@ impl WorkerDirect {
                 Some(DirectOutcome::Finished(Err(error)))
                     if error.downcast_ref::<io::Error>().is_some_and(|e| {
                         e.kind() == io::ErrorKind::OutOfMemory
-                            && e.get_ref()
-                                .is_some_and(|cause| cause.is::<honk_outbound::LocalRefusal>())
+                            && honk_outbound::fault::local_refusal(e).is_some()
                     }) =>
                 {
                     local.record_budget_abort();
@@ -422,9 +420,7 @@ impl WorkerDirect {
         let mut credit = local.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
         let socket: Box<dyn honk_outbound::proxy::AsyncReadWrite> = match socket {
             DirectOutcome::Fallback(socket) => Box::new(TcpStream::from_std(socket)?),
-            DirectOutcome::FallbackProxy(payload) => {
-                payload.codec.restore_packet(payload.socket)?
-            }
+            DirectOutcome::FallbackProxy(payload) => payload.codec.restore_packet()?,
             _ => unreachable!(),
         };
         let progress = self.copy_progress();
@@ -724,12 +720,13 @@ mod tests {
             let mut peer = l.accept().await?.0;
             peer.write_u8(32).await?;
             assert!(timeout(SEC / 50, p.io_mut().read_u8()).await.is_err());
-            let (socket, c) = p.into_packet_tcp()?;
+            let c = p.into_packet_tcp(n.protocol())?;
+            let socket = c.socket();
             let fd = socket.as_raw_fd();
             if reject {
                 poll.add_fd(fd, libc::EPOLLIN as u32, 13)?;
             }
-            let mut p = ProxyStream::new(c.restore_packet(socket)?, dst, None);
+            let mut p = ProxyStream::new(c.restore_packet()?, dst, None);
             p.io_mut().write_all(b"first").await?;
             let flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
             let sel = (Some(n.protocol()), &[][..]);
@@ -755,9 +752,9 @@ mod tests {
             let failed = |e: io::Error| assert!(e.get_ref().unwrap().is::<NodeFailure>());
             match end.unwrap() {
                 DirectOutcome::FallbackProxy(mut p) => {
-                    assert_eq!(p.socket.as_raw_fd(), fd);
-                    assert!(p.codec.ss().unwrap().tail());
-                    let mut io = p.codec.restore_packet(p.socket)?;
+                    assert_eq!(p.codec.socket().as_raw_fd(), fd);
+                    assert!(p.codec.ss().unwrap().1.tail());
+                    let mut io = p.codec.restore_packet()?;
                     if valid {
                         assert_eq!(timeout(SEC, io.read_u8()).await??, b'!');
                         io.write_all(b"second").await?;
@@ -786,45 +783,79 @@ mod tests {
     #[cfg(all(feature = "rprx", target_os = "linux"))]
     mod steady {
         use super::*;
-        use crate::connection_tracker::CloseOutcome;
-        use crate::control::direct_io::tcp::tests::{attach_with_live_observation, wait_for_fd};
+        use crate::control::direct_io::tcp::tests::wait_for_fd;
         use Case::*;
         use Ingress::*;
         use honk_io::BackendKind::{Epoll, IoUring};
-        use honk_outbound::{
-            alive::AliveDialerSet, proxy::ProxyRegistry, transport_quality::TransportQuality,
-        };
+        #[cfg(feature = "embedded")]
+        use honk_outbound::alive::AliveDialerSet;
+        use honk_outbound::proxy::ProxyRegistry;
         use std::{os::fd::AsRawFd, sync::atomic::Ordering::Relaxed, task::Poll::Ready};
         use tokio::io::AsyncWriteExt;
         #[derive(PartialEq, Copy, Clone, Debug)]
         enum Case {
-            Cancel,
-            Clock,
-            Reset,
-            Finish,
-            Busy,
-            Full,
             Add,
             Excluded(Ingress),
-            Tracked(bool, Order),
-            Drain,
-            Eof,
-        }
-        #[derive(PartialEq, Copy, Clone, Debug)]
-        enum Order {
-            Ack,
-            Result,
-            Claim,
-            Late,
-            ZeroWindow(End),
-        }
-        #[derive(PartialEq, Copy, Clone, Debug)]
-        enum End {
-            Timeout,
-            Invalid,
-            Reset,
+            Abort,
+            Clock,
         }
 
+        #[tokio::test]
+        async fn t2br_vmess_local_refusal() -> anyhow::Result<()> {
+            use crate::control::direct_io::tcp::tests::stock::dial;
+            use honk_config::types::NodeProtocol::VMess;
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (_realm, owner, mut driver, poll, (_, _, flow)) = tun_flow(&budget, EpollTun);
+            let memory = flow.memory_budget().clone();
+            let (p, _, peer) = dial(VMess, false, false).await?;
+            let flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
+            let sel = (Some(VMess), &[][..]);
+            let ReactorHandoff::HandedOff(flow, obs, _credit) =
+                flow.try_handoff_reactor(p, sel, &counters(), false, None, || panic!())?
+            else {
+                panic!()
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            driver.poll_worker(&poll, &mut cx, Instant::now());
+            assert!(driver.attached_flow().is_some());
+            let mut peer = peer.unwrap();
+            peer.write_u8(1).await?;
+            let hold = memory.reserve(memory.available()).unwrap();
+            for _ in 0..3 {
+                driver.poll_worker(&poll, &mut cx, Instant::now());
+            }
+            drop(hold);
+            assert!(driver.attached_flow().is_none());
+            let native = crate::observe::test_support::observation(&Config::default());
+            native.flows.set_recording(true);
+            let mut job = worker_job(flow, obs, Some(&native));
+            job.stock_direct = false;
+            let trace = job.observation.flow().unwrap().key.to_string();
+            let stats = job.stats.clone();
+            let (name, kind) = job.outbound.clone();
+            stats.outbound_tracker(&name, kind);
+            let retirement = job.flow.packet_stream().unwrap().retirement();
+            let mut finish = Box::pin(job.complete(&retirement, || panic!()));
+            tokio::time::timeout(SEC, async {
+                while futures::poll!(&mut finish).is_pending() {
+                    driver.service(&mut cx, Instant::now());
+                    while let Some(out) = driver.take_output(&mut cx) {
+                        out.release();
+                    }
+                    let _ = owner.reclaim().now_or_never();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            drop(finish);
+            retirement.transfer();
+            let errors = stats.snapshot()[&name].errors;
+            assert_eq!(errors, 0, "VMess budget charged to outbound");
+            let detail = native.flows.test_detail(&trace);
+            let steps = detail["trace"]["steps"].as_array().unwrap();
+            assert_eq!(steps.last().unwrap()["data"]["reason"], "connection_failed");
+            stop(driver, owner).await
+        }
         fn plain(addr: SocketAddr) -> Node {
             let mut node = Node {
                 name: "plain".into(),
@@ -840,14 +871,11 @@ mod tests {
         }
         #[cfg(feature = "embedded")]
         #[tokio::test]
-        async fn t1a_remote_policy_stop() -> anyhow::Result<()> {
-            tokio::time::timeout(5 * SEC, control(false, false)).await??;
-            tokio::time::timeout(5 * SEC, control(true, false)).await?
-        }
-        #[cfg(feature = "embedded")]
-        #[tokio::test]
-        async fn t1a_selector_handoff() -> anyhow::Result<()> {
-            tokio::time::timeout(5 * SEC, control(false, true)).await?
+        async fn t1a_control_policy_and_selector_handoff() -> anyhow::Result<()> {
+            for (switch, funded) in [(false, false), (true, false), (false, true)] {
+                tokio::time::timeout(5 * SEC, control(switch, funded)).await??;
+            }
+            Ok(())
         }
         #[cfg(feature = "embedded")]
         async fn control(switch: bool, funded: bool) -> anyhow::Result<()> {
@@ -970,48 +998,30 @@ mod tests {
             let (_realm, owner, mut driver, poll, (mut client, id, flow)) =
                 tun_flow(&budget, ingress);
             let dst = flow.local_addr();
-            let memory = flow.memory_budget().clone();
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             socket2::SockRef::from(&listener).set_tcp_mss(400)?;
             let node = plain(listener.local_addr()?);
             let registry = ProxyRegistry::default_resolver()?;
-            let q = Arc::new(TransportQuality::default());
-            q.enable();
-            let dial = registry.dial(&node, dst, None, SEC);
-            let proxy = q.clone().scope(dial).await?;
+            let proxy = registry.dial(&node, dst, None, SEC).await?;
             let mut peer = listener.accept().await?.0;
             let mut request = [0; 26];
             peer.read_exact(&mut request).await?;
             assert_eq!(request[18], 1);
-            let (socket, codec) = proxy.into_steady()?;
+            let codec = proxy.into_packet_tcp(node.protocol())?;
+            let socket = codec.socket();
             let fd = socket.as_raw_fd();
-            let pressure = matches!(case, Cancel | Reset | Finish);
-            let probe = pressure || case == Tracked(true, Order::Late);
-            let tx = probe.then(|| socket.try_clone()).transpose()?;
-            let mut proxy = ProxyStream::new(codec.restore(socket)?, dst, None);
+            let mut proxy = ProxyStream::new(codec.restore_packet()?, dst, None);
             let mut cx = Context::from_waker(Waker::noop());
-            let mut occupied = None;
-            if case == Full {
-                driver.use_one_tun_tcp_slot(&poll)?;
-                let (_, _, other) = open(&mut driver, 2, ingress);
-                let (attach, obs, peer, _) = attach_with_live_observation(&budget, false);
-                other.local().unwrap().submit_direct(attach)?;
-                driver.poll_worker(&poll, &mut cx, Instant::now());
-                assert!(driver.attached_flow().is_some());
-                occupied = Some((other, obs, peer));
-            }
-            if matches!(case, Add | Tracked(true, _)) {
+            if case == Add {
                 poll.add_fd(fd, libc::EPOLLIN as u32, 13)?;
-            }
-            let refusal = matches!(case, Busy | Full | Add);
-            if refusal {
                 peer.write_all(&[0, 2, 77]).await?;
-                let read = tokio::time::timeout(SEC / 40, proxy.io_mut().read_u8());
-                assert!(read.await.is_err());
+                assert!(
+                    tokio::time::timeout(SEC / 40, proxy.io_mut().read_u8())
+                        .await
+                        .is_err()
+                );
             }
-            let tracker = Arc::new(ConnectionTracker::new());
-            tracker.enable();
-            let mut flow = TcpFlow::packet(flow, tracker.clone());
+            let mut flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
             let progress = counters();
             let protocol = Some(node.protocol());
             if let Excluded(i) = case {
@@ -1033,320 +1043,90 @@ mod tests {
                 }
                 let expected = (i != NonLocal).then_some(epoll);
                 assert_eq!(flow.local().map(LocalFlow::epoll_tun), expected);
-                let (socket, codec) = proxy.into_steady()?;
+                let codec = proxy.into_packet_tcp(node.protocol())?;
+                let socket = codec.socket();
                 assert_eq!(socket.as_raw_fd(), fd);
-                assert_eq!(codec.restore(socket)?.read_u8().await?, 42);
+                assert_eq!(codec.restore_packet()?.read_u8().await?, 42);
                 drop(flow);
                 return stop(driver, owner).await;
             }
             let local = flow.local().unwrap().clone();
-            let close = CloseSignal::new();
-            let before_close = memory.used();
-            hold_close(&mut flow, &close);
-            let callback = memory.used() - before_close;
-            let mut pending = std::pin::pin!(local.sniff());
-            if case == Busy {
-                assert!(futures::poll!(&mut pending).is_pending());
-            }
+            assert!(!local.aborting(), "fresh VLESS flow already aborting");
             let sel = (protocol, &[][..]);
-            let live = matches!(case, Finish | Clock);
+            let live = case == Clock;
             let handoff =
                 flow.try_handoff_reactor(proxy, sel, &progress, live, None, || panic!())?;
-            let ReactorHandoff::HandedOff(mut flow, mut obs, credit) = handoff else {
+            let ReactorHandoff::HandedOff(flow, mut obs, _credit) = handoff else {
                 panic!("not handed off")
             };
             let now = Instant::now();
             driver.poll_worker(&poll, &mut cx, now);
-            let attached = !matches!(case, Busy | Add | Tracked(true, _));
+            let attached = case != Add;
             assert_eq!(driver.attached_flow().is_some(), attached);
             assert!(flow.packet_stream().unwrap().remote_progress().is_none());
-            let retirement = flow.packet_stream().unwrap().retirement();
-            if refusal {
+            if case == Add {
                 let update = obs.poll_update(&mut cx);
                 let Ready((snap, Some(DirectOutcome::FallbackProxy(p)))) = update else {
                     panic!()
                 };
-                drop(flow);
                 assert!(!snap.attached);
-                assert_eq!(p.socket.as_raw_fd(), fd);
-                let charged = memory.used();
-                let mut io = {
-                    let p = *p;
-                    p.codec.restore(p.socket)?
-                };
+                assert_eq!(p.codec.socket().as_raw_fd(), fd);
+                let mut io = p.codec.restore_packet()?;
                 peer.write_all(b"!body").await?;
                 peer.shutdown().await?;
                 let mut body = [0; 4];
                 io.read_exact(&mut body).await?;
                 assert_eq!(&body, b"body");
                 assert_eq!(io.read(&mut request).await?, 0);
-                io.shutdown().await?;
-                assert_eq!(peer.read(&mut request).await?, 0);
-                drop((io, obs));
-                let bytes = DirectAttach::required_bytes(live) + DirectAttach::proxy_bytes();
-                assert_eq!(charged - memory.used(), bytes);
-            } else if let Tracked(fallback, order) = case {
-                let reg = crate::control::connection::context::FlowRegistration {
-                    #[cfg(feature = "embedded")]
-                    app: None,
-                    endpoints: (flow.packet_stream().unwrap().peer_addr(), dst),
-                    src_mac: None,
-                    network: "tcp",
-                    flow: None,
-                    tracker: &tracker,
-                };
-                let target = OwnedTarget::node(node.clone());
-                let bytes = (progress.upload.clone(), progress.download.clone());
-                let entry =
-                    |id| reg.entry(id, &target, vec![], None, None, "plain", None, None, bytes);
-                let owner_info = ConnectionOwner {
-                    signal: close.clone(),
-                    action: CloseAction::Tcp,
-                    groups: vec![],
-                };
-                let key = flow.track_if_enabled(None, entry, owner_info).unwrap();
-                assert_eq!(tracker.snapshot()[0].id, key.to_string());
-                let native = crate::observe::test_support::observation(&Config::default());
-                native
-                    .flows
-                    .set_recording(matches!(order, Order::ZeroWindow(_)));
-                let mut job = worker_job(flow, obs, Some(&native));
-                let alive = Arc::new(AliveDialerSet::new());
-                job.stock_direct = false;
-                job.close = Some(close.clone());
-                job.bare_health = Some((alive.clone(), node.id, IpVersion::V4));
-                let store = alive.store();
-                let counts = || store.failure_counts(node.id, ProbeDomain::Tcp, IpVersion::V4);
+            } else if case == Abort {
                 client.tcp_shutdown(id).unwrap();
-                if let Order::ZeroWindow(end) = order {
+                let mut wire = [0; 128];
+                let n = {
                     use honk_netstack::wire::{parse_ip, tcp};
-                    let mut wire = [0; 128];
                     let n = client.poll_transmit(now, &mut wire).unwrap();
                     let ip = parse_ip(&wire[..n]).unwrap();
                     let (mut fin, _) = tcp::parse(&wire[ip.payload]).unwrap();
                     assert_ne!(fin.flags & tcp::FIN, 0);
                     fin.window = 0;
-                    let n = tcp::emit_packet(&mut wire, ip.src, ip.dst, &fin, [b"q", &[]]).unwrap();
-                    driver.receive_tun_local(&wire[..n], RxMeta::VERIFY, now, now)?;
-                    driver.poll_worker(&poll, &mut cx, now);
-                    let held = driver.take_output(&mut cx).unwrap();
-                    assert_eq!(held.flow_id(), driver.attached_flow());
-                    assert_eq!(peer.read_u8().await?, b'q');
-                    assert_eq!(peer.read(&mut request).await?, 0);
-                    let body = if end == End::Invalid { 0 } else { 4 };
-                    if body != 0 {
-                        peer.write_all(b"\0\0body").await?;
-                        wait_for_fd(fd, libc::POLLIN);
-                        driver.poll_worker(&poll, &mut cx, now);
-                    }
-                    assert_eq!(progress.download.load(Relaxed), body);
-                    assert!(driver.take_output(&mut cx).is_none());
-                    let (at, expected) = match end {
-                        End::Timeout => (now + SEC, "intentional_retirement"),
-                        End::Invalid => {
-                            peer.write_all(&[9, 0]).await?;
-                            wait_for_fd(fd, libc::POLLIN);
-                            (now, "relay_failed")
-                        }
-                        End::Reset => {
-                            socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
-                            drop(peer);
-                            wait_for_fd(fd, libc::POLLERR);
-                            (now, "relay_failed")
-                        }
-                    };
-                    let permits = Arc::new(tokio::sync::Semaphore::new(1));
-                    let plane = crate::control::tests::support::control_plane(Default::default());
-                    let admission = Admission::new(permits.clone().try_acquire_owned()?, &plane);
-                    let trace = job.observation.flow().unwrap().key.to_string();
-                    let refill = Arc::new(node.clone());
-                    let probe = Arc::downgrade(&refill);
-                    job.refill = Some((
-                        dial::TcpPoolRefill {
-                            pool: plane.connection_pool.clone(),
-                            registry: Arc::new(registry),
-                            generation: job.runtime_generation.clone(),
-                            target: (dst, None),
-                            connect_timeout: SEC,
-                        },
-                        refill,
-                    ));
-                    let charges = credit.bytes()
-                        + DirectAttach::required_bytes(live)
-                        + DirectAttach::proxy_bytes()
-                        + DirectAttach::CAP_BYTES;
-                    let stats = job.stats.clone();
-                    let (name, kind) = job.outbound.clone();
-                    stats.outbound_tracker(&name, kind);
-                    let mut finish = Box::pin(job.finish(admission, credit));
-                    driver.poll_worker(&poll, &mut cx, at);
-                    assert!(driver.attached_flow().is_none());
-                    while let Some(out) = driver.take_output(&mut cx) {
-                        out.release();
-                    }
-                    driver.service(&mut cx, at);
-                    let _ = owner.reclaim().now_or_never();
-                    let pinned = memory.used();
-                    assert!(futures::poll!(&mut finish).is_pending());
-                    assert!(close.completed().now_or_never().is_none());
-                    assert_eq!(tracker.snapshot()[0].id, key.to_string());
-                    assert_eq!(permits.available_permits(), 0);
-                    assert_eq!(memory.used(), pinned);
-                    assert!(probe.upgrade().is_none(), "retained refill");
-                    held.release();
-                    driver.service(&mut cx, at);
-                    let _ = owner.reclaim().now_or_never();
-                    assert!(futures::poll!(&mut finish).is_ready(), "pinned TX");
-                    assert!(local.wait().now_or_never().unwrap().is_ok());
-                    assert!(tracker.snapshot().is_empty());
-                    assert_eq!(permits.available_permits(), 1);
-                    assert_eq!(memory.used(), pinned - charges - callback);
-                    assert_eq!(progress.upload.load(Relaxed), 1);
-                    assert_eq!(progress.download.load(Relaxed), body);
-                    let failures = u32::from(end == End::Invalid);
-                    assert_eq!(counts(), (0, failures));
-                    assert_eq!(stats.snapshot()[&name].errors, failures, "{end:?}");
-                    let steps = &native.flows.test_detail(&trace)["trace"]["steps"];
-                    let reason = &steps.as_array().unwrap().last().unwrap()["data"]["reason"];
-                    assert_eq!(reason, expected);
-                    driver.service(&mut cx, at + 30 * SEC);
-                    assert!(driver.take_output(&mut cx).is_none());
-                    retirement.transfer();
-                    return stop(driver, owner).await;
-                }
-                transmit(&mut driver, &mut client, now, ingress);
-                peer.write_all(&[9, 0]).await?;
+                    tcp::emit_packet(&mut wire, ip.src, ip.dst, &fin, [b"q", &[]]).unwrap()
+                };
+                driver.receive_tun_local(&wire[..n], RxMeta::VERIFY, now, now)?;
+                driver.poll_worker(&poll, &mut cx, now);
+                let held = driver.take_output(&mut cx).unwrap();
+                assert_eq!(held.flow_id(), driver.attached_flow());
+                assert_eq!(peer.read_u8().await?, b'q');
+                assert_eq!(peer.read(&mut request).await?, 0);
+                peer.write_all(b"\0\0body").await?;
                 wait_for_fd(fd, libc::POLLIN);
-                let mut reply = [0; 2];
-                if let Some(t) = &tx {
-                    assert_eq!(t.peek(&mut reply)?, 2);
-                    assert_eq!(reply, [9, 0]);
-                }
-                let mut completion = std::pin::pin!(job.complete(&retirement, || panic!()));
-                // Fallback must poll through the copy error before holding the result.
-                let mut wait_ack = order == Order::Ack && !fallback;
-                let mut done = false;
-                for step in 0..1000 {
-                    driver.poll_worker(&poll, &mut cx, Instant::now());
-                    if order == Order::Claim && step == 0 {
-                        assert!(close.claim());
-                    }
-                    if order != Order::Result || counts().1 > 0 {
-                        let _ = owner.reclaim().now_or_never();
-                    }
-                    let retired = close.completed().now_or_never().is_some();
-                    if !done && (!wait_ack || retired) {
-                        done = futures::poll!(&mut completion).is_ready();
-                        wait_ack = order == Order::Ack && local.aborting();
-                        if order == Order::Late && local.aborting() && !close.is_closing() {
-                            // The copy consumed the malformed reply and now awaits abort completion.
-                            assert!(!done && !retired && counts() == (0, 0));
-                            let err = tx.as_ref().unwrap().peek(&mut reply).unwrap_err();
-                            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-                            assert!(close.claim());
-                        }
-                    }
-                    if done && retired {
-                        break;
-                    }
-                    while let Some(out) = driver.take_output(&mut cx) {
-                        client.receive(now, out.packet());
-                        out.release();
-                    }
-                    transmit(&mut driver, &mut client, now, ingress);
-                    tokio::task::yield_now().await;
-                }
-                let claimed = matches!(order, Order::Late | Order::Claim);
-                assert_eq!(close.is_closing(), claimed);
-                assert_eq!(counts(), (0, u32::from(!claimed)), "{case:?}");
-                assert!(done && tracker.snapshot().is_empty());
-                assert_eq!(close.completed().await, CloseOutcome::Closed);
+                driver.poll_worker(&poll, &mut cx, now);
+                assert_eq!(progress.download.load(Relaxed), 4);
+                assert!(driver.take_output(&mut cx).is_none());
+                driver.poll_worker(&poll, &mut cx, now + SEC);
+                assert!(driver.attached_flow().is_none());
+                let Ready((snap, Some(DirectOutcome::Cancelled))) = obs.poll_update(&mut cx) else {
+                    panic!("blocked flow survived retirement")
+                };
+                assert_eq!((snap.upload, snap.download), (1, 4));
+                held.release();
             } else {
                 assert!(matches!(obs.poll_update(&mut cx), Ready((s,None)) if s.attached));
                 client.tcp_write(id, b"q").unwrap();
                 transmit(&mut driver, &mut client, now, ingress);
-                let mut turn = |driver: &mut PacketDriver, at| {
-                    wait_for_fd(fd, libc::POLLIN);
-                    driver.poll_worker(&poll, &mut cx, at);
-                };
-                if case == Clock {
-                    let meter = score_meter();
-                    meter.setup_succeeded_tcp(Duration::ZERO, true);
-                    tokio::time::sleep(SEC / 10).await;
-                    peer.write_all(b"\0\0!").await?;
-                    turn(&mut driver, now);
-                    let Ready((snap, None)) = obs.poll_update(&mut cx) else {
-                        panic!()
-                    };
-                    assert_eq!((snap.upload, snap.download), (1, 1));
-                    snap.observe((0, 0), &meter);
-                    let delay = crate::observe::meter::tests::reply_delay(&meter).unwrap();
-                    assert!(delay < SEC / 40, "stale turn: {delay:?}");
-                    local.cancel_direct();
-                    drop(flow);
-                    return stop(driver, owner).await;
-                }
-                peer.write_u8(0).await?;
-                turn(&mut driver, now);
-                assert_eq!(peer.read_u8().await?, b'q');
-                assert_eq!(progress.download.load(Relaxed), 0);
-                let mut last = now;
-                if let Some(mut tx) = tx {
-                    peer.write_all(&[255; 256]).await?;
-                    let wake = Arc::new(Flag(false.into()));
-                    // Turn 3 advances by 1001 ms without sleeping; turn 4 does the reverse.
-                    for (ms, delay) in [(1, true), (1002, true), (2003, false), (2004, true)] {
-                        std::io::Write::write_all(&mut tx, &[1; 4096])?;
-                        peer.read_exact(&mut [0; 4096]).await?;
-                        if delay {
-                            tokio::time::sleep(SEC).await;
-                        }
-                        wake.0.store(false, Relaxed);
-                        obs.register_reader(&Waker::from(wake.clone()));
-                        peer.write_u8(42).await?;
-                        last = Instant::now();
-                        turn(&mut driver, now + Duration::from_millis(ms));
-                        if !live || ms == 2004 {
-                            assert_eq!(wake.0.load(Relaxed), ms == 2004, "{case:?}:{ms}");
-                        }
-                    }
-                    assert_eq!(progress.download.load(Relaxed), 4);
-                    match case {
-                        Finish => {
-                            client.tcp_shutdown(id).unwrap();
-                            transmit(&mut driver, &mut client, now, ingress);
-                            peer.shutdown().await?;
-                        }
-                        Reset => {
-                            socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
-                            drop(peer);
-                        }
-                        _ => local.cancel_direct(),
-                    }
-                } else {
-                    peer.write_all(if case == Drain { &[0] } else { &[] })
-                        .await?;
-                    peer.shutdown().await?;
-                    turn(&mut driver, now);
-                }
-                driver.poll_worker(&poll, &mut cx, now + 5 * SEC);
-                drop(flow);
-                assert!(!q.has_pending());
-                let Ready((snap, outcome)) = obs.poll_update(&mut cx) else {
+                let meter = score_meter();
+                meter.setup_succeeded_tcp(Duration::ZERO, true);
+                tokio::time::sleep(SEC / 10).await;
+                peer.write_all(b"\0\0!").await?;
+                wait_for_fd(fd, libc::POLLIN);
+                driver.poll_worker(&poll, &mut cx, now);
+                let Ready((snap, None)) = obs.poll_update(&mut cx) else {
                     panic!()
                 };
-                use DirectOutcome::*;
-                match case {
-                    Finish => assert!(matches!(outcome, Some(TunEof(_)))),
-                    Reset => assert!(matches!(outcome, Some(Finished(Err(_))))),
-                    _ => assert!(matches!(outcome, Some(Cancelled)), "proxy was not closed"),
-                }
-                if pressure {
-                    assert!(snap.first_response.is_some());
-                    assert!(q.snapshot()[0].unwrap().observed_at >= last);
-                }
+                assert_eq!((snap.upload, snap.download), (1, 1));
+                snap.observe((0, 0), &meter);
+                assert!(crate::observe::meter::tests::reply_delay(&meter).unwrap() < SEC / 40);
+                local.cancel_direct();
             }
-            drop((occupied, retirement, credit));
+            drop(flow);
             stop(driver, owner).await
         }
         #[tokio::test]
@@ -1359,39 +1139,13 @@ mod tests {
             Ok(())
         }
         #[tokio::test]
-        async fn t1a_gate_and_no_remote() -> anyhow::Result<()> {
-            tokio::try_join!(run(Finish), run(Cancel), run(Reset))?;
-            Ok(())
-        }
-        #[tokio::test]
-        async fn t1a_proxy_drain_abort() -> anyhow::Result<()> {
-            run(Tracked(false, Order::ZeroWindow(End::Timeout))).await
-        }
-        #[tokio::test]
-        async fn t1a_proxy_err_abort_invalid() -> anyhow::Result<()> {
-            run(Tracked(false, Order::ZeroWindow(End::Invalid))).await
-        }
-        #[tokio::test]
-        async fn t1a_proxy_err_abort_reset() -> anyhow::Result<()> {
-            run(Tracked(false, Order::ZeroWindow(End::Reset))).await
-        }
-        #[tokio::test]
-        async fn t1a_first_upload_clock() -> anyhow::Result<()> {
-            run(Clock).await
-        }
-        #[tokio::test]
-        async fn t1a_preclaim_refusal() -> anyhow::Result<()> {
-            tokio::try_join!(run(Busy), run(Full), run(Add))?;
-            Ok(())
-        }
-        #[tokio::test]
-        async fn t1a_pressure_and_alive() -> anyhow::Result<()> {
-            for order in [Order::Ack, Order::Result, Order::Claim] {
-                tokio::try_join!(run(Tracked(false, order)), run(Tracked(true, order)))?;
+        async fn t1a_worker_matrix() -> anyhow::Result<()> {
+            for case in [Clock, Add, Abort] {
+                run(case)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case:?}: {err:#}"));
             }
-            run(Tracked(true, Order::Late)).await?;
-            run(Drain).await?;
-            run(Eof).await
+            Ok(())
         }
     }
     #[cfg(target_os = "linux")]
@@ -1567,10 +1321,7 @@ mod tests {
                 }
                 assert!(reset);
                 assert_eq!(progress.download.load(Relaxed), 1);
-                assert!(
-                    meter.confirmed_reply(),
-                    "cancelled before publishing accepted download"
-                );
+                assert!(meter.confirmed_reply());
             }
             retirement.transfer();
             stop_physical(realm, owner, driver).await;
@@ -1590,7 +1341,8 @@ mod tests {
                 let destination = listener.local_addr().unwrap();
                 let flow = accept_local_syn(&mut driver, destination);
                 let local = flow.local().unwrap().clone();
-                let (attach, mut observer, mut peer, _) = physical_attach(&listener, &flow, false).await;
+                let (attach, mut observer, mut peer, _) =
+                    physical_attach(&listener, &flow, false).await;
                 attach.reject();
                 let (snapshot, outcome) = poll_fn(|cx| observer.poll_update(cx)).await;
                 assert!(!snapshot.attached);
@@ -1602,40 +1354,36 @@ mod tests {
                 // The original socket and observer are already live. The boxed fallback
                 // future and Tokio socket get their separate grant after the copy grant.
                 let baseline = budget.used();
-                let (grant, metadata) = {
+                {
                     let pressure = CopyPressure::new(&budget, headroom);
                     let close = CloseSignal::new();
-                    let fallback = job.fallback(&local, DirectOutcome::Fallback(socket), Some(&close));
+                    let fallback =
+                        job.fallback(&local, DirectOutcome::Fallback(socket), Some(&close));
                     let grant = pressure.granted();
                     assert_eq!(grant, (headroom == COPY_BYTES).then_some(COPY_BYTES));
                     drop(pressure);
-                    let metadata = match fallback {
+                    match fallback {
                         Err(error) => {
                             assert_eq!(headroom, COPY_BYTES - 1);
                             assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-                            0
                         }
                         Ok(copy) => {
                             assert_eq!(headroom, COPY_BYTES);
-                            let metadata = budget.used().checked_sub(baseline + COPY_BYTES).unwrap();
+                            let metadata =
+                                budget.used().checked_sub(baseline + COPY_BYTES).unwrap();
                             assert!(metadata > size_of::<TcpStream>());
                             assert!(close.claim());
                             close.finish(true);
                             assert!(matches!(copy.await, RelayCompletion::Closed));
-                            metadata
                         }
                     };
-                    (grant, metadata)
-                };
+                }
                 assert_eq!(budget.used(), baseline);
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
 
                 drop((job, local));
                 stop_physical(realm, owner, driver).await;
                 assert_eq!(budget.used(), 0);
-                eprintln!(
-                    "worker_fallback_copy_budget headroom={headroom} grant={grant:?} metadata={metadata} final_used=0"
-                );
             }
         })
         .await

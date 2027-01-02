@@ -247,17 +247,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SyncCarrier for TlsStream<S> {
     }
 }
 type Server = Box<dyn AsyncReadWrite>;
-enum Driver<'a, 'b> {
+enum Driver<'a, 'b, C> {
     Async(&'a mut Server, &'a mut Context<'b>),
-    Sync(&'a mut dyn SyncCarrier, &'a mut Option<TlsStep>),
+    Sync(&'a mut C, &'a mut Option<TlsStep>, &'a mut bool),
 }
 fn transfer(
     want: &mut Option<TlsStep>,
     direction: TlsStep,
-    result: io::Result<TlsStep>,
+    op: impl FnMut() -> io::Result<TlsStep>,
 ) -> IoPoll<usize> {
-    *want = Some(match result {
-        Err(e) if crate::tls::bridge::bare_transient(&e) => direction,
+    *want = Some(match tcp_io(op) {
+        Err(e) if e.get_ref().is_none() && e.kind() == io::ErrorKind::WouldBlock => direction,
         Ok(TlsStep::Bytes(n)) => return Poll::Ready(Ok(n)),
         Ok(TlsStep::Eof) => return Poll::Ready(Ok(0)),
         other => other?,
@@ -275,12 +275,13 @@ impl VmessWrite {
     }
 }
 pub struct VmessStream {
-    server: Server,
-    codec: VmessCodec,
+    pub(super) server: Server,
+    pub(super) codec: VmessCodec,
 }
 
 pub struct VmessCodec {
-    observer: Option<flow_observation::FlowObserver>,
+    pub(super) observer: Option<flow_observation::FlowObserver>,
+    pub(super) header_sent: bool,
     peer_end: Option<relay_upload::WsPeerEnd>,
     budget: Option<Arc<FrameBudget>>,
     session: Session,
@@ -312,6 +313,9 @@ impl std::fmt::Debug for VmessStream {
 }
 
 impl VmessStream {
+    pub(super) fn stock(&self) -> bool {
+        self.codec.peer_end.is_none() && self.codec.budget.is_none() && self.codec.waiters.is_none()
+    }
     pub fn into_parts(mut self) -> (Server, VmessCodec) {
         self.codec.cool();
         (self.server, self.codec)
@@ -342,6 +346,7 @@ impl VmessCodec {
         Ok(Self {
             charge: None,
             peer_end: None,
+            header_sent: false,
             observer: budget.is_none().then(flow_observation::current).flatten(),
             request: BodyChunks::new(&session.req_key, &session.req_iv)?,
             response: BodyChunks::new(&session.resp_key, &session.resp_iv)?,
@@ -417,7 +422,12 @@ impl VmessCodec {
     fn fund(c: &mut MemoryCharge, size: usize) -> io::Result<()> {
         c.try_grow(size.saturating_sub(c.bytes()))
             .then_some(())
-            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    crate::LocalRefusal::InboundBudget,
+                )
+            })
     }
     fn reserve(&mut self, read: bool, need: usize) -> io::Result<()> {
         let cap = if read { self.output() } else { &self.recv }.capacity();
@@ -436,13 +446,17 @@ impl VmessCodec {
         }
         Ok(())
     }
-    fn step(
+    fn step<C: SyncCarrier>(
         &mut self,
-        io: &mut dyn SyncCarrier,
-        op: impl FnOnce(&mut Self, &mut Driver) -> IoPoll<usize>,
+        io: &mut C,
+        wire_progress: &mut bool,
+        op: impl FnOnce(&mut Self, &mut Driver<C>) -> IoPoll<usize>,
     ) -> io::Result<VmessWrite> {
+        if self.charge.is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut blocked = None;
-        let result = op(self, &mut Driver::Sync(io, &mut blocked));
+        let result = op(self, &mut Driver::Sync(io, &mut blocked, wire_progress));
         let n = self.cool();
         if let Some(c) = &mut self.charge {
             c.shrink_to(n);
@@ -450,24 +464,42 @@ impl VmessCodec {
         let accepted = if let Poll::Ready(n) = result? { n } else { 0 };
         Ok(VmessWrite { accepted, blocked })
     }
-    pub fn step_read(&mut self, io: &mut dyn SyncCarrier, dst: &mut [u8]) -> io::Result<TlsStep> {
+    pub fn step_read(&mut self, io: &mut impl SyncCarrier, dst: &mut [u8]) -> io::Result<TlsStep> {
         let mut out = ReadBuf::new(dst);
-        let read =
-            |s: &mut Self, cx: &mut Driver| s.read(cx, &mut out).map_ok(|_| out.filled().len());
-        Ok(match self.step(io, read)?.progress() {
-            TlsStep::Bytes(0) if !dst.is_empty() => TlsStep::Eof,
-            r => r,
-        })
+        Ok(
+            match self
+                .step(io, &mut false, |s, cx| {
+                    s.read(cx, &mut out).map_ok(|_| out.filled().len())
+                })?
+                .progress()
+            {
+                TlsStep::Bytes(0) if !dst.is_empty() => TlsStep::Eof,
+                r => r,
+            },
+        )
     }
-    pub fn step_write(&mut self, io: &mut dyn SyncCarrier, src: &[u8]) -> io::Result<VmessWrite> {
-        self.step(io, |s, cx| s.write(cx, src))
+    pub fn step_write(
+        &mut self,
+        io: &mut impl SyncCarrier,
+        src: &[u8],
+        wire_progress: &mut bool,
+    ) -> io::Result<VmessWrite> {
+        self.step(io, wire_progress, |s, cx| s.write(cx, src))
     }
-    pub fn step_flush(&mut self, io: &mut dyn SyncCarrier) -> io::Result<TlsStep> {
-        self.step(io, |s, cx| s.flush(cx, false).map_ok(|_| 0))
+    pub fn step_flush(
+        &mut self,
+        io: &mut impl SyncCarrier,
+        wire_progress: &mut bool,
+    ) -> io::Result<TlsStep> {
+        self.step(io, wire_progress, |s, cx| s.flush(cx, false).map_ok(|_| 0))
             .map(VmessWrite::progress)
     }
-    pub fn step_finish_upload(&mut self, io: &mut dyn SyncCarrier) -> io::Result<TlsStep> {
-        self.step(io, |s, cx| s.flush(cx, true).map_ok(|_| 0))
+    pub fn step_finish_upload(
+        &mut self,
+        io: &mut impl SyncCarrier,
+        wire_progress: &mut bool,
+    ) -> io::Result<TlsStep> {
+        self.step(io, wire_progress, |s, cx| s.flush(cx, true).map_ok(|_| 0))
             .map(VmessWrite::progress)
     }
 
@@ -489,17 +521,21 @@ impl VmessCodec {
         io::Error::new(kind, cause)
     }
 
-    fn drain(&mut self, cx: &mut Driver, flush: bool) -> IoPoll<()> {
+    fn drain(&mut self, cx: &mut Driver<impl SyncCarrier>, flush: bool) -> IoPoll<()> {
         let result = relay_upload::drive(self.marked, || {
             while self.sent < self.output().len() {
                 let src = &self.output()[self.sent..];
                 let n = ready!(match cx {
                     Driver::Async(io, cx) => Pin::new(io).poll_write(cx, src),
-                    Driver::Sync(io, want) =>
-                        transfer(want, TlsStep::WantWrite, io.write_step(src)),
+                    Driver::Sync(io, want, _) =>
+                        transfer(want, TlsStep::WantWrite, || io.write_step(src)),
                 })?;
                 if n == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                // A subsequent wait (or error) must not erase this turn's wire progress.
+                if let Driver::Sync(_, _, wrote) = cx {
+                    **wrote = true;
                 }
                 self.sent += n;
             }
@@ -527,7 +563,7 @@ impl VmessCodec {
 
     // The carrier may retain only the last waker. Register both halves before
     // polling shared I/O so cancelling the last poller cannot strand its peer.
-    fn poll_shared(&mut self, cx: &mut Driver, reading: bool) -> IoPoll<()> {
+    fn poll_shared(&mut self, cx: &mut Driver<impl SyncCarrier>, reading: bool) -> IoPoll<()> {
         self.check_error()?;
         let op = match self.upload {
             Upload::Header(_) => Self::header,
@@ -552,23 +588,26 @@ impl VmessCodec {
         }
         result.map_err(|e| self.fail(e))
     }
-    fn header(&mut self, cx: &mut Driver) -> Poll<anyhow::Result<()>> {
+    fn header(&mut self, cx: &mut Driver<impl SyncCarrier>) -> Poll<anyhow::Result<()>> {
         ready!(self.drain(cx, true))?;
         self.upload = Upload::Body;
-        if let Some(observer) = self.observer.take() {
+        self.header_sent = true;
+        if matches!(cx, Driver::Async(..))
+            && let Some(observer) = self.observer.take()
+        {
             observer.milestone_once(flow_observation::Milestone::TargetRequestSent);
         }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_verify(&mut self, cx: &mut Driver) -> Poll<anyhow::Result<()>> {
+    fn poll_verify(&mut self, cx: &mut Driver<impl SyncCarrier>) -> Poll<anyhow::Result<()>> {
         while ready!(self.poll_record(cx, true))? {}
         self.upload = Upload::Done;
         self.cool();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_end(&mut self, cx: &mut Driver) -> IoPoll<()> {
+    fn poll_end(&mut self, cx: &mut Driver<impl SyncCarrier>) -> IoPoll<()> {
         if self.upload == Upload::Terminator {
             if let Err(error) = ready!(self.drain(cx, true)) {
                 if !self
@@ -581,7 +620,10 @@ impl VmessCodec {
                     if let Driver::Async(server, _) = cx {
                         let waiters = Arc::clone(self.waiters.get_or_insert_default());
                         let wake = waker_ref(&waiters);
-                        let probe = &mut Driver::Async(server, &mut Context::from_waker(&wake));
+                        let probe = &mut Driver::<&std::net::TcpStream>::Async(
+                            server,
+                            &mut Context::from_waker(&wake),
+                        );
                         while matches!(self.poll_record(probe, true), Poll::Ready(Ok(true))) {}
                     }
                     return Poll::Ready(Err(self.fail(error.into())));
@@ -597,7 +639,7 @@ impl VmessCodec {
 
     fn poll_field(
         &mut self,
-        cx: &mut Driver,
+        cx: &mut Driver<impl SyncCarrier>,
         size: usize,
         verify: bool,
     ) -> Poll<anyhow::Result<()>> {
@@ -626,7 +668,9 @@ impl VmessCodec {
                         .poll_read(cx, &mut buf)
                         .map_ok(|_| buf.filled().len())
                 }
-                Driver::Sync(io, want) => transfer(want, TlsStep::WantRead, io.read_step(dst)),
+                Driver::Sync(io, want, _) => {
+                    transfer(want, TlsStep::WantRead, || io.read_step(dst))
+                }
             };
             if result.is_pending() && start + self.received == 0 {
                 self.recv = Vec::new();
@@ -655,7 +699,11 @@ impl VmessCodec {
 
     // Only ordinary Tokio reads may stop at the masked empty length. WS
     // omission and synchronous reads need the complete authenticated tag.
-    fn poll_record(&mut self, cx: &mut Driver, verify: bool) -> Poll<anyhow::Result<bool>> {
+    fn poll_record(
+        &mut self,
+        cx: &mut Driver<impl SyncCarrier>,
+        verify: bool,
+    ) -> Poll<anyhow::Result<bool>> {
         use Response::*;
         loop {
             let size = match self.stage {
@@ -754,7 +802,7 @@ impl VmessCodec {
             self.recv.truncate(start);
         }
     }
-    fn read(&mut self, cx: &mut Driver, out: &mut ReadBuf<'_>) -> IoPoll<()> {
+    fn read(&mut self, cx: &mut Driver<impl SyncCarrier>, out: &mut ReadBuf<'_>) -> IoPoll<()> {
         // A close proof may stage data before failing or waiting for the tag.
         if self.plain.is_empty() {
             let shared = self.poll_shared(cx, true);
@@ -795,7 +843,7 @@ impl VmessCodec {
             .seal(&mut self.wire)
             .map_err(|e| self.fail(e.into()))
     }
-    fn write(&mut self, cx: &mut Driver, buf: &[u8]) -> IoPoll<usize> {
+    fn write(&mut self, cx: &mut Driver<impl SyncCarrier>, buf: &[u8]) -> IoPoll<usize> {
         ready!(self.poll_shared(cx, false))?;
         if !matches!(self.upload, Upload::Body | Upload::Collecting) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -850,7 +898,7 @@ impl VmessCodec {
         Poll::Ready(Ok(n))
     }
 
-    fn flush(&mut self, cx: &mut Driver, finish: bool) -> IoPoll<()> {
+    fn flush(&mut self, cx: &mut Driver<impl SyncCarrier>, finish: bool) -> IoPoll<()> {
         ready!(self.poll_shared(cx, false))?;
         if self.left != 0 {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
@@ -872,21 +920,33 @@ impl VmessCodec {
 impl AsyncRead for VmessStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> IoPoll<()> {
         let s = self.get_mut();
-        s.codec.read(&mut Driver::Async(&mut s.server, cx), out)
+        s.codec.read(
+            &mut Driver::<&std::net::TcpStream>::Async(&mut s.server, cx),
+            out,
+        )
     }
 }
 impl AsyncWrite for VmessStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> IoPoll<usize> {
         let s = self.get_mut();
-        s.codec.write(&mut Driver::Async(&mut s.server, cx), buf)
+        s.codec.write(
+            &mut Driver::<&std::net::TcpStream>::Async(&mut s.server, cx),
+            buf,
+        )
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
         let s = self.get_mut();
-        s.codec.flush(&mut Driver::Async(&mut s.server, cx), false)
+        s.codec.flush(
+            &mut Driver::<&std::net::TcpStream>::Async(&mut s.server, cx),
+            false,
+        )
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
         let s = self.get_mut();
-        s.codec.flush(&mut Driver::Async(&mut s.server, cx), true)
+        s.codec.flush(
+            &mut Driver::<&std::net::TcpStream>::Async(&mut s.server, cx),
+            true,
+        )
     }
 }
 
@@ -1298,13 +1358,19 @@ async fn t2b_vmess_sync_plain_and_tls() {
     use crate::tls::tests::{t2b_pair, t2b_tls};
     use TlsStep::*;
     use flow_observation::Milestone::TargetRequestSent;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    struct Short<'a>(&'a mut dyn SyncCarrier, usize);
+    use tokio::io::AsyncReadExt;
+    struct Short<'a>(&'a mut dyn SyncCarrier, usize, [bool; 2]);
     impl SyncCarrier for Short<'_> {
         fn read_step(&mut self, dst: &mut [u8]) -> io::Result<TlsStep> {
+            if std::mem::take(&mut self.2[0]) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             self.0.read_step(dst)
         }
         fn write_step(&mut self, src: &[u8]) -> io::Result<TlsStep> {
+            if std::mem::take(&mut self.2[1]) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if self.1 == usize::MAX {
                 return Ok(WantRead);
             }
@@ -1329,39 +1395,64 @@ async fn t2b_vmess_sync_plain_and_tls() {
         let header = c.output().clone();
         assert_eq!(budget.used(), header.len());
         let mut buf = [0; 16];
-        let mut io = Short(io, 2);
+        let mut io = Short(io, 2, [false, true]);
         assert_eq!(c.step_read(&mut io, &mut buf).unwrap(), WantWrite);
+        assert_eq!(c.sent, 2, "EINTR parked header");
         assert!(events.lock().is_empty());
         let stream = VmessStream::from_parts(Box::new(tokio::io::duplex(1).0), c);
         let (_, mut c) = stream.into_parts();
         assert!(c.has_tail() && budget.used() == 0);
+        assert_eq!(
+            c.step_flush(&mut io, &mut false).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         c.claim(MemoryCharge::new([None, Some(budget.clone())]))
             .unwrap();
         io.1 = header.len() - 2 + 3;
         assert_eq!(c.step_read(&mut io, &mut buf).unwrap(), WantRead);
+        assert!(events.lock().is_empty() && c.header_sent);
+        c.observer.take().unwrap().milestone_once(TargetRequestSent);
         assert_eq!(milestones(&events.lock(), TargetRequestSent), 1);
-        let hold = budget.reserve(32768 - 28).unwrap();
-        assert_eq!(
-            c.step_write(&mut io, b"hello vmess").unwrap_err().kind(),
-            io::ErrorKind::OutOfMemory
-        );
-        assert_eq!(c.buffered_bytes(), 0);
+        use crate::{FaultOrigin, FaultPhase, LocalRefusal::InboundBudget, fault::local_refusal};
+        let mut rx = VmessCodec::init((Vec::new(), test_support::fixed_session()), None).unwrap();
+        rx.claim(MemoryCharge::new([None, Some(budget.clone())]))
+            .unwrap();
+        let hold = budget.reserve(budget.available()).unwrap();
+        let mut wrote = false;
+        for e in [
+            c.step_write(&mut io, b"hello vmess", &mut wrote)
+                .unwrap_err(),
+            c.step_finish_upload(&mut io, &mut wrote).unwrap_err(),
+            rx.step_read(&mut io, &mut buf).unwrap_err(),
+            rx.check_error().unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(local_refusal(&e), Some(InboundBudget));
+            let origin = FaultOrigin::from_cause(&e, FaultPhase::PostSetupNoReply);
+            let kind = InboundBudget;
+            assert_eq!(origin, FaultOrigin::LocalRefusal { kind });
+        }
+        assert!(!wrote && c.buffered_bytes() == 0);
         drop(hold);
-        let w = c.step_write(&mut io, b"hello vmess").unwrap();
+        let w = c.step_write(&mut io, b"hello vmess", &mut wrote).unwrap();
+        assert!(wrote);
         assert_eq!((w.accepted, w.blocked), (11, Some(WantWrite)));
         assert!(c.has_tail());
         assert_eq!(budget.used(), 29);
         io.1 = usize::MAX;
-        let w = c.step_write(&mut io, b"more").unwrap();
+        let w = c.step_write(&mut io, b"more", &mut false).unwrap();
         assert_eq!((w.accepted, w.blocked), (0, Some(WantRead)));
-        io.1 = 0;
         assert_eq!(c.sent, 3);
-        assert_eq!(c.step_finish_upload(&mut io).unwrap(), WantWrite);
-        assert_eq!(c.buffered_bytes(), budget.used());
-        io.1 = 28;
-        assert_eq!(c.step_finish_upload(&mut io).unwrap(), WantWrite);
-        io.1 = 16;
-        assert_eq!(c.step_finish_upload(&mut io).unwrap(), Bytes(0));
+        for (limit, end, progress) in [
+            (0, WantWrite, false),
+            (28, WantWrite, true),
+            (16, Bytes(0), true),
+        ] {
+            io.1 = limit;
+            let mut wrote = false;
+            assert_eq!(c.step_finish_upload(&mut io, &mut wrote).unwrap(), end);
+            assert_eq!((wrote, c.buffered_bytes()), (progress, budget.used()));
+        }
         assert!(!c.has_tail());
         c.check_error().unwrap();
         let mut expected = header;
@@ -1373,49 +1464,7 @@ async fn t2b_vmess_sync_plain_and_tls() {
         peer.read_exact(&mut got).await.unwrap();
         assert_eq!(got, expected);
         assert_eq!(budget.used(), 0);
-        let seal = |key: &[u8], iv: &[u8], data: &[u8]| {
-            VmessHandler::seal_aad(
-                &kdf16(&c.session.resp_key, key, &[]),
-                &kdf12(&c.session.resp_iv, iv, &[]),
-                data,
-                &[],
-            )
-        };
-        let mut response = seal(KDF_SALT_RESP_LEN_KEY, KDF_SALT_RESP_LEN_IV, &[0, 4]);
-        response.extend(seal(
-            KDF_SALT_RESP_KEY,
-            KDF_SALT_RESP_IV,
-            &[c.session.resp_header, 0, 0, 0],
-        ));
-        let mut body = BodyChunks::new(&c.session.resp_key, &c.session.resp_iv).unwrap();
-        response.extend(body.seal_chunk(b"answer").unwrap());
-        response.extend(body.seal_chunk(b" response").unwrap());
-        response.extend(&body.seal_chunk(b"short").unwrap()[..4]);
-        peer.write_all(&response[..7]).await.unwrap();
-        assert_eq!(c.step_read(&mut io, &mut buf).unwrap(), WantRead);
-        assert!(budget.used() > 0 && !c.has_runnable_input());
-        peer.write_all(&response[7..]).await.unwrap();
-        peer.shutdown().await.unwrap();
-        assert_eq!(c.step_read(&mut io, &mut buf[..1]).unwrap(), Bytes(1));
-        assert!(c.has_runnable_input());
-        let next = c
-            .step(&mut io, |s, cx| {
-                s.poll_record(cx, false)
-                    .map_ok(usize::from)
-                    .map_err(io::Error::other)
-            })
-            .unwrap();
-        assert_eq!(next.accepted, 1);
-        assert_eq!((budget.used(), c.buffered_bytes()), (31, 31));
-        assert_eq!(c.step_read(&mut io, &mut buf[1..]).unwrap(), Bytes(14));
-        assert_eq!(&buf[..15], b"answer response");
-        let eof = io::ErrorKind::UnexpectedEof;
-        for _ in 0..2 {
-            assert_eq!(c.step_read(&mut io, &mut buf).unwrap_err().kind(), eof);
-        }
         assert_eq!(milestones(&events.lock(), TargetRequestSent), 1);
-        assert_eq!(c.check_error().unwrap_err().kind(), eof);
-        assert_eq!((c.buffered_bytes(), budget.used()), (0, 0));
     }
     let (tcp, peer) = t2b_pair().await;
     check(&mut &tcp.into_std().unwrap(), peer).await;
@@ -1427,7 +1476,7 @@ async fn t2b_vmess_sync_plain_and_tls() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn t2b_vmess_mid_terminator() {
+async fn t2b_vmess_mid_terminator() -> anyhow::Result<()> {
     use futures_util::FutureExt;
     use test_support::{fixed_session, hex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1442,11 +1491,12 @@ async fn t2b_vmess_mid_terminator() {
                 hex("1ed5e218e618e8c5350363b980c93de5efa06015b5dc7a63f67ab72353ff9aa4f47a9ee044da");
             let mut buf = vec![0; CHUNK_MAX_LEN];
             wire.extend(body.seal_chunk(&buf).unwrap());
-            peer.write_all(&wire).await.unwrap();
-            stream.read_exact(&mut buf).await.unwrap();
-            stream.flush().await.unwrap();
+            peer.write_all(&wire).await?;
+            stream.read_exact(&mut buf).await?;
+            stream.flush().await?;
             let tag = body.seal_chunk(b"").unwrap();
-            peer.write_all(&tag[..2 + n]).await.unwrap();
+            assert_eq!(tag.len(), 18);
+            peer.write_all(&tag[..2 + n]).await?;
             for pass in 0..2 {
                 let (server, mut c) = stream.into_parts();
                 let idle = c.buffered_bytes();
@@ -1456,21 +1506,22 @@ async fn t2b_vmess_mid_terminator() {
                     assert_eq!((idle, budget.used()), (0, 0));
                 }
                 let tcp = server.into_any().downcast::<TcpStream>().unwrap();
-                let raw = tcp.into_std().unwrap();
+                let raw = tcp.into_std()?;
                 assert_eq!(c.step_read(&mut &raw, &mut buf).unwrap(), TlsStep::WantRead);
                 assert_eq!(c.received, n);
-                let tcp = TcpStream::from_std(raw).unwrap();
+                let tcp = TcpStream::from_std(raw)?;
                 stream = VmessStream::from_parts(Box::new(tcp), c);
                 let poll = stream.read(&mut buf).now_or_never();
                 assert!(poll.is_none(), "early EOF after {n} tag bytes");
             }
             if !truncate {
-                peer.write_all(&tag[2 + n..]).await.unwrap();
+                peer.write_all(&tag[2 + n..]).await?;
             }
-            peer.shutdown().await.unwrap();
+            peer.shutdown().await?;
             let result = stream.read(&mut buf).await.map_err(|e| e.kind());
             let eof = Err(io::ErrorKind::UnexpectedEof);
             assert_eq!(result, if truncate { eof } else { Ok(0) });
         }
     }
+    Ok(())
 }

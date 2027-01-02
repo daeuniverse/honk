@@ -93,7 +93,7 @@ impl Slot {
             | libc::EPOLLET as u32
             | if out_armed { libc::EPOLLOUT as u32 } else { 0 };
         epoll.fd.modify(
-            pump.socket.as_raw_fd(),
+            pump.socket().as_raw_fd(),
             events,
             epoll.token(self.watch_generation, index),
         )?;
@@ -485,12 +485,7 @@ impl DirectReactor {
         self.remove_deadline(index, REPORT);
         let slot = &mut self.slots[index];
         let mut pump = slot.pump.take().expect("active Direct socket");
-        if pump
-            .progress
-            .proxy
-            .as_mut()
-            .is_some_and(|p| p.ss().is_some())
-        {
+        if pump.used_scratch {
             let batch = self.scratch.as_mut().unwrap();
             batch.users -= 1;
             if batch.users == 0 {
@@ -499,7 +494,7 @@ impl DirectReactor {
         }
         // Explicitly deregister even if another subsystem kept a duplicate of the open file.
         let epoll = &self.epoll.as_ref().expect("registered socket").fd;
-        if let Err(error) = epoll.delete(&pump.socket)
+        if let Err(error) = epoll.delete(pump.socket())
             && error.raw_os_error() != Some(libc::ENOENT)
         {
             slot.watch_generation = POISONED_WATCH_GENERATION;
@@ -508,7 +503,8 @@ impl DirectReactor {
             }
             tracing::error!(%error, "failed to remove Direct socket watch");
         }
-        drop(pump.socket);
+        pump.socket = None;
+        pump.progress.proxy = None;
         slot.epoll_out_armed = false;
         if slot.generation != u64::MAX && slot.watch_generation != POISONED_WATCH_GENERATION {
             self.free.push(index);
@@ -689,6 +685,7 @@ impl DirectReactor {
                     Ok(more)
                 });
             let pump = slot.pump.as_mut().expect("active Direct socket");
+            pump.report |= pump.progress.take_request();
             if pump.progress.proxy.is_some()
                 && (pump.report
                     || writes.tail_flushed
@@ -698,7 +695,7 @@ impl DirectReactor {
                             pump.progress.snapshot.download,
                         ))
             {
-                pump.report |= pump.progress.pressure(&pump.socket, Instant::now());
+                pump.report |= pump.progress.pressure(Instant::now());
             }
             let outcome = match result {
                 Err(error) => {

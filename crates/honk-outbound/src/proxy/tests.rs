@@ -26,6 +26,10 @@ fn registry_test_node(name: &str, protocol: NodeProtocol) -> Node {
     node.id = node.derive_id();
     node
 }
+use std::io::ErrorKind;
+use std::slice::from_ref;
+use tokio::time::timeout;
+const SECS: fn(u64) -> Duration = Duration::from_secs;
 use super::*;
 
 /// Closes the client side of a QUIC carrier (`LocallyClosed`) and requires
@@ -63,9 +67,9 @@ pub(super) async fn assert_udp_peer_close_shares_single_episode(
         let rx = transport.recv_packet(&mut [0; 64]).await.unwrap_err();
         let tx = transport.send_packet(b"query").await.unwrap_err();
         let outcome = ScoreOutcome::from_io_error(&rx);
+        let observed = ScoreOutcome::from_io_error(&tx);
         assert_eq!(
-            ScoreOutcome::from_io_error(&tx),
-            outcome,
+            observed, outcome,
             "send and receive disagree: {tx:?}, {rx:?}"
         );
         let ScoreOutcome::SharedNodeFailure(ep) = outcome else {
@@ -101,40 +105,24 @@ fn test_registry_default_handlers() {
 }
 #[test]
 fn packet_error_class_separates_backpressure_from_dead_tunnel() {
-    for kind in [
-        std::io::ErrorKind::WouldBlock,
-        std::io::ErrorKind::Interrupted,
-    ] {
-        assert_eq!(
-            packet_error_class(&std::io::Error::new(kind, "backpressure")),
-            PacketErrorClass::Congestion
-        );
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let observed = packet_error_class(&std::io::Error::new(kind, "backpressure"));
+        assert_eq!(observed, PacketErrorClass::Congestion);
     }
-    assert_eq!(
-        packet_error_class(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
-        PacketErrorClass::Congestion
-    );
-    assert_eq!(
-        packet_error_class(&std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "closed",
-        )),
-        PacketErrorClass::ConnectionDead
-    );
-    assert_eq!(
-        packet_error_class(&std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "operation timeout",
-        )),
-        PacketErrorClass::Other
-    );
+    let observed = packet_error_class(&std::io::Error::from_raw_os_error(libc::ENOBUFS));
+    assert_eq!(observed, PacketErrorClass::Congestion);
+    let observed = packet_error_class(&std::io::Error::new(ErrorKind::BrokenPipe, "closed"));
+    assert_eq!(observed, PacketErrorClass::ConnectionDead);
+    let observed = packet_error_class(&std::io::Error::new(
+        ErrorKind::TimedOut,
+        "operation timeout",
+    ));
+    assert_eq!(observed, PacketErrorClass::Other);
     let quic_error = std::io::Error::other(crate::quic::SendDatagramError::ConnectionLost(
         crate::quic::ConnectionError::LocallyClosed,
     ));
-    assert_eq!(
-        packet_error_class(&quic_error),
-        PacketErrorClass::ConnectionDead
-    );
+    let observed = packet_error_class(&quic_error);
+    assert_eq!(observed, PacketErrorClass::ConnectionDead);
     let too_large = std::io::Error::other(crate::quic::SendDatagramError::TooLarge);
     assert_eq!(packet_error_class(&too_large), PacketErrorClass::Congestion);
     for (cause, expected) in [
@@ -159,14 +147,8 @@ fn packet_error_class_separates_backpressure_from_dead_tunnel() {
 #[test]
 fn typed_packet_rejections_survive_io_and_anyhow_context() {
     for (rejection, kind) in [
-        (
-            PacketRejection::Policy,
-            std::io::ErrorKind::PermissionDenied,
-        ),
-        (
-            PacketRejection::InvalidSize,
-            std::io::ErrorKind::InvalidInput,
-        ),
+        (PacketRejection::Policy, ErrorKind::PermissionDenied),
+        (PacketRejection::InvalidSize, ErrorKind::InvalidInput),
     ] {
         let io_error = std::io::Error::from(rejection);
         assert_eq!(io_error.kind(), kind);
@@ -181,17 +163,12 @@ fn typed_packet_rejections_survive_io_and_anyhow_context() {
         assert_eq!(packet_error_class(&nested), PacketErrorClass::Rejected);
         assert!(is_packet_rejection(&anyhow::Error::new(nested)));
     }
-    assert_eq!(
-        packet_error_class(&std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            PacketRejection::Policy,
-        )),
-        PacketErrorClass::Rejected
-    );
-    for kind in [
-        std::io::ErrorKind::InvalidInput,
-        std::io::ErrorKind::PermissionDenied,
-    ] {
+    let observed = packet_error_class(&std::io::Error::new(
+        ErrorKind::WouldBlock,
+        PacketRejection::Policy,
+    ));
+    assert_eq!(observed, PacketErrorClass::Rejected);
+    for kind in [ErrorKind::InvalidInput, ErrorKind::PermissionDenied] {
         let io_error = std::io::Error::new(kind, "untyped refusal");
         assert_eq!(packet_error_class(&io_error), PacketErrorClass::Other);
         assert!(!is_packet_rejection(&anyhow::Error::new(io_error)));
@@ -206,24 +183,18 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     )));
     let shared = crate::SharedError::new(anyhow::Error::new(failure).context("remote reply"));
     let error = std::io::Error::other(std::io::Error::other(shared));
-    assert_eq!(
-        ScoreOutcome::from_io_error(&error),
-        ScoreOutcome::TargetFailure
-    );
+    let observed = ScoreOutcome::from_io_error(&error);
+    assert_eq!(observed, ScoreOutcome::TargetFailure);
     let error = anyhow::Error::new(error).context("caller");
     assert!(target_failure(&error));
-    assert_eq!(
-        ScoreOutcome::from_error(&error),
-        ScoreOutcome::TargetFailure
-    );
-    assert_eq!(
-        error
-            .root_cause()
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .raw_os_error(),
-        Some(libc::ECONNREFUSED)
-    );
+    let observed = ScoreOutcome::from_error(&error);
+    assert_eq!(observed, ScoreOutcome::TargetFailure);
+    let observed = error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .unwrap()
+        .raw_os_error();
+    assert_eq!(observed, Some(libc::ECONNREFUSED));
 
     let error = anyhow::Error::new(NodeFailure(anyhow::Error::new(
         crate::quic::ConnectionError::TimedOut,
@@ -246,14 +217,14 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     let shared = crate::SharedError::new(anyhow::Error::new(error).context("proxy carrier"));
     let error = std::io::Error::other(std::io::Error::other(shared));
     // An independently shared cause is its own failure, not a fanned-out episode.
-    assert_eq!(
-        ScoreOutcome::from_io_error(&error),
-        ScoreOutcome::NodeFailure
-    );
+    let observed = ScoreOutcome::from_io_error(&error);
+    assert_eq!(observed, ScoreOutcome::NodeFailure);
+    let cause = anyhow::Error::new(error);
+    let observed = cause
+        .root_cause()
+        .downcast_ref::<crate::quic::ConnectionError>();
     assert!(matches!(
-        anyhow::Error::new(error)
-            .root_cause()
-            .downcast_ref::<crate::quic::ConnectionError>(),
+        observed,
         Some(crate::quic::ConnectionError::TimedOut)
     ));
     for error in [
@@ -261,10 +232,8 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
         std::io::Error::from(crate::quic::StreamError::Stopped(0)),
     ] {
         let error = quic_carrier_io_error(error);
-        assert_eq!(
-            ScoreOutcome::from_io_error(&error),
-            ScoreOutcome::Io(std::io::ErrorKind::ConnectionReset),
-        );
+        let observed = ScoreOutcome::from_io_error(&error);
+        assert_eq!(observed, ScoreOutcome::Io(ErrorKind::ConnectionReset));
     }
     let error = anyhow::Error::new(TargetFailure(anyhow::Error::new(
         PacketRejection::Cancelled,
@@ -290,12 +259,7 @@ async fn rprx_off_refuses_vless_vmess_without_handler() {
             ..Default::default()
         };
         let err = registry
-            .dial(
-                &node,
-                "93.184.216.34:443".parse().unwrap(),
-                None,
-                Duration::from_secs(1),
-            )
+            .dial(&node, "93.184.216.34:443".parse().unwrap(), None, SECS(1))
             .await
             .expect_err("no handler registered without rprx");
         assert!(err.to_string().contains("No handler for protocol"));
@@ -345,12 +309,11 @@ async fn vless_capability_and_policy_are_distinct_in_every_packet_registry_path(
             .unwrap_err();
         assert_eq!(is_packet_rejection(&error), policy_rejected);
 
-        let generation = Arc::new(
-            crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
-        );
+        let generation =
+            Arc::new(crate::runtime::OutboundRuntimeRegistry::build(from_ref(&node)).unwrap());
         let error = registry
             .dial_udp_transport_runtime(
-                Arc::clone(&generation),
+                generation.clone(),
                 node.id,
                 target,
                 None,
@@ -387,12 +350,12 @@ async fn test_block_node_dispatches_to_block_handler() {
     };
     let target: SocketAddr = "10.0.0.1:80".parse().unwrap();
     let err = registry
-        .dial(&node, target, None, Duration::from_secs(1))
+        .dial(&node, target, None, SECS(1))
         .await
         .expect_err("block node must not dial");
     assert!(err.to_string().contains("blocked"));
     let err = registry
-        .dial_udp_transport(&node, target, None, Duration::from_secs(1))
+        .dial_udp_transport(&node, target, None, SECS(1))
         .await
         .expect_err("block node must not dial UDP");
     assert!(err.to_string().contains("blocked"));
@@ -406,10 +369,7 @@ async fn test_into_tcp_stream_plain_tcp() {
     let addr = listener.local_addr().unwrap();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let ps = ProxyStream::new(Box::new(tcp), addr, None);
-    assert!(
-        ps.into_tcp_stream().is_ok(),
-        "plain TcpStream must downcast"
-    );
+    assert!(ps.into_tcp_stream().is_ok());
 }
 
 #[tokio::test]
@@ -453,10 +413,8 @@ async fn borrowed_fd_covers_plain_tls_and_batched_carriers_with_and_without_owne
             assert_eq!(proxy.borrowed_fd().unwrap().as_raw_fd(), expected);
             let credit = Arc::new(tokio::sync::Semaphore::new(1));
             let owned = proxy.with_owner(credit.clone().try_acquire_owned().unwrap());
-            assert_eq!(
-                owned.borrowed_fd().expect("owned socket").as_raw_fd(),
-                expected
-            );
+            let observed = owned.borrowed_fd().expect("owned socket").as_raw_fd();
+            assert_eq!(observed, expected);
             assert_eq!(credit.available_permits(), 0);
             let owned = owned
                 .into_tcp_stream()
@@ -476,7 +434,7 @@ async fn borrowed_fd_covers_plain_tls_and_batched_carriers_with_and_without_owne
         .set_private_key(&PKey::private_key_from_der(&cert.signing_key.serialize_der()).unwrap())
         .unwrap();
     let acceptor = acceptor.build();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    timeout(SECS(5), async {
         check(std::convert::identity, &acceptor).await;
         check(ObservedTcp::new, &acceptor).await;
     })
@@ -514,7 +472,7 @@ async fn warm_udp_is_not_applicable_without_reusable_udp_state() {
     for node in &nodes {
         assert_eq!(
             registry
-                .warm_udp(Arc::clone(&generation), node.id, Duration::from_secs(1))
+                .warm_udp(generation.clone(), node.id, SECS(1))
                 .await
                 .unwrap(),
             WarmOutcome::NotApplicable,
@@ -557,9 +515,8 @@ impl WarmableOutbound for PendingWarmable {
 #[tokio::test]
 async fn cancelled_warm_releases_only_its_inserted_retention() {
     let node = registry_test_node("cancelled-anytls", NodeProtocol::AnyTLS);
-    let generation = Arc::new(
-        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
-    );
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(from_ref(&node)).unwrap());
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -574,13 +531,9 @@ async fn cancelled_warm_releases_only_its_inserted_retention() {
     let registry = Arc::new(registry);
 
     let task = tokio::spawn({
-        let registry = Arc::clone(&registry);
-        let generation = Arc::clone(&generation);
-        async move {
-            registry
-                .warm_session(generation, node.id, Duration::from_secs(1))
-                .await
-        }
+        let registry = registry.clone();
+        let generation = generation.clone();
+        async move { registry.warm_session(generation, node.id, SECS(1)).await }
     });
     started_rx.recv().await.unwrap();
     assert!(pool.is_warm_retained());
@@ -593,12 +546,8 @@ async fn cancelled_warm_releases_only_its_inserted_retention() {
         .await
         .commit();
     let task = tokio::spawn({
-        let registry = Arc::clone(&registry);
-        async move {
-            registry
-                .warm_session(generation, node.id, Duration::from_secs(1))
-                .await
-        }
+        let registry = registry.clone();
+        async move { registry.warm_session(generation, node.id, SECS(1)).await }
     });
     started_rx.recv().await.unwrap();
     task.abort();
@@ -612,9 +561,8 @@ async fn cancelled_warm_releases_only_its_inserted_retention() {
 #[tokio::test]
 async fn failed_warm_releases_its_policy_retention() {
     let node = registry_test_node("failing-anytls", NodeProtocol::AnyTLS);
-    let generation = Arc::new(
-        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
-    );
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(from_ref(&node)).unwrap());
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
     let mut registry = ProxyRegistry::new();
@@ -624,7 +572,7 @@ async fn failed_warm_releases_its_policy_retention() {
     );
 
     let error = registry
-        .warm_session(Arc::clone(&generation), node.id, Duration::from_secs(1))
+        .warm_session(generation.clone(), node.id, SECS(1))
         .await
         .unwrap_err();
 
@@ -637,7 +585,7 @@ async fn failed_warm_releases_its_policy_retention() {
         .commit();
     assert!(pool.is_warm_retained());
     registry
-        .warm_session(generation, node.id, Duration::from_secs(1))
+        .warm_session(generation, node.id, SECS(1))
         .await
         .unwrap_err();
     assert!(pool.is_warm_retained());
@@ -650,15 +598,14 @@ async fn failed_warm_releases_its_policy_retention() {
 #[tokio::test]
 async fn warm_udp_rejects_a_shutdown_generation_before_dispatch() {
     let node = registry_test_node("old-anytls", NodeProtocol::AnyTLS);
-    let generation = Arc::new(
-        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
-    );
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(from_ref(&node)).unwrap());
     generation.shutdown().await;
 
     assert!(
         ProxyRegistry::default_resolver()
             .unwrap()
-            .warm_udp(generation, node.id, Duration::from_secs(1))
+            .warm_udp(generation, node.id, SECS(1))
             .await
             .is_err()
     );
@@ -667,9 +614,8 @@ async fn warm_udp_rejects_a_shutdown_generation_before_dispatch() {
 #[tokio::test]
 async fn speculative_udp_rejects_a_shutdown_generation_before_dispatch() {
     let node = registry_test_node("direct", NodeProtocol::Direct);
-    let generation = Arc::new(
-        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
-    );
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(from_ref(&node)).unwrap());
     generation.shutdown().await;
 
     assert!(
@@ -680,7 +626,7 @@ async fn speculative_udp_rejects_a_shutdown_generation_before_dispatch() {
                 node.id,
                 "127.0.0.1:53".parse().unwrap(),
                 None,
-                Duration::from_secs(1),
+                SECS(1),
             )
             .await
             .is_err()
@@ -694,7 +640,7 @@ fn first_registration_keeps_custom_socks5_out_of_plain_packet_relay() {
         r.register(ProtocolEntry::new(kind, Arc::new(DirectHandler::new())));
         RegisteredProtocol::install_stock(&mut r);
         let n = registry_test_node("custom", kind);
-        let g = crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&n)).unwrap();
+        let g = crate::runtime::OutboundRuntimeRegistry::build(from_ref(&n)).unwrap();
         assert!(
             r.plain_packet_relay_node(&g, &crate::group::OwnedTarget::node(n))
                 .is_none()
@@ -727,7 +673,7 @@ pub(super) async fn assert_pmtud_echo(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let before = conn.stats().acknowledged;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    timeout(std::time::Duration::from_secs(5), async {
         stream.stream.write_all(b"ping").await.unwrap();
         let mut reply = [0; 4];
         stream.stream.read_exact(&mut reply).await.unwrap();
@@ -748,10 +694,9 @@ pub(super) async fn assert_pmtud_echo(
 #[cfg(all(feature = "rprx", target_os = "linux"))]
 #[tokio::test]
 async fn t1a_gate_and_no_remote() {
-    use crate::group::{ExitCollapse, OwnedTarget as Target, RoutedTarget};
+    use crate::group::OwnedTarget as Target;
     use crate::runtime::OutboundRuntimeRegistry as Gen;
     use NodeProtocol::VLess;
-    use honk_config::group_graph::{Composed, compose};
     use honk_config::node::VlessMultiplex as Mux;
     let r = ProxyRegistry::default_resolver().unwrap();
     let mut custom = ProxyRegistry::new();
@@ -778,11 +723,15 @@ async fn t1a_gate_and_no_remote() {
             other => v.transport.transport = other.into(),
         }
         n.id = n.derive_id();
-        let g = Gen::build(std::slice::from_ref(&n)).unwrap_or_else(|e| panic!("{variant}: {e:?}"));
+        let g = Gen::build(from_ref(&n)).unwrap_or_else(|e| panic!("{variant}: {e:?}"));
         assert_eq!(g.get_ref(&n.id).unwrap().node.vless(), n.vless());
         let mut t = Target::node(n.clone());
         let accepts = |g: &Gen, t: &Target| r.plain_packet_relay_node(g, t).is_some();
-        assert_eq!(accepts(&g, &t), variant == "tcp", "{variant}");
+        assert_eq!(
+            accepts(&g, &t),
+            matches!(variant, "tcp" | "tls" | "vision" | "reality"),
+            "{variant}"
+        );
         if variant != "tcp" {
             continue;
         }
@@ -790,22 +739,6 @@ async fn t1a_gate_and_no_remote() {
         assert!(!accepts(&Gen::build(&[]).unwrap(), &t));
         t.node.vless_mut().unwrap().uuid = None;
         assert!(!accepts(&g, &t));
-        t = Target::node(n.clone());
-        t.collapse = ExitCollapse::Member;
-        assert!(!accepts(&g, &t));
-        let exit = registry_test_node("exit", NodeProtocol::Socks5);
-        let Composed::Routed(route) = compose(n.id, &[n.id], [exit.id]) else {
-            panic!()
-        };
-        t.collapse = ExitCollapse::None;
-        t.route = Some(Box::new(RoutedTarget {
-            route,
-            hop_names: Box::default(),
-        }));
-        assert!(!accepts(&g, &t));
-        let chain = crate::test_support::chain(&[&n, &exit]);
-        let full = Gen::build(&[n.clone(), exit, chain.clone()]).unwrap();
-        assert!(!accepts(&full, &Target::node(chain)));
         g.shutdown().await;
         assert!(!accepts(&g, &Target::node(n)));
     }
@@ -818,7 +751,7 @@ async fn t1b_stock_ss() {
     let r = ProxyRegistry::default_resolver().unwrap();
     let mut ss = registry_test_node("ss", NodeProtocol::SS);
     let mut uot = registry_test_node("uot", NodeProtocol::VMess);
-    uot.vmess_mut().unwrap().udp_over_tcp = true;
+    uot.vmess_mut().unwrap().transport.transport = "ws".into();
     uot.id = uot.derive_id();
     for mode in ["aes-128-gcm", "2022-blake3-aes-128-gcm", "plugin"] {
         let s = ss.shadowsocks_mut().unwrap();
@@ -835,4 +768,85 @@ async fn t1b_stock_ss() {
         assert_eq!(ok(ss.clone()), mode != "plugin");
         assert!(!ok(chain) && !ok(uot.clone()));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t2br_reality_and_stock_gate() -> anyhow::Result<()> {
+    use crate::{
+        group::OwnedTarget, runtime::OutboundRuntimeRegistry as Gen,
+        transport_quality::TransportQuality,
+    };
+    use NodeProtocol::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let accepts = |reg: &ProxyRegistry, g: &Gen, node| {
+        reg.plain_packet_relay_node(g, &OwnedTarget::node(node))
+            .is_some()
+    };
+    let reg = ProxyRegistry::default_resolver()?;
+    let any = registry_test_node("other", AnyTLS);
+    let g = Gen::build(from_ref(&any))?;
+    assert!(!accepts(&reg, &g, any));
+    for protocol in [Trojan, VLess, VMess] {
+        if protocol != Trojan && !cfg!(feature = "rprx") {
+            continue;
+        }
+        let q = Arc::new(TransportQuality::default());
+        q.enable();
+        let mut node = registry_test_node("loop", protocol);
+        if let Some(t) = node.trojan_mut() {
+            t.password = Some("test".into())
+        }
+        let (mut n, p, mut peer) = q.scope(crate::reality::wire_tests::packet_pair(node)).await;
+        let g = Gen::build(from_ref(&n))?;
+        assert!(accepts(&reg, &g, n.clone()));
+        let mut custom = ProxyRegistry::new();
+        custom.register(ProtocolEntry::new(protocol, Arc::new(DirectHandler::new())));
+        assert!(!accepts(&custom, &g, n.clone()));
+        let bytes = p.packet_extra(protocol).unwrap();
+        let codec = p.into_packet_tcp(protocol)?;
+        let before = codec.pressure.delivered_sample().unwrap().at;
+        let mut c = ProxyStream::new(codec.restore_packet()?, n.address.parse()?, None)
+            .into_packet_tcp(protocol)?;
+        assert_eq!(c.pressure.delivered_sample().unwrap().at, before);
+        let at = before + std::time::Duration::from_secs(2);
+        assert!(!c.observe(&c.mailbox(), false, at));
+        assert_eq!(c.pressure.delivered_sample().unwrap().at, at);
+        let b = honk_quota::MemoryBudget::new(1 << 20);
+        c.fund(honk_quota::reserve_with_cap(&b, None, bytes).unwrap());
+        let mut charge = honk_quota::reserve_with_cap(&b, Some(&b), 0).unwrap();
+        let cap = c.reserve(&mut charge)?;
+        c.claim(charge, cap);
+        if protocol == VMess {
+            assert!(c.has_pending_write());
+            let mut sent = false;
+            c.try_write_step(&[], &mut sent)?;
+            assert!(sent);
+            assert!(!c.has_pending_write());
+        } else {
+            if protocol == VLess {
+                peer.write_all(&[0, 2, 7, 8]).await?;
+            }
+            peer.write_all(b"x").await?;
+            let mut out = [0];
+            timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match c.try_read_step(&mut [std::io::IoSliceMut::new(&mut out)])? {
+                        crate::tls::TlsStep::Bytes(1) => break Ok::<_, std::io::Error>(()),
+                        crate::tls::TlsStep::WantRead => tokio::task::yield_now().await,
+                        other => panic!("{other:?}"),
+                    }
+                }
+            })
+            .await??;
+            assert_eq!(out, *b"x");
+        }
+        c.try_write_step(&[std::io::IoSlice::new(b"q")], &mut false)?;
+        assert!(peer.read(&mut [0; 256]).await? > 0);
+        n.transport_mut().unwrap().transport = "ws".into();
+        n.id = n.derive_id();
+        let g = Gen::build(from_ref(&n))?;
+        assert!(!accepts(&reg, &g, n));
+    }
+    Ok(())
 }

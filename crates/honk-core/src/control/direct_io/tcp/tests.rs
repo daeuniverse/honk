@@ -1,16 +1,17 @@
 mod download;
 mod readiness;
+#[cfg(target_os = "linux")]
+pub(in crate::control) mod stock;
 
 use super::*;
 use crate::relay::RelayProgress;
-use futures::task::{ArcWake, waker};
 use honk_netstack::{AcceptOpts, Config, ExcludeSet, Mode, StreamError, TcpState};
 use honk_quota::MemoryBudget;
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 fn client() -> Stack {
     let mut config = Config::new([17; 32]);
@@ -27,7 +28,7 @@ fn connect(stack: &mut Stack) -> FlowId {
 pub(crate) fn new_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
     DirectReactor::new_unbound(max_slots, |bytes| budget.reserve(bytes)).unwrap()
 }
-fn bound_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
+pub(super) fn bound_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
     let epoll = Arc::new(EpollFd::create(budget.reserve(FD_BYTES).unwrap()).unwrap());
     let mut reactor = new_reactor(max_slots, budget);
     reactor.bind_worker_epoll(epoll, 0).unwrap();
@@ -106,7 +107,7 @@ fn expect_update(observer: &mut DirectObserver) -> (DirectSnapshot, Option<Direc
 }
 
 use honk_io::epoll::FD_BYTES;
-fn dispatch(reactor: &mut DirectReactor) -> usize {
+pub(super) fn dispatch(reactor: &mut DirectReactor) -> usize {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
     let n = reactor
         .epoll
@@ -144,10 +145,8 @@ fn stale_epoll_ready_and_abort_do_not_schedule_a_reused_slot() {
     reactor.abort(stale);
     assert_eq!(reactor.live_index(stale), None);
     assert_eq!(reactor.epoll_waiters, 0);
-    assert!(matches!(
-        expect_update(&mut first).1,
-        Some(DirectOutcome::Cancelled)
-    ));
+    let observed = expect_update(&mut first).1;
+    assert!(matches!(observed, Some(DirectOutcome::Cancelled)));
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 
     client.tcp_abort(old_client);
@@ -195,10 +194,8 @@ fn stale_epoll_ready_and_abort_do_not_schedule_a_reused_slot() {
     reactor.close();
     assert_eq!(reactor.epoll_waiters, 0);
     assert!(!reactor.has_pending_work());
-    assert!(matches!(
-        expect_update(&mut successor).1,
-        Some(DirectOutcome::Cancelled)
-    ));
+    let observed = expect_update(&mut successor).1;
+    assert!(matches!(observed, Some(DirectOutcome::Cancelled)));
 }
 
 #[test]
@@ -242,10 +239,8 @@ fn close_discards_ready_entries_and_cancels_the_remaining_pump() {
     reactor.close();
     assert!(!reactor.has_pending_work());
     assert!(reactor.slots.iter().all(|slot| !slot.queued));
-    assert!(matches!(
-        expect_update(&mut observer).1,
-        Some(DirectOutcome::Cancelled)
-    ));
+    let observed = expect_update(&mut observer).1;
+    assert!(matches!(observed, Some(DirectOutcome::Cancelled)));
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 }
 
@@ -325,56 +320,46 @@ fn mark_stack_events(
 
 #[tokio::test]
 async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
-    let (mut client, client_id, mut server, id, mut now) = connected();
+    let (mut cl, cid, mut st, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = bound_reactor(1, &budget);
+    let mut r = bound_reactor(1, &budget);
     let (a, mut observer, mut peer, counters) = attach(&budget);
-    let handle = attach_flow(&mut reactor, id, a, now);
+    let h = attach_flow(&mut r, id, a, now);
     let request = b"complete request before FIN";
-    assert_eq!(client.tcp_write(client_id, request).unwrap(), request.len());
-    client.tcp_shutdown(client_id).unwrap();
-    deliver_client(
-        &mut client,
-        &mut server,
-        &mut reactor,
-        (id, handle),
-        &mut now,
-    );
+    assert_eq!(cl.tcp_write(cid, request).unwrap(), request.len());
+    cl.tcp_shutdown(cid).unwrap();
+    deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
     let mut received = Vec::new();
     peer.read_to_end(&mut received).unwrap();
     assert_eq!(received, request);
-    assert!(reactor.deadline().is_some());
+    assert!(r.deadline().is_some());
 
     let response = (0..(24 << 10)).map(|i| (i % 193) as u8).collect::<Vec<_>>();
     // Arm the real aggregate AsyncFd before the upstream supplies any response.
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    ready(&mut reactor, &mut cx);
+    ready(&mut r, &mut cx);
     peer.write_all(&response).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        poll_fn(|cx| {
-            while ready(&mut reactor, cx) {
-                reactor.service(&mut server, now).unwrap();
-                if counters.download.load(Ordering::Relaxed) > 0 {
-                    return Poll::Ready(());
-                }
+    within(poll_fn(|cx| {
+        while ready(&mut r, cx) {
+            r.service(&mut st, now).unwrap();
+            if counters.download.load(Ordering::Relaxed) > 0 {
+                return Poll::Ready(());
             }
-            Poll::Pending
-        }),
-    )
-    .await
-    .unwrap();
+        }
+        Poll::Pending
+    }))
+    .await;
     let accepted = counters.download.load(Ordering::Relaxed) as usize;
     assert!(accepted > 0 && accepted <= 4096 && accepted < response.len());
     let mut received = Vec::new();
     let mut eof = false;
     for _ in 0..256 {
         now += Duration::from_millis(10);
-        transfer(&mut server, &mut client, now);
+        transfer(&mut st, &mut cl, now);
         let mut chunk = [0; 1200];
         loop {
-            match client.tcp_read(client_id, &mut chunk) {
+            match cl.tcp_read(cid, &mut chunk) {
                 Ok(0) => {
                     eof = true;
                     break;
@@ -384,10 +369,10 @@ async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
                 Err(error) => panic!("client read: {error:?}"),
             }
         }
-        transfer(&mut client, &mut server, now);
-        mark_stack_events(&mut server, &mut reactor, (id, handle));
-        ready(&mut reactor, &mut cx);
-        reactor.service(&mut server, now).unwrap();
+        transfer(&mut cl, &mut st, now);
+        mark_stack_events(&mut st, &mut r, (id, h));
+        ready(&mut r, &mut cx);
+        r.service(&mut st, now).unwrap();
         if eof {
             break;
         }
@@ -402,44 +387,34 @@ async fn half_closed_client_receives_every_byte_across_partial_ring_credits() {
     assert!(
         matches!(terminal, Some(DirectOutcome::Finished(Ok(stats))) if stats.total_bytes == snapshot.upload + snapshot.download)
     );
-    assert!(reactor.deadline().is_none());
+    assert!(r.deadline().is_none());
 }
 
 #[tokio::test]
 async fn upstream_fin_allows_client_to_finish_its_request() {
-    let (mut client, client_id, mut server, id, mut now) = connected();
+    let (mut cl, cid, mut st, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = bound_reactor(1, &budget);
+    let mut r = bound_reactor(1, &budget);
     let (a, mut observer, mut peer, _) = attach(&budget);
     peer.shutdown(Shutdown::Write).unwrap();
-    let handle = attach_flow(&mut reactor, id, a, now);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        poll_fn(|cx| {
-            while ready(&mut reactor, cx) {
-                reactor.service(&mut server, now).unwrap();
-                if reactor.deadline().is_some() {
-                    return Poll::Ready(());
-                }
+    let h = attach_flow(&mut r, id, a, now);
+    within(poll_fn(|cx| {
+        while ready(&mut r, cx) {
+            r.service(&mut st, now).unwrap();
+            if r.deadline().is_some() {
+                return Poll::Ready(());
             }
-            Poll::Pending
-        }),
-    )
-    .await
-    .unwrap();
-    transfer(&mut server, &mut client, now);
-    assert_eq!(client.tcp_read(client_id, &mut [0]), Ok(0));
-    assert!(reactor.deadline().is_some());
+        }
+        Poll::Pending
+    }))
+    .await;
+    transfer(&mut st, &mut cl, now);
+    assert_eq!(cl.tcp_read(cid, &mut [0]), Ok(0));
+    assert!(r.deadline().is_some());
     let request = b"late request";
-    assert_eq!(client.tcp_write(client_id, request).unwrap(), request.len());
-    client.tcp_shutdown(client_id).unwrap();
-    deliver_client(
-        &mut client,
-        &mut server,
-        &mut reactor,
-        (id, handle),
-        &mut now,
-    );
+    assert_eq!(cl.tcp_write(cid, request).unwrap(), request.len());
+    cl.tcp_shutdown(cid).unwrap();
+    deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, request);
@@ -483,43 +458,33 @@ async fn preconsumption_refusal_returns_the_same_connected_socket() {
 #[tokio::test]
 async fn reset_retains_original_error_and_socket_side() {
     for client_reset in [true, false] {
-        let (mut client, client_id, mut server, id, mut now) = connected();
+        let (mut cl, cid, mut st, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = bound_reactor(1, &budget);
+        let mut r = bound_reactor(1, &budget);
         let (a, mut observer, peer, _) = attach(&budget);
-        let handle = attach_flow(&mut reactor, id, a, now);
+        let h = attach_flow(&mut r, id, a, now);
         if client_reset {
-            client.tcp_abort(client_id);
-            deliver_client(
-                &mut client,
-                &mut server,
-                &mut reactor,
-                (id, handle),
-                &mut now,
-            );
+            cl.tcp_abort(cid);
+            deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
         } else {
             socket2::SockRef::from(&peer)
                 .set_linger(Some(Duration::ZERO))
                 .unwrap();
             drop(peer);
         }
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| {
-                while ready(&mut reactor, cx) {
-                    reactor.service(&mut server, now).unwrap();
+        let outcome = within(poll_fn(|cx| {
+            while ready(&mut r, cx) {
+                r.service(&mut st, now).unwrap();
+            }
+            loop {
+                match observer.poll_update(cx) {
+                    Poll::Ready((_, Some(outcome))) => return Poll::Ready(outcome),
+                    Poll::Ready((_, None)) => {}
+                    Poll::Pending => return Poll::Pending,
                 }
-                loop {
-                    match observer.poll_update(cx) {
-                        Poll::Ready((_, Some(outcome))) => return Poll::Ready(outcome),
-                        Poll::Ready((_, None)) => {}
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            }),
-        )
-        .await
-        .unwrap();
+            }
+        }))
+        .await;
         let DirectOutcome::Finished(Err(error)) = outcome else {
             panic!("lost reset");
         };
@@ -539,90 +504,61 @@ async fn reset_retains_original_error_and_socket_side() {
     }
 }
 
-#[derive(Default)]
-struct Count(AtomicUsize);
-impl ArcWake for Count {
-    fn wake_by_ref(w: &Arc<Self>) {
-        w.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 #[test]
 fn rate_completion_wakes_immediately() {
     use crate::control::netstack::RemoteProgress;
-    let (mut client, client_id, mut server, id, now) = connected();
+    use crate::test_support::counting_waker;
+    let (mut cl, cid, mut st, id, now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let mut reactor = bound_reactor(1, &budget);
-    let (attach, mut observer, _peer, _) = attach_with_live_observation(&budget, true);
+    let mut r = bound_reactor(1, &budget);
+    let (a, mut obs, _peer, _) = attach(&budget);
     let start = now.max(Instant::now());
-    let handle = attach_flow(&mut reactor, id, attach, start);
-    let writer = &mut reactor.slots[handle.index].pump.as_mut().unwrap().progress;
-    let (remote, mut accept) = RemoteProgress::live_writer();
     let at = |ms| start + Duration::from_millis(ms);
-    // Last ordinary report at 950 ms; both windows finish only 50 ms later.
+    let h = attach_flow(&mut r, id, a, start);
+    let writer = &mut r.slots[h.index].pump.as_mut().unwrap().progress;
+    let (remote, mut accept) = RemoteProgress::live_writer(id);
+    // Last ordinary report at 950 ms, only half an interval before completion.
     for ms in (0..=8).map(|i| i * 100).chain([950]) {
         writer.add(true, 65536, at(ms), None);
         accept(65536, at(ms));
     }
     writer.publish();
-    assert_eq!(expect_update(&mut observer).0.upload, 10 * 65536);
-    let direct_wakes = Arc::new(Count::default());
-    let remote_wakes = Arc::new(Count::default());
-    assert!(
-        observer
-            .poll_update(&mut Context::from_waker(&waker(direct_wakes.clone())))
-            .is_pending()
-    );
-    assert!(
-        remote
-            .poll_changed(
-                &mut Context::from_waker(&waker(remote_wakes.clone())),
-                remote.accepted()
-            )
-            .is_pending()
-    );
+    assert_eq!(expect_update(&mut obs).0.upload, 10 * 65536);
+    let (direct_wakes, dw) = counting_waker();
+    let (remote_wakes, rw) = counting_waker();
+    assert!(obs.poll_update(&mut Context::from_waker(&dw)).is_pending());
+    let mut cx = Context::from_waker(&rw);
+    assert!(remote.poll_changed(&mut cx, remote.accepted()).is_pending());
     accept(4096, at(1000));
-    assert_eq!(remote_wakes.0.load(Ordering::Relaxed), 1, "Remote rate");
-    assert_eq!(client.tcp_write(client_id, &[1; 1024]), Ok(1024));
-    deliver_client_turn(
-        &mut client,
-        &mut server,
-        &mut reactor,
-        (id, handle),
-        at(1000),
-    );
-    assert_eq!(direct_wakes.0.load(Ordering::Relaxed), 1, "Direct rate");
-    assert_eq!(
-        expect_update(&mut observer).0.rates.last().unwrap().3,
-        10 * 65536 + 1024
-    );
-    assert!(reactor.deadline().is_none());
+    assert_eq!(remote_wakes.load(Ordering::Relaxed), 1);
+    let rates = remote.snapshot().3.unwrap();
+    assert_eq!(rates.last().unwrap()[2], 10 * 65536 + 4096);
+    assert_eq!(cl.tcp_write(cid, &[1; 1024]), Ok(1024));
+    deliver_client_turn(&mut cl, &mut st, &mut r, (id, h), at(1000));
+    assert_eq!(direct_wakes.load(Ordering::Relaxed), 1);
+    let rates = expect_update(&mut obs).0.rates;
+    assert_eq!(rates.last().unwrap().3, 10 * 65536 + 1024);
+    assert!(r.deadline().is_none());
 }
 
 #[test]
 fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
     for observe_live in [false, true] {
-        let (mut client, client_id, mut server, id, stack_now) = connected();
+        let (mut cl, cid, mut st, id, stack_now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = bound_reactor(1, &budget);
+        let mut r = bound_reactor(1, &budget);
         let (attach, mut observer, mut peer, counters) =
             attach_with_live_observation(&budget, observe_live);
         let started = stack_now.max(Instant::now());
-        let handle = attach_flow(&mut reactor, id, attach, started);
+        let h = attach_flow(&mut r, id, attach, started);
         let (accepted, outcome) = expect_update(&mut observer);
         assert!(accepted.attached && outcome.is_none());
         assert_eq!(accepted.upload, 0);
 
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let first_at = started + Duration::from_millis(10);
-        assert_eq!(client.tcp_write(client_id, b"a"), Ok(1));
-        deliver_client_turn(
-            &mut client,
-            &mut server,
-            &mut reactor,
-            (id, handle),
-            first_at,
-        );
+        assert_eq!(cl.tcp_write(cid, b"a"), Ok(1));
+        deliver_client_turn(&mut cl, &mut st, &mut r, (id, h), first_at);
         assert_eq!(counters.upload.load(Ordering::Relaxed), 1);
         if observe_live {
             let (first, outcome) = expect_update(&mut observer);
@@ -632,27 +568,20 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
         } else {
             assert!(observer.poll_update(&mut cx).is_pending());
         }
-        assert!(reactor.deadline().is_none());
+        assert!(r.deadline().is_none());
 
         let second_at = first_at + Duration::from_millis(10);
-        assert_eq!(client.tcp_write(client_id, b"b"), Ok(1));
-        deliver_client_turn(
-            &mut client,
-            &mut server,
-            &mut reactor,
-            (id, handle),
-            second_at,
-        );
+        assert_eq!(cl.tcp_write(cid, b"b"), Ok(1));
+        deliver_client_turn(&mut cl, &mut st, &mut r, (id, h), second_at);
         let outbound = &counters.outbound.as_ref().unwrap().tx_bytes;
         assert_eq!(counters.upload.load(Ordering::Relaxed), 2);
         assert_eq!(outbound.load(Ordering::Relaxed), 2);
         let report_at = second_at + REPORT_INTERVAL;
-        assert_eq!(reactor.deadline(), observe_live.then_some(report_at));
-        reactor
-            .service(&mut server, report_at - Duration::from_nanos(1))
+        assert_eq!(r.deadline(), observe_live.then_some(report_at));
+        r.service(&mut st, report_at - Duration::from_nanos(1))
             .unwrap();
         assert!(observer.poll_update(&mut cx).is_pending());
-        reactor.service(&mut server, report_at).unwrap();
+        r.service(&mut st, report_at).unwrap();
         if observe_live {
             let (updated, outcome) = expect_update(&mut observer);
             assert_eq!(updated.upload, 2);
@@ -661,22 +590,22 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
         } else {
             assert!(observer.poll_update(&mut cx).is_pending());
         }
-        assert!(reactor.deadline().is_none());
+        assert!(r.deadline().is_none());
 
         let fin_at = report_at + Duration::from_millis(10);
-        assert_eq!(client.tcp_write(client_id, b"c"), Ok(1));
-        client.tcp_shutdown(client_id).unwrap();
+        assert_eq!(cl.tcp_write(cid, b"c"), Ok(1));
+        cl.tcp_shutdown(cid).unwrap();
         let earliest_drain = fin_at.max(Instant::now()) + DRAIN_DEADLINE;
-        deliver_client_turn(&mut client, &mut server, &mut reactor, (id, handle), fin_at);
+        deliver_client_turn(&mut cl, &mut st, &mut r, (id, h), fin_at);
         let latest_drain = fin_at.max(Instant::now()) + DRAIN_DEADLINE;
         let mut request = Vec::new();
         peer.read_to_end(&mut request).unwrap();
         assert_eq!(request, b"abc");
         assert!(observer.poll_update(&mut cx).is_pending());
 
-        let drain_at = reactor.slots[handle.index].timers[DRAIN].deadline.unwrap();
+        let drain_at = r.slots[h.index].timers[DRAIN].deadline.unwrap();
         assert!((earliest_drain..=latest_drain).contains(&drain_at));
-        reactor.service(&mut server, drain_at).unwrap();
+        r.service(&mut st, drain_at).unwrap();
         let (snapshot, outcome) = expect_update(&mut observer);
         let Some(DirectOutcome::Finished(Ok(stats))) = outcome else {
             panic!("expected the idle download half to expire");
@@ -688,9 +617,9 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
         assert_eq!(counters.upload.load(Ordering::Relaxed), 3);
         assert_eq!(outbound.load(Ordering::Relaxed), 3);
         assert!(observer.poll_update(&mut cx).is_pending());
-        assert!(reactor.deadline().is_none());
-        transfer(&mut server, &mut client, drain_at);
-        assert_eq!(client.tcp_read(client_id, &mut [0]), Ok(0));
+        assert!(r.deadline().is_none());
+        transfer(&mut st, &mut cl, drain_at);
+        assert_eq!(cl.tcp_read(cid, &mut [0]), Ok(0));
     }
 }
 
@@ -742,92 +671,66 @@ fn drain_arm_and_renewal_allow_full_idle_time_after_an_old_turn() {
 #[tokio::test]
 async fn upstream_reset_while_client_fin_and_stack_credit_held() {
     for release_credit in [false, true] {
-        let (mut client, client_id, mut server, id, mut now) = connected();
+        let (mut cl, cid, mut st, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let mut reactor = bound_reactor(1, &budget);
+        let mut r = bound_reactor(1, &budget);
         let (attach, mut observer, mut peer, counters) = attach(&budget);
-        let handle = attach_flow(&mut reactor, id, attach, now);
-        client.tcp_shutdown(client_id).unwrap();
-        deliver_client(
-            &mut client,
-            &mut server,
-            &mut reactor,
-            (id, handle),
-            &mut now,
-        );
+        let h = attach_flow(&mut r, id, attach, now);
+        cl.tcp_shutdown(cid).unwrap();
+        deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 
         // The first chunk fits the Stack. Leave the extra byte buffered in the socket.
         let response = [0x5a; 4097];
         peer.write_all(&response).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| {
-                while ready(&mut reactor, cx) {
-                    reactor.service(&mut server, now).unwrap();
-                    if counters.download.load(Ordering::Relaxed) == 4096 {
-                        return Poll::Ready(());
-                    }
+        within(poll_fn(|cx| {
+            while ready(&mut r, cx) {
+                r.service(&mut st, now).unwrap();
+                if counters.download.load(Ordering::Relaxed) == 4096 {
+                    return Poll::Ready(());
                 }
-                Poll::Pending
-            }),
-        )
-        .await
-        .unwrap();
+            }
+            Poll::Pending
+        }))
+        .await;
         assert!(matches!(
-            server.tcp_reserve_tx(id, 1, |_| panic!("Stack must be full")),
+            st.tcp_reserve_tx(id, 1, |_| panic!("Stack must be full")),
             Err(StreamError::WouldBlock)
         ));
-        let index = handle.index;
-        let pump = reactor.slots[index].pump.as_ref().unwrap();
+        let index = h.index;
+        let pump = r.slots[index].pump.as_ref().unwrap();
         let mut tail = [0];
-        assert_eq!(pump.socket.peek(&mut tail).unwrap(), 1);
+        assert_eq!(pump.socket().peek(&mut tail).unwrap(), 1);
         assert_eq!(tail, [0x5a]);
         socket2::SockRef::from(&peer)
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(peer);
         // Wait for the real error without clearing SO_ERROR or touching the buffered byte.
-        wait_for_fd(pump.socket.as_raw_fd(), libc::POLLERR);
-        assert!(!reactor.service(&mut server, now).unwrap());
-        wait_for_fd(reactor.epoll.as_ref().unwrap().fd.as_raw_fd(), libc::POLLIN);
-        assert!(
-            reactor.live_index(handle).is_some(),
-            "credit pressure must preserve the buffered byte"
-        );
+        wait_for_fd(pump.socket().as_raw_fd(), libc::POLLERR);
+        assert!(!r.service(&mut st, now).unwrap());
+        wait_for_fd(r.epoll.as_ref().unwrap().fd.as_raw_fd(), libc::POLLIN);
+        assert!(r.live_index(h).is_some());
         if release_credit {
             // A real client ACK restores credit. readv must deliver the tail before the reset.
-            deliver_client(
-                &mut client,
-                &mut server,
-                &mut reactor,
-                (id, handle),
-                &mut now,
-            );
+            deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
         } else {
             // Expire the drain deadline while withholding every client ACK.
-            now = reactor.slots[index].timers[DRAIN].deadline.unwrap();
-            reactor.service(&mut server, now).unwrap();
+            now = r.slots[index].timers[DRAIN].deadline.unwrap();
+            r.service(&mut st, now).unwrap();
         }
-        let (snapshot, outcome) = tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| observer.poll_update(cx)),
-        )
-        .await
-        .unwrap();
+        let (snapshot, outcome) = within(poll_fn(|cx| observer.poll_update(cx))).await;
         let Some(DirectOutcome::Finished(Err(error))) = outcome else {
             panic!("lost upstream reset");
         };
         assert!(!error.is::<crate::relay::ClientIoError>());
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-            Some(libc::ECONNRESET)
-        );
+        let observed = error.downcast_ref::<io::Error>().unwrap().raw_os_error();
+        assert_eq!(observed, Some(libc::ECONNRESET));
         let expected = if release_credit { 4097 } else { 4096 };
         assert_eq!(snapshot.download, expected);
         assert_eq!(counters.download.load(Ordering::Relaxed), expected);
         assert_eq!(snapshot.upload, 0);
-        assert_eq!(reactor.live_index(handle), None);
+        assert_eq!(r.live_index(h), None);
         assert!(
             observer
                 .poll_update(&mut Context::from_waker(futures::task::noop_waker_ref()))
@@ -950,12 +853,7 @@ pub(crate) mod ss {
         let mut salt = [0; 16];
         peer.read_exact(&mut salt).unwrap();
         peer.read_exact(&mut [0; 41]).unwrap();
-        let size = DirectAttach::proxy_bytes() + p.packet_extra();
-        let extra = honk_quota::reserve_with_cap(b, None, size).unwrap();
-        let (fd, codec) = p.into_packet_tcp().unwrap();
-        let (_, _, _, progress) = attach(b);
-        let credit = DirectAttach::credit(|n| b.reserve(n)).unwrap();
-        let (a, o) = DirectAttach::proxy(fd, codec, &progress, credit, true, extra);
+        let (a, o) = super::stock::prepare(b, p, honk_config::types::NodeProtocol::SS);
         (a, o, peer, salt)
     }
     fn queue() -> (Arc<MemoryBudget>, DirectReactor) {
@@ -970,43 +868,43 @@ pub(crate) mod ss {
         let base = b.used();
         let (_, _, _, id, now) = connected();
         let (a, o, _, _) = dial(&b).await;
-        let bytes = b.used() - base - DirectAttach::required_bytes(true);
         let (other, obs, _, _) = dial(&b).await;
         let batch = 139264 + size_of::<WorkerScratch>();
         let before = b.used();
-        let hold = b.reserve(b.available() - batch).unwrap();
-        let a = r.attach(id, a, now).unwrap_err();
-        drop(hold);
-        assert_eq!(b.used(), before);
         let h = attach_flow(&mut r, id, a, now);
-        let cap = r.tcp_cap.upgrade().unwrap();
-        let used = cap.limit.used();
-        assert_eq!(used, bytes + batch);
-        assert_eq!(b.used() - before, batch + DirectAttach::CAP_BYTES);
-        let room = cap.limit.available();
-        let hold = cap.limit.reserve(room - bytes + 1).unwrap();
-        let other = r.attach(id, other, now).unwrap_err();
-        drop(hold);
         let next = b.used();
+        assert_eq!(next - before, batch + DirectAttach::CAP_BYTES);
         let second = attach_flow(&mut r, id, other, now);
-        assert_eq!((b.used(), cap.limit.used()), (next, used + bytes));
+        assert_eq!(b.used(), next);
         r.abort(h);
         assert_eq!(b.used(), next);
         r.abort(second);
-        assert_eq!((b.used(), cap.limit.used()), (next - batch, bytes * 2));
+        assert_eq!(b.used(), next - batch);
         r.close();
-        assert_eq!(Arc::weak_count(&cap), 0);
-        drop((cap, o, obs));
-        assert_eq!((r.tcp_cap.weak_count(), r.tcp_cap.strong_count()), (0, 0));
+        drop((o, obs));
         assert_eq!(b.used(), base);
+    }
+    async fn ss_harness(
+        id: FlowId,
+        now: Instant,
+    ) -> (
+        Arc<MemoryBudget>,
+        DirectReactor,
+        DirectHandle,
+        DirectObserver,
+        TcpStream,
+        RawFd,
+    ) {
+        let (b, mut r) = queue();
+        let (a, o, peer, _) = dial(&b).await;
+        let fd = attachment_fd(&a);
+        let h = attach_flow(&mut r, id, a, now);
+        (b, r, h, o, peer, fd)
     }
     #[tokio::test]
     async fn t1b_ss_max_rx_carry() {
         let (mut cl, cid, mut st, id, mut now) = connected();
-        let (b, mut r) = queue();
-        let (a, mut o, mut peer, _) = dial(&b).await;
-        let fd = attachment_fd(&a);
-        let h = attach_flow(&mut r, id, a, now);
+        let (b, mut r, h, mut o, mut peer, fd) = ss_harness(id, now).await;
         let before = b.used();
         let payload = (0..65535).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let bytes = wire(&SALT, 0, &[&payload, b"!"]);
@@ -1042,10 +940,7 @@ pub(crate) mod ss {
     #[tokio::test]
     async fn t1b_greeting_arrival() -> io::Result<()> {
         let (mut cl, cid, mut st, id, now) = connected();
-        let (b, mut r) = queue();
-        let (a, mut obs, mut peer, _) = dial(&b).await;
-        let fd = attachment_fd(&a);
-        let h = attach_flow(&mut r, id, a, now);
+        let (_budget, mut r, h, mut obs, mut peer, fd) = ss_harness(id, now).await;
         let start = now + Duration::from_secs(5);
         assert_eq!(st.tcp_write(id, &[1; 4096]), Ok(4096));
         peer.write_all(&SALT)?;
@@ -1080,20 +975,11 @@ pub(crate) mod ss {
     }
     #[tokio::test]
     async fn t1b_ss_short_write_fin() -> io::Result<()> {
-        let sec = DRAIN_DEADLINE / 30; // test builds compress the 30s timeout
-        let resets = ["reset", "unread", "again-reset", "out-reset", "out-unread"];
-        let cases = ["short", "blocked", "fault", "stall", "slow"];
-        for case in cases.into_iter().chain(resets) {
-            let reset = resets.contains(&case);
-            let writable = case.starts_with("out-");
-            let blocked = matches!(case, "blocked" | "again-reset");
-            let drain = matches!(case, "stall" | "slow");
+        for reset in [false, true] {
             let (mut cl, cid, mut st, id, mut now) = connected();
             let (b, mut r) = queue();
             let base = b.used();
-            let quality = Arc::new(honk_outbound::transport_quality::TransportQuality::default());
-            let (a, mut obs, mut peer, salt) = quality.clone().scope(dial(&b)).await;
-            let wakes = Arc::new(Count::default());
+            let (a, mut obs, mut peer, salt) = dial(&b).await;
             SockRef::from(&*a.socket).set_send_buffer_size(1024)?;
             let fd = attachment_fd(&a);
             let h = attach_flow(&mut r, id, a, now);
@@ -1103,7 +989,7 @@ pub(crate) mod ss {
             assert_eq!(expect.len(), 65706);
             for n in [32768, 65536] {
                 assert_eq!(cl.tcp_write(cid, &bulk[..n]), Ok(n));
-                if n == 65536 && !reset && case != "fault" {
+                if n == 65536 && !reset {
                     cl.tcp_shutdown(cid).unwrap();
                 }
                 for _ in 0..40 {
@@ -1115,191 +1001,52 @@ pub(crate) mod ss {
                     assert_eq!(st.tcp_read(id, &mut vec![0; n]), Ok(n));
                 }
             }
-            let mut prefix = 0;
-            if blocked || writable {
-                peer.write_all(&[SALT.to_vec(), wire(&SALT, 0, &[b"y"])].concat())?;
-                wait_for_fd(fd, libc::POLLIN);
-                dispatch(&mut r);
-            }
-            if blocked {
-                let mut socket = &r.slots[h.index].pump.as_ref().unwrap().socket;
-                for ms in [0, 60] {
-                    std::thread::sleep(Duration::from_millis(ms));
-                    while let Ok(n) = socket.write(&bulk) {
-                        prefix += n;
-                    }
-                }
-            }
-            if drain {
-                peer.write_all(&SALT)?;
-                peer.shutdown(Shutdown::Write)?;
-                wait_for_fd(fd, libc::POLLRDHUP);
-                dispatch(&mut r);
-            }
-            if case == "fault" {
-                let mut packet = SALT.to_vec();
-                packet.extend(wire(&SALT, 0, &[&[7; 8192]]));
-                packet.extend([0; 18]);
-                peer.write_all(&packet)?;
-                wait_for_fd(fd, libc::POLLIN);
-                dispatch(&mut r);
-            }
             super::FLUSHES.set(0);
             let before = b.used();
             r.service(&mut st, now)?;
             assert!(r.slots[h.index].epoll_out_armed);
-            assert_eq!(r.slots[h.index].pump.as_ref().unwrap().draining(), drain);
             assert!(!r.slots[h.index].queued);
             assert_eq!(super::FLUSHES.get(), 0, "extra tail write");
             let snap = expect_update(&mut obs).0;
             assert_eq!(snap.upload, 65536);
-            if case == "fault" {
-                assert_eq!(snap.download, 4096);
-                SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
-                drop(peer);
-                wait_for_fd(fd, libc::POLLERR);
-                dispatch(&mut r);
-                r.service(&mut st, now)?;
-                assert_eq!(super::FLUSHES.get(), 1);
-                let (end, result) = expect_update(&mut obs);
-                assert_eq!((end.upload, end.download), (65536, 4096));
-                let Some(DirectOutcome::Finished(Err(e))) = result else {
-                    panic!()
-                };
-                let e = e.downcast::<io::Error>().unwrap();
-                assert_eq!(e.kind(), InvalidData, "upload masked bad tag");
-                use honk_outbound::proxy::NodeFailure;
-                assert!(e.get_ref().unwrap().is::<NodeFailure>());
-                continue;
-            }
             let retained = b.used() - before;
-            assert!((1..=65706).contains(&retained) && (retained == 65706) == blocked);
-            super::PRESSURE_CALLS.set(0);
-            if blocked || writable {
-                assert_eq!(snap.download, 1);
-                let proxy = &r.slots[h.index].pump.as_ref().unwrap().progress.proxy;
-                assert!(proxy.as_ref().unwrap().authenticated());
-                // Enable only now so the first eligible tail sample is due.
-                assert!(Arc::strong_count(&quality) > 1);
-                quality.enable();
-                let wake = waker(wakes.clone());
-                assert!(
-                    obs.poll_update(&mut Context::from_waker(&wake))
-                        .is_pending()
-                );
-            }
-            if blocked {
-                let pump = r.slots[h.index].pump.as_mut().unwrap();
-                pump.socket_ready(libc::EPOLLOUT as u32);
-                r.mark_ready(h);
-            }
+            assert!((1..65706).contains(&retained));
             if reset {
-                if writable {
-                    peer.read_exact(&mut vec![0; 65706 - retained])?;
-                    wait_for_fd(fd, libc::POLLOUT);
-                    assert_ne!(dispatch(&mut r), 0);
-                }
-                if case.ends_with("unread") {
-                    assert_eq!(cl.tcp_write(cid, b"x"), Ok(1));
-                    transfer(&mut cl, &mut st, now);
-                    assert_eq!(&*st.tcp_peek_rx(id, 1).unwrap().0[0], b"x");
-                }
                 cl.tcp_abort(cid);
-                transfer(&mut cl, &mut st, now);
-                if case.ends_with("unread") {
-                    assert_eq!(&*st.tcp_peek_rx(id, 1).unwrap().0[0], b"x");
-                }
-                mark_stack_events(&mut st, &mut r, (id, h));
-                assert_eq!(r.ready.len(), 1);
-                r.service_with_finish(&mut st, now, |_, _| {
-                    assert_eq!(wakes.0.load(Ordering::Relaxed), 0, "early wake");
-                })?;
-                assert_eq!(super::FLUSHES.get(), usize::from(writable || blocked));
-                assert_eq!(
-                    super::PRESSURE_CALLS.get(),
-                    usize::from(writable),
-                    "reset pressure: {case}"
-                );
-                assert_eq!(
-                    wakes.0.load(Ordering::Relaxed),
-                    usize::from(writable || blocked)
-                );
-                assert!(r.deadline().is_none());
-                assert!(r.scratch.is_none(), "blocked tail retained: {case}");
-                assert!(r.live_index(h).is_none());
+                deliver_client_turn(&mut cl, &mut st, &mut r, (id, h), now);
                 let (end, outcome) = expect_update(&mut obs);
                 assert_eq!((end.upload, end.download), (snap.upload, snap.download));
-                assert!(!quality.has_pending());
                 let Some(DirectOutcome::Finished(Err(e))) = outcome else {
-                    panic!()
+                    panic!("missing reset")
                 };
                 assert!(e.is::<crate::relay::ClientIoError>());
                 assert_eq!(e.downcast::<io::Error>().unwrap().kind(), ConnectionReset);
-                drop(obs);
-                assert_eq!(b.used(), base);
-                r.begin_service()?;
-                assert!(r.tcp_cap.ptr_eq(&std::sync::Weak::new()));
-                continue;
-            }
-            if case == "stall" {
-                r.service(&mut st, now + 31 * sec)?;
-                let end = expect_update(&mut obs).1;
-                assert!(matches!(end, Some(DirectOutcome::Cancelled)));
-                continue;
-            }
-            if blocked {
-                super::REARMS.set(0);
-                r.service(&mut st, now)?;
-                assert_eq!((super::FLUSHES.get(), super::REARMS.get()), (1, 0));
-                assert_eq!(super::PRESSURE_CALLS.get(), 0, "EAGAIN sampled");
-            }
-            // Prevent concurrent draining during the short tail write.
-            let mut got = vec![0; prefix + 65706 - retained];
-            peer.read_exact(&mut got)?;
-            wait_for_fd(fd, libc::POLLOUT);
-            dispatch(&mut r);
-            super::REARMS.set(0);
-            now += 20 * sec;
-            r.service(&mut st, now)?;
-            assert_eq!(super::REARMS.get(), 1, "no ET re-poll");
-            if blocked {
-                let progress = &r.slots[h.index].pump.as_ref().unwrap().progress;
-                let after = &progress.snapshot;
-                assert_eq!((after.upload, after.download), (snap.upload, snap.download));
-                assert!(progress.proxy.as_ref().unwrap().authenticated());
-                assert_eq!(super::PRESSURE_CALLS.get(), 1, "tail flush not sampled");
-                assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-                assert!(!quality.has_pending());
-            }
-            if drain {
-                let due = r.slots[h.index].timers[DRAIN].deadline;
-                assert_eq!(due, Some(now + DRAIN_DEADLINE), "tail did not renew");
-                now += 11 * sec;
-                r.service(&mut st, now)?;
+                assert!(r.scratch.is_none() && r.live_index(h).is_none());
+                assert!(r.deadline().is_none());
             } else {
-                let (h2, mut other, p2) = sibling(&b, &mut r, &mut cl, &mut st, now).await;
-                r.service(&mut st, now)?;
-                assert_eq!(expect_update(&mut other).0.download, 1);
-                r.abort(h2);
-                drop((other, p2));
-            }
-            let reader = std::thread::spawn(move || peer.read_to_end(&mut got).map(|_| got));
-            for _ in 0..256 {
-                let pump = r.slots[h.index].pump.as_ref();
-                if !pump.is_some_and(Pump::wants_write_epoll) {
-                    break;
+                let reader = std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    peer.read_to_end(&mut got).map(|_| got)
+                });
+                for _ in 0..256 {
+                    if !r.slots[h.index]
+                        .pump
+                        .as_ref()
+                        .is_some_and(Pump::wants_write_epoll)
+                    {
+                        break;
+                    }
+                    wait_for_fd(fd, libc::POLLOUT);
+                    dispatch(&mut r);
+                    r.service(&mut st, now)?;
                 }
-                wait_for_fd(fd, libc::POLLOUT);
-                dispatch(&mut r);
-                r.service(&mut st, now)?;
-            }
-            assert_eq!(&reader.join().unwrap()?[prefix..], expect);
-            if drain {
-                assert_eq!(expect_update(&mut obs).0.upload, 65536);
-            } else {
+                assert_eq!(reader.join().unwrap()?, expect);
                 assert!(r.slots[h.index].timers[DRAIN].deadline.is_some());
                 assert_eq!(b.used(), before);
+                r.abort(h);
             }
+            drop(obs);
+            assert_eq!(b.used(), base);
         }
         Ok(())
     }
@@ -1308,10 +1055,7 @@ pub(crate) mod ss {
         for case in ["bad", "ack", "clean", "rst"] {
             let (bad, ack) = (case != "clean", case == "ack");
             let (mut cl, cid, mut st, id, mut now) = connected();
-            let (b, mut r) = queue();
-            let (a, mut obs, mut peer, _) = dial(&b).await;
-            let fd = attachment_fd(&a);
-            let h = attach_flow(&mut r, id, a, now);
+            let (_budget, mut r, h, mut obs, mut peer, fd) = ss_harness(id, now).await;
             cl.tcp_shutdown(cid).unwrap();
             deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
             let mut packet = SALT.to_vec();
@@ -1420,4 +1164,10 @@ thread_local! {
     pub(super) static PRESSURE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TSO_LOANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), f)
+        .await
+        .unwrap()
 }

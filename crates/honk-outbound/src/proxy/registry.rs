@@ -91,8 +91,22 @@ impl ProxyRegistry {
         if protocol != target.node.protocol() {
             return None;
         }
+        #[cfg(target_os = "linux")]
+        let tcp = || {
+            node.transport()
+                .is_some_and(|t| matches!(t.transport.as_str(), "" | "tcp"))
+                && node
+                    .tls()
+                    .is_some_and(|t| t.effective_reality_public_key().is_ok())
+        };
         match self.find(protocol)? {
             RegisteredProtocol::Socks5 => Some(node),
+            #[cfg(target_os = "linux")]
+            RegisteredProtocol::Trojan if tcp() && node.trojan() == target.node.trojan() => {
+                Some(node)
+            }
+            #[cfg(all(target_os = "linux", feature = "rprx"))]
+            RegisteredProtocol::VMess if tcp() && node.vmess() == target.node.vmess() => Some(node),
             #[cfg(target_os = "linux")]
             RegisteredProtocol::Shadowsocks
                 if node.shadowsocks() == target.node.shadowsocks()
@@ -107,11 +121,8 @@ impl ProxyRegistry {
                 if node.vless() == target.node.vless()
                     && node.vless().is_some_and(|v| {
                         v.tcp_path() == honk_config::node::VlessTcpPath::Direct
-                            && !v.is_vision()
-                            && !v.tls.enabled
-                            && v.tls.effective_reality_public_key() == Ok(None)
                             && !v.is_encrypted()
-                            && matches!(v.transport.transport.as_str(), "" | "tcp")
+                            && tcp()
                     }) =>
             {
                 Some(node)

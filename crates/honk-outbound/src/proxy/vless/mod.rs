@@ -145,7 +145,7 @@ pub(crate) trait ReadyMux: crate::proxy::MuxSession {
 impl ReadyMux for cool::VlessCoolSession {}
 pub(crate) mod cool;
 mod encryption;
-mod handler;
+pub(super) mod handler;
 pub(crate) mod mux;
 
 pub use cool::{VlessXudpTransport, is_vless_source_post_admission_cancel};

@@ -78,16 +78,31 @@ impl<S> RecordReader<S> {
     pub fn get_mut(&mut self) -> &mut S {
         self.inner.as_mut().expect("not async")
     }
-    pub(super) fn has_flight(&self) -> bool {
+    pub(crate) fn has_flight(&self) -> bool {
         let f = &self.flight;
         !f.bytes.is_empty() || f.retry.is_some() || f.completion.is_some()
+    }
+    #[cfg(feature = "rprx")]
+    pub(crate) fn exact(&self) -> bool {
+        self.buf.len() == 1
     }
     pub(super) fn buffered_bytes(&self) -> usize {
         self.buf.len() + self.flight.bytes.capacity()
     }
+    pub(crate) fn sync_bytes(&self) -> usize {
+        (if self.buf.is_empty() {
+            RECORD
+        } else {
+            self.buf.len()
+        }) + self.flight.bytes.capacity()
+    }
     pub(super) fn unpark(&mut self) {
         let size = match &self.sync {
-            Some(_) if self.buf.is_empty() => RECORD,
+            Some(_) if self.buf.is_empty() => {
+                self.buf = vec![0; RECORD].into_boxed_slice();
+                self.full = 0;
+                return;
+            }
             None if self.full == 2 => BULK,
             _ => return,
         };
@@ -96,7 +111,7 @@ impl<S> RecordReader<S> {
             .unwrap_or_else(|| vec![0; size].into_boxed_slice());
         self.full = 0;
     }
-    pub(super) fn sync_read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn sync_read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         let tcp = &mut self.sync.as_mut().unwrap().0;
         if self.pos == self.end {
             if dst.len() >= self.buf.len() {

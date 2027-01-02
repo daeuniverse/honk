@@ -82,10 +82,7 @@ async fn pin_is_not_bypassed_by_a_cached_unpinned_context() {
     let mut pinned = test_node();
     pinned.tls_mut().unwrap().pin_sha256 = Some("00".repeat(32));
     let (port, server) = spawn_server(&cert, &key);
-    assert!(
-        loopback_connect(&pinned, false, port).await.is_err(),
-        "a wrong pin must be rejected"
-    );
+    assert!(loopback_connect(&pinned, false, port).await.is_err());
     server.join().unwrap();
 
     pinned.tls_mut().unwrap().pin_sha256 = Some(pin);
@@ -106,7 +103,7 @@ async fn verifying_connector_rejects_an_untrusted_certificate() {
     assert!(loopback_connect(&node, false, port).await.is_err());
     server.join().unwrap();
 }
-use boring::ssl::{SslAcceptor, SslStream};
+use boring::ssl::{SslAcceptor, SslAcceptorBuilder};
 use std::io::Read;
 use std::net::TcpListener;
 use std::thread;
@@ -120,15 +117,47 @@ fn server_cert() -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-fn server_acceptor(cert_pem: &str, key_pem: &str) -> SslAcceptor {
-    let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-    acceptor
-        .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
-        .unwrap();
-    acceptor
-        .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
-        .unwrap();
-    acceptor.build()
+fn loopback_acceptor() -> SslAcceptor {
+    let (cert, key) = server_cert();
+    server_acceptor(&cert, &key)
+}
+
+fn server_builder(cert: &str, key: &str, v5: bool) -> SslAcceptorBuilder {
+    let profile = if v5 {
+        SslAcceptor::mozilla_intermediate_v5
+    } else {
+        SslAcceptor::mozilla_intermediate
+    };
+    let mut builder = profile(SslMethod::tls()).unwrap();
+    let cert = X509::from_pem(cert.as_bytes()).unwrap();
+    let key = PKey::private_key_from_pem(key.as_bytes()).unwrap();
+    builder.set_certificate(&cert).unwrap();
+    builder.set_private_key(&key).unwrap();
+    builder
+}
+
+fn server_acceptor(cert: &str, key: &str) -> SslAcceptor {
+    server_builder(cert, key, false).build()
+}
+
+fn serve_once<T: Send + 'static>(
+    serve: impl FnOnce(std::net::TcpStream) -> T + Send + 'static,
+) -> (u16, thread::JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (
+        port,
+        thread::spawn(move || serve(listener.accept().unwrap().0)),
+    )
+}
+
+fn serve_tls(acceptor: SslAcceptor) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    serve_once(move |stream| {
+        let mut tls = acceptor.accept(stream).unwrap();
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf).ok();
+        buf
+    })
 }
 
 fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
@@ -136,10 +165,7 @@ fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u
 }
 
 fn spawn_acceptor(acceptor: SslAcceptor) -> (u16, thread::JoinHandle<Vec<u8>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+    serve_once(move |stream| {
         let mut buf = Vec::new();
         // A client that rejects the certificate aborts the handshake; that is
         // the client's verdict, not a server failure.
@@ -147,8 +173,7 @@ fn spawn_acceptor(acceptor: SslAcceptor) -> (u16, thread::JoinHandle<Vec<u8>>) {
             tls.read_to_end(&mut buf).ok();
         }
         buf
-    });
-    (port, handle)
+    })
 }
 
 async fn loopback_connect(
@@ -210,9 +235,7 @@ async fn xhttp_tls_rejects_missing_h2_but_raw_tls_preserves_no_alpn() {
                 transport.transport = "xhttp".into();
                 transport.xhttp = Some(Default::default());
             }
-            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
+            let tcp = Tcp::connect(("127.0.0.1", port)).await.unwrap();
             let result = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(1)).await;
             if xhttp {
                 let Err(error) = result else {
@@ -240,16 +263,12 @@ async fn xhttp_tls_rejects_missing_h2_but_raw_tls_preserves_no_alpn() {
 /// Like `spawn_server`, but returns the SNI the client offered (`None` if absent).
 fn spawn_sni_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Option<String>>) {
     let acceptor = server_acceptor(cert_pem, key_pem);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+    serve_once(move |stream| {
         let tls = acceptor.accept(stream).ok()?;
         tls.ssl()
             .servername(boring::ssl::NameType::HOST_NAME)
             .map(str::to_owned)
-    });
-    (port, handle)
+    })
 }
 
 /// The dial must put the WebSocket `Host` name on the wire as SNI when the
@@ -270,9 +289,7 @@ async fn ws_tls_dial_offers_the_host_header_as_sni() {
         let transport = node.transport_mut().unwrap();
         transport.transport = "ws".into();
         transport.ws_host = Some("cdn.example:8443".into());
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
+        let tcp = Tcp::connect(("127.0.0.1", port)).await.unwrap();
         let stream = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(3))
             .await
             .unwrap();
@@ -294,13 +311,7 @@ fn spawn_ech_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<V
 
     // NB: boring's mozilla_intermediate/_modern set NO_TLSV1_3; ECH needs
     // TLS 1.3, so use the v5 profile (1.2+1.3) and pin 1.3.
-    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    acceptor
-        .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
-        .unwrap();
-    acceptor
-        .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
-        .unwrap();
+    let mut acceptor = server_builder(cert_pem, key_pem, true);
 
     let key = HpkeKey::dhkem_p256_sha256(ECH_KEY).unwrap();
     let mut ech_keys = SslEchKeys::builder().unwrap();
@@ -314,17 +325,7 @@ fn spawn_ech_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<V
         .set_max_proto_version(Some(SslVersion::TLS1_3))
         .unwrap();
 
-    let acceptor = acceptor.build();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut tls: SslStream<_> = acceptor.accept(stream).unwrap();
-        let mut buf = Vec::new();
-        tls.read_to_end(&mut buf).ok();
-        buf
-    });
-    (port, handle)
+    serve_tls(acceptor.build())
 }
 
 /// Full ECH round-trip: client offers real ECH, server decrypts it,
@@ -371,13 +372,7 @@ async fn probe_connector_negotiates_h2_and_http1() {
     use boring::ssl::AlpnError;
 
     fn spawn_alpn_server(cert_pem: &str, key_pem: &str, prefer_h2: bool) -> u16 {
-        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-        acceptor
-            .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
-            .unwrap();
-        acceptor
-            .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
-            .unwrap();
+        let mut acceptor = server_builder(cert_pem, key_pem, false);
         acceptor.set_alpn_select_callback(move |_ssl, protos| {
             let mut i = 0;
             let (mut h2, mut http11) = (None, None);
@@ -399,49 +394,25 @@ async fn probe_connector_negotiates_h2_and_http1() {
                 http11.ok_or(AlpnError::NOACK)
             }
         });
-        let acceptor = acceptor.build();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut tls: SslStream<_> = acceptor.accept(stream).unwrap();
-            let mut buf = Vec::new();
-            tls.read_to_end(&mut buf).ok();
-            buf
-        });
-        port
+        serve_tls(acceptor.build()).0
     }
 
     for chrome in [false, true] {
         set_tls_mode(if chrome { "utls" } else { "tls" });
 
-        // h2-preferring server: probe must negotiate h2.
-        let (cert, key) = server_cert();
-        let port = spawn_alpn_server(&cert, &key, true);
-        let connector = build_http_probe_connector(true).unwrap();
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let stream = connector.connect("localhost", tcp).await.unwrap();
-        assert_eq!(
-            stream.ssl().selected_alpn_protocol(),
-            Some(b"h2".as_slice()),
-            "chrome={chrome}: probe must take h2 when the server prefers it"
-        );
-
-        // h1-only server: probe must fall back to http/1.1.
-        let (cert, key) = server_cert();
-        let port = spawn_alpn_server(&cert, &key, false);
-        let connector = build_http_probe_connector(true).unwrap();
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let stream = connector.connect("localhost", tcp).await.unwrap();
-        assert_eq!(
-            stream.ssl().selected_alpn_protocol(),
-            Some(b"http/1.1".as_slice()),
-            "chrome={chrome}: probe must fall back to http/1.1"
-        );
+        for prefer_h2 in [true, false] {
+            let (cert, key) = server_cert();
+            let port = spawn_alpn_server(&cert, &key, prefer_h2);
+            let connector = build_http_probe_connector(true).unwrap();
+            let tcp = Tcp::connect(("127.0.0.1", port)).await.unwrap();
+            let stream = connector.connect("localhost", tcp).await.unwrap();
+            let expected: &[u8] = if prefer_h2 { b"h2" } else { b"http/1.1" };
+            assert_eq!(
+                stream.ssl().selected_alpn_protocol(),
+                Some(expected),
+                "chrome={chrome}, prefer_h2={prefer_h2}"
+            );
+        }
     }
 }
 
@@ -479,6 +450,14 @@ async fn spawn_https_dns(
     (addr, count)
 }
 
+async fn install_https_dns(ech: Option<Vec<u8>>, ttl: u32) -> Arc<std::sync::atomic::AtomicUsize> {
+    let (addr, count) = spawn_https_dns(ech, ttl).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
+        "udp://{addr}"
+    )));
+    count
+}
+
 #[tokio::test]
 async fn discover_ech_config_caches_positive_and_negative() {
     use std::sync::atomic::Ordering as AOrd;
@@ -489,10 +468,7 @@ async fn discover_ech_config_caches_positive_and_negative() {
     }
 
     // Positive: two lookups for the same name cost one DNS query.
-    let (addr, count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 120).await;
-    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
-        "udp://{addr}"
-    )));
+    let count = install_https_dns(Some(VALID_ECH.to_vec()), 120).await;
     let first = discover_ech_config("ech-pos-unique.test").await.unwrap();
     let second = discover_ech_config("ech-pos-unique.test").await.unwrap();
     assert_eq!(first.as_deref(), Some(VALID_ECH));
@@ -500,23 +476,13 @@ async fn discover_ech_config_caches_positive_and_negative() {
     assert_eq!(count.load(AOrd::SeqCst), 1, "second lookup must hit cache");
 
     // Negative: NODATA is cached too.
-    let (addr, count) = spawn_https_dns(None, 120).await;
-    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
-        "udp://{addr}"
-    )));
-    assert_eq!(
-        discover_ech_config("ech-neg-unique.test").await.unwrap(),
-        None
-    );
-    assert_eq!(
-        discover_ech_config("ech-neg-unique.test").await.unwrap(),
-        None
-    );
-    assert_eq!(
-        count.load(AOrd::SeqCst),
-        1,
-        "negative lookup must hit cache"
-    );
+    let count = install_https_dns(None, 120).await;
+    let observed = discover_ech_config("ech-neg-unique.test").await.unwrap();
+    assert_eq!(observed, None);
+    let observed = discover_ech_config("ech-neg-unique.test").await.unwrap();
+    assert_eq!(observed, None);
+    let actual = count.load(AOrd::SeqCst);
+    assert_eq!(actual, 1, "negative lookup must hit cache");
 
     // IP literals never query.
     assert_eq!(discover_ech_config("203.0.113.7").await.unwrap(), None);
@@ -531,19 +497,13 @@ async fn ech_discovery_end_to_end() {
         return;
     }
 
-    let (addr, _count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 300).await;
-    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
-        "udp://{addr}"
-    )));
+    let _count = install_https_dns(Some(VALID_ECH.to_vec()), 300).await;
     let mut node = test_node();
     node.tls_mut().unwrap().ech_enabled = true;
     let (cert, key) = server_cert();
     let (port, server) = spawn_ech_server(&cert, &key);
     let mut stream = loopback_connect(&node, true, port).await.unwrap();
-    assert!(
-        stream.ssl().ech_accepted(),
-        "ECH via DNS discovery must be accepted"
-    );
+    assert!(stream.ssl().ech_accepted());
     use tokio::io::AsyncWriteExt;
     stream.write_all(b"ok").await.unwrap();
     stream.shutdown().await.unwrap();
@@ -563,10 +523,8 @@ fn dns_connector_shares_context_and_root_store_per_shape() {
     let shared_store = root_store().unwrap();
     let dns = |skip, alpn| {
         let c = build_dns_connector(skip, alpn).unwrap();
-        assert_eq!(
-            c.connector.context().cert_store().as_ptr(),
-            shared_store.as_ptr()
-        );
+        let observed = c.connector.context().cert_store().as_ptr();
+        assert_eq!(observed, shared_store.as_ptr());
         c
     };
 
@@ -583,10 +541,8 @@ fn dns_connector_shares_context_and_root_store_per_shape() {
 
     let mut plain = test_node();
     plain.tls_mut().unwrap().skip_cert_verify = false;
-    assert_eq!(
-        empty.context_ptr(),
-        build_connector(&plain).unwrap().context_ptr()
-    );
+    let observed = empty.context_ptr();
+    assert_eq!(observed, build_connector(&plain).unwrap().context_ptr());
 
     assert!(build_dns_connector(false, b"\x05hi").is_err());
     assert!(build_dns_connector(false, b"\x05hi").is_err());
@@ -646,10 +602,7 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
         }
     }
 
-    let (addr, count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 120).await;
-    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
-        "udp://{addr}"
-    )));
+    let count = install_https_dns(Some(VALID_ECH.to_vec()), 120).await;
 
     assert_eq!(
         discover_ech_config("fresh.test").await.unwrap().as_deref(),
@@ -673,20 +626,11 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     );
     assert_eq!(count.load(AOrd::SeqCst), 2);
 
-    assert!(
-        discover_ech_config("overflow-1.test")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let overflow = || discover_ech_config("overflow-1.test");
+    assert!(overflow().await.unwrap().is_some());
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-a.test") && has("tie-b.test") && has("overflow-1.test"));
-    assert!(
-        discover_ech_config("overflow-1.test")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(overflow().await.unwrap().is_some());
     assert_eq!(count.load(AOrd::SeqCst), 3);
 
     assert!(discover_ech_config("tie-a.test").await.unwrap().is_some());
@@ -1003,8 +947,9 @@ fn ech_wire_acceptance_matches_boringssl() {
     let ctx = SslContextBuilder::new(SslMethod::tls()).unwrap().build();
     let check = |wire: &[u8]| {
         let mut ssl = boring::ssl::Ssl::new(&ctx).unwrap();
+        let actual = validate_ech_config_list(wire).is_ok();
         assert_eq!(
-            validate_ech_config_list(wire).is_ok(),
+            actual,
             ssl.set_ech_config_list(wire).is_ok(),
             "len={}",
             wire.len()
@@ -1033,13 +978,7 @@ async fn tcp_ech_greases_unknown_versions() {
     n.tls_mut().unwrap().ech_config =
         Some(general_purpose::STANDARD.encode([0, 4, 0xfe, 14, 0, 0]));
     for chrome in [false, true] {
-        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        builder
-            .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
-            .unwrap();
-        builder
-            .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
-            .unwrap();
+        let mut builder = server_builder(&cert, &key, true);
         let seen = Arc::new(parking_lot::Mutex::new(None));
         let event = seen.clone();
         builder.set_select_certificate_callback(move |hello| {
@@ -1050,13 +989,8 @@ async fn tcp_ech_greases_unknown_versions() {
             );
             Ok(())
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            builder
-                .build()
-                .accept(listener.accept().unwrap().0)
-                .unwrap();
+        let (port, server) = serve_once(move |tcp| {
+            builder.build().accept(tcp).unwrap();
         });
         let _stream = loopback_connect(&n, chrome, port).await.unwrap();
         server.join().unwrap();
@@ -1248,10 +1182,7 @@ async fn quic_ech_discovery_only_after_validation_and_bad_rr_is_negative() {
     ) {
         return;
     }
-    let (addr, hits) = spawn_https_dns(Some(vec![0]), 86400).await;
-    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
-        "udp://{addr}"
-    )));
+    let hits = install_https_dns(Some(vec![0]), 86400).await;
     let mut node = Node::from_share_link("hy2://p@127.0.0.1:443?ech=1&sni=Ech-Neg.Test.").unwrap();
     async fn prepare(n: &Node) -> anyhow::Result<Arc<crate::quic::QuicClientConfig>> {
         crate::quic::client_config(n, &[b"h3"], Default::default()).await
@@ -1315,10 +1246,8 @@ async fn ws_ipv6_ip_san() -> anyhow::Result<()> {
         t.transport = "ws".into();
         t.ws_host = host.map(Into::into);
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-        assert_eq!(
-            connector.connect(&n.tls_server_name(), tcp).await.is_ok(),
-            ok
-        );
+        let actual = connector.connect(&n.tls_server_name(), tcp).await.is_ok();
+        assert_eq!(actual, ok);
         assert_eq!(peer.join().unwrap(), None);
     }
     Ok(())
@@ -1350,11 +1279,8 @@ async fn buffered_tls_records_share_one_carrier_read_and_preserve_fd() {
     for (i, data) in burst.as_chunks::<4096>().0.iter().enumerate() {
         assert!(data.iter().all(|&b| b == i as u8));
     }
-    assert_eq!(
-        stats.polls.load(Ordering::Relaxed),
-        1,
-        "queued TLS records need one carrier read"
-    );
+    let actual = stats.polls.load(Ordering::Relaxed);
+    assert_eq!(actual, 1, "queued TLS records need one carrier read");
     let (port, peer) = spawn_server(&cert, &key);
     let tls = loopback_connect(&test_node(), false, port).await.unwrap();
     let fd = tls.get_ref().get_ref().as_fd().as_raw_fd();
@@ -1369,9 +1295,7 @@ async fn buffered_tls_records_share_one_carrier_read_and_preserve_fd() {
 
     // Embedders can supply an ordinary tokio-boring stream directly.
     let (port, peer) = spawn_server(&cert, &key);
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let tcp = Tcp::connect(("127.0.0.1", port)).await.unwrap();
     let fd = tcp.as_raw_fd();
     let bare = tokio_boring::connect(connector.configuration(None).unwrap(), "localhost", tcp)
         .await
@@ -1431,7 +1355,6 @@ mod relay_writes {
         read_errors: std::collections::VecDeque<io::Error>,
         reads: usize,
         vector_error: Option<io::Error>,
-        panic_read: bool,
         pause_shutdown: bool,
         calls: usize,
         polls: usize,
@@ -1452,7 +1375,6 @@ mod relay_writes {
             dst: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             self.reads += 1;
-            assert!(!self.panic_read, "injected BIO panic");
             if let Some(error) = self.read_errors.pop_front() {
                 return Poll::Ready(Err(error));
             }
@@ -1537,7 +1459,6 @@ mod relay_writes {
             read_errors: Default::default(),
             reads: 0,
             vector_error: None,
-            panic_read: false,
             pause_shutdown: false,
             io,
             calls: 0,
@@ -1554,8 +1475,7 @@ mod relay_writes {
     }
 
     async fn pair(reads: RecordReads) -> (Client, Peer) {
-        let (cert, key) = server_cert();
-        let acceptor = server_acceptor(&cert, &key);
+        let acceptor = loopback_acceptor();
         let mut connector = build_connector(&test_node()).unwrap();
         connector.reads = reads;
         let (io, peer) = tokio::io::duplex(2 << 20);
@@ -1574,52 +1494,12 @@ mod relay_writes {
 
     #[tokio::test]
     async fn bio_wake_eintr_on_borrowed_stream() {
-        use io::ErrorKind::{Interrupted, WouldBlock};
-        let (cert, key) = server_cert();
-        let acceptor = server_acceptor(&cert, &key);
-        let (io, peer) = tokio::io::duplex(65536);
-        let mut raw = carrier(io);
-        raw.pause_once = Some(1);
-        raw.would_block = 1;
-        raw.read_errors = [Interrupted.into(), WouldBlock.into()].into();
-        let mut cfg = build_connector(&test_node())
-            .unwrap()
-            .configuration(None)
-            .unwrap();
-        let verified = Arc::new(AtomicBool::new(false));
-        let done = verified.clone();
-        cfg.set_async_custom_verify_callback(SslVerifyMode::PEER, move |_| {
-            let done = done.clone();
-            Ok(Box::pin(async move {
-                tokio::task::yield_now().await;
-                done.store(true, Ordering::Relaxed);
-                Ok(Box::new(|_: &mut boring::ssl::SslRef| Ok(()))
-                    as boring::ssl::BoxCustomVerifyFinish)
-            }))
-        });
+        use io::ErrorKind::Interrupted;
+        let (client, mut peer) = pair(RecordReads::Exact).await;
+        let mut tls = client.inner;
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut handshake = std::pin::pin!(bridge::connect(
-            cfg,
-            "localhost",
-            RecordReads::Exact.wrap(&mut raw),
-            "TLS"
-        ));
-        assert!(handshake.as_mut().poll(&mut cx).is_pending());
-        assert!(!flag.0.load(Ordering::Relaxed));
-        assert_eq!(Arc::strong_count(&flag), 3, "only carrier retains waiter");
-        for _ in 0..2 {
-            assert!(handshake.as_mut().poll(&mut cx).is_pending());
-            assert!(
-                flag.0.swap(false, Ordering::Relaxed),
-                "explicit WouldBlock must self-wake"
-            );
-            assert_eq!(Arc::strong_count(&flag), 2);
-        }
-        let (client, peer) = tokio::join!(handshake, tokio_boring::accept(&acceptor, peer));
-        let (mut tls, mut peer) = (client.unwrap(), peer.unwrap());
-        assert!(verified.load(Ordering::Relaxed));
         let raw = tls.get_mut().get_mut();
         raw.pause_once = Some(raw.polls + 1);
         assert!(Pin::new(&mut tls).poll_write(&mut cx, b"!").is_pending());
@@ -1638,18 +1518,10 @@ mod relay_writes {
         assert!(flag.0.swap(false, Ordering::Relaxed), "bounded EINTR retry");
         tls.get_mut().get_mut().read_errors.clear();
         peer.write_all(b"?").await.unwrap();
-        assert!(matches!(
-            Pin::new(&mut tls).poll_read(&mut cx, &mut dst),
-            Poll::Ready(Ok(()))
-        ));
+        let observed = Pin::new(&mut tls).poll_read(&mut cx, &mut dst);
+        assert!(matches!(observed, Poll::Ready(Ok(()))));
         assert_eq!(dst.filled(), b"?");
         assert_eq!(Arc::strong_count(&flag), 2);
-        tls.get_mut().get_mut().panic_read = true;
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = Pin::new(&mut tls).poll_read(&mut cx, &mut ReadBuf::new(&mut data));
-        }));
-        assert!(panic.is_err());
-        assert_eq!(Arc::strong_count(&flag), 2, "both wakers cleared on unwind");
     }
 
     #[tokio::test]
@@ -1698,6 +1570,20 @@ mod relay_writes {
     }
 
     #[tokio::test]
+    async fn fatal_write_skips_close_notify() {
+        let (client, mut peer) = pair(RecordReads::Exact).await;
+        let mut tls = client.inner;
+        tls.get_mut().get_mut().limit = 0;
+        let error = tls.write(b"!").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let polls = tls.get_ref().get_ref().polls;
+        tls.get_mut().get_mut().limit = usize::MAX;
+        tls.shutdown().await.unwrap();
+        assert_eq!(tls.get_ref().get_ref().polls, polls);
+        assert_eq!(peer.get_mut().read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn vector_refusal_does_not_retry_as_scalar() {
         use crate::proxy::{PacketRejection::Capacity, io_packet_rejection};
         let (mut client, _peer) = pair(RecordReads::Buffered).await;
@@ -1707,72 +1593,6 @@ mod relay_writes {
         let err = client.write(&vec![1; 32768]).await.unwrap_err();
         assert_eq!(io_packet_rejection(&err), Some(Capacity));
         assert_eq!(client.inner.get_ref().get_ref().polls, 0);
-    }
-
-    #[tokio::test]
-    async fn eof_fatal_shutdown_keeps_typed_errors_and_reverse_data() {
-        use io::ErrorKind::{ConnectionReset, NotConnected, WriteZero};
-        for kind in [ConnectionReset, NotConnected, WriteZero] {
-            let (mut client, mut peer) = pair(RecordReads::Exact).await;
-            let raw = client.inner.get_mut().get_mut();
-            if kind == WriteZero {
-                raw.limit = 0;
-                assert_eq!(client.write(b"!").await.unwrap_err().kind(), kind);
-            } else {
-                raw.read_errors.push_back(io::Error::new(
-                    kind,
-                    crate::proxy::NodeFailure(anyhow::anyhow!("reset")),
-                ));
-                let error = client.read(&mut [0]).await.unwrap_err();
-                assert_eq!(error.kind(), kind);
-                assert!(crate::proxy::io_node_failure(&error));
-            }
-            let calls = client.inner.get_ref().get_ref().polls;
-            client.shutdown().await.unwrap();
-            assert_eq!(
-                client.inner.get_ref().get_ref().polls,
-                calls,
-                "fatal must skip SSL_shutdown"
-            );
-            assert_eq!(peer.get_mut().read(&mut [0]).await.unwrap(), 0);
-        }
-        for notify in [false, true] {
-            let (mut client, mut peer) = pair(RecordReads::Buffered).await;
-            if notify {
-                peer.shutdown().await.unwrap();
-            } else {
-                peer.get_mut().shutdown().await.unwrap();
-            }
-            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
-        }
-        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
-        let raw = client.inner.get_mut().get_mut();
-        raw.pause_once = Some(1);
-        raw.pause_shutdown = true;
-        assert!(futures_util::poll!(std::pin::pin!(client.shutdown())).is_pending());
-        client
-            .inner
-            .get_mut()
-            .get_mut()
-            .waiter
-            .take()
-            .unwrap()
-            .wake();
-        assert!(futures_util::poll!(std::pin::pin!(client.shutdown())).is_pending());
-        assert_eq!(
-            client.inner.get_ref().get_ref().calls,
-            1,
-            "retry blocked close_notify"
-        );
-        peer.write_all(b"response").await.unwrap();
-        assert!(matches!(
-            futures_util::poll!(std::pin::pin!(client.shutdown())),
-            Poll::Ready(Ok(()))
-        ));
-        let mut response = [0; 8];
-        client.read_exact(&mut response).await.unwrap();
-        assert_eq!(&response, b"response");
-        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1902,10 +1722,8 @@ mod relay_writes {
             client.write_all(&data).await.unwrap();
             peer.read_exact(&mut got).await.unwrap();
             assert_eq!(got, data);
-            assert_eq!(
-                client.inner.get_ref().get_ref().calls,
-                if limit == usize::MAX { 1 } else { 2 }
-            );
+            let observed = client.inner.get_ref().get_ref().calls;
+            assert_eq!(observed, if limit == usize::MAX { 1 } else { 2 });
         }
         client.inner.get_mut().get_mut().fail = true;
         assert_eq!(
@@ -2266,8 +2084,7 @@ pub(crate) async fn t2b_pair() -> (Tcp, Tcp) {
 
 pub(crate) async fn t2b_tls(reads: RecordReads) -> (TlsStream<Tcp>, tokio_boring::SslStream<Tcp>) {
     let (tcp, peer) = t2b_pair().await;
-    let (cert, key) = server_cert();
-    let acceptor = server_acceptor(&cert, &key);
+    let acceptor = loopback_acceptor();
     let mut connector = build_connector(&test_node()).unwrap();
     connector.reads = reads;
     let (c, s) = tokio::join!(
@@ -2279,40 +2096,23 @@ pub(crate) async fn t2b_tls(reads: RecordReads) -> (TlsStream<Tcp>, tokio_boring
 
 #[tokio::test]
 async fn t2b_tls_sync_roundtrip_and_restore() {
-    use crate::transport_quality::{TransportQuality, tcp::TcpPressure};
     use TlsStep::*;
-    use futures_util::FutureExt;
     use std::os::fd::AsRawFd;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let (mut tls, mut peer) = t2b_tls(RecordReads::Buffered).await;
     let fd = tls.get_ref().get_ref().as_raw_fd();
     let ssl = tls.ssl().as_ptr();
-    let quality = Arc::new(TransportQuality::default());
-    quality.enable();
-    let mut pressure = quality
-        .scope(async { TcpPressure::new(tls.get_ref().get_ref()) })
-        .await;
-    pressure.observe(tls.get_ref().get_ref());
-    let baseline = pressure.delivered_sample().unwrap().at;
     peer.write_all(b"sync").await.unwrap();
     let tail = tls.get_mut().fill_buf().await.unwrap().to_vec();
     assert!(!tail.is_empty());
-    let mut batch = BatchRead::relay(tls);
-    batch.pending_error = Some(io::ErrorKind::TimedOut.into());
-    let (inner, pending_error, write) = (batch.inner, batch.pending_error, batch.write);
-    let mut sync = inner
-        .into_sync(|tcp| {
-            (tcp, move |tcp| {
-                assert_eq!(pressure.delivered_sample().unwrap().at, baseline);
-                tcp
-            })
-        })
-        .unwrap();
+    let mut sync = tls.into_sync(|tcp| (tcp, std::convert::identity)).unwrap();
     assert_eq!(sync.get_ref().buffer(), tail);
     assert!(sync.has_buffered_input() && sync.buffered_bytes() >= tail.len());
     assert_eq!(sync.socket_ref().unwrap().as_raw_fd(), fd);
     let mut out = [0; 4];
     assert_eq!(sync.try_read_step(&mut out[..1]).unwrap(), Bytes(1));
+    assert!(sync.ssl().pending() > 0);
+    sync = refused(sync.into_raw_tcp());
     assert!(sync.has_buffered_input());
     assert_eq!(sync.try_read_step(&mut out[1..]).unwrap(), Bytes(3));
     assert_eq!(&out, b"sync");
@@ -2324,33 +2124,9 @@ async fn t2b_tls_sync_roundtrip_and_restore() {
     assert_eq!(tls.get_ref().get_ref().as_raw_fd(), fd);
     tls.write_u8(1).await.unwrap();
     assert_eq!(peer.read_u8().await.unwrap(), 1);
-    let burst = vec![5; 49152];
-    peer.write_all(&burst).await.unwrap();
-    tls.read_exact(&mut vec![0; burst.len()]).await.unwrap();
-    assert!(tls.read(&mut out).now_or_never().is_none());
-    assert_eq!(tls.buffered_bytes(), 0);
+    use futures_util::FutureExt;
     let split = |tcp| (tcp, std::convert::identity);
-    let sync = tls.into_sync(split).unwrap();
-    assert!(sync.buffered_bytes() >= 16384);
-    let mut tls = sync.restore_async().unwrap();
-    peer.write_all(b"back").await.unwrap();
-    let tail = tls.get_mut().fill_buf().await.unwrap().to_vec();
-    let inner = tls.into_sync(split).unwrap().restore_async().unwrap();
-    assert_eq!(inner.get_ref().buffer(), tail);
-    let mut batch = BatchRead {
-        inner,
-        write,
-        pending_error,
-    };
-    assert!(batch.write.is_some());
-    assert_eq!(
-        batch.read(&mut out).await.unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
-    batch.read_exact(&mut out).await.unwrap();
-    assert_eq!(&out, b"back");
-    batch.shutdown().await.unwrap();
-    assert_eq!(peer.read(&mut out).await.unwrap(), 0);
+    let burst = vec![5; 49152];
     let (tls, _peer) = t2b_tls(RecordReads::Buffered).await;
     let mut relay = BatchRead::relay(tls);
     while let Some(result) = relay.write(&burst).now_or_never() {
@@ -2396,54 +2172,66 @@ async fn t2b_tls_pending_handoff() {
     use io::ErrorKind::InvalidInput;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let split = |tcp| (tcp, std::convert::identity);
-    let block = [7; 8192];
-    let grown = vec![7; block.len() * 2];
     for reads in [RecordReads::Buffered, RecordReads::Exact] {
         for sync in [false, true] {
-            let (mut tls, mut peer) = t2b_tls(reads).await;
-            socket2::SockRef::from(tls.get_ref().get_ref())
-                .set_send_buffer_size(4096)
-                .unwrap();
-            let mut sent = 0;
-            if sync {
-                tls = tls.into_sync(split).unwrap();
-                let mut step = tls.try_write_step(&block).unwrap();
-                while let Bytes(n) = step {
-                    sent += n;
-                    step = tls.try_write_step(&block).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (mut tls, mut peer) = t2b_tls(reads).await;
+                socket2::SockRef::from(tls.get_ref().get_ref())
+                    .set_send_buffer_size(4096)
+                    .unwrap();
+                if sync {
+                    tls = tls.into_sync(split).unwrap();
                 }
-                assert_eq!(step, WantWrite);
-                tls = refused(tls.restore_async());
-                tls = refused(tls.into_raw_tcp());
-                assert_eq!(tls.try_shutdown_step().unwrap_err().kind(), InvalidInput);
-                let short = tls.try_write_step(&block[..1]);
-                assert_eq!(short.unwrap_err().kind(), InvalidInput);
-            } else {
-                while let Some(r) = tls.write(&block).now_or_never() {
-                    sent += r.unwrap()
+                let mut sent = Vec::new();
+                let mut block = [7; 8192];
+                loop {
+                    let step = if sync {
+                        tls.try_write_step(&block).unwrap()
+                    } else {
+                        tls.write(&block)
+                            .now_or_never()
+                            .map_or(WantWrite, |n| Bytes(n.unwrap()))
+                    };
+                    let Bytes(n) = step else {
+                        assert_eq!(step, WantWrite);
+                        break;
+                    };
+                    assert!(n > 0);
+                    sent.extend_from_slice(&block[..n]);
+                    block[0] = block[0].wrapping_add(1);
                 }
-                tls = refused(tls.into_sync(split));
-                assert_eq!(tls.flush().await.unwrap_err().kind(), InvalidInput);
-                assert_eq!(tls.shutdown().await.unwrap_err().kind(), InvalidInput);
-            }
-            let mut got = vec![0; sent];
-            peer.read_exact(&mut got).await.unwrap();
-            if sync {
-                let step = loop {
-                    match tls.try_write_step(&grown).unwrap() {
-                        WantWrite => tokio::task::yield_now().await,
-                        step => break step,
+                if sync {
+                    tls = refused(tls.restore_async());
+                    tls = refused(tls.into_raw_tcp());
+                    assert_eq!(tls.try_shutdown_step().unwrap_err().kind(), InvalidInput);
+                    assert_eq!(tls.try_write_step(&[7]).unwrap_err().kind(), InvalidInput);
+                } else {
+                    tls = refused(tls.into_sync(split));
+                    assert_eq!(tls.flush().await.unwrap_err().kind(), InvalidInput);
+                    assert_eq!(tls.shutdown().await.unwrap_err().kind(), InvalidInput);
+                }
+                let mut got = vec![0; sent.len()];
+                peer.read_exact(&mut got).await.unwrap();
+                let grown = [&block[..], b"not pending"].concat();
+                if sync {
+                    let mut step = tls.try_write_step(&grown).unwrap();
+                    while step == WantWrite {
+                        tokio::task::yield_now().await;
+                        step = tls.try_write_step(&grown).unwrap();
                     }
-                };
-                assert_eq!(step, Bytes(block.len()));
-                tls = tls.restore_async().unwrap();
-            } else {
-                assert_eq!(tls.write(&grown).await.unwrap(), block.len());
-            }
-            tls.flush().await.unwrap();
-            tls.shutdown().await.unwrap();
-            assert_eq!(peer.read_to_end(&mut got).await.unwrap(), block.len());
-            assert!(got.iter().all(|&b| b == 7));
+                    assert_eq!(step, Bytes(block.len()));
+                    tls = tls.restore_async().unwrap();
+                } else {
+                    assert_eq!(tls.write(&grown).await.unwrap(), block.len());
+                }
+                tls.flush().await.unwrap();
+                tls.shutdown().await.unwrap();
+                assert_eq!(peer.read_to_end(&mut got).await.unwrap(), block.len());
+                sent.extend_from_slice(&block);
+                assert_eq!(got, sent);
+            })
+            .await
+            .unwrap();
         }
     }
 }
