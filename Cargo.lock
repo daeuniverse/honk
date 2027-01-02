@@ -353,7 +353,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "libc",
  "log",
- "object",
+ "object 0.40.0",
  "once_cell",
  "scopeguard",
  "thiserror",
@@ -419,7 +419,7 @@ checksum = "66254e485eda05c8ab20b83fb55ea4bde22a8436981f435e35cffa5e6aa6196d"
 dependencies = [
  "bytes",
  "log",
- "object",
+ "object 0.40.0",
  "thiserror",
 ]
 
@@ -1763,7 +1763,7 @@ dependencies = [
  "lru",
  "md-5",
  "nix 0.32.0",
- "object",
+ "object 0.41.1",
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",
@@ -2854,6 +2854,15 @@ dependencies = [
  "crc32fast",
  "hashbrown 0.17.1",
  "indexmap",
+ "memchr",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
  "memchr",
 ]
 

@@ -28,7 +28,7 @@ honk-nfqueue = { workspace = true, optional = true }
 # eBPF (optional; enable with the `ebpf` feature)
 aya = { workspace = true, optional = true }
 aya-log = { workspace = true, optional = true }
-object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf"], optional = true }
 
 # Async runtime
 tokio.workspace = true
