@@ -508,6 +508,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     // The kernel trims the packet to its IP length. NFQUEUE would then deliver it
     // without a UDP header, which userspace cannot tie to a held token.
     if pkt.l4proto == IPPROTO_UDP && pkt.udp_cut != 0 {
+        pkt.is_fragmented = 0;
         return pass_through_classified(ctx);
     }
 

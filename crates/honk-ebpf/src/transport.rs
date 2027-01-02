@@ -265,15 +265,15 @@ fn udp_cut(ip_len: [u8; 2], headers: u32) -> u8 {
 }
 
 trait ParseTransportExt {
-    fn parse_fast(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long>;
-    fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long>;
-    fn parse(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long>;
+    fn parse_fast(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long>;
+    fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long>;
+    fn parse(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long>;
     fn fill_tuples(&self, tuples: &mut Tuples);
 }
 
 impl ParseTransportExt for ParseTransportCtx {
     #[inline(always)]
-    fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long> {
+    fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long> {
         let skb_ptr = raw_skb(ctx) as *mut _;
         let mut offset = 0u32;
         let mut ret: c_long;
@@ -374,6 +374,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if ret != 0 {
                         return Err(ERR_MALFORMED);
                     }
+                    return Ok(0);
                 }
                 IPPROTO_UDP => {
                     ret = unsafe {
@@ -388,11 +389,10 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_MALFORMED);
                     }
                     self.listener_l4proto = IPPROTO_UDP;
-                    self.udp_cut = udp_cut(self.iph.tot_len, self.iph.ihl() as u32);
+                    return Ok(udp_cut(self.iph.tot_len, self.iph.ihl() as u32));
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
-            return Ok(());
         }
 
         if self.ethh.ether_type == ETH_P_IPV6.to_be() {
@@ -409,6 +409,7 @@ impl ParseTransportExt for ParseTransportCtx {
             }
 
             offset += mem::size_of::<Ipv6Hdr>() as u32;
+            let ipv6_payload_start = offset;
             self.ihl = (mem::size_of::<Ipv6Hdr>() / 4) as u8;
             let mut nexthdr = self.ipv6h.next_hdr;
 
@@ -489,6 +490,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if ret != 0 {
                         return Err(ERR_MALFORMED);
                     }
+                    return Ok(0);
                 }
                 IPPROTO_UDP => {
                     ret = unsafe {
@@ -503,7 +505,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_MALFORMED);
                     }
                     self.listener_l4proto = IPPROTO_UDP;
-                    self.udp_cut = udp_cut(self.ipv6h.payload_len, offset - link_h_len - 40);
+                    return Ok(udp_cut(self.ipv6h.payload_len, offset - ipv6_payload_start));
                 }
                 IPPROTO_ICMPV6 => {
                     ret = unsafe {
@@ -517,17 +519,17 @@ impl ParseTransportExt for ParseTransportCtx {
                     if ret != 0 {
                         return Err(ERR_MALFORMED);
                     }
+                    return Ok(0);
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
-            return Ok(());
         }
 
         Err(PASS_UNSUPPORTED)
     }
 
     #[inline(always)]
-    fn parse_fast(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long> {
+    fn parse_fast(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long> {
         if ctx.pull_data(HEADER_PULL_SIZE).is_err() {
             return Err(ERR_FALLBACK);
         }
@@ -591,7 +593,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_FALLBACK);
                     }
                     unsafe { ptr::copy_nonoverlapping(tcph_ptr, &mut self.tcph, 1) };
-                    return Ok(());
+                    return Ok(0);
                 }
                 IPPROTO_UDP => {
                     let udph_ptr = unsafe { data.add(l4_offset) as *const UdpHdr };
@@ -600,8 +602,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     }
                     unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
                     self.listener_l4proto = IPPROTO_UDP;
-                    self.udp_cut = udp_cut(self.iph.tot_len, self.iph.ihl() as u32);
-                    return Ok(());
+                    return Ok(udp_cut(self.iph.tot_len, self.iph.ihl() as u32));
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
@@ -618,6 +619,7 @@ impl ParseTransportExt for ParseTransportCtx {
             self.l4proto = ipv6h.next_hdr;
             self.ihl = (mem::size_of::<Ipv6Hdr>() / 4) as u8;
             offset += mem::size_of::<Ipv6Hdr>() as u32;
+            let ipv6_payload_start = offset;
 
             let mut nexthdr = ipv6h.next_hdr;
 
@@ -667,7 +669,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_FALLBACK);
                     }
                     unsafe { ptr::copy_nonoverlapping(tcph_ptr, &mut self.tcph, 1) };
-                    return Ok(());
+                    return Ok(0);
                 }
                 IPPROTO_UDP => {
                     let udph_ptr = unsafe { data.add(offset as usize) as *const UdpHdr };
@@ -676,8 +678,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     }
                     unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
                     self.listener_l4proto = IPPROTO_UDP;
-                    self.udp_cut = udp_cut(self.ipv6h.payload_len, offset - link_h_len - 40);
-                    return Ok(());
+                    return Ok(udp_cut(self.ipv6h.payload_len, offset - ipv6_payload_start));
                 }
                 IPPROTO_ICMPV6 => {
                     let icmp6h_ptr = unsafe { data.add(offset as usize) as *const Icmpv6Hdr };
@@ -686,7 +687,7 @@ impl ParseTransportExt for ParseTransportCtx {
                         return Err(ERR_FALLBACK);
                     }
                     unsafe { ptr::copy_nonoverlapping(icmp6h_ptr, &mut self.icmp6h, 1) };
-                    return Ok(());
+                    return Ok(0);
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
@@ -696,7 +697,7 @@ impl ParseTransportExt for ParseTransportCtx {
     }
 
     #[inline(always)]
-    fn parse(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long> {
+    fn parse(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<u8, c_long> {
         match self.parse_fast(ctx, link_h_len) {
             Err(ERR_FALLBACK) => self.parse_slow(ctx, link_h_len),
             other => other,
@@ -749,14 +750,17 @@ pub fn parse_packet(ctx: &TcContext, link_h_len: u32, out: &mut ParsedPacket) ->
     // Wrappers read this after the program body; a packet that never reaches the
     // parse must not inherit the previous packet's fragmentation.
     out.is_fragmented = 0;
-    if let Err(e) = tctx.parse(ctx, link_h_len) {
-        if e == PARSE_FRAGMENT as c_long {
-            // Later fragments match on address pair and ID, plus the protocol for IPv4.
-            out.frag_id = tctx.frag_id;
-            tctx.fill_tuples(&mut out.tuples);
+    let udp_cut = match tctx.parse(ctx, link_h_len) {
+        Ok(udp_cut) => udp_cut,
+        Err(e) => {
+            if e == PARSE_FRAGMENT as c_long {
+                // Later fragments match on address pair and ID, plus the protocol for IPv4.
+                out.frag_id = tctx.frag_id;
+                tctx.fill_tuples(&mut out.tuples);
+            }
+            return e;
         }
-        return e;
-    }
+    };
     if tctx.l4proto == IPPROTO_ICMPV6 {
         return if tctx.icmp6h.type_ == 137 {
             PASS_NDP_REDIRECT
@@ -772,7 +776,7 @@ pub fn parse_packet(ctx: &TcContext, link_h_len: u32, out: &mut ParsedPacket) ->
     out.l4proto = tctx.l4proto;
     out.listener_l4proto = tctx.listener_l4proto;
     out.is_fragmented = tctx.is_fragmented;
-    out.udp_cut = tctx.udp_cut;
+    out.udp_cut = udp_cut;
     out.frag_id = tctx.frag_id;
     out.incarnation = 0;
     tctx.fill_tuples(&mut out.tuples);
