@@ -264,9 +264,7 @@ impl TlsConnector {
     }
 
     pub(crate) async fn preflight_ech(&self, domain: &str) -> io::Result<Option<EchDiscovery>> {
-        if self.ech_discovery
-            && (self.ech_query_server_name.is_some() || ech_discovery_name(domain).is_none())
-        {
+        if self.ech_discovery {
             return discover_ech(domain, self.ech_query_server_name.as_deref())
                 .await
                 .map(Some);
@@ -647,6 +645,14 @@ pub(crate) async fn discover_ech(
         Err(error) if required || crate::util::socket_protection_refused(&error) => {
             return Err(error);
         }
+        // A resolver that never answers would delay every dial by the whole timeout.
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            tracing::debug!(
+                domain = %key,
+                "ECH discovery timed out; caching negative result for 300s"
+            );
+            (None, 300)
+        }
         Err(_) => {
             check_current()?;
             return Ok(EchDiscovery::default());
@@ -654,8 +660,21 @@ pub(crate) async fn discover_ech(
     };
     let mut cache = ECH_DISCOVERY_CACHE.lock();
     check_current()?;
+    let now = std::time::Instant::now();
+    // A late negative result must not replace a list that a concurrent lookup found.
+    if config.is_none()
+        && let Some(hit) = cache.get(&key)
+        && hit.epoch == epoch
+        && hit.version == version
+        && hit.expires > now
+        && let Some(cached) = &hit.config
+    {
+        return Ok(EchDiscovery {
+            config: Some(Arc::clone(cached)),
+            required,
+        });
+    }
     if ttl != 0 {
-        let now = std::time::Instant::now();
         insert_ech_cache_entry(
             &mut cache,
             key,

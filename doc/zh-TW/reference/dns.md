@@ -349,7 +349,7 @@ dns {
 
 明確指定 `ech_query_server_name`（`ech=<domain>`、Clash 的 `query-server-name` 或 sing-box 的 `query_server_name`）時，必須搭配 `dns.ech_upstream`。它只變更 HTTPS 記錄查詢名稱，不變更 SNI 或憑證驗證名稱。匯入時不檢查目前的 DNS 設定。若撥號時生效的設定缺少此上游，honk 會在 DNS 查詢、TCP 連線、UDP 繫結或送出 ClientHello 前拒絕新連線。這是本機能力限制，不影響 Score 評分或節點健康狀態。
 
-省略 `ech_upstream` 時，只有 `ech=1` 這類預設探索才透過 bootstrap 解析盡力查詢。靜態清單不使用此查詢。直連 QUIC 建立新連線時，各個位址與重試共用一次探索結果；重複使用連線時不查詢。正向快取採用 CNAME 鏈與選取的 HTTPS 記錄中最短的 TTL，最長一天。TTL 為 0 時僅供此次連線使用。僅盡力探索模式會將空白回應或無法使用的答案快取五分鐘，暫時性 DNS 錯誤不快取。重新載入 DNS 設定或清空 DNS 快取會使探索快取失效。
+省略 `ech_upstream` 時，只有 `ech=1` 這類預設探索才透過 bootstrap 解析盡力查詢。靜態清單不使用此查詢。直連 QUIC 建立新連線時，各個位址與重試共用一次探索結果；重複使用連線時不查詢。正向快取採用 CNAME 鏈與選取的 HTTPS 記錄中最短的 TTL，最長一天。TTL 為 0 時僅供此次連線使用。僅盡力探索模式會將空白回應、無法使用的答案與查詢逾時快取五分鐘，其他 DNS 錯誤不快取。重新載入 DNS 設定或清空 DNS 快取會使探索快取失效。
 
 嵌入模式下，若主機解析器只支援位址查詢，honk 會略過盡力探索，不改用其他網路。
 

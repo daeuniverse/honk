@@ -49,7 +49,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `flow` | string? | `null` | VLESS `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`；Shadowrocket `xtls=2` 选择基础 flow。 |
 | `network` | string? | `null` | 受支持协议的数据包 capability；与 VMess JSON `net` 等流传输字段独立。 |
 | `udp_over_tcp` | bool | `false`（输出时省略） | 仅用于 VMess。开启且 `network` 允许 UDP 时，使用非连接模式 UoT v2。 |
-| `ws_path` / `ws_host` | string? | `null` | WebSocket 握手时，空路径使用 `/`，相对路径补前导 `/`，保留已有转义和查询串。请求 URI 和 Host 头会给裸 IPv6 地址加上方括号，显式 Host 保留端口。 |
+| `ws_path` / `ws_host` | string? | `null` | WebSocket 握手时，空路径使用 `/`，相对路径补前导 `/`，保留已有转义和查询串。请求 URI 和 Host 头会给裸 IPv6 地址加上方括号，显式 Host 保留端口。缺失或为空时，使用普通 TLS 且设置了 `sni` 则取 `sni`，否则取节点地址。 |
 | `ws_headers` | object | `{}`；输出时省略空 map | 附加的 WebSocket 升级 header。见 [`ws_headers`](#ws_headers)。 |
 | `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
 | `xhttp` | object? | 省略 | 扁平结构化输入与输出中的规范 XHTTP 参数。见 [`xhttp`](#xhttp)。 |
@@ -253,7 +253,7 @@ sing-box 的 `hop_interval`、`idle_session_timeout` 和 `idle_session_check_int
 
 详细的 Config 加载接口以及配置／注册表 admission 会保留节点校验给出的字段和原因，并补上从 1 开始的原始节点序号，不再用笼统的无效节点错误代替。凭据冲突会指向规范别名字段，不输出任何一个值。独立的 `NodeSeed` 和 Node 反序列化仍返回脱敏的通用 serde 错误。
 
-VMess JSON 使用 `net: "ws"` 时，缺失或为空的 `host` 会让 WebSocket 握手使用节点服务器主机；提供非空 `host` 时仍以它为显式覆盖值。
+VMess JSON 使用 `net: "ws"` 时，缺失或为空的 `host` 会让 WebSocket 握手在使用 TLS 且设置了 `sni` 时取 `sni`，否则取节点服务器主机；提供非空 `host` 时仍以它为显式覆盖值。
 
 ## `node {}` 声明
 

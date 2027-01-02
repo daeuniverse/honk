@@ -1035,3 +1035,71 @@ async fn explicit_ech_does_not_open_an_anytls_session_without_private_dns() {
         "unexpected AnyTLS connect"
     );
 }
+
+#[tokio::test]
+async fn ech_timeout_still_completes_default_timeout_anytls_dial_and_caches() {
+    use boring::pkey::PKey;
+    use boring::ssl::{SslAcceptor, SslMethod};
+    use boring::x509::X509;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::anytls::tests::ech_timeout_still_completes_default_timeout_anytls_dial_and_caches",
+    ) {
+        return;
+    }
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &silent.local_addr().unwrap().to_string(),
+    ));
+    let queries = || std::iter::from_fn(|| silent.recv(&mut [0; 512]).ok()).count();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["anytls-ech.test".into()]).unwrap();
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder
+        .set_certificate(&X509::from_pem(cert.cert.pem().as_bytes()).unwrap())
+        .unwrap();
+    builder
+        .set_private_key(
+            &PKey::private_key_from_pem(cert.signing_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = Arc::new(builder.build());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_boring::accept(&acceptor, tcp).await.unwrap();
+            let mut auth = [0u8; 34];
+            tls.read_exact(&mut auth).await.unwrap();
+            accepted.push(tls);
+        }
+        accepted
+    });
+
+    let node = Node::from_share_link(&format!(
+        "anytls://p@{address}?sni=anytls-ech.test&insecure=1&ech=1"
+    ))
+    .unwrap();
+    let mut sessions = Vec::new();
+    for expected_queries in [true, false] {
+        let session = dial_session(
+            &node,
+            &address,
+            Duration::from_secs(3),
+            None,
+            test_padding(),
+            test_inbound_payload_budget(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queries() > 0, expected_queries);
+        sessions.push(session);
+    }
+    server.await.unwrap();
+    for session in sessions {
+        session.close();
+    }
+}

@@ -177,6 +177,28 @@ async fn vmess_json_empty_ws_host_uses_endpoint_in_handshake() {
 }
 
 #[tokio::test]
+async fn vmess_json_empty_ws_host_uses_sni_with_tls() {
+    use base64::Engine as _;
+
+    let payload = r#"{
+            "add": "192.0.2.1",
+            "port": 443,
+            "id": "00000000-0000-0000-0000-000000000001",
+            "net": "ws",
+            "tls": "tls",
+            "sni": "cdn.example",
+            "host": "",
+            "path": "/ws"
+        }"#;
+    let link = format!(
+        "vmess://{}",
+        base64::engine::general_purpose::STANDARD.encode(payload),
+    );
+    let node = Node::from_share_link(&link).unwrap();
+    assert_eq!(ws_upgrade_target_and_host(&node).await.1, "cdn.example");
+}
+
+#[tokio::test]
 async fn ws_ipv6_upgrade_preserves_host_and_request_target() {
     for (endpoint, ws_host, path, expected_target, expected_host) in [
         ("2001:db8::1", None, "/ws", "/ws", "[2001:db8::1]"),
@@ -208,6 +230,36 @@ async fn ws_ipv6_upgrade_preserves_host_and_request_target() {
             (target.as_str(), host.as_str()),
             (expected_target, expected_host)
         );
+    }
+}
+
+#[tokio::test]
+async fn ws_host_defaults_to_the_sni_of_ordinary_tls() {
+    for (enabled, ws_host, sni, reality, expected) in [
+        (true, None, Some("cdn.example"), false, "cdn.example"),
+        (true, Some(""), Some("::1"), false, "[::1]"),
+        (
+            true,
+            Some("ws.example"),
+            Some("cdn.example"),
+            false,
+            "ws.example",
+        ),
+        (true, None, Some(""), false, "192.0.2.1"),
+        (true, None, None, false, "192.0.2.1"),
+        (false, None, Some("cdn.example"), false, "192.0.2.1"),
+        (true, None, Some("borrowed.example"), true, "192.0.2.1"),
+    ] {
+        let mut node = transport_node(443);
+        node.host = "192.0.2.1".into();
+        let transport = node.transport_mut().unwrap();
+        transport.transport = "ws".into();
+        transport.ws_host = ws_host.map(str::to_owned);
+        let tls = node.tls_mut().unwrap();
+        tls.enabled = enabled;
+        tls.sni = sni.map(Into::into);
+        tls.reality_public_key = reality.then(|| "key".into());
+        assert_eq!(ws_upgrade_target_and_host(&node).await.1, expected);
     }
 }
 

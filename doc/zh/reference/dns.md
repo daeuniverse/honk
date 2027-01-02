@@ -349,7 +349,7 @@ dns {
 
 显式 `ech_query_server_name`（`ech=<domain>`、Clash 的 `query-server-name` 或 sing-box 的 `query_server_name`）必须配合 `dns.ech_upstream`。它只改变 HTTPS 记录查询名，不改变 SNI 或证书校验名称。导入时不检查当前 DNS 配置。若拨号时生效的配置缺少该上游，honk 会在 DNS 查询、TCP 连接、UDP 绑定或发送 ClientHello 前拒绝新建连接。这是本地能力限制，不影响 Score 评分或节点健康状态。
 
-省略 `ech_upstream` 时，只有 `ech=1` 这类默认发现才通过 bootstrap 解析尽力查询。静态列表不走此查询。直连 QUIC 新建连接时，各地址和重试共用一次发现结果；复用连接不查询。正缓存采用 CNAME 链和选中 HTTPS 记录中的最短 TTL，最长一天。TTL 为 0 时仅供本次连接使用。仅尽力发现模式将空答或不可用答案缓存五分钟，瞬态 DNS 错误不缓存。重载 DNS 设置或清空 DNS 缓存会使发现缓存失效。
+省略 `ech_upstream` 时，只有 `ech=1` 这类默认发现才通过 bootstrap 解析尽力查询。静态列表不走此查询。直连 QUIC 新建连接时，各地址和重试共用一次发现结果；复用连接不查询。正缓存采用 CNAME 链和选中 HTTPS 记录中的最短 TTL，最长一天。TTL 为 0 时仅供本次连接使用。仅尽力发现模式将空答、不可用答案和查询超时缓存五分钟，其他 DNS 错误不缓存。重载 DNS 设置或清空 DNS 缓存会使发现缓存失效。
 
 嵌入模式下，若宿主解析器只支持地址查询，honk 跳过尽力发现，不改用其他网络。
 
