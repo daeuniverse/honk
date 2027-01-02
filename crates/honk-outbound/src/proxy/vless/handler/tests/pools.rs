@@ -545,3 +545,30 @@ async fn idle_reap_preserves_warm_replacement_while_old_carrier_drains() {
     .await
     .expect("retained replacement admission or old-child delivery stalled");
 }
+
+#[tokio::test(start_paused = true)]
+async fn encryption_handshake_respects_the_dial_timeout() {
+    let config = crate::proxy::vless::encryption::ClientConfig::parse(
+        "mlkem768x25519plus.native.1rtt.100-35-35.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    )
+    .unwrap();
+    let (stream, _silent) = tokio::io::duplex(64 * 1024);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::super::carrier::start_boxed(
+            Some(config),
+            Box::new(stream),
+            &[],
+            None,
+            std::time::Duration::from_secs(3),
+        ),
+    )
+    .await
+    .unwrap()
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
