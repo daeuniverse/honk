@@ -2214,6 +2214,72 @@ async fn test_traffic_chunked_fallback() {
     assert!(v.get("up").is_some() && v.get("down").is_some());
 }
 
+/// Traffic counted while no /traffic subscriber is attached must not be
+/// reported as a one-second spike on the first tick after reconnecting.
+#[tokio::test]
+async fn test_traffic_resets_baseline_after_idle_subscribers() {
+    async fn next_traffic_frame(resp: &mut reqwest::Response) -> serde_json::Value {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+            .await
+            .expect("traffic frame within 5s")
+            .unwrap()
+            .expect("non-empty traffic chunk");
+        let text = String::from_utf8(chunk.to_vec()).unwrap();
+        let line = text.lines().next().unwrap();
+        serde_json::from_str(line).unwrap()
+    }
+
+    let app = spawn_app("", "").await;
+    let client = http_client();
+
+    let mut first = client
+        .get(app.url("/traffic"))
+        .header("connection", "close")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let _ = next_traffic_frame(&mut first).await;
+    drop(first);
+
+    // Wait past at least one 1s sampler tick with zero subscribers, then
+    // count traffic while idle before reconnecting.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    app.state.stats.record_bytes(
+        "proxy",
+        honk_core::stats::OutboundKind::Node,
+        50_000,
+        150_000,
+    );
+
+    let mut second = client
+        .get(app.url("/traffic"))
+        .header("connection", "close")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    let first_after_idle = next_traffic_frame(&mut second).await;
+    assert_eq!(first_after_idle["up"], 0);
+    assert_eq!(first_after_idle["down"], 0);
+
+    // Subsequent live traffic is still reported on the following tick.
+    app.state
+        .stats
+        .record_bytes("proxy", honk_core::stats::OutboundKind::Node, 700, 1_300);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, next_traffic_frame(&mut second))
+            .await
+            .expect("live traffic delta within 5s");
+        if frame["up"] == 700 && frame["down"] == 1_300 {
+            break;
+        }
+        assert_eq!(frame["up"], 0);
+        assert_eq!(frame["down"], 0);
+    }
+}
+
 /// Plain GET /logs streams one JSON document per log event.
 #[tokio::test]
 async fn test_logs_chunked_fallback() {

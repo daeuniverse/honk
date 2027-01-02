@@ -614,3 +614,59 @@ fn varint_len(mut value: usize) -> usize {
     }
     len
 }
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_grpc;
+    use honk_config::node::{Node, OutboundConfig, TrojanConfig};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn grpc_bounds_http2_receive_windows_to_16_mib() {
+        const EXPECTED_WINDOW: usize = 16 * 1024 * 1024;
+
+        let mut node = Node {
+            name: "grpc-window".into(),
+            address: "127.0.0.1:443".into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            outbound: OutboundConfig::Trojan(TrojanConfig {
+                password: Some("secret".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.transport_mut().unwrap().grpc_service = Some("svc".into());
+
+        let (client, server) = tokio::io::duplex(4096);
+        let serve = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .max_send_buffer_size(EXPECTED_WINDOW * 2)
+                .handshake::<_, bytes::Bytes>(server)
+                .await
+                .unwrap();
+            let (_, mut respond) = connection.accept().await.expect("request").unwrap();
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut body = respond.send_response(response, false).unwrap();
+            body.reserve_capacity(EXPECTED_WINDOW * 2);
+            body.capacity()
+        });
+
+        let stream =
+            tokio::time::timeout(Duration::from_secs(3), wrap_grpc(&node, Box::new(client)))
+                .await
+                .expect("gRPC handshake stalled")
+                .unwrap();
+        let granted = tokio::time::timeout(Duration::from_secs(3), serve)
+            .await
+            .expect("h2 server stalled")
+            .unwrap();
+        drop(stream);
+
+        assert_eq!(granted, EXPECTED_WINDOW);
+    }
+}
