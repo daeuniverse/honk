@@ -276,6 +276,8 @@ DNS 任務擁有者持有連線驅動程式，包括尚未發布的交握。工�
 
 撥號、TLS、QUIC、HTTP session 建立用 dial/handshake 逾時，請求和回應交換用獨立的 query 逾時。一次查詢嘗試只有一個絕對的交換 deadline。每個 transport 失敗後最多重試一次，需要時重置無效的可重用 session，所以總查詢工作有界。Transport slot 對併發初始化做 singleflight，每個正在關閉的資源保留唯一的 teardown future。池關閉先停止 admission，等已通過 admission 的交換結束，再關閉空閒資源，並顯式 join 每個 receive 或協定 driver task。
 
+DNS 經 Score 群組代理的 TCP 撥號失敗後，可在本次嘗試的撥號期限內透過 `score_retry_dial_plan` 改用另一個葉節點重試一次；若撥號期限已到，DNS 立即停止，不再進行第二次撥號。單一節點、非 Score 群組、投機撥號（speculative）、DoQ 與 DoH3 的行為不變。
+
 DoH 和 DoH3 在配置或讀取回應體之前先判斷 HTTP 狀態。以下情況不會重置或重試
 session：2xx/5xx 之外的狀態、長度不足 DNS header 的回應體，以及超過 DNS 大小上限的
 回應。5xx 和傳輸錯誤保留一次查詢級 reset/retry；typed packet refusal 仍是終態拒絕。

@@ -274,6 +274,8 @@ Direct upstream sockets carry the bypass mark so their traffic cannot re-enter t
 
 Dial/TLS/QUIC/HTTP session setup uses the dial/handshake timeout, while request/response exchange uses the distinct query timeout. A query attempt has one absolute exchange deadline. Every transport retries at most once after failure, resetting an invalid reusable session where required, so aggregate query work remains bounded. Transport slots single-flight concurrent initialization and retain one teardown future per closing resource. Pool shutdown first closes admission and waits for admitted exchanges, then closes idle resources and explicitly joins every receive or protocol-driver task.
 
+If a proxied TCP dial through a Score group fails, DNS can retry once on another leaf via `score_retry_dial_plan` within the same attempt’s dial deadline; if the deadline has expired, DNS stops immediately without starting a second dial. Single nodes, non-Score groups, speculative dials, DoQ and DoH3 are unchanged.
+
 DoH and DoH3 judge HTTP status before allocating or reading the response body.
 Statuses outside 2xx/5xx, short DNS bodies and responses exceeding the DNS size
 limit return without resetting or retrying that session; 5xx and transport

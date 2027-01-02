@@ -2089,7 +2089,9 @@ honk never shrinks a learned window because application demand is low. It never 
 
 ### Score verification
 
-`scoreVerification` is a read-only compatibility view in `/proxies` and `/proxies/{name}`. It retains `objective`, `scope` and separate TCP/UDP results. `selected` is the ordinary aggregate choice or null; `state` reflects whether the selected leaf has recorded a reply. `coverage` is `{scope, candidates, evaluated, unevaluated, pending}`, with `scope` equal to `bounded` or `all`. `network` is `tcp` or `udp`, `healthFamily` is always `ipv4`, `targetFamily` is always null, and `targetSpecific` is always false. `challengers` is empty and `nextAction`, `question` and `waitReason` are `none`; the response does not schedule work or certify an optimal path.
+`scoreVerification` is a read-only compatibility view in `/proxies` and `/proxies/{name}`. It retains `objective`, `scope` and separate TCP/UDP results. `selected` is the ordinary aggregate choice or `null`; `state` reflects whether the selected leaf has recorded a reply. `coverage` is `{scope, candidates, evaluated, unevaluated, pending}`, with `scope` equal to `bounded` or `all`. `network` is `tcp` or `udp`, `healthFamily` is always `ipv4`, `targetFamily` is always null, and `targetSpecific` is always false. `challengers` is empty.
+
+When all evaluated hot candidates are in circuit-breaker backoff, `selected` is `null` and `coverage` retains the actual `candidates` and `evaluated` counts. In this case `nextAction` is `backoff`, `question` is `recovery` and `waitReason` is `backoff`; otherwise all three are `none`. Reading this view neither schedules work nor certifies an optimal path.
 
 ### Score work budget and observed costs
 
