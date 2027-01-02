@@ -2253,3 +2253,197 @@ async fn fd_projection_excludes_opaque_and_legacy_from_record_reads() {
         peer.join().unwrap();
     }
 }
+
+use tokio::net::TcpStream as Tcp;
+
+pub(crate) async fn t2b_pair() -> (Tcp, Tcp) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = Tcp::connect(listener.local_addr().unwrap()).await.unwrap();
+    let peer = listener.accept().await.unwrap().0;
+    peer.set_nodelay(true).unwrap();
+    (tcp, peer)
+}
+
+pub(crate) async fn t2b_tls(reads: RecordReads) -> (TlsStream<Tcp>, tokio_boring::SslStream<Tcp>) {
+    let (tcp, peer) = t2b_pair().await;
+    let (cert, key) = server_cert();
+    let acceptor = server_acceptor(&cert, &key);
+    let mut connector = build_connector(&test_node()).unwrap();
+    connector.reads = reads;
+    let (c, s) = tokio::join!(
+        connector.connect("localhost", tcp),
+        tokio_boring::accept(&acceptor, peer)
+    );
+    (c.unwrap(), s.unwrap())
+}
+
+#[tokio::test]
+async fn t2b_tls_sync_roundtrip_and_restore() {
+    use crate::transport_quality::{TransportQuality, tcp::TcpPressure};
+    use TlsStep::*;
+    use futures_util::FutureExt;
+    use std::os::fd::AsRawFd;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (mut tls, mut peer) = t2b_tls(RecordReads::Buffered).await;
+    let fd = tls.get_ref().get_ref().as_raw_fd();
+    let ssl = tls.ssl().as_ptr();
+    let quality = Arc::new(TransportQuality::default());
+    quality.enable();
+    let mut pressure = quality
+        .scope(async { TcpPressure::new(tls.get_ref().get_ref()) })
+        .await;
+    pressure.observe(tls.get_ref().get_ref());
+    let baseline = pressure.delivered_sample().unwrap().at;
+    peer.write_all(b"sync").await.unwrap();
+    let tail = tls.get_mut().fill_buf().await.unwrap().to_vec();
+    assert!(!tail.is_empty());
+    let mut batch = BatchRead::relay(tls);
+    batch.pending_error = Some(io::ErrorKind::TimedOut.into());
+    let (inner, pending_error, write) = (batch.inner, batch.pending_error, batch.write);
+    let mut sync = inner
+        .into_sync(|tcp| {
+            (tcp, move |tcp| {
+                assert_eq!(pressure.delivered_sample().unwrap().at, baseline);
+                tcp
+            })
+        })
+        .unwrap();
+    assert_eq!(sync.get_ref().buffer(), tail);
+    assert!(sync.has_buffered_input() && sync.buffered_bytes() >= tail.len());
+    assert_eq!(sync.socket_ref().unwrap().as_raw_fd(), fd);
+    let mut out = [0; 4];
+    assert_eq!(sync.try_read_step(&mut out[..1]).unwrap(), Bytes(1));
+    assert!(sync.has_buffered_input());
+    assert_eq!(sync.try_read_step(&mut out[1..]).unwrap(), Bytes(3));
+    assert_eq!(&out, b"sync");
+    assert_eq!(sync.try_read_step(&mut out).unwrap(), WantRead);
+    assert_eq!(sync.try_write_step(b"x").unwrap(), Bytes(1));
+    assert_eq!(peer.read_u8().await.unwrap(), b'x');
+    let mut tls = sync.restore_async().unwrap();
+    assert_eq!(tls.ssl().as_ptr(), ssl);
+    assert_eq!(tls.get_ref().get_ref().as_raw_fd(), fd);
+    tls.write_u8(1).await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), 1);
+    let burst = vec![5; 49152];
+    peer.write_all(&burst).await.unwrap();
+    tls.read_exact(&mut vec![0; burst.len()]).await.unwrap();
+    assert!(tls.read(&mut out).now_or_never().is_none());
+    assert_eq!(tls.buffered_bytes(), 0);
+    let split = |tcp| (tcp, std::convert::identity);
+    let sync = tls.into_sync(split).unwrap();
+    assert!(sync.buffered_bytes() >= 16384);
+    let mut tls = sync.restore_async().unwrap();
+    peer.write_all(b"back").await.unwrap();
+    let tail = tls.get_mut().fill_buf().await.unwrap().to_vec();
+    let inner = tls.into_sync(split).unwrap().restore_async().unwrap();
+    assert_eq!(inner.get_ref().buffer(), tail);
+    let mut batch = BatchRead {
+        inner,
+        write,
+        pending_error,
+    };
+    assert!(batch.write.is_some());
+    assert_eq!(
+        batch.read(&mut out).await.unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    batch.read_exact(&mut out).await.unwrap();
+    assert_eq!(&out, b"back");
+    batch.shutdown().await.unwrap();
+    assert_eq!(peer.read(&mut out).await.unwrap(), 0);
+    let (tls, _peer) = t2b_tls(RecordReads::Buffered).await;
+    let mut relay = BatchRead::relay(tls);
+    while let Some(result) = relay.write(&burst).now_or_never() {
+        assert!(result.unwrap() > 0)
+    }
+    assert!(relay.inner.get_ref().has_flight());
+    refused(relay.inner.into_sync(split));
+}
+
+#[tokio::test]
+async fn t2b_tls_into_raw_tcp_preserves_fd_and_tail() {
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+    let (tls, mut peer) = t2b_tls(RecordReads::Buffered).await;
+    peer.write_all(b"direct").await.unwrap();
+    peer.get_mut().write_all(b"tail").await.unwrap();
+    let mut sync = tls.into_sync(|tcp| (tcp, std::convert::identity)).unwrap();
+    let fd = sync.socket_ref().unwrap().as_raw_fd();
+    let mut dst = [0; 6];
+    assert_eq!(sync.try_read_step(&mut dst).unwrap(), TlsStep::Bytes(6));
+    assert_eq!(&dst, b"direct");
+    assert_eq!(sync.get_ref().buffer(), b"tail");
+    let (mut raw, tail) = sync.into_raw_tcp().unwrap();
+    assert_eq!(raw.as_raw_fd(), fd);
+    assert_eq!(tail, b"tail");
+    peer.get_mut().write_all(b"suffix").await.unwrap();
+    raw.read_exact(&mut dst).unwrap();
+    assert_eq!(&dst, b"suffix");
+}
+
+fn refused<T>(result: bridge::Handoff<TlsStream<Tcp>, T>) -> TlsStream<Tcp> {
+    let Err((Some(owner), err)) = result else {
+        panic!("lost owner")
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    *owner
+}
+
+#[tokio::test]
+async fn t2b_tls_pending_handoff() {
+    use TlsStep::*;
+    use futures_util::FutureExt;
+    use io::ErrorKind::InvalidInput;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let split = |tcp| (tcp, std::convert::identity);
+    let block = [7; 8192];
+    let grown = vec![7; block.len() * 2];
+    for reads in [RecordReads::Buffered, RecordReads::Exact] {
+        for sync in [false, true] {
+            let (mut tls, mut peer) = t2b_tls(reads).await;
+            socket2::SockRef::from(tls.get_ref().get_ref())
+                .set_send_buffer_size(4096)
+                .unwrap();
+            let mut sent = 0;
+            if sync {
+                tls = tls.into_sync(split).unwrap();
+                let mut step = tls.try_write_step(&block).unwrap();
+                while let Bytes(n) = step {
+                    sent += n;
+                    step = tls.try_write_step(&block).unwrap();
+                }
+                assert_eq!(step, WantWrite);
+                tls = refused(tls.restore_async());
+                tls = refused(tls.into_raw_tcp());
+                assert_eq!(tls.try_shutdown_step().unwrap_err().kind(), InvalidInput);
+                let short = tls.try_write_step(&block[..1]);
+                assert_eq!(short.unwrap_err().kind(), InvalidInput);
+            } else {
+                while let Some(r) = tls.write(&block).now_or_never() {
+                    sent += r.unwrap()
+                }
+                tls = refused(tls.into_sync(split));
+                assert_eq!(tls.flush().await.unwrap_err().kind(), InvalidInput);
+                assert_eq!(tls.shutdown().await.unwrap_err().kind(), InvalidInput);
+            }
+            let mut got = vec![0; sent];
+            peer.read_exact(&mut got).await.unwrap();
+            if sync {
+                let step = loop {
+                    match tls.try_write_step(&grown).unwrap() {
+                        WantWrite => tokio::task::yield_now().await,
+                        step => break step,
+                    }
+                };
+                assert_eq!(step, Bytes(block.len()));
+                tls = tls.restore_async().unwrap();
+            } else {
+                assert_eq!(tls.write(&grown).await.unwrap(), block.len());
+            }
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+            assert_eq!(peer.read_to_end(&mut got).await.unwrap(), block.len());
+            assert!(got.iter().all(|&b| b == 7));
+        }
+    }
+}

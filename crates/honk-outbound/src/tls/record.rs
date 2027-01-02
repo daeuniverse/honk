@@ -1,9 +1,11 @@
 use super::RecordReads;
-use super::bridge::{bare_transient, poll_io};
-use std::io;
+use super::bridge::{IoPoll, bare_transient, poll_io};
+use std::io::{self, Read};
+use std::net::TcpStream;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream as Tcp;
 
 const RECORD: usize = 18 * 1024 + 5;
 const BULK: usize = 64 * 1024;
@@ -12,10 +14,18 @@ thread_local! {
     static READ_SPARE: std::cell::RefCell<Vec<Box<[u8]>>> = const {std::cell::RefCell::new(Vec::new())};
 }
 
+type Restore<S> = Box<dyn FnOnce(Tcp) -> S + Send + Sync>;
+impl<S> std::fmt::Debug for RecordReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordReader").finish_non_exhaustive()
+    }
+}
+
 /// Below BoringSSL, grow only after consecutive saturated carrier reads.
-#[derive(Debug)]
 pub struct RecordReader<S> {
-    inner: S,
+    // Only handoff moves the carrier; read offsets and the flight receipt stay put.
+    pub(super) inner: Option<S>,
+    pub(super) sync: Option<(TcpStream, Restore<S>)>,
     buf: Box<[u8]>,
     pos: usize,
     end: usize,
@@ -32,7 +42,8 @@ impl<S> RecordReader<S> {
             RecordReads::Buffered => RECORD,
         };
         Self {
-            inner,
+            inner: Some(inner),
+            sync: None,
             buf: vec![0; size].into_boxed_slice(),
             pos: 0,
             end: 0,
@@ -62,10 +73,42 @@ impl<S> RecordReader<S> {
     }
 
     pub fn get_ref(&self) -> &S {
-        &self.inner
+        self.inner.as_ref().expect("not async")
     }
     pub fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
+        self.inner.as_mut().expect("not async")
+    }
+    pub(super) fn has_flight(&self) -> bool {
+        let f = &self.flight;
+        !f.bytes.is_empty() || f.retry.is_some() || f.completion.is_some()
+    }
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.buf.len() + self.flight.bytes.capacity()
+    }
+    pub(super) fn unpark(&mut self) {
+        let size = match &self.sync {
+            Some(_) if self.buf.is_empty() => RECORD,
+            None if self.full == 2 => BULK,
+            _ => return,
+        };
+        self.buf = READ_SPARE
+            .with_borrow_mut(Vec::pop)
+            .unwrap_or_else(|| vec![0; size].into_boxed_slice());
+        self.full = 0;
+    }
+    pub(super) fn sync_read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let tcp = &mut self.sync.as_mut().unwrap().0;
+        if self.pos == self.end {
+            if dst.len() >= self.buf.len() {
+                return tcp.read(dst);
+            }
+            self.end = tcp.read(&mut self.buf)?;
+            self.pos = 0;
+            self.full = 0;
+        }
+        let n = self.buffer().read(dst)?;
+        self.pos += n;
+        Ok(n)
     }
     pub fn buffer(&self) -> &[u8] {
         &self.buf[self.pos..self.end]
@@ -76,14 +119,9 @@ impl<S: AsyncRead + Unpin> AsyncBufRead for RecordReader<S> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let this = self.get_mut();
         if this.pos == this.end {
-            if this.full == 2 {
-                this.buf = READ_SPARE
-                    .with_borrow_mut(Vec::pop)
-                    .unwrap_or_else(|| vec![0; BULK].into_boxed_slice());
-                this.full = 0;
-            }
+            this.unpark();
             let mut buf = ReadBuf::new(&mut this.buf);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut buf) {
+            match Pin::new(this.inner.as_mut().unwrap()).poll_read(cx, &mut buf) {
                 Poll::Pending if buf.capacity() == BULK => {
                     this.park_bulk();
                     return Poll::Pending;
@@ -109,13 +147,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordReader<S> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> IoPoll<()> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         // Vision always bypasses the buffer for a nonempty read.
         if !self.buf.is_empty() && self.buffer().is_empty() && out.remaining() >= self.buf.len() {
-            let poll = Pin::new(&mut self.inner).poll_read(cx, out);
+            let poll = Pin::new(self.inner.as_mut().unwrap()).poll_read(cx, out);
             if poll.is_pending() && self.buf.len() == BULK {
                 self.park_bulk();
             }
@@ -130,12 +168,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordReader<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> IoPoll<usize> {
         let this = self.get_mut();
+        let tcp = this.inner.as_mut().unwrap();
         let f = &mut this.flight;
         let limit = MAX_FLIGHT;
         #[cfg(test)]
@@ -143,21 +178,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
         // Force two BIO callbacks in the final SSL_write without changing
         // the ciphertext: BoringSSL retries the rest of this short write.
         #[cfg(test)]
-        let buf = if this.test_flight_limit.is_some()
-            && f.last
-            && !f.armed
-            && this.inner.is_write_vectored()
-        {
-            &buf[..buf.len().min(1)]
-        } else {
-            buf
-        };
+        let buf =
+            if this.test_flight_limit.is_some() && f.last && !f.armed && tcp.is_write_vectored() {
+                &buf[..buf.len().min(1)]
+            } else {
+                buf
+            };
         if f.collecting && f.bytes.len() + buf.len() <= limit {
             // Borrow the last record while the BIO still owns it. A short
             // write transfers the remainder into the same owned flight.
-            if f.last && !f.armed && !f.bytes.is_empty() && this.inner.is_write_vectored() {
+            if f.last && !f.armed && !f.bytes.is_empty() && tcp.is_write_vectored() {
                 let slices = [io::IoSlice::new(&f.bytes[f.sent..]), io::IoSlice::new(buf)];
-                match Pin::new(&mut this.inner).poll_write_vectored(cx, &slices) {
+                match Pin::new(tcp).poll_write_vectored(cx, &slices) {
                     Poll::Ready(Ok(0)) => {
                         f.clear_bytes();
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
@@ -184,30 +216,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
             return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.drain(cx))?;
-        poll_io(cx, |cx| Pin::new(&mut this.inner).poll_write(cx, buf))
+        poll_io(cx, |cx| Pin::new(this.get_mut()).poll_write(cx, buf))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
         ready!(self.finish_flight(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoPoll<()> {
         ready!(self.finish_flight(cx))?;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        Pin::new(self.inner.as_mut().unwrap()).poll_shutdown(cx)
     }
 
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
+    ) -> IoPoll<usize> {
         ready!(self.drain(cx))?;
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        Pin::new(self.inner.as_mut().unwrap()).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.get_ref().is_write_vectored()
     }
 }
 
@@ -250,12 +282,12 @@ impl Flight {
 }
 
 impl<S: AsyncWrite + Unpin> RecordReader<S> {
-    pub(super) fn finish_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(super) fn finish_flight(&mut self, cx: &mut Context<'_>) -> IoPoll<()> {
         ready!(self.drain(cx))?;
         Poll::Ready(self.flight.finish())
     }
 
-    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn drain(&mut self, cx: &mut Context<'_>) -> IoPoll<()> {
         let f = &mut self.flight;
         // Repolling the carrier supersedes a previous vectored registration.
         f.armed = false;
@@ -264,7 +296,8 @@ impl<S: AsyncWrite + Unpin> RecordReader<S> {
         }
         while f.sent < f.bytes.len() {
             let suffix = &f.bytes[f.sent..];
-            match ready!(poll_io(cx, |cx| Pin::new(&mut self.inner).poll_write(cx, suffix))) {
+            let io = self.inner.as_mut().unwrap();
+            match ready!(poll_io(cx, |cx| Pin::new(&mut *io).poll_write(cx, suffix))) {
                 Ok(n) if n > 0 => f.sent += n,
                 result => {
                     f.failed = true;
@@ -289,7 +322,8 @@ pub(super) fn relay_write<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &mut super::TlsStream<S>,
     cx: &mut Context<'_>,
     src: &[u8],
-) -> Poll<io::Result<usize>> {
+) -> IoPoll<usize> {
+    let pending = tls.pending_write.is_some();
     let io = tls.get_mut();
     // WANT_WRITE requires the same slice before acknowledging any prefix.
     if let Some(range) = &io.flight.retry {
@@ -305,7 +339,7 @@ pub(super) fn relay_write<S: AsyncRead + AsyncWrite + Unpin>(
     }
     if io.flight.completion.is_none() {
         ready!(io.drain(cx))?;
-        if src.len() < 2 * PLAIN || io.buf.len() == 1 {
+        if pending || src.len() < 2 * PLAIN || io.buf.len() == 1 {
             return Pin::new(tls).poll_write(cx, src);
         }
         // A short spill (e.g. four maximum AnyTLS PSHs leave 24 bytes)
@@ -362,11 +396,9 @@ pub(super) fn relay_write<S: AsyncRead + AsyncWrite + Unpin>(
     ready!(io.drain(cx))?;
     let result = io.flight.completion.take().expect("completed SSL write");
     let result = result.and_then(|n| {
-        if n <= src.len() {
-            Ok(n)
-        } else {
-            Err(io::ErrorKind::InvalidInput.into())
-        }
+        (n <= src.len())
+            .then_some(n)
+            .ok_or(io::ErrorKind::InvalidInput.into())
     });
     io.flight.failed = result.is_err();
     Poll::Ready(result)
