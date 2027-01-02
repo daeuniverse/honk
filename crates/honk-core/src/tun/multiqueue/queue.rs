@@ -1,6 +1,5 @@
 use super::*;
-use crate::tun::pump::{ReceiveBuffer, read_packet};
-use std::os::fd::RawFd;
+use crate::tun::pump::{DeviceRx, ReceiveBuffer};
 
 struct ReceiveTurn<'a> {
     index: usize,
@@ -14,7 +13,7 @@ struct ReceiveTurn<'a> {
 impl Handoffs {
     pub(in crate::tun) fn receive(
         &self,
-        fd: RawFd,
+        input: &mut DeviceRx,
         rx: &mut ReceiveBuffer,
         driver: &mut PacketDriver,
         endpoints: &PacketEndpoints,
@@ -32,13 +31,8 @@ impl Handoffs {
         };
         // Independently bound both sources so neither can starve the other or TX.
         let inbox_more = turn.drain()?;
-        let (read_more, _) = rx.receive::<true, _>(
-            now,
-            open,
-            |buf| read_packet(fd, buf).map(|n| Some((n, ()))),
-            || Ok(false),
-            |(), packet, meta| turn.raw(packet, meta, now),
-        )?;
+        let read_more =
+            input.read::<true>(rx, now, open, |packet, meta| turn.raw(packet, meta, now))?;
         endpoints.accept_local_ready(driver)?;
         Ok(inbox_more || read_more)
     }

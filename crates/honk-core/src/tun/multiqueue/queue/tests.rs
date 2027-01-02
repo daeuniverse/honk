@@ -10,10 +10,12 @@ use crate::tun::{
     pump::{
         RX_BYTES, ReceiveBuffer, VNET_BYTES, decode_record, write_output_turn, write_packet_iov,
     },
-    worker::{Output, TunWorkers},
+    worker::{DeviceRx, Output, TunWorkers},
 };
 use honk_io::epoll::{Poller, TOKEN_WAKE};
 use honk_netstack::Csum;
+use std::sync::atomic::Ordering::Acquire;
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     future::poll_fn,
     io,
@@ -53,9 +55,7 @@ impl Setup {
         )
         .unwrap();
         let admission = Arc::new(AtomicBool::new(false));
-        realm
-            .install_admission_fence(Arc::clone(&admission))
-            .unwrap();
+        realm.install_admission_fence(admission.clone()).unwrap();
         let mut config = test_tun_config();
         config.global.dial_mode = "ip".into();
         let plane = crate::control::tests::support::control_plane(config);
@@ -133,6 +133,7 @@ struct Fixture {
     handoffs: Handoffs,
     pollers: Vec<Poller>,
     rx: Vec<ReceiveBuffer>,
+    inputs: Vec<DeviceRx>,
 }
 impl std::ops::Deref for Fixture {
     type Target = Setup;
@@ -163,6 +164,14 @@ impl Fixture {
             handoffs.register(index, poller.wake.clone());
             pollers.push(poller);
         }
+        let inputs = setup
+            .devices
+            .iter()
+            .map(|fd| DeviceRx {
+                fd: fd.as_raw_fd(),
+                rx_due: true,
+            })
+            .collect();
         let rx = (0..3)
             .map(|_| ReceiveBuffer::new(RX_BYTES, false))
             .collect();
@@ -173,6 +182,7 @@ impl Fixture {
             setup,
             handoffs,
             pollers,
+            inputs,
             rx,
         }
     }
@@ -189,7 +199,10 @@ impl Fixture {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
         let n = poller.poll_nonblocking(&mut events).unwrap();
         for event in &events[..n] {
-            if !matches!(event.u64, TOKEN_WAKE | 1) {
+            if event.u64 == 1 {
+                self.inputs[index].rx_due |=
+                    event.events & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0;
+            } else if event.u64 != TOKEN_WAKE {
                 driver.direct_socket_ready(event.u64, event.events);
             }
         }
@@ -199,7 +212,7 @@ impl Fixture {
         driver.begin_local_turn(&cx, Instant::now());
         self.handoffs
             .receive(
-                fd,
+                &mut self.inputs[index],
                 &mut self.rx[index],
                 driver,
                 &f.endpoints,
@@ -216,7 +229,7 @@ impl Fixture {
                 &mut 0,
                 Some((&mut None, &mut 0)),
                 Instant::now(),
-                || f.admission.load(Ordering::Acquire),
+                || f.admission.load(Acquire),
                 |header, parts, tx| write_packet_iov::<true>(fd, header, parts, tx),
             )
             .unwrap();
@@ -321,11 +334,8 @@ async fn cross_queue_fragments_visit_owner_zero_then_deliver_once_on_canonical_f
             // An old queued pair must not obtain a new 30s lifetime when queue zero runs.
             f.input(2, &last, expired);
             f.input(1, &first, expired);
-            assert_eq!(
-                f.inbox(0).len(),
-                2,
-                "both foreign FDs hand fragments to owner zero"
-            );
+            let count = f.inbox(0).len();
+            assert_eq!(count, 2, "both foreign FDs hand fragments to owner zero");
             f.drain(0);
             assert!(f.inbox(1).is_empty());
 
@@ -357,10 +367,8 @@ async fn cross_queue_fragments_visit_owner_zero_then_deliver_once_on_canonical_f
                 assert!(record.cell.is_empty());
                 assert!(packet.charged_to(&f.budget));
                 assert_eq!(record.meta, RxMeta::VERIFY);
-                assert_eq!(
-                    (record.ingress_at, packet.completion_ingress()),
-                    (latest, latest)
-                );
+                let observed = (record.ingress_at, packet.completion_ingress());
+                assert_eq!(observed, (latest, latest));
             }
             f.drain(1);
             let mut bytes = [0; 2048];
@@ -377,10 +385,8 @@ async fn cross_queue_fragments_visit_owner_zero_then_deliver_once_on_canonical_f
             assert_eq!(&udp[range], b"owner reply");
             for q in [0, 2] {
                 f.drain(q);
-                assert_eq!(
-                    f.peers[q].recv(&mut bytes).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
+                let kind = f.peers[q].recv(&mut bytes).unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::WouldBlock);
             }
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), upstream.recv_from(&mut bytes))
@@ -389,19 +395,13 @@ async fn cross_queue_fragments_visit_owner_zero_then_deliver_once_on_canonical_f
             );
         }
         let handoffs = &f.handoffs;
-        assert_eq!(
-            handoffs.inboxes[0].cross[Dispatch::FragmentToOwner0 as usize].load(Ordering::Relaxed),
-            8
-        );
-        assert_eq!(
-            handoffs.inboxes[1].cross[Dispatch::ReassembledToOwner as usize]
-                .load(Ordering::Relaxed),
-            2
-        );
-        assert_eq!(
-            handoffs.inboxes[1].local[Dispatch::Udp as usize].load(Ordering::Relaxed),
-            0
-        );
+        let observed = handoffs.inboxes[0].cross[Dispatch::FragmentToOwner0 as usize].load(Relaxed);
+        assert_eq!(observed, 8);
+        let observed =
+            handoffs.inboxes[1].cross[Dispatch::ReassembledToOwner as usize].load(Relaxed);
+        assert_eq!(observed, 2);
+        let actual = handoffs.inboxes[1].local[Dispatch::Udp as usize].load(Relaxed);
+        assert_eq!(actual, 0);
         f.finish().await;
     })
     .await
@@ -412,7 +412,7 @@ async fn cross_queue_fragments_visit_owner_zero_then_deliver_once_on_canonical_f
 async fn same_queue_raw_is_inline_and_remote_raw_keeps_metadata_and_storage() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut f = Fixture::new().await;
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = loopback_udp().await;
         let mut bytes = [0; 128];
         let mut received = [0; 128];
         for (fd, body) in [
@@ -450,24 +450,18 @@ async fn same_queue_raw_is_inline_and_remote_raw_keeps_metadata_and_storage() {
                         }
                     );
                 }
-                assert_eq!(
-                    upstream.try_recv_from(&mut received).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
+                let kind = upstream.try_recv_from(&mut received).unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::WouldBlock);
                 f.drain(1);
             }
             assert!((0..3).all(|i| f.inbox(i).is_empty()));
             let (n, _) = f.recv(1, &upstream, &mut received).await;
             assert_eq!(&received[..n], body);
         }
-        assert_eq!(
-            f.handoffs.inboxes[1].local[Dispatch::Udp as usize].load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            f.handoffs.inboxes[1].cross[Dispatch::Udp as usize].load(Ordering::Relaxed),
-            2
-        );
+        let observed = f.handoffs.inboxes[1].local[Dispatch::Udp as usize].load(Relaxed);
+        assert_eq!(observed, 1);
+        let actual = f.handoffs.inboxes[1].cross[Dispatch::Udp as usize].load(Relaxed);
+        assert_eq!(actual, 2);
         // Fill the canonical inbox, then drive the foreign FD with a genuine datagram.
         // No FIFO head is evicted and no other Stack may deliver the refused input.
         let now = Instant::now();
@@ -483,24 +477,16 @@ async fn same_queue_raw_is_inline_and_remote_raw_keeps_metadata_and_storage() {
         )
         .unwrap();
         f.input(2, &bytes[..len], now);
-        assert_eq!(
-            f.handoffs.inboxes[1].capacity_drops.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(f.handoffs.inboxes[1].capacity_drops.load(Relaxed), 1);
         let [first, last] = fragments(f.client(1), upstream.local_addr().unwrap(), &[0x73; 1800]);
         f.input(2, &last, now);
         f.input(0, &first, now);
-        assert_eq!(
-            f.handoffs.inboxes[1].capacity_drops.load(Ordering::Relaxed),
-            2
-        );
-        assert_eq!(f.handoffs.inboxes[1].inbox_full.load(Ordering::Relaxed), 2);
-        assert_eq!(f.handoffs.inboxes[1].pool_empty.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            f.handoffs.inboxes[0].local[Dispatch::FragmentToOwner0 as usize]
-                .load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(f.handoffs.inboxes[1].capacity_drops.load(Relaxed), 2);
+        assert_eq!(f.handoffs.inboxes[1].inbox_full.load(Relaxed), 2);
+        assert_eq!(f.handoffs.inboxes[1].pool_empty.load(Relaxed), 0);
+        let observed =
+            f.handoffs.inboxes[0].local[Dispatch::FragmentToOwner0 as usize].load(Relaxed);
+        assert_eq!(observed, 1);
         assert_eq!(f.inbox(1).len(), PER_QUEUE);
         assert!(
             f.inbox(1)
@@ -547,15 +533,12 @@ fn queue_capacity_is_prepaid_shared_and_refunded_after_last_owner() {
         }
     }
     shared.send(2, Dispatch::Other, &raw, None, RxMeta::VERIFY, now);
-    assert_eq!(shared.inboxes[2].capacity_drops.load(Ordering::Relaxed), 1);
-    assert_eq!(shared.inboxes[2].pool_empty.load(Ordering::Relaxed), 1);
-    assert_eq!(shared.inboxes[2].inbox_full.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        shared.inboxes[0].max_inbox_depth.load(Ordering::Relaxed),
-        PER_QUEUE
-    );
-    assert_eq!(shared.inboxes[2].max_inbox_depth.load(Ordering::Relaxed), 0);
-    assert_eq!(shared.max_pool_in_use.load(Ordering::Relaxed), CELLS);
+    assert_eq!(shared.inboxes[2].capacity_drops.load(Relaxed), 1);
+    assert_eq!(shared.inboxes[2].pool_empty.load(Relaxed), 1);
+    assert_eq!(shared.inboxes[2].inbox_full.load(Relaxed), 0);
+    assert_eq!(shared.inboxes[0].max_inbox_depth.load(Relaxed), PER_QUEUE);
+    assert_eq!(shared.inboxes[2].max_inbox_depth.load(Relaxed), 0);
+    assert_eq!(shared.max_pool_in_use.load(Relaxed), CELLS);
     assert!(shared.inboxes[2].records.lock().is_empty());
     assert!(shared.free.lock().is_empty());
     for target in 0..2 {
@@ -570,12 +553,10 @@ fn queue_capacity_is_prepaid_shared_and_refunded_after_last_owner() {
     }
     shared.send(2, Dispatch::Other, &raw, None, RxMeta::VERIFY, now);
     assert_eq!(shared.inboxes[2].records.lock().len(), 1);
-    assert_eq!(
-        shared.inboxes[2].cross[Dispatch::Other as usize].load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(shared.inboxes[2].max_inbox_depth.load(Ordering::Relaxed), 1);
-    assert_eq!(shared.max_pool_in_use.load(Ordering::Relaxed), CELLS);
+    let actual = shared.inboxes[2].cross[Dispatch::Other as usize].load(Relaxed);
+    assert_eq!(actual, 1);
+    assert_eq!(shared.inboxes[2].max_inbox_depth.load(Relaxed), 1);
+    assert_eq!(shared.max_pool_in_use.load(Relaxed), CELLS);
     drop(ceiling);
     drop(workers);
     assert_eq!(budget.used(), cost);
@@ -586,7 +567,7 @@ fn queue_capacity_is_prepaid_shared_and_refunded_after_last_owner() {
 #[tokio::test]
 async fn tcp_and_local_reassembly_are_counted_at_the_dispatch_boundary() {
     let mut f = Fixture::new().await;
-    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = loopback_udp().await;
     let dst = peer.local_addr().unwrap();
     let src = f.client(0);
     let home = f.realm.worker_for_tcp(src, dst);
@@ -616,22 +597,12 @@ async fn tcp_and_local_reassembly_are_counted_at_the_dispatch_boundary() {
         f.input(0, &packet, now);
     }
     let inboxes = &f.handoffs.inboxes;
-    assert_eq!(
-        inboxes[home].local[Dispatch::Tcp as usize].load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(
-        inboxes[home].cross[Dispatch::Tcp as usize].load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(
-        inboxes[0].local[Dispatch::FragmentToOwner0 as usize].load(Ordering::Relaxed),
-        2
-    );
-    assert_eq!(
-        inboxes[0].local[Dispatch::ReassembledToOwner as usize].load(Ordering::Relaxed),
-        1
-    );
+    assert_eq!(inboxes[home].local[Dispatch::Tcp as usize].load(Relaxed), 1);
+    assert_eq!(inboxes[home].cross[Dispatch::Tcp as usize].load(Relaxed), 1);
+    let observed = inboxes[0].local[Dispatch::FragmentToOwner0 as usize].load(Relaxed);
+    assert_eq!(observed, 2);
+    let actual = inboxes[0].local[Dispatch::ReassembledToOwner as usize].load(Relaxed);
+    assert_eq!(actual, 1);
     f.finish().await;
 }
 
@@ -640,7 +611,7 @@ async fn cross_queue_handoff_wakes_parked_native_owner() {
     let mut f = Setup::new().await;
     let native = f.start().await;
     let stats = StatsManager::new();
-    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = loopback_udp().await;
     let client = f.client(1);
     let mut record = [0; 256];
     let len = wire::udp::emit_packet(
@@ -670,10 +641,7 @@ async fn cross_queue_handoff_wakes_parked_native_owner() {
         .expect("single handoff did not wake owner one")
         .unwrap();
     assert_eq!(&record[..n], b"only datagram");
-    assert_eq!(
-        inbox.cross[Dispatch::Udp as usize].load(Ordering::Relaxed),
-        1
-    );
+    assert_eq!(inbox.cross[Dispatch::Udp as usize].load(Relaxed), 1);
     upstream.send_to(b"from owner one", from).await.unwrap();
     let peer = tokio::net::UnixDatagram::from_std(f.peers.swap_remove(1)).unwrap();
     let n = timeout(TIMEOUT, peer.recv(&mut record))
@@ -712,13 +680,10 @@ async fn fatal_worker_keeps_all_queue_fds_open_until_withdrawal() {
     })
     .await
     .expect("fatal owner waited for join");
-    assert!(!f.admission.load(Ordering::Acquire));
+    assert!(!f.admission.load(Acquire));
     assert!(f.realm.owners()[1].local_failed());
     assert!(native.fence().hold_for_test().is_none());
-    assert!(
-        native.activate(&stats).is_err(),
-        "republished failed capture"
-    );
+    assert!(native.activate(&stats).is_err());
     assert!(anchors.iter().all(|fd| fd.strong_count() > 0));
     for (peer, fd) in f.peers.iter().zip(&anchors) {
         peer.send(b"anchor")
@@ -732,10 +697,7 @@ async fn fatal_worker_keeps_all_queue_fds_open_until_withdrawal() {
     assert!(timeout(TIMEOUT, f.owner.run()).await.unwrap().is_err());
     let mut join = Box::pin(native.join());
     assert!(timeout(Duration::from_millis(50), &mut join).await.is_err());
-    assert!(
-        anchors.iter().all(|fd| fd.strong_count() != 0),
-        "lost a queue while a Direct lease was live"
-    );
+    assert!(anchors.iter().all(|fd| fd.strong_count() != 0));
     drop(lease);
     let error = timeout(TIMEOUT, join).await.unwrap().unwrap_err();
     assert!(
@@ -767,7 +729,7 @@ async fn panic_after_ring_setup_vetoes_publication_and_refunds_all_queues() {
         fn as_raw_fd(&self) -> RawFd {
             let name = format!("honk-tun-q{}", self.index);
             assert_eq!(std::thread::current().name(), Some(name.as_str()));
-            if self.index == 1 && !self.first.swap(false, Ordering::Relaxed) {
+            if self.index == 1 && !self.first.swap(false, Relaxed) {
                 self.release.lock().recv_timeout(TIMEOUT).unwrap();
                 panic!("middle issuer after ring setup");
             }
@@ -799,7 +761,7 @@ async fn panic_after_ring_setup_vetoes_publication_and_refunds_all_queues() {
     trigger.send(()).unwrap();
     timeout(TIMEOUT, workers.stopped()).await.unwrap();
     assert!(!workers.starting());
-    assert!(!f.admission.load(Ordering::Acquire));
+    assert!(!f.admission.load(Acquire));
     assert!(workers.activate(&StatsManager::new()).is_err());
     assert!(anchors.iter().all(|fd| fd.strong_count() > 0));
     workers.drain();
@@ -816,7 +778,7 @@ async fn panic_after_ring_setup_vetoes_publication_and_refunds_all_queues() {
 async fn routes_wait_for_every_queue_and_supervisor() {
     let mut f = Setup::new().await;
     let mut record = [0; 128];
-    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = loopback_udp().await;
     let len = wire::udp::emit_packet(
         &mut record[VNET_BYTES..],
         f.client(1),
@@ -832,11 +794,9 @@ async fn routes_wait_for_every_queue_and_supervisor() {
             .iter()
             .all(|s| s.bound_native_udp_buffers().is_some())
     );
-    assert!(!f.admission.load(Ordering::Acquire));
-    assert_eq!(
-        upstream.try_recv_from(&mut record).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    assert!(!f.admission.load(Acquire));
+    let kind = upstream.try_recv_from(&mut record).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::WouldBlock);
     f.activate(&native, &StatsManager::new()).await;
     let (n, _) = timeout(TIMEOUT, upstream.recv_from(&mut record))
         .await
@@ -892,15 +852,13 @@ async fn failing_second_direct_registration_withholds_ack_and_returns_every_owne
     assert!(workers.handoffs().inboxes[0].wake.get().is_some());
     assert!(workers.handoffs().inboxes[1].wake.get().is_none());
     assert!(!workers.starting());
-    assert!(!f.admission.load(Ordering::Acquire));
+    assert!(!f.admission.load(Acquire));
     workers.drain();
     f.endpoints.close();
     assert!(timeout(TIMEOUT, f.owner.run()).await.unwrap().is_err());
     let failure = timeout(TIMEOUT, workers.join()).await.unwrap().unwrap_err();
-    assert_eq!(
-        failure.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-        Some(libc::EMFILE)
-    );
+    let errno = failure.downcast_ref::<io::Error>().unwrap().raw_os_error();
+    assert_eq!(errno, Some(libc::EMFILE));
     assert!(anchors.iter().all(|fd| fd.strong_count() == 0));
     drop((f.realm, f.endpoints));
     assert_eq!(f.budget.used(), 0);
@@ -923,10 +881,10 @@ async fn empty_inbox_skips_lock_and_rearms_on_next_transition() {
                 .expect("idle receiver took inbox lock");
         });
         ready.recv().unwrap();
-        assert!(!inbox.pending.load(Ordering::Acquire));
+        assert!(!inbox.pending.load(Acquire));
         f.handoffs
             .receive(
-                f.setup.devices[1].as_raw_fd(),
+                &mut f.inputs[1],
                 &mut f.rx[1],
                 &mut f.setup.drivers[1],
                 &f.setup.endpoints,
@@ -949,7 +907,7 @@ async fn empty_inbox_skips_lock_and_rearms_on_next_transition() {
         wake.drain().unwrap();
     }
     f.drain(1);
-    assert!(!f.handoffs.inboxes[1].pending.load(Ordering::Acquire));
+    assert!(!f.handoffs.inboxes[1].pending.load(Acquire));
     f.handoffs.send(
         1,
         Dispatch::Other,
@@ -1004,10 +962,8 @@ async fn enobufs_streak_arms_output_only_backoff_keeping_rx_live() {
     let due = output.retry.expect("no output pressure deadline");
     assert!(due >= now + Duration::from_millis(1));
     assert!(!poller.wake.is_pending(), "TX self-woke during backoff");
-    assert_eq!(
-        earliest(driver.deadline(), output.retry, None, None),
-        Some((due, WaitCause::Retry))
-    );
+    let actual = earliest(driver.deadline(), output.retry, None, None);
+    assert_eq!(actual, Some((due, WaitCause::Retry)));
     let mut record = [0; 128];
     let n = wire::udp::emit_packet(
         &mut record[VNET_BYTES..],
@@ -1024,11 +980,14 @@ async fn enobufs_streak_arms_output_only_backoff_keeping_rx_live() {
             .iter()
             .any(|e| e.u64 == 1 && e.events & libc::EPOLLIN as u32 != 0)
     );
+    f.inputs[1].rx_due |= events[..n]
+        .iter()
+        .any(|e| e.u64 == 1 && e.events & libc::EPOLLIN as u32 != 0);
     let driver = &mut f.setup.drivers[1];
     driver.begin_local_turn(&cx, now);
     f.handoffs
         .receive(
-            f.setup.devices[1].as_raw_fd(),
+            &mut f.inputs[1],
             &mut f.rx[1],
             driver,
             &f.setup.endpoints,
@@ -1183,11 +1142,33 @@ async fn enobufs_pressure_streak_persists_across_turns_and_resets_on_packet() {
     output
         .turn::<true>(driver, &mut cx, due, || true, |_, _, _| enobufs())
         .unwrap();
-    assert!(
-        output.retry.is_none(),
-        "intervening accepted packet must reset the ENOBUFS streak"
-    );
+    assert!(output.retry.is_none());
 
     drop((wake, sender));
     f.finish().await;
+}
+
+impl Handoffs {
+    pub(in crate::tun) fn post_inbox(&self) {
+        self.send(
+            0,
+            Dispatch::Other,
+            &[0],
+            None,
+            RxMeta::VERIFY,
+            Instant::now(),
+        );
+    }
+
+    pub(in crate::tun) fn local_udp(&self) -> u64 {
+        self.inboxes[0].local[Dispatch::Udp as usize].load(Relaxed)
+    }
+
+    pub(in crate::tun) fn inbox_empty(&self) -> bool {
+        self.inboxes[0].records.lock().is_empty()
+    }
+}
+
+async fn loopback_udp() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").await.unwrap()
 }

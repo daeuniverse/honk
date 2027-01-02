@@ -3,8 +3,8 @@ use std::{error::Error, sync::Arc};
 
 use honk_outbound::{
     alive::{
-        IpVersion, ProbeDomain, RouteHealthRevision, UdpBareReply, UdpHealthNotifications,
-        UdpHopRole, UdpRouteAdmission,
+        AliveDialerSet, IpVersion, ProbeDomain, RouteHealthRevision, UdpBareReply, UdpHopRole,
+        UdpProofOutcome, UdpRouteAdmission,
     },
     group::{ExitCollapse, GroupManager, OwnedTarget, ScoreOutcome},
     proxy::DialFailureScope,
@@ -139,19 +139,33 @@ impl UdpTrafficEvidence {
         }
     }
 
-    pub(super) fn report_reply(&self) {
-        if let Some(notifications) = self.settle_reply() {
-            notifications.notify();
-        }
-    }
-
-    pub(super) fn settle_reply(&self) -> Option<UdpHealthNotifications<'_>> {
-        if self.generation.is_shutdown() {
-            return None;
-        }
-        match &self.kind {
-            EvidenceKind::Route { admission, .. } => self.manager.settle_udp_route_reply(admission),
-            EvidenceKind::Bare(proof) => self.manager.settle_udp_bare_reply(proof),
+    pub(super) fn settle_reply<'a>(
+        evidence: Option<&'a Self>,
+        alive: &'a AliveDialerSet,
+        node: uuid::Uuid,
+        family: IpVersion,
+    ) -> impl FnOnce() + 'a {
+        use UdpProofOutcome::*;
+        let heartbeat = || alive.settle_available_traffic(node, ProbeDomain::DataUdp, family);
+        let proof = match evidence {
+            None => AlreadyConsumed(heartbeat()),
+            Some(e) => match &e.kind {
+                EvidenceKind::Bare(proof) => e.manager.settle_udp_bare_reply(
+                    proof,
+                    || !e.generation.is_shutdown(),
+                    heartbeat,
+                ),
+                EvidenceKind::Route { admission, .. } if !e.generation.is_shutdown() => e
+                    .manager
+                    .settle_udp_route_reply(admission)
+                    .map_or(Stale, Applied),
+                _ => Stale,
+            },
+        };
+        move || match proof {
+            Applied(notifications) => notifications.notify(),
+            AlreadyConsumed(Some(notify)) => notify(),
+            AlreadyConsumed(None) | Stale => (),
         }
     }
 
@@ -168,27 +182,6 @@ impl UdpTrafficEvidence {
         else {
             return outcome;
         };
-        if matches!(
-            outcome,
-            ScoreOutcome::Success
-                | ScoreOutcome::Shutdown
-                | ScoreOutcome::Cancelled
-                | ScoreOutcome::Rejected
-        ) {
-            return outcome;
-        }
-        match scope {
-            DialFailureScope::Hop(hop) | DialFailureScope::Prefix(hop) if hop < leaf_hops => {
-                outcome
-            }
-            DialFailureScope::Target => ScoreOutcome::TargetFailure,
-            DialFailureScope::LocalRejection => ScoreOutcome::Rejected,
-            DialFailureScope::Unattributed
-                if collapse == ExitCollapse::Member && outcome.is_node_failure() =>
-            {
-                outcome
-            }
-            _ => honk_outbound::FaultOrigin::RouteFault { scope, collapse }.to_score_outcome(),
-        }
+        honk_outbound::fault::score_dial_failure(outcome, scope, collapse, Some(leaf_hops))
     }
 }

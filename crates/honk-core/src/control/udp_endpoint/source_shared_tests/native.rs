@@ -15,6 +15,7 @@ impl Wire {
     async fn association(
         budget: Option<&Arc<honk_quota::MemoryBudget>>,
         domain: ScopeId,
+        bare: Option<(&crate::control::netstack::PacketScope, ReplyIdle)>,
     ) -> (Fixture, UdpSocket, TcpStream, SourceAttachment) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -30,7 +31,7 @@ impl Wire {
                 })
                 .collect();
             f.pool = Arc::new(UdpEndpointPool::build_pool(
-                (8, None),
+                (8, bare.map(|(_, idle)| idle)),
                 Arc::new(BoundReplies(sockets)),
                 budget.map(|b| budget::PoolMemory::new(8, b.clone()).unwrap()),
             ));
@@ -51,7 +52,7 @@ impl Wire {
             Arc::clone(&f.stats),
             f.family,
             false,
-            None,
+            bare.map(|(scope, _)| scope.hold_udp_source(f.client()).unwrap()),
         );
         let accept = async {
             let (mut conn, _) = listener.accept().await.unwrap();
@@ -72,7 +73,7 @@ impl Wire {
         (f, relay, control, attachment)
     }
     async fn new(budget: Option<&Arc<honk_quota::MemoryBudget>>) -> Self {
-        let (f, relay, control, attachment) = Self::association(budget, ScopeId::HOST).await;
+        let (f, relay, control, attachment) = Self::association(budget, ScopeId::HOST, None).await;
         let owner = attachment.owner();
         let lease = f.reserve(f.client(), f.target(0), b"first");
         let (a, mut d) = f
@@ -482,7 +483,7 @@ async fn tun_accounts_same_peer_prefix_before_tail_credit() {
     let budget = honk_quota::MemoryBudget::new(32 << 20);
     let (scope, tun_owner) = crate::control::netstack::capture_scope(1500, 1, 1, &budget).unwrap();
     let domain = scope.scope();
-    let (f, relay, control, attachment) = Wire::association(Some(&budget), domain).await;
+    let (f, relay, control, attachment) = Wire::association(Some(&budget), domain, None).await;
     let (client, target) = (f.client(), f.target(0));
     let EndpointReservation::Initializing(mut lease) = f.pool.reserve_or_enqueue(
         domain,
@@ -571,12 +572,16 @@ mod physical {
         target: SocketAddr,
     ) -> Arc<UdpEndpoint> {
         let domain = scope.scope();
-        let EndpointReservation::Initializing(mut lease) = f.pool.reserve_or_enqueue(
+        let EndpointReservation::Initializing(mut lease) = f.pool.reserve_or_enqueue_at(
             domain,
             f.client(),
             target,
             b"prime",
+            None,
+            UdpFlowOwner::packet(),
+            f.pool.initialization_epoch(),
             Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
             &f.stats,
         ) else {
             panic!("expected vacant packet view")
@@ -652,7 +657,7 @@ mod physical {
         async fn new(bulk: usize) -> Self {
             let (budget, scope, device, driver) = device(bulk);
             let (f, relay, control, attachment) =
-                Wire::association(Some(&budget), scope.scope()).await;
+                Wire::association(Some(&budget), scope.scope(), None).await;
             let endpoint = attach(&f, &scope, attachment, f.target(0)).await;
             let (_, source) = tokio::time::timeout(TEST_TIMEOUT, relay.recv_from(&mut [0; 64]))
                 .await
@@ -673,9 +678,8 @@ mod physical {
         fn send(&self, count: usize) {
             self.send_at(self.f.target(0), count);
         }
-        async fn sibling(&self, target: SocketAddr) -> Arc<UdpEndpoint> {
-            let attachment = self
-                .f
+        async fn sibling_attachment(&self, target: SocketAddr) -> SourceAttachment {
+            self.f
                 .pool
                 .prepare_source(
                     self.scope.scope(),
@@ -698,7 +702,10 @@ mod physical {
                 .unwrap()
                 .commit(&self.f.pool)
                 .await
-                .unwrap();
+                .unwrap()
+        }
+        async fn sibling(&self, target: SocketAddr) -> Arc<UdpEndpoint> {
+            let attachment = self.sibling_attachment(target).await;
             let endpoint = attach(&self.f, &self.scope, attachment, target).await;
             let (_, from) = tokio::time::timeout(TEST_TIMEOUT, self.relay.recv_from(&mut [0; 64]))
                 .await
@@ -737,9 +744,44 @@ mod physical {
                 (n, n, n != 0)
             );
         }
+        async fn decoded(&self, peers: &[Option<SocketAddr>], widths: &[usize]) {
+            // Submit without yielding. SOCKS FRAG decodes to None; the hook observes
+            // read boundaries, independent of view ownership and RX publication.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            ReceiptStep::watch(move |step| {
+                if let ReceiptStep::Decoded(n) = step {
+                    tx.send(n).unwrap();
+                }
+            });
+            for &peer in peers {
+                if let Some(peer) = peer {
+                    self.send_at(peer, 1);
+                } else {
+                    socket2::SockRef::from(&self.relay)
+                        .send_to(&[0, 0, 1, 1], &self.source.into())
+                        .unwrap();
+                }
+            }
+            for &n in widths {
+                assert_eq!(
+                    tokio::time::timeout(TEST_TIMEOUT, rx.recv()).await.unwrap(),
+                    Some(n)
+                );
+            }
+            ReceiptStep::clear();
+        }
         async fn finish(self) {
+            self.finish_with_worker(None).await;
+        }
+        async fn finish_with_worker(
+            self,
+            worker: Option<crate::control::retirement_worker::RetirementWorker>,
+        ) {
             drop(self.endpoint);
             self.f.shutdown().await;
+            if let Some(worker) = worker {
+                worker.await.unwrap();
+            }
             self.scope.shutdown(true);
             drop(self.driver);
             self.device.run().await;
@@ -748,6 +790,446 @@ mod physical {
                 self.budget.used(),
                 0,
                 "physical and task reservations survived join"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_concurrent_physical_receipts_settle_before_first_publish() {
+        use ReceiptStep::*;
+        use futures::FutureExt;
+        use std::sync::mpsc::channel;
+
+        #[derive(Debug, PartialEq)]
+        enum Device {
+            Emitting,
+            Waiting,
+            Published,
+        }
+
+        for stop in [Publish, Latency, Health] {
+            let mut w = PhysicalWire::new(16).await;
+            tokio::time::pause();
+            w.send(2);
+            w.queued(2).await;
+            w.assert_accounted(0);
+            let owner = w.f.pool.sources.iter().next().unwrap().value().clone();
+            let (alive, stats, node, family) = (
+                w.f.alive.clone(),
+                w.f.stats.clone(),
+                w.f.node.id,
+                w.f.family,
+            );
+            alive.apply_signal(ForceDown(node, ProbeDomain::DataUdp, family));
+            assert!(!w.f.node_alive());
+            let (go, command) = channel();
+            let (report, events) = channel();
+            let (done, completed) = oneshot::channel();
+            let mut driver = w.driver;
+            let scope = w.scope.clone();
+            let view = w.endpoint.clone();
+            let device = std::thread::spawn(move || {
+                let mut notified = std::pin::pin!(view.reply_notify.notified());
+                assert!(!notified.as_mut().enable());
+                let waiting = report.clone();
+                ReceiptStep::watch(move |step| {
+                    if matches!((stop, step), (Latency, WaitLatency) | (Health, WaitHealth)) {
+                        waiting.send(Device::Waiting).unwrap();
+                    }
+                });
+                command.recv_timeout(TEST_TIMEOUT).unwrap();
+                for byte in [0, 1] {
+                    scope.with_udp_replies(1, |batch| {
+                        assert!(
+                            batch
+                                .emit(&mut driver, None, |_, _| unreachable!())
+                                .unwrap()
+                        );
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let mut frames = [None];
+                        assert_eq!(
+                            driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut frames),
+                            Poll::Ready(Some(1))
+                        );
+                        let out = frames[0].take().unwrap();
+                        assert_eq!(&out.packet()[28..], &[byte]);
+                        assert!(driver.complete_local(&mut out.into_owner()));
+                        if byte == 1 {
+                            // The first batch is Done. Keep the tail Emitting until cancellation detaches it.
+                            report.send(Device::Emitting).unwrap();
+                            command.recv_timeout(TEST_TIMEOUT).unwrap();
+                        }
+                    });
+                }
+                let stamp = view.reply_stamp.load(Ordering::Acquire);
+                let epoch = view.reply_epoch.load(Ordering::Acquire);
+                let woke = notified.now_or_never().is_some();
+                let latency = stats.udp_snapshot().first_reply_latency.count;
+                let replied = owner.reply_state_for_test();
+                let confirmed = view.score_reporter.as_ref().unwrap().confirmed_reply();
+                let healthy = alive
+                    .store()
+                    .is_alive_for(node, ProbeDomain::DataUdp, family);
+                done.send(()).unwrap();
+                report.send(Device::Published).unwrap();
+                (
+                    driver,
+                    (stamp, epoch, woke, latency, replied, confirmed, healthy),
+                )
+            });
+
+            // A contending tail lets the prefix finish the protected write, never its stamp.
+            // A tail that skipped synchronization takes its snapshot before the write resumes.
+            let mut published = false;
+            ReceiptStep::watch(move |step| {
+                let event = || events.recv_timeout(TEST_TIMEOUT).unwrap();
+                match step {
+                    Cancel => {
+                        go.send(()).unwrap();
+                        assert_eq!(event(), Device::Emitting);
+                    }
+                    Collected(split) => assert_eq!(split, [2, 1, 1, 1]),
+                    _ => (),
+                }
+                if step == stop {
+                    go.send(()).unwrap();
+                    published = event() == Device::Published;
+                }
+                if step == Publish && !published {
+                    assert_eq!(event(), Device::Published);
+                }
+            });
+            tokio::time::advance(TRANSPORT_SEND_TIMEOUT + Duration::from_millis(1)).await;
+            completed.await.unwrap();
+            let (returned, first) = device.join().unwrap();
+            ReceiptStep::clear();
+            w.driver = returned;
+            tokio::time::resume();
+            w.assert_accounted(2);
+            assert_eq!(w.f.stats.udp_snapshot().first_reply_latency.count, 1);
+            assert!(w.f.node_alive());
+            w.finish().await;
+            let (stamp, epoch, woke, latency, (replied, due), confirmed, healthy) = first;
+            eprintln!(
+                "stop={stop:?} first: stamp={stamp} epoch={epoch} woke={woke} latency={latency} replied={replied} due={due} confirmed={confirmed} alive={healthy}; final: epoch=2 bytes=2 latency=1 alive=true budget=0"
+            );
+            assert_ne!(stamp, 0);
+            assert_eq!(epoch, 1);
+            assert!(woke && confirmed);
+            assert_eq!(latency, 1, "first publication preceded latency settlement");
+            assert!(healthy, "first publication preceded DataUdp recovery");
+            assert!(replied && due > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_reply_stamp_orders_physical_drop_and_prefix() {
+        let mut w = PhysicalWire::new(16).await;
+        tokio::time::pause();
+        w.send(2);
+        w.queued(2).await;
+        service(&mut w.driver, &[0, 1]);
+        w.f.wait_until("published prefix", || {
+            w.endpoint.reply_epoch.load(Ordering::Acquire) == 2
+        })
+        .await;
+        w.assert_accounted(2);
+        let before = w.endpoint.reply_stamp.load(Ordering::Acquire);
+        w.send(1);
+        w.queued(1).await;
+        let mut driver = w.driver;
+        let scope = w.scope.clone();
+        let (done, emitted) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            scope.with_udp_replies(1, |batch| {
+                assert!(
+                    batch
+                        .emit(&mut driver, None, |_, _| unreachable!())
+                        .unwrap()
+                );
+                service(&mut driver, &[0]);
+                done.send(()).unwrap();
+                wait.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+            driver
+        });
+        emitted.recv_timeout(TEST_TIMEOUT).unwrap();
+        let source = w.f.pool.sources.iter().next().unwrap().value().clone();
+        w.f.pool
+            .retire_source_neutral(&source, ScoreOutcome::Cancelled);
+        drop(source);
+        w.f.wait_until("detached", || w.f.pool.sources.is_empty())
+            .await;
+        let delay = Duration::from_secs(7);
+        tokio::time::advance(delay).await;
+        release.send(()).unwrap();
+        w.driver = thread.join().unwrap();
+        w.assert_accounted(3);
+        assert_eq!(
+            w.endpoint.reply_stamp.load(Ordering::Acquire) - before,
+            delay.as_nanos() as u64,
+            "detached receipt used a foreign clock"
+        );
+        // A later sample won publication while another writer was still committing.
+        w.endpoint.reply_stamp.store(u64::MAX, Ordering::Release);
+        w.endpoint
+            .mark_reply_at(monotonic_nanos(), 2, w.endpoint.delivery_stamp());
+        assert_eq!(w.endpoint.reply_stamp.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(w.endpoint.reply_epoch.load(Ordering::Acquire), 5);
+        w.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r1_retired_source_first_receipt_cannot_restore_health() {
+        let mut w = PhysicalWire::new(16).await;
+        let source = w.f.pool.sources.iter().next().unwrap().value().clone();
+        w.f.alive
+            .apply_signal(ForceDown(w.f.node.id, ProbeDomain::DataUdp, w.f.family));
+        assert!(!w.f.node_alive());
+        w.send(1);
+        w.queued(1).await;
+        w.scope.with_udp_replies(1, |batch| {
+            assert!(
+                batch
+                    .emit(&mut w.driver, None, |_, _| unreachable!())
+                    .unwrap()
+            );
+            service(&mut w.driver, &[0]);
+            // Retire before batch drop posts the first receipt, with no prior throttle slot.
+            assert!(!w.endpoint.has_reply());
+            w.f.pool
+                .retire_source_neutral(&source, ScoreOutcome::Cancelled);
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(
+                    w.f.wait_until("detached first receipt", || w.f.pool.sources.is_empty()),
+                )
+            });
+        });
+        assert_eq!(w.endpoint.reply_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(w.endpoint.download.load(Ordering::Acquire), 1);
+        assert!(
+            !w.f.node_alive(),
+            "late first receipt revived a retired source"
+        );
+        assert_eq!(source.reply_state_for_test(), (false, 0));
+        drop(source);
+        w.finish().await;
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn r1_first_reply_settlement_precedes_sender_wake() {
+        use futures::{FutureExt, future::BoxFuture};
+        use std::task::Wake;
+
+        // Poll the actual follower inside notify_waiters, or after the receipt returns (control).
+        struct FirstWake {
+            preempt: bool,
+            threaded: bool,
+            woke: AtomicBool,
+            sender: Mutex<Option<BoxFuture<'static, ()>>>,
+        }
+        impl FirstWake {
+            fn expire(&self) {
+                let sender = self.sender.lock().take().unwrap();
+                if self.threaded {
+                    let runtime = tokio::runtime::Handle::current();
+                    let (done, completed) = std::sync::mpsc::channel();
+                    let poller = std::thread::spawn(move || {
+                        let _enter = runtime.enter();
+                        std::thread::sleep(Duration::from_millis(5));
+                        done.send(sender.now_or_never()).unwrap();
+                    });
+                    completed
+                        .recv_timeout(TEST_TIMEOUT)
+                        .expect("cleanup blocked by publication")
+                        .expect("first reply did not shorten the deadline");
+                    poller.join().unwrap();
+                    return;
+                }
+                tokio::time::pause();
+                let _ = tokio::time::advance(Duration::from_millis(5)).now_or_never();
+                sender
+                    .now_or_never()
+                    .expect("first reply did not shorten the deadline");
+                tokio::time::resume();
+            }
+        }
+        impl Wake for FirstWake {
+            fn wake(self: Arc<Self>) {
+                if !self.woke.swap(true, Ordering::SeqCst) && self.preempt {
+                    self.expire();
+                }
+            }
+        }
+
+        for (threaded, preempt) in [(true, false), (true, true), (false, false), (false, true)] {
+            let budget = MemoryBudget::new(24 << 20);
+            let (scope, owner) = PacketScope::bare_tun(1500, &budget).unwrap();
+            let mut tun = owner.hand_off();
+            let poll = tun.bind_bare(&budget);
+            let idle = ReplyIdle {
+                unreplied: Duration::from_secs(10),
+                replied: Duration::from_millis(1),
+            };
+            let domain = scope.scope();
+            let (f, relay, control, attachment) =
+                Wire::association(Some(&budget), domain, Some((&scope, idle))).await;
+            let (client, target) = (f.client(), f.target(0));
+            let work = scope.hold_udp_source(client).unwrap();
+            let EndpointReservation::Initializing(mut lease) =
+                f.pool.reserve_payload_or_enqueue_at(
+                    domain,
+                    client,
+                    target,
+                    DatagramPayload::Borrowed(b"ping"),
+                    None,
+                    UdpFlowOwner::new(0, None).unwrap(),
+                    f.pool.initialization_epoch(),
+                    Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                    queue_now(),
+                    &f.stats,
+                    Some(work.clone()),
+                )
+            else {
+                panic!("expected a vacant bare view")
+            };
+            let reply_socket = Arc::new(ReplySocket {
+                scope: domain,
+                packet_source: work.optional_context(),
+                socket: ReplySocketFd::Packet(scope.datagram_sender_for(target, work).unwrap()),
+                _permit: None,
+            });
+            let reporter = source_reporter(&f.score, f.node.id, f.family, target);
+            let tracker = f
+                .stats
+                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+            let mut view = UdpEndpoint::new_source_scored(
+                attachment,
+                target,
+                None,
+                reply_socket.clone(),
+                tracker.clone(),
+                f.node.id,
+                f.family,
+                Some(reporter.clone()),
+            );
+            let observation =
+                crate::observe::test_support::observation(&honk_config::Config::default());
+            observation.flows.set_recording(true);
+            let flow = Arc::new(
+                observation
+                    .flows
+                    .begin(crate::observe::vocab::Network::Udp, client, target)
+                    .unwrap(),
+            );
+            let id = flow.id().to_owned();
+            let terminal = lease.set_native_flow(Some(flow)).unwrap();
+            terminal.initializer().complete();
+            view.native = EndpointObservation::new(Some(terminal), None);
+            let view = Arc::new(view);
+            assert!(lease.bind_selected(f.node.id, None));
+            let ctx = driver::UdpDriverContext {
+                bare_idle: f.pool.bare_idle,
+                endpoint: view.clone(),
+                queue_rx: lease.take_queue_receiver().unwrap(),
+                reply_socket,
+                pool: f.pool.clone(),
+                client_addr: client,
+                client_dst: target,
+                alive_set: f.alive.clone(),
+                stats: f.stats.clone(),
+                outbound_tracker: tracker,
+                health_family: f.family,
+            };
+            assert!(lease.commit_ready(view.clone()));
+            let (ack, sent) = oneshot::channel();
+            let launch = driver::DriverLaunch::run_for_test(lease, ctx, ack);
+            let (done, mut cleanup) = oneshot::channel();
+            let endpoint = view.clone();
+            let stats = f.stats.clone();
+            let mut sender = Box::pin(async move {
+                launch.await;
+                let bytes = endpoint.download.load(Ordering::Acquire);
+                let latency = stats.udp_snapshot().first_reply_latency.count;
+                done.send((bytes, latency)).unwrap();
+            });
+            tokio::select! {
+                _ = &mut sender => panic!("sender exited before reply"),
+                ack = tokio::time::timeout(TEST_TIMEOUT, sent) => ack.unwrap().unwrap().unwrap(),
+            }
+            let mut buf = [0; 64];
+            let (n, peer) = tokio::time::timeout(TEST_TIMEOUT, relay.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[10..n], b"ping");
+            f.alive
+                .apply_signal(ForceDown(f.node.id, ProbeDomain::DataUdp, f.family));
+            assert!(!f.node_alive());
+            let wake = Arc::new(FirstWake {
+                preempt,
+                threaded,
+                woke: AtomicBool::new(false),
+                sender: Mutex::new(None),
+            });
+            let waker = Waker::from(wake.clone());
+            assert!(
+                sender
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            *wake.sender.lock() = Some(sender);
+            Wire::return_to(&relay, peer, &[(target, 42)]);
+            f.wait_until("bare reply queued", || scope.reply_queue_usage().0 == 1)
+                .await;
+            let mut cx = Context::from_waker(Waker::noop());
+            tun.begin_local_turn(&cx, Instant::now());
+            let _ = tun.finish_tun_turn(&mut cx, Instant::now(), false, false);
+            f.wait_until("first reply wake", || wake.woke.load(Ordering::SeqCst))
+                .await;
+            if !preempt {
+                wake.expire();
+            }
+            let (bytes, latency) = cleanup.try_recv().unwrap();
+            assert!(view.dead.load(Ordering::Acquire));
+            assert_eq!(view.ref_count(), 0);
+            let detail = observation.flows.test_detail(&id);
+            let steps = detail["trace"]["steps"].as_array().unwrap();
+            let exit = steps
+                .iter()
+                .find(|step| step["data"]["milestone"] == "terminal")
+                .unwrap();
+            assert_eq!(exit["data"]["reason"], "reply_idle");
+            assert_eq!(view.reply_epoch.load(Ordering::Acquire), 1);
+            assert_eq!(view.download.load(Ordering::Acquire), 1);
+            let EndpointTransport::Source(source) = &view.transport else {
+                unreachable!()
+            };
+            let failure = match source.score_retirement() {
+                Some(SourceRetirement::Failure(outcome, _)) => Some(outcome),
+                _ => None,
+            };
+            let confirmed = reporter.confirmed_reply();
+            let alive = f.node_alive();
+            eprintln!(
+                "full cleanup: threaded={threaded}, preempt={preempt}, dead=true, refs=0, exit=reply_idle, failure={failure:?}, confirmed={confirmed}, bytes_at_exit={bytes}, latency_samples={latency}, alive={alive}"
+            );
+            assert!(
+                failure.is_none() && confirmed,
+                "delivered first reply settled as unanswered: preempt={preempt}, failure={failure:?}, confirmed={confirmed}, bytes_at_exit={bytes}"
+            );
+            assert_eq!((bytes, latency), (1, 1));
+            drop(view);
+            f.shutdown().await;
+            drop((control, tun, poll, owner, scope));
+            assert_eq!(budget.used(), 0);
+            assert!(
+                alive,
+                "full cleanup lost delivered DataUdp health: threaded={threaded}, preempt={preempt}"
             );
         }
     }
@@ -895,6 +1377,394 @@ mod physical {
         .await;
         w.assert_accounted(1);
         w.finish().await;
+    }
+
+    impl PhysicalWire {
+        async fn timed_sibling(
+            &self,
+            bare_idle: Option<ReplyIdle>,
+        ) -> (
+            Arc<UdpEndpoint>,
+            Arc<SourceOwner>,
+            impl Future<Output = driver::UdpDriverResult> + Unpin + use<>,
+        ) {
+            let f = &self.f;
+            let client = f.client();
+            let target = f.target(1);
+            let domain = self.scope.scope();
+            let mut lease = reserve_lease(&f.pool, &f.stats, domain, client, target, b"request");
+            let attachment = self.sibling_attachment(target).await;
+            let owner = attachment.owner();
+            let reporter = source_reporter(&f.score, f.node.id, f.family, target);
+            let tracker = f
+                .stats
+                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+            let reply_socket = Arc::new(ReplySocket {
+                scope: domain,
+                packet_source: None,
+                socket: ReplySocketFd::Packet(self.scope.datagram_sender(target)),
+                _permit: None,
+            });
+            let view = Arc::new(UdpEndpoint::new_source_scored(
+                attachment,
+                target,
+                None,
+                reply_socket.clone(),
+                tracker.clone(),
+                f.node.id,
+                f.family,
+                Some(reporter),
+            ));
+            assert!(lease.bind_selected(f.node.id, None));
+            let ctx = driver::UdpDriverContext {
+                bare_idle,
+                endpoint: view.clone(),
+                queue_rx: lease.take_queue_receiver().unwrap(),
+                reply_socket,
+                pool: f.pool.clone(),
+                client_addr: client,
+                client_dst: target,
+                alive_set: f.alive.clone(),
+                stats: f.stats.clone(),
+                outbound_tracker: tracker,
+                health_family: f.family,
+            };
+            let initial = driver::UdpDriverStart {
+                first: lease.take_first().unwrap(),
+                followers: vec![],
+            };
+            assert!(lease.commit_ready(view.clone()));
+            drop(lease);
+            let (ack, sent) = oneshot::channel();
+            let mut sender = Box::pin(driver::run_endpoint_driver(ctx, initial, move |result| {
+                ack.send(result).unwrap()
+            }));
+            tokio::select! {
+                _ = &mut sender => panic!("sibling exited before sending"),
+                result = tokio::time::timeout(TEST_TIMEOUT, sent) => result.unwrap().unwrap().unwrap(),
+            }
+            let mut buf = [0; 64];
+            let (n, from) = tokio::time::timeout(TEST_TIMEOUT, self.relay.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, self.source);
+            assert_eq!(&buf[10..n], b"request");
+            assert_eq!(view.upload.load(Ordering::Acquire), 7);
+            drop(f.pool.classify_source_reply(&owner, target));
+            assert!(!view.has_valid_rx(), "lookup manufactured a receive");
+            (view, owner, sender)
+        }
+    }
+
+    #[tokio::test]
+    async fn inflight_sibling_prevents_silent_source_failure() {
+        for received in [false, true] {
+            let mut w = PhysicalWire::new(16).await;
+            let f = &w.f;
+            assert!(f.pool.bare_idle.is_none());
+            let (silent, owner, mut sender) = w.timed_sibling(None).await;
+            f.prime_failure_threshold();
+            tokio::time::pause();
+            assert!(futures::poll!(&mut sender).is_pending());
+            tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+            if received {
+                w.send(1);
+                w.queued(1).await;
+            }
+            assert!(!silent.has_valid_rx());
+            assert_eq!(w.endpoint.has_valid_rx(), received);
+            assert_eq!(owner.reply_state_for_test(), (false, 0));
+            w.assert_accounted(0);
+            tokio::time::advance(Duration::from_millis(1100)).await;
+            let result = tokio::time::timeout(Duration::from_millis(100), sender)
+                .await
+                .unwrap();
+            assert_eq!(result.result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                f.node_alive(),
+                received,
+                "silent view blamed the shared source"
+            );
+            assert_eq!(w.endpoint.retired(), !received);
+            assert_eq!(owner.reply_state_for_test(), (false, 0));
+            w.assert_accounted(0);
+            if received {
+                assert_eq!(w.scope.reply_queue_usage().0, 1);
+                service(&mut w.driver, &[0]);
+                f.wait_until("sibling still delivers", || w.endpoint.has_reply())
+                    .await;
+                w.assert_accounted(1);
+            }
+            tokio::time::resume();
+            drop((silent, owner));
+            w.finish().await;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Arrival {
+        Single,
+        FragmentFirst,
+        OtherPeerFirst,
+    }
+
+    #[tokio::test]
+    async fn classified_sibling_rx_precedes_local_flush_and_idle_score() {
+        for received in [false, true] {
+            sibling_deadline(Arrival::Single, received).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn decoded_batch_precedes_local_flush_and_tuple_reuse() {
+        for arrival in [Arrival::FragmentFirst, Arrival::OtherPeerFirst] {
+            for received in [false, true] {
+                sibling_deadline(arrival, received).await;
+            }
+        }
+    }
+
+    async fn sibling_deadline(arrival: Arrival, received: bool) {
+        let batch = !matches!(arrival, Arrival::Single);
+        let mut w = PhysicalWire::new(16).await;
+        w.send(1);
+        w.queued(1).await;
+        service(&mut w.driver, &[0]);
+        w.f.wait_until("first view delivery", || w.endpoint.has_reply())
+            .await;
+        let f = &w.f;
+        let client = f.client();
+        let target = f.target(1);
+        let domain = w.scope.scope();
+        let other = if matches!(arrival, Arrival::OtherPeerFirst) {
+            Some(w.sibling(f.target(2)).await)
+        } else {
+            None
+        };
+        let (view, owner, mut sender) = w
+            .timed_sibling(Some(ReplyIdle {
+                unreplied: Duration::from_secs(1),
+                replied: Duration::from_secs(10),
+            }))
+            .await;
+        let reporter = view.score_reporter.as_ref().unwrap();
+        let before = f.score.score_cache_snapshot().exact_cells;
+        tokio::time::pause();
+        if batch {
+            w.decoded(
+                &[
+                    Some(f.target(0)),
+                    other.as_ref().map(|_| f.target(2)),
+                    received.then_some(target),
+                ],
+                &[1, 2],
+            )
+            .await;
+            assert_eq!(owner.receive_slots(), 4);
+            assert_eq!(w.scope.reply_queue_usage().0, 1);
+        } else {
+            w.send(1);
+            w.queued(1).await;
+            if received {
+                w.decoded(&[Some(target)], &[1]).await;
+            }
+        }
+        assert!(futures::poll!(&mut sender).is_pending());
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        let result = tokio::time::timeout(Duration::from_millis(100), sender)
+            .await
+            .unwrap();
+        assert_eq!(result.result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        view.finish_score(result.outcome);
+        assert_eq!(w.scope.reply_queue_usage().0, 1);
+        w.assert_accounted(1);
+        assert_eq!(
+            f.score.score_cache_snapshot().exact_cells,
+            before + usize::from(!received),
+            "unanswered Score target while waiting for another view: received={received}"
+        );
+        assert_eq!(view.has_valid_rx(), received);
+        assert!(!view.has_reply() && !reporter.confirmed_reply());
+        assert_eq!(view.download.load(Ordering::Acquire), 0);
+        assert_eq!(
+            result.outcome,
+            if received {
+                ScoreOutcome::Cancelled
+            } else {
+                ScoreOutcome::Timeout
+            }
+        );
+        f.pool.remove(domain, client, target);
+        let replacement = if batch {
+            Some(w.sibling(target).await)
+        } else {
+            None
+        };
+        tokio::time::resume();
+        service(&mut w.driver, &[0]);
+        f.wait_until("delayed receipt", || {
+            w.endpoint.reply_epoch.load(Ordering::Acquire) == 2
+        })
+        .await;
+        if let Some(other) = other {
+            w.queued(1).await;
+            service(&mut w.driver, &[0]);
+            f.wait_until("third view receipt", || other.has_reply())
+                .await;
+        }
+        if let Some(replacement) = replacement {
+            // A later read proves the receiver has drained the entire old batch.
+            Wire::return_to(&w.relay, w.source, &[(f.target(0), 77)]);
+            w.queued(1).await;
+            service(&mut w.driver, &[77]);
+            f.wait_until("next read", || {
+                w.endpoint.reply_epoch.load(Ordering::Acquire) == 3
+            })
+            .await;
+            assert!(!replacement.has_valid_rx() && !replacement.has_reply());
+            assert_eq!(replacement.download.load(Ordering::Acquire), 0);
+        }
+        assert!(!view.has_reply());
+        drop((view, owner));
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn decoded_runs_release_idle_view_before_sibling_receipts() {
+        use crate::connection_tracker::{CloseOutcome, ConnectionTracker};
+        use crate::control::retirement_worker::spawn_packet_retirement_worker;
+        use tokio::time::{advance, timeout};
+
+        let mut w = PhysicalWire::new(16).await;
+        let f = &w.f;
+        let (a, b, c) = (f.target(0), f.target(1), f.target(2));
+        let idle = w.sibling(b).await;
+        let next = w.sibling(c).await;
+        let refs = Arc::strong_count(&next);
+        let (fatal, mut errors) = mpsc::unbounded_channel();
+        let worker = spawn_packet_retirement_worker(
+            f.pool.clone(),
+            Arc::new(ConnectionTracker::new()),
+            fatal,
+        );
+        tokio::time::pause();
+        // The first FRAG grows the receive tier. C waits on A, then the second FRAG waits on C.
+        w.decoded(&[None, Some(a), Some(c), None, Some(b)], &[1, 4])
+            .await;
+        assert_eq!(w.scope.reply_queue_usage().0, 1);
+        assert!(idle.has_valid_rx() && next.has_valid_rx());
+        let close = idle.retirement.0.close.clone();
+        drop(idle);
+        f.pool.remove(w.scope.scope(), f.client(), b);
+        let prompt = timeout(Duration::from_millis(100), close.completed()).await;
+        let step = Duration::from_millis(3500);
+        assert!(step < TRANSPORT_SEND_TIMEOUT && step * 2 > DRIVER_SHUTDOWN_TIMEOUT);
+        advance(step).await;
+        let waiting_refs = Arc::strong_count(&next);
+        service(&mut w.driver, &[0]);
+        w.queued(1).await;
+        w.assert_accounted(1);
+        assert!(!next.has_reply());
+        advance(step).await;
+        // Synchronize with the worker even on failure, without depending on its scheduling.
+        let outcome = timeout(Duration::from_millis(100), close.completed()).await;
+        assert!(
+            errors.is_empty(),
+            "idle view blocked retirement: {:?}",
+            errors.try_recv()
+        );
+        assert_eq!(outcome.unwrap(), CloseOutcome::Closed);
+        assert_eq!(prompt.unwrap(), CloseOutcome::Closed);
+        assert_eq!(waiting_refs, refs, "C held across A's receipt");
+        let replacement = w.sibling(b).await;
+        service(&mut w.driver, &[0]);
+        f.wait_until("C receipt", || next.has_reply()).await;
+        // A subsequent read fences the old suffix. An old B cannot be reclassified as foreign.
+        w.send(1);
+        w.queued(1).await;
+        assert!(!replacement.has_valid_rx() && !replacement.has_reply());
+        assert_eq!(replacement.download.load(Ordering::Acquire), 0);
+        assert!(f.pool.foreign_replies.is_empty());
+
+        // Retire the immediate next view while its single-slot run waits on A.
+        // Keep our Arc so upgrade succeeds and the post-flush identity check must reject it.
+        w.decoded(&[Some(c)], &[1]).await;
+        f.pool.remove(w.scope.scope(), f.client(), c);
+        service(&mut w.driver, &[0]);
+        f.wait_until("second A receipt", || {
+            w.endpoint.reply_epoch.load(Ordering::Acquire) == 2
+        })
+        .await;
+        assert_eq!(w.scope.reply_queue_usage().0, 0);
+        assert_eq!(next.download.load(Ordering::Acquire), 1);
+        drop((next, replacement));
+        tokio::time::resume();
+        w.finish_with_worker(Some(worker)).await;
+        assert!(errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admitted_foreign_rx_prevents_silent_source_failure() {
+        for has_rx in [false, true] {
+            let w = PhysicalWire::new(16).await;
+            let f = &w.f;
+            assert!(f.pool.bare_idle.is_none());
+            let (silent, owner, mut sender) = w.timed_sibling(None).await;
+            let foreign = f.target(2);
+            let fenced = f.target(3);
+            drop(w.sibling(fenced).await);
+            f.pool.remove(w.scope.scope(), f.client(), fenced);
+            f.pool.assert_foreign_rejected(&owner, fenced);
+            f.pool.assert_foreign_rejected(&owner, f.target(0));
+            // Same key with a different owner id must not admit a stale receiver.
+            let key = f.pool.sources.iter().next().unwrap().key().clone();
+            let different = f.fresh(f.client(), None).commit(&f.pool).await.unwrap();
+            let wrong = UdpEndpointPool::new();
+            wrong.sources.insert(key, different.owner());
+            wrong.assert_foreign_rejected(&owner, foreign);
+            drop((wrong, different));
+
+            let hook = Arc::new(ReplyAdmissionHook::default());
+            *owner.foreign_reply_hook.lock() = Some(hook.clone());
+            f.prime_failure_threshold();
+            tokio::time::pause();
+            assert!(futures::poll!(&mut sender).is_pending());
+            tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+            if has_rx {
+                w.send_at(foreign, 1);
+                tokio::time::timeout(TEST_TIMEOUT, hook.entered.notified())
+                    .await
+                    .unwrap();
+                assert!(owner.delivering_foreign_reply(w.scope.scope(), f.client(), foreign));
+            }
+            assert_eq!(owner.reply_state_for_test(), (false, 0));
+            tokio::time::advance(Duration::from_millis(1100)).await;
+            let result = tokio::time::timeout(Duration::from_millis(100), sender)
+                .await
+                .unwrap();
+            assert_eq!(result.result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                f.node_alive(),
+                has_rx,
+                "foreign admission lost to silent sibling"
+            );
+            assert_eq!(w.endpoint.retired(), !has_rx);
+            assert_eq!(owner.reply_state_for_test(), (false, 0));
+            assert!(!silent.has_valid_rx() && !silent.has_reply());
+            assert!(!silent.score_reporter.as_ref().unwrap().confirmed_reply());
+            assert!(!w.endpoint.has_valid_rx());
+            w.assert_accounted(0);
+            if has_rx {
+                hook.release.notify_one();
+                assert_eq!(received(&f.client).await, (vec![0], foreign));
+                assert!(owner.reply_state_for_test().0);
+                w.assert_accounted(0);
+            }
+            tokio::time::resume();
+            drop((silent, owner));
+            w.finish().await;
+        }
     }
 
     #[tokio::test]

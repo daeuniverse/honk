@@ -1368,10 +1368,13 @@ impl PacketScope {
     pub fn shutdown(&self, abort: bool) {
         let mut state = self.0.inner.lock();
         let Some(inner) = state.active_mut() else {
-            state.closing = true;
-            drop(state);
             #[cfg(packet_datapath)]
-            self.0.local.get().expect("local owner").shutdown(abort);
+            {
+                let local = self.0.local.get().expect("local owner");
+                local.begin_shutdown(&mut state, abort);
+                drop(state);
+                local.finish_shutdown();
+            }
             return;
         };
         let wake_credit = !inner.custody.closing && inner.credit_waiters != 0;

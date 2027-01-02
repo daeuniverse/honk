@@ -176,9 +176,9 @@ async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
     assert!(endpoint.native.flow().is_some());
     assert!(Arc::ptr_eq(endpoint.native.terminal().unwrap(), &terminal));
     assert!(endpoint.native.observer().is_some());
-    assert!(!endpoint.native.received_reply());
-    endpoint.native.reply_received();
-    assert!(endpoint.native.received_reply());
+    assert!(!endpoint.has_valid_rx());
+    endpoint.reply_received();
+    assert!(endpoint.has_valid_rx());
     assert_eq!(budget.used(), budget.limit());
     drop(hold);
 

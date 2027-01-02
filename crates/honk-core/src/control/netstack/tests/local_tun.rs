@@ -251,7 +251,8 @@ async fn local_tun_udp_credit_resumes_and_preserves_uso() {
         matches!(rx, Rx::TransparentSplit { size: 3, .. }),
         "partial UDP L4 metadata lost: {rx:?}"
     );
-    let work = work.unwrap();
+    assert!(work.is_none());
+    let work = driver.scope.local_source_work(client).unwrap().unwrap();
     assert!(
         driver.udp_backend().is_some(),
         "native TUN UDP reactor missing"

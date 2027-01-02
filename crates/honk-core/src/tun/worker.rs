@@ -11,7 +11,7 @@ use crate::control::{
 use crate::stats::{TunDiagnostics, read::TunQueue};
 use anyhow::{Context as _, ensure};
 use honk_datapath::buffer::TxClass;
-use honk_io::epoll::{Poller, TOKEN_WAKE, earliest};
+use honk_io::epoll::{Poller, TOKEN_WAKE, WaitEdges, earliest};
 use honk_netstack::{RxMeta, Transmit, TxCsum};
 #[cfg(target_os = "linux")]
 use honk_quota::{MemoryBudget, MemoryReservation};
@@ -191,15 +191,10 @@ impl<D: AsFd + AsRawFd + Send + Sync + 'static> TunWorkers<D> {
                                 admission,
                             },
                             |_| Ok(shared.phase.load(Ordering::Acquire)),
-                            |driver, now| {
-                                shared.handoffs.receive(
-                                    fd.as_raw_fd(),
-                                    &mut rx,
-                                    driver,
-                                    &endpoints,
-                                    admission,
-                                    now,
-                                )
+                            |driver, input, now| {
+                                shared
+                                    .handoffs
+                                    .receive(input, &mut rx, driver, &endpoints, admission, now)
                             },
                             Some((&shared, &mut sample)),
                         )
@@ -349,20 +344,12 @@ pub(crate) fn run_bare_tun(
                 Some(false) => STARTING,
             })
         },
-        |driver, now| {
-            let (more, _) = rx.receive::<false, _>(
-                now,
-                || gate.load(Ordering::Acquire) && !endpoints.is_closing(),
-                |buf| read_packet(fd.as_raw_fd(), buf).map(|n| Some((n, ()))),
-                || Ok(false),
-                |(), packet, meta| {
-                    admit_result(
-                        endpoints.receive_local_tun_on(driver, packet, meta, now),
-                        endpoints,
-                    )
-                },
-            )?;
-            Ok(more)
+        |driver, input, now| {
+            let open = || gate.load(Ordering::Acquire) && !endpoints.is_closing();
+            input.read::<false>(rx, now, open, |packet, meta| {
+                let result = endpoints.receive_local_tun_on(driver, packet, meta, now);
+                admit_result(result, endpoints)
+            })
         },
         #[cfg(target_os = "linux")]
         None,
@@ -372,18 +359,14 @@ pub(crate) fn run_bare_tun(
 fn run_queue<const VNET: bool>(
     queue: QueueRun<'_, impl AsFd + AsRawFd>,
     mut phase: impl FnMut(&mut Context<'_>) -> anyhow::Result<u8>,
-    mut receive: impl FnMut(&mut PacketDriver, Instant) -> anyhow::Result<bool>,
+    mut receive: impl FnMut(&mut PacketDriver, &mut DeviceRx, Instant) -> anyhow::Result<bool>,
     #[cfg(target_os = "linux")] mut native: Option<(&Gate, &mut TunQueue)>,
 ) -> anyhow::Result<()> {
-    let QueueRun {
-        device,
-        poller,
-        driver,
-        endpoints,
-        admission,
-    } = queue;
+    let driver = queue.driver;
+    let poller = queue.poller;
     let mut edges = Default::default();
-    let fd = device.as_raw_fd();
+    let fd = queue.device.as_raw_fd();
+    let mut input = DeviceRx { fd, rx_due: true };
     let wake = Waker::from(poller.wake.clone());
     let mut cx = Context::from_waker(&wake);
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
@@ -393,12 +376,15 @@ fn run_queue<const VNET: bool>(
     let mut registered = true;
     #[cfg(target_os = "linux")]
     let mut sampled = Instant::now();
-    let open = || admission.load(Ordering::Acquire) && !endpoints.is_closing();
+    let open = || queue.admission.load(Ordering::Acquire) && !queue.endpoints.is_closing();
     loop {
         for event in &events[..ready] {
             match event.u64 {
                 TOKEN_WAKE => (),
                 TUN => {
+                    input.rx_due |= event.events
+                        & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32
+                        != 0;
                     if output.blocked && event.events & WRITE != 0 {
                         poller.fd.modify(fd, READ, TUN)?;
                         output.blocked = false;
@@ -414,20 +400,20 @@ fn run_queue<const VNET: bool>(
         if phase == JOINED {
             break;
         }
-        let draining = phase == DRAINING || (VNET && endpoints.is_closing());
+        let draining = phase == DRAINING || (VNET && queue.endpoints.is_closing());
         if draining && registered {
             #[cfg(target_os = "linux")]
             if let Some((gate, _)) = &native {
                 gate.close();
             }
-            poller.del_fd(device)?;
+            poller.del_fd(queue.device)?;
             registered = false;
             output.retry = None;
         }
         let active = phase == ACTIVE && !draining && open();
         let now = Instant::now();
         driver.begin_local_turn(&cx, now);
-        let mut more = active && receive(driver, now)?;
+        let mut more = active && receive(driver, &mut input, now)?;
         more |= driver.poll_local_io_sync(&mut cx, Instant::now())?;
         if draining {
             more |= driver.service_closing(&mut cx, Instant::now());
@@ -468,19 +454,23 @@ fn run_queue<const VNET: bool>(
             sample.direct_udp = driver.direct_udp_counters();
             gate.diagnostics.lock()[sample.queue_id] = **sample;
         }
-        ready = if more || poller.wake.is_pending() {
+        if more || poller.wake.is_pending() {
+            // A packet can arrive between a nonblocking poll and the next RX turn.
+            input.rx_due = true;
             turns += 1;
-            if driver.tun_poll_due(turns) {
-                turns = 0;
-                poller.poll_nonblocking(&mut events)?
-            } else {
-                0
+            if !driver.tun_poll_due(turns) {
+                ready = 0;
+                continue;
             }
+            ready = poller.poll_nonblocking(&mut events)?;
         } else {
-            turns = 0;
             let deadline = earliest(driver.deadline(), output.retry, None, None);
-            poller.wait(deadline, now, &mut events, &mut edges)?
-        };
+            let before = edges;
+            ready = poller.wait(deadline, now, &mut events, &mut edges)?;
+            input.after_wait(before, edges);
+            input.rx_due |= ready == events.len();
+        }
+        turns = 0;
     }
     Ok(())
 }
@@ -509,6 +499,42 @@ pub(crate) enum PumpError {
     Eof,
     #[error("TUN record exceeds {0} IP representation")]
     Oversized(&'static str),
+}
+
+pub(super) struct DeviceRx {
+    pub(super) fd: RawFd,
+    pub(super) rx_due: bool,
+}
+
+impl DeviceRx {
+    fn after_wait(&mut self, before: WaitEdges, edges: WaitEdges) {
+        let interrupted = |old, new| new == u64::MAX || new != old;
+        self.rx_due |= interrupted(before.sleep_aborted, edges.sleep_aborted)
+            || interrupted(before.eintr, edges.eintr);
+    }
+
+    pub(super) fn read<const VNET: bool>(
+        &mut self,
+        rx: &mut ReceiveBuffer,
+        now: Instant,
+        open: impl Fn() -> bool,
+        mut deliver: impl FnMut(&[u8], RxMeta) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        if !self.rx_due {
+            return Ok(false);
+        }
+        let (more, _) = rx.receive::<VNET, _>(
+            now,
+            open,
+            |buf| read_packet(self.fd, buf).map(|n| Some((n, ()))),
+            || {
+                self.rx_due = false;
+                Ok(false)
+            },
+            |(), packet, meta| deliver(packet, meta),
+        )?;
+        Ok(more)
+    }
 }
 
 pub(crate) struct ReceiveBuffer {

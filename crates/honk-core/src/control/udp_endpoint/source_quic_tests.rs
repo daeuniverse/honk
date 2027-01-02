@@ -512,7 +512,10 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
                 .await
                 .expect("partial TUIC request was not rejected");
         }
-        assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            endpoint.upload.load(Ordering::Relaxed),
+            if retire { TEST_PACKET_SIZE as u64 } else { 0 }
+        );
         assert!(
             tokio::time::timeout(SHORT_WAIT, f.peer.packets.recv())
                 .await

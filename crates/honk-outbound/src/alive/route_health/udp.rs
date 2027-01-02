@@ -3,7 +3,9 @@ use super::{
     UdpHealthNotifications,
 };
 use crate::SharedError;
-use crate::alive::{AliveDialerSet, IpVersion, NodeStates, ProbeDomain, alive_index, fresh_states};
+use crate::alive::{
+    AliveDialerSet, IpVersion, NodeStates, ProbeDomain, UdpProofOutcome, alive_index, fresh_states,
+};
 use crate::group::{DialKey, GroupManager};
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::sync::Arc;
@@ -59,14 +61,14 @@ impl UdpBareReply {
             && role == UdpHopRole::Framing
     }
 
-    pub(crate) fn settle<'a>(
+    pub(crate) fn settle<'a, T>(
         &'a self,
         alive: &'a AliveDialerSet,
         manager: &'a GroupManager,
-    ) -> Option<UdpHealthNotifications<'a>> {
-        if self.replied.load(Ordering::Relaxed) || self.replied.swap(true, Ordering::Relaxed) {
-            return None;
-        }
+        current: impl FnOnce() -> bool,
+        heartbeat: impl FnOnce() -> T,
+    ) -> UdpProofOutcome<'a, T> {
+        use UdpProofOutcome::*;
         let attempt = RouteAttempt {
             manager,
             hops: std::slice::from_ref(&self.node),
@@ -75,24 +77,39 @@ impl UdpBareReply {
             stamp: self.stamp,
             grouped: false,
         };
+        if self.replied.load(Ordering::Acquire) {
+            return alive.with_route_authority(&attempt, |accepted| {
+                if accepted && current() {
+                    AlreadyConsumed(heartbeat())
+                } else {
+                    Stale
+                }
+            });
+        }
         // A bare reply proves one physical node. Order its watermark with
         // other route settlements while also resetting the legacy slot.
         let state = alive.store.route_health.write();
-        if !state.accepts(manager, attempt.selector, self.stamp) {
-            return None;
+        if !state.accepts(manager, attempt.selector, self.stamp) || !current() {
+            return Stale;
         }
-        let (flipped, first) = alive.recover_routed_udp_node(
+        if self.replied.load(Ordering::Relaxed) {
+            return AlreadyConsumed(heartbeat());
+        }
+        let Some((flipped, first)) = alive.recover_routed_udp_node(
             self.node,
             attempt.scope,
             self.stamp,
             super::next_episode(),
-        )?;
+        ) else {
+            return Stale;
+        };
+        self.replied.store(true, Ordering::Release);
         drop(state);
         let mut changes = Vec::new();
         if flipped || first {
             changes.push((self.node, true));
         }
-        Some(UdpHealthNotifications::new(alive, attempt, changes))
+        Applied(UdpHealthNotifications::new(alive, attempt, changes))
     }
 }
 

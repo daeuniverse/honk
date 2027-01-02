@@ -66,28 +66,33 @@ pub(crate) fn next_episode() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Recovery fences older causes; independent failures above the fence can arrive out of order.
+/// An exact window of 128 episode IDs above a monotone recovery/eviction fence.
+/// A very late unseen failure may be suppressed, but replays never become new strikes.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EpisodeFence {
     floor: u64,
-    recent: [u64; 8],
-    next: u8,
+    seen: u128,
 }
 
 impl EpisodeFence {
     pub(crate) fn accept(&mut self, id: u64) -> bool {
-        if id <= self.floor || self.recent.contains(&id) {
+        if id <= self.floor {
             return false;
         }
-        self.recent[self.next as usize] = id;
-        self.next = (self.next + 1) & 7;
-        true
+        self.fence_recovery(id.saturating_sub(u128::BITS.into()));
+        let bit = 1 << (id - self.floor - 1);
+        let fresh = self.seen & bit == 0;
+        self.seen |= bit;
+        fresh
     }
 
     pub(crate) fn fence_recovery(&mut self, barrier: u64) {
-        self.floor = self.floor.max(barrier);
-        self.recent = [0; 8];
-        self.next = 0;
+        // A delayed recovery must not forget failures newer than its barrier.
+        if barrier > self.floor {
+            let shift = (barrier - self.floor).min(u128::BITS.into());
+            self.seen = self.seen.checked_shr(shift as u32).unwrap_or(0);
+            self.floor = barrier;
+        }
     }
 }
 
@@ -106,5 +111,46 @@ impl std::fmt::Display for SharedError {
 impl std::error::Error for SharedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.error().as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_recovery_preserves_newer_episodes() {
+        let mut fence = EpisodeFence::default();
+        assert!(fence.accept(100));
+        fence.fence_recovery(50);
+        assert!(
+            !fence.accept(100),
+            "partial recovery forgot a newer episode"
+        );
+        assert!(fence.accept(200));
+        for barrier in [50, 72, 99] {
+            fence.fence_recovery(barrier);
+            assert!(!fence.accept(200), "barrier {barrier} forgot episode 200");
+            assert!(!fence.accept(100));
+        }
+        assert!(!fence.accept(99));
+        assert!(fence.accept(101));
+        fence.fence_recovery(150);
+        assert!(!fence.accept(200));
+        assert!(!fence.accept(149));
+        assert!(fence.accept(151));
+    }
+
+    #[test]
+    fn recovery_and_large_gaps_fence_old_ids() {
+        assert!(size_of::<EpisodeFence>() < 80);
+        let mut fence = EpisodeFence::default();
+        assert!(fence.accept(3) && fence.accept(1));
+        fence.fence_recovery(50);
+        assert!(!fence.accept(50));
+        assert!(fence.accept(u64::MAX));
+        assert!(!fence.accept(3));
+        assert!(fence.accept(u64::MAX - 1));
+        assert!(!fence.accept(u64::MAX));
     }
 }

@@ -22,7 +22,6 @@ pub(in crate::control) struct NativeUdpTerminal {
     state: Mutex<NativeUdpState>,
     pool: Weak<UdpEndpointPool>,
     observer: OnceLock<FlowObserver>,
-    received_reply: AtomicBool,
     #[cfg(packet_datapath)]
     packet_drops: PacketDropSink,
     _memory: Option<MemoryCharge>,
@@ -248,7 +247,6 @@ impl NativeUdpTerminal {
         Some(Arc::new(Self {
             pool: Arc::downgrade(pool),
             observer: OnceLock::new(),
-            received_reply: AtomicBool::new(false),
             _memory: memory,
             flow,
             #[cfg(packet_datapath)]
@@ -320,6 +318,27 @@ impl NativeUdpTerminal {
 pub(in crate::control) struct EndpointObservation(Option<SharedTerminal>);
 const _: () = assert!(size_of::<EndpointObservation>() == size_of::<usize>());
 
+impl super::UdpEndpoint {
+    pub(super) fn reply_received(&self) {
+        self.valid_rx.store(true, Ordering::Release);
+        if let Some(flow) = self.native.flow()
+            && flow.first_reply()
+        {
+            flow.transition(
+                crate::observe::vocab::ConnectionState::Active,
+                "reply_received",
+                crate::observe::vocab::ConnectionMilestone::FirstReply,
+                Some(true),
+            );
+        }
+    }
+
+    pub(super) fn drop_reply(&self, reason: &'static str, error: &'static str) {
+        self.local_delivery_dropped.store(true, Ordering::Release);
+        self.native.dropped(reason, Some(error));
+    }
+}
+
 impl EndpointObservation {
     pub(in crate::control) fn new(
         terminal: Option<SharedTerminal>,
@@ -346,12 +365,6 @@ impl EndpointObservation {
         self.0.as_ref()
     }
 
-    pub(super) fn received_reply(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|terminal| terminal.received_reply.load(Ordering::Relaxed))
-    }
-
     pub(super) fn dropped(&self, reason: &'static str, error: Option<&'static str>) {
         if let Some(flow) = self.flow() {
             flow.datapath(
@@ -360,21 +373,6 @@ impl EndpointObservation {
                 reason,
                 error,
             );
-        }
-    }
-
-    pub(super) fn reply_received(&self) {
-        if let Some(terminal) = &self.0 {
-            let flow = &terminal.flow;
-            terminal.received_reply.store(true, Ordering::Relaxed);
-            if flow.first_reply() {
-                flow.transition(
-                    crate::observe::vocab::ConnectionState::Active,
-                    "reply_received",
-                    crate::observe::vocab::ConnectionMilestone::FirstReply,
-                    Some(true),
-                );
-            }
         }
     }
 

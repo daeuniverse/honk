@@ -844,7 +844,7 @@ mod refusals {
         let before = scope.budget().used();
         refuse(shared);
         assert_eq!(scope.budget().used(), before + 64);
-        shared.shutdown(true);
+        scope.shutdown(true);
         assert_eq!(scope.budget().used(), before);
         assert!(!shared.has_udp_refuses.load(Ordering::Acquire));
         drop((driver, poll));
