@@ -253,7 +253,7 @@ impl GroupManager {
         }
         let id = normal.or_else(|| {
             (view.tcp_fallback == TcpFallbackMode::TrippedFallback)
-                .then(|| shard.rank_tripped_tcp_fallback(keys))
+                .then(|| shard.rank_tripped_tcp_fallback(keys, context, now))
                 .flatten()
         });
         if let Some(d) = trace.and_then(GroupTrace::row) {

@@ -205,6 +205,15 @@ impl Member {
     pub(in crate::group) fn due(&self, now: Instant) -> bool {
         self.until.is_some_and(|at| at <= now) && self.lease.is_none_or(|(_, end)| end <= now)
     }
+    fn mark_fallback(&mut self, now: Instant) -> (Option<Instant>, Instant) {
+        let at = self.recovery_tried_at.map_or(now, |prev| prev.max(now));
+        (self.recovery_tried_at.replace(at), at)
+    }
+    fn failed_fallback(&mut self, now: Instant) {
+        // A last-resort attempt is not a half-open probe. Keep its original deadline.
+        self.recovered = 0;
+        self.mark_fallback(now);
+    }
     fn back_off(&mut self, now: Instant) {
         self.recovered = 0;
         self.inconclusive_probes = 0;
@@ -226,13 +235,14 @@ impl Member {
         self.closed() && !self.data_udp_failed
     }
     fn success(&mut self) {
-        self.lease = None;
         self.inconclusive_probes = 0;
         if !self.closed() {
             self.recovered += 1;
             if self.recovered < 2 {
                 return;
             }
+            // A partial fallback win does not own the concurrent half-open lease.
+            self.lease = None;
             self.episodes.fence_recovery(next_episode());
         }
         self.failures = 0;
@@ -460,17 +470,30 @@ impl Score {
             .or_else(|| best.map(|(_, id)| id))
     }
 
-    pub(in crate::group) fn rank_tripped_tcp_fallback(&self, hot: &[Uuid]) -> Option<Uuid> {
+    pub(in crate::group) fn rank_tripped_tcp_fallback(
+        &self,
+        hot: &[Uuid],
+        context: &ScoreSelectionContext,
+        now: Instant,
+    ) -> Option<Uuid> {
         if self.network != SelectionNetwork::Tcp {
             return None;
         }
         hot.iter()
             .filter_map(|&id| {
                 let m = self.members.get(&id).filter(|m| !m.closed())?;
-                Some((m.failures, m.until, Some(id) != self.winner, id))
+                Some((
+                    self.avoids(id, context, now),
+                    m.recovered == 0,
+                    m.recovery_tried_at,
+                    m.failures,
+                    m.until,
+                    Some(id) != self.winner,
+                    id,
+                ))
             })
             .min()
-            .map(|(_, _, _, id)| id)
+            .map(|(.., id)| id)
     }
 
     fn latency(&self, m: &Member) -> Duration {
@@ -872,20 +895,22 @@ impl Score {
             .filter(|c| c.candidate == id && now < c.opened + CANARY && c.flows < 5)
             .map(|c| c.id)
     }
-    pub(in crate::group) fn admit(
+    pub(super) fn admit(
         &mut self,
         id: Uuid,
         now: Instant,
         tripped_fallback: bool,
-    ) -> Option<(Option<u64>, Option<u64>)> {
-        let m = self.members.get(&id)?;
+    ) -> Option<flow::Reservation> {
+        let m = self.members.get_mut(&id)?;
+        let mut fallback = None;
         let lease = if m.closed() {
             None
         } else if self.network == SelectionNetwork::Tcp && m.due(now) {
             let token = self.next();
             self.members.get_mut(&id)?.lease = Some((token, now + LEASE));
-            Some(token)
+            Some((token, self.lease_epoch))
         } else if self.network == SelectionNetwork::Tcp && tripped_fallback {
+            fallback = Some(m.mark_fallback(now));
             None
         } else {
             return None;
@@ -896,7 +921,11 @@ impl Score {
         {
             c.flows += 1;
         }
-        Some((lease, canary))
+        Some(flow::Reservation {
+            lease,
+            canary,
+            fallback,
+        })
     }
 
     pub(in crate::group) fn release_canary(&mut self, canary_id: u64) {
@@ -1047,6 +1076,7 @@ impl Score {
         use ScoreOutcome::*;
         let id = scope.node;
         let half_open = scope.lease.is_some();
+        let fallback = scope.tripped_fallback && !half_open;
         if scope.lease.is_some_and(|lease| !self.release(id, lease)) || outcome == Shutdown {
             return;
         }
@@ -1069,8 +1099,12 @@ impl Score {
         }
         let m = self.members.get_mut(&id).unwrap();
         let fresh = m.fence.is_none_or(|f| started >= f);
-        if half_open && (m.closed() || !fresh) {
+        if (half_open || fallback) && (m.closed() || !fresh) {
             return;
+        }
+        if fallback && unanswered {
+            m.failed_fallback(now);
+            return self.target_fault(id, ctx, now);
         }
         if !half_open && unanswered && current && fresh && m.closed() {
             m.recovery_ok = 0;
@@ -1079,8 +1113,10 @@ impl Score {
         }
         let episode = match outcome {
             Success => {
-                if fresh && (half_open || m.closed()) {
+                if fresh && (half_open || fallback || m.closed()) {
+                    let was_open = !m.closed();
                     m.success();
+                    let closed_now = was_open && m.closed();
                     if current {
                         m.rel.push(false);
                     }
@@ -1088,6 +1124,14 @@ impl Score {
                         m.data_udp_failed = false;
                     }
                     self.evictions_since_success = 0;
+                    if closed_now
+                        && self.contains(id)
+                        && self
+                            .winner
+                            .is_none_or(|w| !self.contains(w) || !self.members[&w].healthy())
+                    {
+                        self.switch(Some(id), ScoreSwitchReason::Failover, now);
+                    }
                 }
                 return;
             }
@@ -1101,7 +1145,12 @@ impl Score {
                 }
                 return;
             }
-            TargetFailure | Timeout | Io(_) | Other => return self.target_fault(id, ctx, now),
+            TargetFailure | Timeout | Io(_) | Other => {
+                if fallback {
+                    m.failed_fallback(now);
+                }
+                return self.target_fault(id, ctx, now);
+            }
             _ => return,
         };
         if (half_open || m.closed()) && m.failure(episode, now) {
@@ -1121,6 +1170,9 @@ impl Score {
                     self.displace(id, LiveDemotionReason::Reliability, now);
                 }
             }
+        } else if fallback && episode.is_none_or(|ep| m.episodes.accept(ep)) {
+            m.failed_fallback(now);
+            m.replied = false;
         }
     }
     fn after_failure(&mut self, id: Uuid, canary: Option<u64>, now: Instant) {

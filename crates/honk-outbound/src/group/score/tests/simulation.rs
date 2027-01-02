@@ -1247,7 +1247,7 @@ fn affinity_cross_pool_preview_and_foreground() {
         .score_verification_for_network("g", Udp)
         .unwrap()
         .0;
-    assert_eq!(observed, "13");
+    assert_eq!(observed.as_deref(), Some("13"));
     let other = old.unwrap();
     for packet in [true, false] {
         let next = if packet { other } else { p };
@@ -1722,7 +1722,7 @@ fn affinity_udp_pin_wins_over_tcp_in_plan_warmup_and_verification() {
         .score_verification_for_network("g", Udp)
         .unwrap()
         .0;
-    assert_eq!(observed, "2");
+    assert_eq!(observed.as_deref(), Some("2"));
     assert_eq!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, c);
     assert_eq!(s.shard().winner, Some(a));
 }
@@ -2474,7 +2474,7 @@ fn data_cohort_rescues_all_noquic_hot_and_clears_cold_failure() {
         .score_verification_for_network("g", Udp)
         .unwrap()
         .0;
-    assert_eq!(observed, s.nodes[4].name);
+    assert_eq!(observed.as_deref(), Some(s.nodes[4].name.as_str()));
 }
 
 #[test]

@@ -119,8 +119,9 @@ async fn completed_setup_header_stall_is_target_scoped_but_carrier_loss_is_node_
             manager
                 .score_verification_for_network("ui-score", SelectionNetwork::Tcp)
                 .unwrap()
-                .0,
-            "primary"
+                .0
+                .as_deref(),
+            Some("primary")
         );
         let url = url::Url::parse(if https {
             "https://localhost/ui.zip"
@@ -214,8 +215,9 @@ async fn completed_setup_header_stall_is_target_scoped_but_carrier_loss_is_node_
             manager
                 .score_verification_for_network("ui-score", SelectionNetwork::Tcp)
                 .unwrap()
-                .0,
-            if carrier { "spare" } else { "primary" },
+                .0
+                .as_deref(),
+            Some(if carrier { "spare" } else { "primary" }),
             "unrelated target must survive only target-scoped faults"
         );
     }

@@ -267,4 +267,22 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
     }
     let after = get_json(&app, "/stats").await;
     assert_eq!(before["score"], after["score"]);
+
+    let ctx = context(SelectionNetwork::Tcp);
+    let at = Instant::now();
+    for (id, at) in [(a.id, at - Duration::from_secs(1)), (b.id, at)].repeat(3) {
+        let route = manager.score_route_for_group("auto", id, ctx.clone());
+        let flow = route.unwrap().admit(at).unwrap();
+        flow.finish(ScoreOutcome::NodeFailure, false, false, at);
+    }
+    let before = get_json(&app, "/stats").await;
+    let proxy = &get_json(&app, "/proxies").await["proxies"]["auto"];
+    let tcp = &proxy["scoreVerification"]["tcp"];
+    assert_eq!(tcp.get("selected"), Some(&serde_json::Value::Null));
+    assert_eq!(tcp["nextAction"], "backoff");
+    assert_eq!(tcp["question"], "recovery");
+    assert_eq!(tcp["waitReason"], "backoff");
+    assert_eq!(tcp["coverage"]["candidates"], 2);
+    assert_eq!(proxy["now"], a.name);
+    assert_eq!(get_json(&app, "/stats").await["score"], before["score"]);
 }

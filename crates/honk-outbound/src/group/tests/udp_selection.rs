@@ -270,8 +270,8 @@ fn score_udp_capability_filters_selection_verification_and_nested_finals() {
             .score_verification_for_network("score", SelectionNetwork::Udp)
             .unwrap();
         assert_eq!(
-            (selected.as_str(), verification.candidate_count),
-            ("udp", 1)
+            (selected.as_deref(), verification.candidate_count),
+            (Some("udp"), 1)
         );
         assert_eq!(
             manager

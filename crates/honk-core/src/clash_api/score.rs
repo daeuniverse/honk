@@ -10,7 +10,7 @@ pub(super) fn verification(
     group: &str,
 ) -> (Option<String>, serde_json::Value) {
     let tcp = group_manager.score_verification_for_network(group, SelectionNetwork::Tcp);
-    let selected = tcp.as_ref().map(|(name, _)| name.clone());
+    let selected = tcp.as_ref().and_then(|(name, _)| name.clone());
     (
         selected,
         serde_json::json!({
@@ -23,11 +23,11 @@ pub(super) fn verification(
 }
 
 fn snapshot(
-    selection: Option<(String, ScoreVerificationSnapshot)>,
+    selection: Option<(Option<String>, ScoreVerificationSnapshot)>,
     network: SelectionNetwork,
 ) -> serde_json::Value {
     let (selected, snapshot) = match selection {
-        Some((selected, snapshot)) => (Some(selected), Some(snapshot)),
+        Some((selected, snapshot)) => (selected, Some(snapshot)),
         None => (None, None),
     };
     // No eligible ordinary candidate is not evidence about a final or last resort.
