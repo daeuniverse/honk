@@ -5,20 +5,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use honk_io::udp::{BackendKind, Buffer, MAX_SEND};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use honk_io::{
+    reactor::Interest,
+    udp::{BackendKind, MAX_SEND, ReceiveBatch},
+};
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const MAX_SEND: usize = 32;
 use parking_lot::Mutex;
-use socket2::SockAddr;
-use tokio::io::{Interest, unix::AsyncFd};
 
 use super::config::{DEFAULT_RECV_UDP_PAYLOAD_SIZE, DEFAULT_SEND_UDP_PAYLOAD_SIZE, PacketMtu};
 use super::{core::QuicConnCore, driver::Shared, tx::TxBatch};
 use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
 };
-use crate::socket_error::{PhysicalSocketError, RaceError};
+use crate::socket_error::PhysicalSocketError;
 
-const RX_MSGS: usize = 8;
-const MAX_RECV: usize = 64;
 const RECV_YIELD_EVERY: usize = 32;
 
 /// Decode returns the logical peer and the in-place plaintext prefix, or drops this datagram.
@@ -36,27 +38,31 @@ pub trait UdpFilter: Send + 'static {
 }
 
 pub(crate) struct DirectUdp {
-    socket: AsyncFd<UdpSocket>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) socket: UdpSocket,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    socket: tokio::net::UdpSocket,
     // Drop the FD before returning its DNS budget credit.
     pub(crate) credit: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(super) local: SocketAddr,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) gso_error: Arc<std::sync::atomic::AtomicI32>,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) plain_send: Mutex<std::collections::VecDeque<Result<usize, i32>>>,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) before_plain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+fn wildcard(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V4(_) => ([0; 4], 0).into(),
+        SocketAddr::V6(_) => ([0; 8], 0).into(),
+    }
 }
 
 impl DirectUdp {
     pub(crate) async fn bind(peer: SocketAddr) -> io::Result<(Self, crate::util::SocketAdmission)> {
-        let bind = if peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .unwrap();
+        let bind = wildcard(peer);
         let (socket, admission) =
             crate::util::marked_udp_socket_with_mark(bind, None, crate::util::bypass_mark())
                 .await?;
@@ -66,86 +72,27 @@ impl DirectUdp {
     pub(crate) fn new(socket: UdpSocket) -> io::Result<Self> {
         let local = socket.local_addr()?;
         socket.set_nonblocking(true)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let _ = BackendKind::Epoll.enable_gro(&socket);
-        // The concrete std socket owns a stable FD until deregistration; no AsRawFd implementor is accepted.
-        #[expect(
-            deprecated,
-            reason = "Tokio's safe constructor is deprecated for arbitrary AsRawFd, not unsound for this owned std socket"
-        )]
-        let socket = AsyncFd::new(socket)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
         Ok(Self {
             socket,
             credit: None,
             local,
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
             gso_error: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
             plain_send: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
             before_plain: Default::default(),
         })
     }
+}
 
-    fn segments(slots: &mut [Buffer]) -> impl Iterator<Item = (SocketAddr, &mut [u8])> + Send {
-        slots.iter_mut().flat_map(|slot| {
-            let peer = slot.peer();
-            slot.segments_mut().map(move |wire| (peer, wire))
-        })
-    }
-
-    async fn receive(
-        &self,
-        shared: &Shared,
-        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
-    ) -> io::Result<()> {
-        let mut slots: [Buffer; RX_MSGS] = std::array::from_fn(|_| Buffer::new(65535));
-        let mut turn = 0;
-        loop {
-            let mut calls = 0;
-            let n = self
-                .socket
-                .async_io(Interest::READABLE, |socket| {
-                    calls += 1;
-                    BackendKind::Epoll.receive(socket, &mut slots)
-                })
-                .await?;
-            let mut segments = Self::segments(&mut slots[..n]).peekable();
-            loop {
-                let mut decoded: [Option<_>; MAX_RECV] = std::array::from_fn(|_| None);
-                let (mut count, mut bytes) = (0, 0);
-                {
-                    let mut codec = filter.map(Mutex::lock);
-                    for (source, wire) in segments.by_ref().take(MAX_RECV - turn) {
-                        bytes += wire.len();
-                        if let Some((from, len)) = decode(codec.as_deref_mut(), source, wire)
-                            && from == shared.remote
-                            && len > 0
-                        {
-                            let data = wire.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
-                            let info = quiche::RecvInfo {
-                                from,
-                                to: self.local,
-                            };
-                            decoded[count] = Some((data, info));
-                        }
-                        count += 1;
-                    }
-                }
-                let packets = decoded.into_iter().flatten();
-                shared.receive(packets, bytes, count, std::mem::take(&mut calls))?;
-                turn += count.max(1); // Even an entirely invalid batch pays for work.
-                if turn == MAX_RECV {
-                    turn = 0;
-                    tokio::task::yield_now().await;
-                }
-                if segments.peek().is_none() {
-                    break;
-                }
-            }
-        }
-    }
-
-    pub(super) async fn send(
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl DirectUdp {
+    pub(super) fn send(
         &self,
         shared: &Shared,
         batch: &mut TxBatch,
@@ -153,131 +100,86 @@ impl DirectUdp {
         n: usize,
         closing: bool,
     ) -> io::Result<()> {
-        let start = batch.next_seg_idx;
-        let end = start + n;
+        let end = batch.next_seg_idx + n;
         while batch.next_seg_idx < end {
             let i = batch.next_seg_idx;
-            let (peer, count) = if !state.filtered.is_empty() {
-                let rest = &state.filtered[i - start..n];
-                let dest = rest[0].0;
-                let count = rest.iter().take_while(|(addr, _)| *addr == dest).count();
-                (dest, count)
-            } else {
-                (batch.segs[i].info.to, end - i)
-            };
-            let dest = SockAddr::from(peer);
-            let mut calls = 0;
-            let outcome = self
-                .socket
-                .async_io(Interest::WRITABLE, |socket| {
-                    // A retained write can outlive a TX turn and a concurrent close.
-                    let _submit = shared.submit.lock();
-                    if !can_submit(&shared.core.lock(), closing) {
-                        return Ok(false);
-                    }
-                    let segs = &batch.segs[i..i + count];
-                    let mut parts = [&[][..]; MAX_SEND];
-                    let parts = &mut parts[..count];
-                    if !state.filtered.is_empty() {
-                        for (slot, (_, wire)) in parts.iter_mut().zip(&state.filtered[i - start..])
-                        {
-                            *slot = wire;
-                        }
-                    } else {
-                        for (slot, seg) in parts.iter_mut().zip(segs) {
-                            *slot = &batch.slab[seg.bytes.clone()];
-                        }
-                    }
-                    let slab = &batch.slab[segs[0].bytes.start..segs[count - 1].bytes.end];
-                    calls += 1;
-                    let (result, plain) = if state.gso
-                        && count > 1
-                        && slab.len()
-                            <= if peer.ip().to_canonical().is_ipv4() {
-                                65_507
-                            } else {
-                                65_527
-                            }
-                        && let Some(stride) = batch.gso_stride
-                    {
-                        let result = self.segmented(socket, &dest, slab, stride, &mut state.gso);
-                        calls += u64::from(!state.gso); // honk-io retried with sendmmsg.
-                        (result, !state.gso)
-                    } else {
-                        (self.send_plain(socket, &dest, parts), true)
-                    };
-                    let (sent, bytes) = match result {
-                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                        Ok(sent) => (sent, parts[..sent].iter().map(|p| p.len()).sum()),
-                        Err(e) if !plain && e.raw_os_error() == Some(libc::ENOBUFS) => (count, 0),
-                        // sendmmsg returns its committed prefix before reporting an error at its head.
-                        Err(e)
-                            if plain
-                                && matches!(
-                                    e.raw_os_error(),
-                                    Some(libc::EMSGSIZE | libc::ENOBUFS)
-                                ) =>
-                        {
-                            (1, 0)
-                        }
-                        Err(e) => {
-                            state.failure = PhysicalSocketError::from_syscall(peer.ip(), &e);
-                            return Err(e);
-                        }
-                    };
-                    shared
-                        .core
-                        .lock()
-                        .submitted(batch, sent, bytes, calls, state.gso);
-                    Ok(true)
-                })
-                .await;
-            if !matches!(outcome, Ok(true)) {
-                if calls != 0 {
-                    shared.core.lock().submitted(batch, 0, 0, calls, state.gso);
-                }
-                return outcome.map(|_| ());
+            let segs = &batch.segs[i..end];
+            let peer = state.filtered.get(i).map_or(segs[0].info.to, |p| p.0);
+            let mut parts = [&[][..]; MAX_SEND];
+            let mut count = 0;
+            for (j, seg) in segs.iter().enumerate() {
+                parts[j] = match state.filtered.get(i + j) {
+                    Some((to, wire)) if *to == peer => wire,
+                    Some(_) => break,
+                    None => &batch.slab[seg.bytes.clone()],
+                };
+                count += 1;
             }
+            let dest = socket2::SockAddr::from(peer);
+            let _submit = shared.submit.lock();
+            if !can_submit(&shared.core.lock(), closing) {
+                return Ok(());
+            }
+            let slab = &batch.slab[segs[0].bytes.start..segs[count - 1].bytes.end];
+            let v4 = peer.ip().to_canonical().is_ipv4();
+            let max = if v4 { 65_507 } else { 65_527 };
+            let segment = state.gso && count > 1 && slab.len() <= max;
+            let stride = batch.gso_stride.filter(|_| segment);
+            let backend = BackendKind::Epoll;
+            let socket = &self.socket;
+            #[cfg(test)]
+            let errno = stride.map_or(0, |_| {
+                self.gso_error.swap(0, std::sync::atomic::Ordering::Relaxed)
+            });
+            // An ACK or PMTU probe already in flight must not consume the stream test barrier.
+            #[cfg(test)]
+            if batch.stream_data
+                && stride.is_none()
+                && let Some(hook) = self.before_plain.lock().take()
+            {
+                hook();
+            }
+            let result = match stride {
+                #[cfg(test)]
+                Some(size) if errno != 0 => backend.send_segmented_with_error(
+                    socket,
+                    &dest,
+                    slab,
+                    size,
+                    &mut state.gso,
+                    errno,
+                ),
+                Some(size) => backend.send_segmented(socket, &dest, slab, size, &mut state.gso),
+                None => self.send_plain(&dest, &parts[..count]),
+            };
+            let plain = stride.is_none() || !state.gso;
+            let calls = 1 + u64::from(stride.is_some() && plain);
+            let mut core = shared.core.lock();
+            let (sent, bytes) = match result {
+                Ok(sent) if sent > 0 => (sent, parts[..sent].iter().map(|p| p.len()).sum()),
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    (if plain { 1 } else { count }, 0)
+                }
+                Err(e) if plain && e.raw_os_error() == Some(libc::EMSGSIZE) => (1, 0),
+                other => {
+                    core.submitted(batch, 0, 0, calls, state.gso);
+                    let e = other.err().unwrap_or(io::ErrorKind::WriteZero.into());
+                    return Err(PhysicalSocketError::annotate(peer.ip(), e));
+                }
+            };
+            core.submitted(batch, sent, bytes, calls, state.gso);
         }
         Ok(())
     }
 
-    fn send_plain(
-        &self,
-        socket: &UdpSocket,
-        dest: &SockAddr,
-        parts: &[&[u8]],
-    ) -> io::Result<usize> {
-        #[cfg(test)]
-        if let Some(hook) = self.before_plain.lock().take() {
-            hook();
-        }
+    fn send_plain(&self, dest: &socket2::SockAddr, parts: &[&[u8]]) -> io::Result<usize> {
         #[cfg(test)]
         let parts = match self.plain_send.lock().pop_front() {
             Some(Ok(count)) => &parts[..count],
             Some(Err(errno)) => return Err(io::Error::from_raw_os_error(errno)),
             None => parts,
         };
-        BackendKind::Epoll.send(socket, dest, parts, &mut false)
-    }
-
-    fn segmented(
-        &self,
-        socket: &UdpSocket,
-        dest: &SockAddr,
-        slab: &[u8],
-        stride: u16,
-        gso: &mut bool,
-    ) -> io::Result<usize> {
-        #[cfg(test)]
-        {
-            let errno = self.gso_error.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if errno != 0 {
-                return BackendKind::Epoll
-                    .send_segmented_with_error(socket, dest, slab, stride, gso, errno);
-            }
-        }
-        BackendKind::Epoll.send_segmented(socket, dest, slab, stride, gso)
+        BackendKind::Epoll.send(&self.socket, dest, parts, &mut false)
     }
 }
 
@@ -324,56 +226,6 @@ impl PacketTransportIo {
             k => k,
         };
         io::Error::new(kind, crate::SharedError::fanout(error.into()))
-    }
-
-    async fn receive(
-        &self,
-        shared: &Shared,
-        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
-    ) -> io::Result<()> {
-        let max = usize::from(shared.core.lock().max_recv_udp_payload_size);
-        let mut buf = vec![0; 65536];
-        let full_cone = self.transport.allows_full_cone_replies();
-        loop {
-            for _ in 0..RECV_YIELD_EVERY {
-                let (n, from) = self
-                    .transport
-                    .recv_packet(&mut buf)
-                    .await
-                    .map_err(|e| self.fatal(e))?;
-                if n > buf.len() {
-                    return Err(self.fatal(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "PacketTransport datagram exceeds QUIC receive buffer",
-                    )));
-                }
-                let wire_len = n;
-                let decoded = {
-                    let mut codec = filter.map(Mutex::lock);
-                    decode(codec.as_deref_mut(), from, &mut buf[..n])
-                };
-                let Some((peer, n)) = decoded else { continue };
-                if n > wire_len {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                let matches = if self.target_domain.is_some() {
-                    peer.port() == shared.remote.port()
-                        && (peer == shared.remote || full_cone || filter.is_some())
-                } else {
-                    peer == shared.remote
-                        || self.outer_hop.is_none() && filter.is_none() && full_cone
-                };
-                if n == 0 || n > max || !matches {
-                    continue;
-                }
-                let info = quiche::RecvInfo {
-                    from: shared.remote,
-                    to: shared.local,
-                };
-                shared.receive([(&mut buf[..n], info)], wire_len, 1, 1)?;
-            }
-            tokio::task::yield_now().await;
-        }
     }
 
     async fn send(&self, peer: SocketAddr, data: &[u8], first: &mut bool) -> io::Result<bool> {
@@ -429,10 +281,7 @@ fn decode(
     source: SocketAddr,
     wire: &mut [u8],
 ) -> Option<(SocketAddr, usize)> {
-    match filter {
-        Some(f) => f.decode(source, wire),
-        None => Some((source, wire.len())),
-    }
+    filter.map_or(Some((source, wire.len())), |f| f.decode(source, wire))
 }
 
 pub(super) struct DriverIo {
@@ -445,11 +294,13 @@ enum Carrier {
     Packet(PacketTransportIo),
 }
 
+#[derive(Default)]
 pub(super) struct TxState {
     gso: bool,
     first: bool,
     filtered: Vec<(SocketAddr, Vec<u8>)>,
-    failure: Option<PhysicalSocketError>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pending: Option<(usize, bool)>,
 }
 
 impl TxState {
@@ -457,8 +308,7 @@ impl TxState {
         Self {
             gso,
             first: true,
-            filtered: Vec::new(),
-            failure: None,
+            ..Self::default()
         }
     }
 }
@@ -516,111 +366,278 @@ impl DriverIo {
         let Carrier::Packet(io) = &self.carrier else {
             return None;
         };
-        let cap = io
-            .transport
-            .max_payload_size()
-            .min(DEFAULT_RECV_UDP_PAYLOAD_SIZE);
+        let max = io.transport.max_payload_size();
+        let cap = max.min(DEFAULT_RECV_UDP_PAYLOAD_SIZE);
         let overhead = self.filter.as_ref().map_or(0, |f| f.lock().overhead());
         let limit = |default| budget.unwrap_or(default).min(cap).saturating_sub(overhead);
         let send = limit(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
         // A routed peer can send a 1280-byte handshake before learning our transport parameters.
-        let recv = if io.outer_hop.is_some() {
-            limit(DEFAULT_RECV_UDP_PAYLOAD_SIZE)
-        } else {
-            send
-        };
+        let recv = io
+            .outer_hop
+            .map_or(send, |_| limit(DEFAULT_RECV_UDP_PAYLOAD_SIZE));
         Some(PacketMtu { send, recv })
     }
 
     pub(super) fn supports_gso(&self) -> bool {
-        matches!(self.carrier, Carrier::Direct(_)) && self.filter.is_none()
+        cfg!(any(target_os = "linux", target_os = "android"))
+            && self.udp().is_some()
+            && self.filter.is_none()
     }
     pub(super) fn local(&self, remote: SocketAddr) -> SocketAddr {
+        self.udp().map_or_else(|| wildcard(remote), |io| io.local)
+    }
+    pub(super) fn udp(&self) -> Option<&DirectUdp> {
         match &self.carrier {
-            Carrier::Direct(io) => io.local,
-            Carrier::Packet(_) if remote.is_ipv6() => ([0u16; 8], 0).into(),
-            Carrier::Packet(_) => ([0; 4], 0).into(),
+            Carrier::Direct(io) => Some(io),
+            _ => None,
         }
     }
+
     pub(super) async fn receive(&self, shared: &Shared) -> io::Result<()> {
-        match &self.carrier {
-            Carrier::Direct(io) => io.receive(shared, self.filter.as_ref()).await,
-            Carrier::Packet(io) => io.receive(shared, self.filter.as_ref()).await,
+        let mut buf = vec![0; 65536];
+        let max = usize::from(shared.core.lock().max_recv_udp_payload_size);
+        let filter = self.filter.as_ref();
+        let full =
+            matches!(&self.carrier, Carrier::Packet(p) if p.transport.allows_full_cone_replies());
+        loop {
+            for _ in 0..RECV_YIELD_EVERY {
+                let (size, from) = match &self.carrier {
+                    Carrier::Packet(p) => {
+                        let received = p.transport.recv_packet(&mut buf).await;
+                        let got = received.map_err(|e| p.fatal(e))?;
+                        if got.0 > buf.len() {
+                            return Err(p.fatal(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "PacketTransport datagram exceeds QUIC receive buffer",
+                            )));
+                        }
+                        got
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    Carrier::Direct(_) => unreachable!(),
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    Carrier::Direct(io) => io.socket.recv_from(&mut buf).await?,
+                };
+                let wire = &mut buf[..size];
+                let decoded = decode(filter.map(Mutex::lock).as_deref_mut(), from, wire);
+                let Some((peer, n)) = decoded else { continue };
+                let data = wire.get_mut(..n).ok_or(io::ErrorKind::InvalidData)?;
+                let matches = match &self.carrier {
+                    Carrier::Packet(p) if p.target_domain.is_some() => {
+                        peer.port() == shared.remote.port()
+                            && (peer == shared.remote || full || filter.is_some())
+                    }
+                    Carrier::Packet(p) => {
+                        peer == shared.remote || p.outer_hop.is_none() && filter.is_none() && full
+                    }
+                    Carrier::Direct(_) => peer == shared.remote,
+                };
+                if n > 0 && n <= max && matches {
+                    shared.receive(size, 1, 1, |core, now, info| {
+                        core.on_recv_batch(now, [(data, info)])
+                    })?;
+                }
+            }
+            tokio::task::yield_now().await;
         }
     }
+
+    fn prepare(
+        &self,
+        shared: &Shared,
+        state: &mut TxState,
+        batch: &mut TxBatch,
+        limit: usize,
+    ) -> io::Result<Option<(usize, bool, Option<Instant>)>> {
+        let now = Instant::now();
+        let (deadline, events, terminal, closing) = {
+            let mut core = shared.core.lock();
+            #[cfg(any(test, feature = "quic-test-support"))]
+            if core.waiters.credit_held && !stopping(&core) {
+                return Ok(Some((0, false, None)));
+            }
+            let (deadline, closing) =
+                prepare_batch(&mut core, batch, now, limit).map_err(io::Error::other)?;
+            (deadline, core.collect_events(), stopping(&core), closing)
+        };
+        let deadline = events.more_writable.then_some(now).or(deadline);
+        shared.notify(events);
+        let ready = batch.ready_prefix(now);
+        if ready.is_empty() && terminal {
+            return Ok(None);
+        }
+        if let Some(filter) = self.filter.as_ref().filter(|_| !ready.is_empty()) {
+            let mut filter = filter.lock();
+            for (i, seg) in (batch.next_seg_idx..).zip(ready) {
+                while state.filtered.len() <= i {
+                    state.filtered.push((seg.info.to, Vec::new()));
+                }
+                let (dest, wire) = &mut state.filtered[i];
+                wire.clear();
+                *dest = filter.encode(seg.info.to, &batch.slab[seg.bytes.clone()], wire)?;
+            }
+        }
+        Ok(Some((ready.len(), closing, deadline)))
+    }
+
     pub(super) async fn transmit(
         &self,
         shared: &Shared,
         (mut state, mut batch): (TxState, TxBatch),
     ) -> io::Result<Option<(TxState, TxBatch, Option<Instant>)>> {
         let mut budget = MAX_SEND;
-        // A framed carrier admits one packet asynchronously: never queue another encrypted send behind it.
-        let packet = matches!(self.carrier, Carrier::Packet(_));
-        loop {
-            let now = Instant::now();
-            let (deadline, events, terminal, closing) = {
-                let mut core = shared.core.lock();
-                let limit = if packet { 1 } else { budget };
-                let (deadline, closing) =
-                    prepare_batch(&mut core, &mut batch, now, limit).map_err(io::Error::other)?;
-                let events = core.collect_events();
-                (deadline, events, stopping(&core), closing)
-            };
-            let more = events.more_writable;
-            events.notify();
-            let n = batch.ready_prefix(now).len();
-            if n != 0 {
-                if let Some(filter) = &self.filter {
-                    let mut filter = filter.lock();
-                    for (i, seg) in batch.ready_prefix(now).iter().enumerate() {
-                        if state.filtered.len() == i {
-                            state.filtered.push((seg.info.to, Vec::new()));
-                        }
-                        let (dest, wire) = &mut state.filtered[i];
-                        wire.clear();
-                        *dest = filter.encode(seg.info.to, &batch.slab[seg.bytes.clone()], wire)?;
-                    }
-                }
-                match &self.carrier {
-                    Carrier::Direct(io) => {
-                        if let Err(e) = io.send(shared, &mut batch, &mut state, n, closing).await {
-                            return Err(match state.failure {
-                                Some(fact) => e.with_fact(fact),
-                                None => e,
-                            });
-                        }
-                    }
-                    Carrier::Packet(io) => {
-                        for _ in 0..n {
-                            // Once the carrier owns a frame, let its write finish.
-                            if !can_submit(&shared.core.lock(), closing) {
-                                break;
-                            }
-                            let seg = &batch.segs[batch.next_seg_idx];
-                            if seg.info.to != shared.remote {
-                                return Err(io::ErrorKind::InvalidInput.into());
-                            }
-                            let (to, data) = state.filtered.first().map_or(
-                                (seg.info.to, &batch.slab[seg.bytes.clone()]),
-                                |(peer, buf)| (*peer, buf.as_slice()),
-                            );
-                            let accepted = io.send(to, data, &mut state.first).await?;
-                            let bytes = if accepted { data.len() } else { 0 };
-                            shared.core.lock().submitted(&mut batch, 1, bytes, 1, false);
-                        }
-                    }
-                }
-                budget = budget.saturating_sub(n);
-                tokio::task::consume_budget().await;
-            } else if terminal {
-                return Ok(None);
-            } else if !more {
+        while let Some((n, closing, deadline)) = self.prepare(shared, &mut state, &mut batch, 1)? {
+            if n == 0 {
                 return Ok(Some((state, batch, deadline)));
             }
-            if budget == 0 || n == 0 {
+            if !can_submit(&shared.core.lock(), closing) {
+                continue;
+            }
+            let seg = &batch.segs[batch.next_seg_idx];
+            let raw = (seg.info.to, &batch.slab[seg.bytes.clone()]);
+            let first = state.filtered.first();
+            let (to, data) = first.map_or(raw, |(peer, buf)| (*peer, buf.as_slice()));
+            let accepted = match &self.carrier {
+                Carrier::Packet(io) => {
+                    if seg.info.to != shared.remote {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    io.send(to, data, &mut state.first).await?
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                Carrier::Direct(_) => unreachable!(),
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                Carrier::Direct(io) => loop {
+                    io.socket.writable().await?;
+                    let _submit = shared.submit.lock();
+                    if !can_submit(&shared.core.lock(), closing) {
+                        break false;
+                    }
+                    match io.socket.try_send_to(data, to) {
+                        Ok(_) => break true,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(e)
+                            if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) =>
+                        {
+                            break false;
+                        }
+                        Err(e) => return Err(PhysicalSocketError::annotate(to.ip(), e)),
+                    }
+                },
+            };
+            let bytes = if accepted { data.len() } else { 0 };
+            let gso = state.gso;
+            shared.core.lock().submitted(&mut batch, 1, bytes, 1, gso);
+            budget -= 1;
+            tokio::task::consume_budget().await;
+            if budget == 0 {
                 budget = MAX_SEND;
                 tokio::task::yield_now().await;
             }
         }
+        Ok(None)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl DriverIo {
+    pub(super) fn transmit_direct(
+        &self,
+        shared: &Shared,
+        state: &mut TxState,
+        batch: &mut TxBatch,
+        writable: bool,
+    ) -> io::Result<Option<Interest>> {
+        let mut budget = MAX_SEND;
+        let mut next = Interest::default();
+        while budget > 0 {
+            let (end, closing) = match state.pending {
+                Some((_, closing)) if !writable && can_submit(&shared.core.lock(), closing) => {
+                    break;
+                }
+                Some(pending) => pending,
+                None => match self.prepare(shared, state, batch, budget)? {
+                    None => return Ok(None),
+                    Some((0, _, pace)) => {
+                        next.deadline = pace;
+                        break;
+                    }
+                    Some((n, closing, _)) => (batch.next_seg_idx + n, closing),
+                },
+            };
+            let n = end - batch.next_seg_idx;
+            match self.udp().unwrap().send(shared, batch, state, n, closing) {
+                Ok(()) => state.pending = None,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    state.pending = Some((end, closing));
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            budget = budget.saturating_sub(n);
+        }
+        next.writable = state.pending.is_some();
+        if budget == 0 {
+            next.deadline = Some(Instant::now());
+        }
+        Ok(Some(next))
+    }
+
+    /// A short batch or WouldBlock means drained; a full batch may leave records queued.
+    pub(super) fn receive_direct(&self, conn: &Shared, rx: &mut ReceiveBatch) -> io::Result<bool> {
+        const MAX_RECV: usize = 64;
+        let count = match rx.receive(&self.udp().unwrap().socket) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            other => other?,
+        };
+        let mut index = 0;
+        let mut skip = 0;
+        let mut calls = 1;
+        while index < count {
+            // ReceiveBatch lends only one record at a time. Decode outside core, then
+            // replay the validated lengths under one lock and timestamp for the turn.
+            let first = index;
+            let head = skip;
+            let mut lengths = [0u16; MAX_RECV];
+            let mut n = 0;
+            let mut bytes = 0;
+            let mut codec = self.filter.as_ref().map(Mutex::lock);
+            while index < count && n < MAX_RECV {
+                let (peer, wires) = rx.buffer_segments_mut(index);
+                let mut wires = wires.skip(skip).peekable();
+                for wire in wires.by_ref().take(MAX_RECV - n) {
+                    bytes += wire.len();
+                    if let Some((from, len)) = decode(codec.as_deref_mut(), peer, wire)
+                        && from == conn.remote
+                    {
+                        let data = wire.get(..len).ok_or(io::ErrorKind::InvalidData)?;
+                        lengths[n] = data.len() as u16;
+                    }
+                    n += 1;
+                    skip += 1;
+                }
+                if wires.peek().is_some() {
+                    break;
+                }
+                index += 1;
+                skip = 0;
+            }
+            drop(codec);
+            if n == 0 && calls == 0 {
+                break;
+            }
+            conn.receive(bytes, n, std::mem::take(&mut calls), |core, now, info| {
+                let mut sizes = lengths[..n].iter();
+                for i in first..index + usize::from(skip != 0) {
+                    let (_, wires) = rx.buffer_segments_mut(i);
+                    let wires = wires.skip(if i == first { head } else { 0 });
+                    let valid = wires.zip(&mut sizes).filter(|(_, len)| **len > 0);
+                    let packets = valid.map(|(wire, &len)| (&mut wire[..usize::from(len)], info));
+                    core.on_recv_batch(now, packets)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(count < rx.len())
     }
 }

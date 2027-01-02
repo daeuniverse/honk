@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use honk_io::reactor::{Interest, Reactor, ReactorHandler, ReactorWake};
 use std::{
     future::poll_fn,
     io,
@@ -13,7 +15,7 @@ use tokio::{sync::Notify, time};
 
 use super::{
     config::QuicClientConfig,
-    core::{QuicConnCore, WaitSignal, Waiters},
+    core::{CoreEvents, QuicConnCore, WaitSignal},
     error::ConnectionError,
     io::{DriverIo, TxState},
 };
@@ -22,38 +24,91 @@ use crate::{
     util::SocketAdmission,
 };
 
+pub(super) enum TxWake {
+    Async(Notify),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Reactor(Arc<ReactorWake>),
+}
+
 pub(super) struct Shared {
     // Order local UDP submission against close or stream reset. Lock before core.
     pub(super) submit: Mutex<()>,
     pub core: Mutex<QuicConnCore>,
-    pub tx_wake: Notify,
+    pub tx_wake: TxWake,
+    pub signals: [Notify; 8],
     pub protocol_progress: Notify,
     pub remote: SocketAddr,
     pub local: SocketAddr,
 }
 
+struct Timers {
+    heartbeat: Option<Instant>,
+    grace: Option<Instant>,
+}
+impl Timers {
+    fn tick(&mut self, shared: &Shared) -> bool {
+        let now = Instant::now();
+        if self.grace.is_some_and(|at| at <= now) {
+            return false;
+        }
+        let mut core = shared.core.lock();
+        let due = core.timeout().is_some_and(|t| t <= now);
+        let events = due.then(|| core.on_timeout_at(now));
+        if self.heartbeat.is_some_and(|at| at <= now) {
+            if core.conn.is_established() && core.close_reason().is_none() {
+                let _ = core.send_ack_eliciting();
+            }
+            self.heartbeat = core.config.keep_alive.map(|d| now + d);
+        }
+        drop(core);
+        if let Some(events) = events {
+            shared.progress(events);
+        }
+        true
+    }
+    fn deadline(&mut self, shared: &Shared, pace: Option<Instant>) -> Option<Instant> {
+        let core = shared.core.lock();
+        if core.close_reason().is_some() {
+            self.grace
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+        }
+        let deadlines = [core.timeout(), pace, self.heartbeat, self.grace];
+        deadlines.into_iter().flatten().min()
+    }
+}
 impl Shared {
-    pub(super) fn receive<'a>(
+    pub(super) fn wake_tx(&self) {
+        match &self.tx_wake {
+            TxWake::Async(n) => n.notify_one(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            TxWake::Reactor(w) => w.wake(),
+        }
+    }
+
+    pub(super) fn receive(
         &self,
-        packets: impl IntoIterator<Item = (&'a mut [u8], quiche::RecvInfo)>,
         bytes: usize,
         datagrams: usize,
         calls: u64,
+        ingest: impl FnOnce(&mut QuicConnCore, Instant, quiche::RecvInfo) -> quiche::Result<()>,
     ) -> io::Result<()> {
         let (events, h3, result) = {
             let mut core = self.core.lock();
             core.udp.rx.bytes += bytes as u64;
             core.udp.rx.datagrams += datagrams as u64;
             core.udp.rx.ios += calls;
-            let result = core.on_recv_batch(Instant::now(), packets);
+            let info = quiche::RecvInfo {
+                from: self.remote,
+                to: self.local,
+            };
+            let result = ingest(&mut core, Instant::now(), info);
             let h3 = core.pump_h3();
             let events = core.collect_events();
             // quiche has queued its own close frame on a protocol error; let TX flush it.
             (events, h3, core.close_reason().map_or(result, |_| Ok(())))
         };
         h3.notify();
-        events.notify();
-        self.protocol_progress.notify_waiters();
+        self.progress(events);
         result.map_err(io::Error::other)
     }
 
@@ -62,45 +117,60 @@ impl Shared {
             let _submit = self.submit.lock();
             self.core.lock().close(code, reason)
         };
-        events.notify();
+        self.progress(events);
+        self.wake_tx();
+    }
+
+    fn progress(&self, events: CoreEvents) {
+        self.notify(events);
         self.protocol_progress.notify_waiters();
-        self.tx_wake.notify_one();
+    }
+
+    pub(super) fn notify(&self, events: CoreEvents) {
+        let mut bits = events.signals;
+        events.notify();
+        while bits != 0 {
+            self.signals[bits.trailing_zeros() as usize].notify_waiters();
+            bits &= bits - 1;
+        }
     }
 
     pub(super) async fn wait_for<T>(
         &self,
-        select: impl Fn(&mut Waiters) -> &mut WaitSignal,
+        signal: WaitSignal,
         mut check: impl FnMut(&mut QuicConnCore) -> Poll<T>,
     ) -> T {
+        struct Waiting<'a>(&'a Shared, usize, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let w = &mut self.0.core.lock().waiters;
+                if w.epoch[self.1] == self.2 {
+                    w.active[self.1] -= 1;
+                }
+            }
+        }
+        let i = signal as usize;
         loop {
-            let changed = {
+            let mut changed = pin!(self.signals[i].notified());
+            let _waiting = {
                 let mut core = self.core.lock();
                 if let Poll::Ready(result) = check(&mut core) {
                     return result;
                 }
-                // A broadcast covers futures created before unlock, even before first poll.
-                select(&mut core.waiters)
-                    .get_or_insert_with(Default::default)
-                    .clone()
-                    .notified_owned()
+                changed.as_mut().enable();
+                core.waiters.active[i] += 1;
+                Waiting(self, i, core.waiters.epoch[i])
             };
             changed.await;
         }
     }
 
     pub(super) async fn handshake(&self) -> Result<(), ConnectionError> {
-        self.wait_for(
-            |w| &mut w.handshake,
-            |c| {
-                if let Some(e) = c.close_reason() {
-                    return Poll::Ready(Err(e.clone()));
-                }
-                if c.conn.is_established() {
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending
-            },
-        )
+        self.wait_for(WaitSignal::Handshake, |c| match c.close_reason() {
+            Some(e) => Poll::Ready(Err(e.clone())),
+            None if c.conn.is_established() => Poll::Ready(Ok(())),
+            None => Poll::Pending,
+        })
         .await
     }
 }
@@ -120,13 +190,10 @@ struct ExitGuard {
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        let error = self
-            .error
-            .take()
-            .unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into());
+        let cause = self.error.take();
+        let error = cause.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into());
         let events = self.shared.core.lock().carrier_lost(error);
-        events.notify();
-        self.shared.protocol_progress.notify_waiters();
+        self.shared.progress(events);
     }
 }
 
@@ -182,8 +249,9 @@ impl Driver {
     ) -> anyhow::Result<Self> {
         let local = io.local(remote);
         let cid = rand::random::<[u8; 16]>();
+        let cid = quiche::ConnectionId::from_ref(&cid);
         let core = config.connect(
-            &quiche::ConnectionId::from_ref(&cid),
+            &cid,
             local,
             remote,
             io.packet_mtu(config.wire_budget),
@@ -203,20 +271,27 @@ impl Driver {
         if let Some(token) = admission.token {
             token.epoch.check()?;
         }
+        let tx_wake = match io.udp() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(_) => TxWake::Reactor(Default::default()),
+            _ => TxWake::Async(Notify::new()),
+        };
         let shared = Arc::new(Shared {
             submit: Mutex::new(()),
             core: Mutex::new(core),
-            tx_wake: Notify::new(),
+            tx_wake,
+            signals: Default::default(),
             protocol_progress: Notify::new(),
             local,
             remote,
         });
+        let exit = ExitGuard {
+            shared,
+            error: None,
+        };
         Ok(Self {
             io,
-            exit: ExitGuard {
-                shared,
-                error: None,
-            },
+            exit,
             _admission: admission,
         })
     }
@@ -243,55 +318,59 @@ impl Driver {
     }
 
     pub(super) async fn run(mut self) {
-        self.exit.error = self.drive().await.err();
+        let shared = self.shared();
+        let (state, interval) = {
+            let c = shared.core.lock();
+            (TxState::new(c.gso_enabled), c.config.keep_alive)
+        };
+        let interval = interval.filter(|d| !d.is_zero());
+        let heartbeat = interval.map(|d| Instant::now() + d);
+        let mut timers = Timers {
+            heartbeat,
+            grace: None,
+        };
+        match &shared.tx_wake {
+            TxWake::Async(n) => self.exit.error = self.drive(n, state, &mut timers).await.err(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            TxWake::Reactor(wake) => {
+                use direct::{Direct, OWNER};
+                let start = || async { Reactor::spawn("honk-quic-io", 1 << 20, 8) };
+                let owner = OWNER.get_or_try_init(start).await;
+                let Ok(owner) = owner else {
+                    self.exit.error = owner.err();
+                    return;
+                };
+                let (done, wait) = tokio::sync::oneshot::channel();
+                let direct = Direct(self, done, timers, (state, Default::default()));
+                if let Ok(_lease) = owner.register(direct, wake.clone()) {
+                    let _ = wait.await;
+                }
+            }
+        }
     }
 
-    async fn drive(&self) -> io::Result<()> {
+    async fn drive(&self, notify: &Notify, state: TxState, timers: &mut Timers) -> io::Result<()> {
         let shared = &self.exit.shared;
         // Each direction borrows its buffer for the entire carrier operation, even across timer turns.
         let mut receive = pin!(self.io.receive(shared));
-        let (state, interval) = {
-            let core = shared.core.lock();
-            (
-                TxState::new(core.gso_enabled),
-                core.config.keep_alive.filter(|d| !d.is_zero()),
-            )
-        };
         let mut transmit = pin!(self.io.transmit(shared, (state, Default::default())));
-        let mut wake = pin!(shared.tx_wake.notified());
+        let mut wake = pin!(notify.notified());
         let mut timer = pin!(None::<time::Sleep>);
-        let mut heartbeat = interval.map(|d| Instant::now() + d);
-        let mut grace = None;
         let mut tx_first = false;
         poll_fn(|cx| {
             // Register before inspecting the core. Bound permit churn to one rearm per turn.
             if wake.as_mut().poll(cx).is_ready() {
-                wake.set(shared.tx_wake.notified());
+                wake.set(notify.notified());
                 if wake.as_mut().poll(cx).is_ready() {
-                    wake.set(shared.tx_wake.notified());
+                    wake.set(notify.notified());
                     cx.waker().wake_by_ref();
                 }
             }
             if !tx_first && let Poll::Ready(result) = receive.as_mut().poll(cx) {
                 return Poll::Ready(result);
             }
-            let now = Instant::now();
-            if grace.is_some_and(|at| at <= now) {
+            if !timers.tick(shared) {
                 return Poll::Ready(Ok(()));
-            }
-            let mut core = shared.core.lock();
-            let due = core.timeout().is_some_and(|t| t <= now);
-            let events = due.then(|| core.on_timeout_at(now));
-            if heartbeat.is_some_and(|at| at <= now) {
-                if core.conn.is_established() && core.close_reason().is_none() {
-                    let _ = core.send_ack_eliciting();
-                }
-                heartbeat = interval.map(|d| now + d);
-            }
-            drop(core);
-            if let Some(events) = events {
-                events.notify();
-                shared.protocol_progress.notify_waiters();
             }
             let tx = transmit.as_mut().poll(cx)?;
             if tx_first {
@@ -315,13 +394,7 @@ impl Driver {
                 }
             };
             // Packing can move the PTO even when the carrier write is still pending.
-            let core = shared.core.lock();
-            if core.close_reason().is_some() {
-                grace.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
-            }
-            let deadlines = [core.timeout(), pace, heartbeat, grace];
-            drop(core);
-            if let Some(at) = deadlines.into_iter().flatten().min().map(Into::into) {
+            if let Some(at) = timers.deadline(shared, pace).map(Into::into) {
                 match timer.as_mut().as_pin_mut() {
                     None => timer.set(Some(time::sleep_until(at))),
                     Some(mut sleep) if sleep.deadline() != at => sleep.as_mut().reset(at),
@@ -345,4 +418,45 @@ pub(super) async fn shutdown_driver(task: &SharedTask, timeout: Duration) -> boo
     }
     task.abort();
     task.join().await
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod direct {
+    use super::super::tx::TxBatch;
+    use super::*;
+    use honk_io::udp::ReceiveBatch;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use tokio::sync::{OnceCell, oneshot::Sender};
+    pub(super) static OWNER: OnceCell<Reactor> = OnceCell::const_new();
+    type Output = (TxState, TxBatch);
+    pub(super) struct Direct(pub Driver, pub Sender<()>, pub Timers, pub Output);
+    impl ReactorHandler for Direct {
+        fn fd(&self) -> BorrowedFd<'_> {
+            self.0.io.udp().unwrap().socket.as_fd()
+        }
+        fn failed(&mut self, error: io::Error) {
+            self.0.exit.error = Some(error);
+        }
+        fn drive(&mut self, events: u32, rx: &mut ReceiveBatch) -> io::Result<Option<Interest>> {
+            let Direct(driver, _done, timers, (tx, batch)) = self;
+            let shared = &driver.exit.shared;
+            let io = &driver.io;
+            if events & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0 {
+                let drained = io.receive_direct(shared, rx)?;
+                if events & libc::EPOLLHUP as u32 != 0 {
+                    // Level-triggered HUP schedules another turn after a full batch.
+                    return Ok((!drained).then(Interest::default));
+                }
+            }
+            if !timers.tick(shared) {
+                return Ok(None);
+            }
+            let writable = events & libc::EPOLLOUT as u32 != 0;
+            let mut next = io.transmit_direct(shared, tx, batch, writable)?;
+            if let Some(interest) = &mut next {
+                interest.deadline = timers.deadline(shared, interest.deadline);
+            }
+            Ok(next)
+        }
+    }
 }

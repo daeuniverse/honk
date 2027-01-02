@@ -705,8 +705,11 @@ mod tests {
                 let server = server.clone();
                 async move { server.accept().await.unwrap().await.unwrap() }
             });
+            let mut accepted = None;
             let (conn, flow) = client
                 .connection_with(limit, |_| async {
+                    // The native client can send its close before the server task observes TLS.
+                    accepted = Some(tokio::time::timeout(limit, peer).await.unwrap().unwrap());
                     if case == "spawn_refused" {
                         tasks.abort();
                     }
@@ -714,6 +717,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            let peer = accepted.unwrap();
             let addr = conn.shared_local_addr();
             assert!(
                 matches!(std::net::UdpSocket::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
@@ -750,7 +754,6 @@ mod tests {
                 matches!(conn.close_reason(), Some(ConnectionError::LocallyClosed)),
                 "{case}"
             );
-            let peer = tokio::time::timeout(limit, peer).await.unwrap().unwrap();
             let reason = tokio::time::timeout(limit, peer.closed()).await.unwrap();
             let expected: &[u8] = if case == "cancel_after_close" {
                 b"closed before monitor cancellation"

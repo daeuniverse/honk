@@ -2,6 +2,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod epoll;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod reactor;
 pub mod udp;
 #[cfg(target_os = "linux")]
 mod uring;

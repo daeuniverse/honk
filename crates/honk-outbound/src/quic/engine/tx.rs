@@ -13,6 +13,9 @@ pub(crate) struct FlatSegMeta {
 #[derive(Default)]
 pub(crate) struct TxBatch {
     pub slab: Vec<u8>,
+    pub used: usize,
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub stream_data: bool,
     pub segs: Vec<FlatSegMeta>,
     pub next_seg_idx: usize,
     pub gso_stride: Option<u16>,
@@ -54,32 +57,33 @@ impl QuicConnCore {
             return Ok((pending.info.at > now).then_some(pending.info.at));
         }
         batch.segs.clear();
-        batch.slab.clear();
+        batch.used = 0;
+        #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+        {
+            batch.stream_data = false;
+        }
         batch.next_seg_idx = 0;
         batch.gso_stride = None;
         let mut deadline = None;
-        let limit = if self.gso_enabled {
-            gso_transmit_segments(true, max_segs)
-        } else {
-            max_segs
-        };
+        let mut limit = max_segs;
+        if self.gso_enabled {
+            limit = gso_transmit_segments(true, limit);
+        }
         let path_mtu = self.conn.max_send_udp_payload_size();
         let mtu = usize::from(self.max_udp_payload_size).max(path_mtu);
         let budget = self.conn.send_quantum().max(mtu).min(u16::MAX.into());
         for _ in 0..limit {
-            let release = self.conn.get_next_release_time();
-            let urgent = self.conn.has_urgent_send();
-            let blocked_until = release
-                .filter(|r| !r.can_burst())
-                .and_then(|r| r.time(now))
-                .filter(|_| !urgent);
-            if let Some(t) = blocked_until {
-                deadline = Some(t);
-            }
-            let mode = if blocked_until.is_some() {
-                SendMode::ControlOnly
-            } else {
-                SendMode::Normal
+            let c = &self.conn;
+            let release = c.get_next_release_time();
+            let urgent = c.has_urgent_send();
+            deadline = release
+                .filter(|r| !urgent && !r.can_burst())
+                .and_then(|r| r.time(now));
+            // A peer that discarded Handshake keys can discard a coalesced DATAGRAM too.
+            let probe = urgent && c.is_established() && !c.is_handshake_confirmed();
+            let mode = match deadline {
+                None if !probe => SendMode::Normal,
+                _ => SendMode::ControlOnly,
             };
             let first = batch.segs.first();
             if first.is_some()
@@ -89,37 +93,34 @@ impl QuicConnCore {
             {
                 break;
             }
-            let offset = batch.slab.len();
-            let stride = first
-                .filter(|_| self.gso_enabled)
-                .map_or(mtu, |s| s.bytes.len());
+            let offset = batch.used;
+            let gso_head = first.filter(|_| self.gso_enabled);
+            let stride = gso_head.map_or(mtu, |s| s.bytes.len());
             if budget - offset < stride {
                 break;
             }
-            batch.slab.resize(offset + stride, 0);
+            if offset + stride > batch.slab.len() {
+                batch.slab.resize(offset + stride, 0);
+            }
             let result = self.conn.send_on_path_with_meta_at(
-                &mut batch.slab[offset..],
+                &mut batch.slab[offset..offset + stride],
                 first.map(|s| s.info.from),
                 first.map(|s| s.info.to),
                 now,
                 mode,
-                |_, _| {},
+                |_, _| {
+                    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+                    {
+                        batch.stream_data = true;
+                    }
+                },
             );
             let (len, info) = match result {
-                Ok(sent) => sent,
-                Err(err) => {
-                    batch.slab.truncate(offset);
-                    if err == quiche::Error::Done
-                        || self.gso_enabled
-                            && first.is_some()
-                            && err == quiche::Error::BufferTooShort
-                    {
-                        break;
-                    }
-                    return Err(err);
-                }
+                Err(quiche::Error::Done) => break,
+                Err(quiche::Error::BufferTooShort) if self.gso_enabled && first.is_some() => break,
+                other => other?,
             };
-            batch.slab.truncate(offset + len);
+            batch.used += len;
             batch.segs.push(FlatSegMeta {
                 bytes: offset..offset + len,
                 // quiche's post-charge timestamp describes the next release, not this packet.
@@ -134,15 +135,10 @@ impl QuicConnCore {
                 break;
             }
         }
-        Ok(deadline.or_else(|| {
-            (!self.conn.has_urgent_send())
-                .then(|| {
-                    self.conn
-                        .get_next_release_time()
-                        .filter(|r| !r.can_burst())?
-                        .time(now)
-                })
-                .flatten()
-        }))
+        if deadline.is_none() && !self.conn.has_urgent_send() {
+            let release = self.conn.get_next_release_time();
+            deadline = release.filter(|r| !r.can_burst()).and_then(|r| r.time(now));
+        }
+        Ok(deadline)
     }
 }
