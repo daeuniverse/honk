@@ -487,8 +487,10 @@ racing. Errors are reported deterministically in original address order.
 
 ## TLS, fingerprinting, ECH, and pins
 
-All production TLS in the outbound and DNS transport stacks uses BoringSSL. TCP uses `boring` and
-`tokio-boring`; QUIC uses quiche with the same BoringSSL. The trust
+Stock proxy and DNS clients use the in-tree BoringSSL BIO bridge (`src/tls/bridge.rs`) for TCP TLS.
+REALITY uses the same bridge. It supports both async I/O and synchronous worker calls through `boring`.
+`tokio-boring` remains for compatibility with externally wrapped streams and for tests.
+QUIC uses quiche with the same BoringSSL. The trust
 store is built from `webpki-root-certs`. Explicit no-verify connectors exist for
 configured insecure operation and for REALITY, whose own post-handshake check
 replaces PKI.
@@ -935,6 +937,14 @@ use. A completed flush releases the write buffer, and a read that waits at a
 frame boundary releases the plaintext buffer. An idle stream therefore keeps
 only the five-byte header buffer.
 
+## Packet I/O after setup
+
+On Linux and Android, direct QUIC sockets share the `honk-io` reactor `honk-quic-io`. A QUIC connection over a `PacketTransport` keeps its async driver. The TUN datagram bridge queues budgeted packets and wakes the local owner without taking over the QUIC socket.
+
+Eligible TCP streams keep the same socket. The worker drives the protocol codec and, for TLS or REALITY, the synchronous BoringSSL adapter. A read may need write readiness and vice versa. Refusal before consumption returns the stream to the async relay without replay. Shadowsocks TCP record framing and VMess UoT framing stay intact; in-place sealing avoids a separate ciphertext copy, not all payload copies.
+
+On Linux, a nonphysical TUN queue can drive native Shadowsocks and SOCKS5 UDP sources and bridge TUIC and Hysteria2 datagrams to their QUIC sessions. Only the epoll TUN path also hands eligible built-in Shadowsocks, Trojan, VLESS (including Vision) and VMess streams to `DirectReactor` after setup. This TCP handoff excludes physical XDP and `io_uring` queues. `honk-quota` accounts for the extra codec and buffer storage.
+
 ## QUIC stack
 
 TUIC, Juicity, Hysteria2, DoQ and DoH3 use `Glassyiris/quiche` with BoringSSL.
@@ -1324,15 +1334,16 @@ pool deposit and replenishment.
 WireGuard (`proxy/wireguard/`) is a layer-3 userspace tunnel: boringtun 0.7.1 provides the Noise transport and
 `honk-netstack` the inner TCP/UDP stack. Both live behind one `Mutex<Inner { stack, tunn, .. }>` per tunnel,
 where application flows (`FlowIo` for TCP, `WgUdpTransport` for UDP) lock it
-directly for `tcp_read`/`tcp_write`/`udp_send`, register their waker under that same lock, and wake the owner task
-through a `Notify` when `take_tx_wakeup()` says they produced something to send.
+directly for `tcp_read`/`tcp_write`/`udp_send`, register their waker under that same lock, and wake the driver
+when `take_tx_wakeup()` says they produced something to send.
 
 ### Driver
 
-One owner task per tunnel runs the outer socket, decryption, transmit pulls and timers:
+On Linux and Android, the shared `honk_io::reactor::Reactor` (`honk-wg-io`) drives the tunnels with one 16-slot `ReceiveBatch`. `ReactorWake` signals work; `honk-wg-drop` releases leases off the reactor thread. Other platforms use a task and `Notify` per tunnel. The driver handles outer I/O, decryption, transmit pulls and timers:
 
-- The outer socket is a marked UDP socket (`util::marked_udp_socket`, the bypass mark) driven through `honk-io`:
-  `recvmmsg` batches, GRO receive and GSO send. Runs of equal-size ciphertexts become one GSO send.
+- The outer UDP socket carries the bypass mark (`util::marked_udp_socket`). On Linux and Android, `honk-io`
+  batches receives with `recvmmsg` and uses GRO and GSO where available. GSO can send a run of equal-sized
+  ciphertexts with one call. Other platforms receive and send one datagram at a time.
 - The receive queue is requested at the process memory share (the most a tunnel's windows can hold), capped at 64 MiB (`SO_RCVBUFFORCE`, so the
   kernel enforces twice that, 128 MiB; without `CAP_NET_ADMIN` the plain option, clamped by `rmem_max`). All flows
   share this one socket and their receive windows together may hold far more than the 8 MiB a marked socket starts
@@ -1382,7 +1393,7 @@ Settings are everything except `network` (which only gates UDP flows): endpoint,
 reserved bytes, allowed IPs and TCP congestion control.
 
 This deliberately includes reload successors and DNS-fork runtimes, which otherwise own fresh protocol state: a fork
-opening its own session would invalidate the handshakes of the business runtime's tunnel. The owner task belongs to the registry, not to
+opening its own session would invalidate the handshakes of the business runtime's tunnel. The driver belongs to the registry, not to
 any node's task owner (with or without `owned-tasks`): it ends on failure, replacement, the plane's
 `shutdown_wireguard_tunnels`, immediately when the last runtime using it closes and nothing that can carry data is
 left, or after 120 s with no flow and no warm owner.
@@ -1394,7 +1405,7 @@ acquired for a call whose runtime closed meanwhile is released at once.
 
 Terminal teardown of a plane (`ControlPlane::shutdown_runtime`, after the runtime registry is shut down) calls
 `OutboundRuntimeRegistry::shutdown_wireguard_tunnels()` on its current runtime registry: every tunnel of that plane's
-registry is closed, its flows fail with `RuntimeClosed`, and the owner tasks are joined, replaced ones included. It is
+registry is closed, its flows fail with `RuntimeClosed`, and the drivers are joined, replaced ones included. It is
 terminal-only (a candidate epoch's cleanup must not end the running generation's tunnels) and it never closes or
 waits for another plane's tunnels. The process-wide standalone registry has no owner and is not closed: its tunnels
 end by idling out, and production only reaches it through dials that carry no runtime.
@@ -1414,7 +1425,7 @@ end by idling out, and production only reaches it through dials that carry no ru
 - A waiter whose own budget runs out before the handshake completes gets a node failure, but the tunnel is not
   failed: it keeps retrying for waiters with a longer budget. Waiters timing out on the same handshake attempt share
   one `SharedError::fanout` episode (cleared when a new attempt starts or the session is established). So do a
-  boringtun session expiry with active flows while data went out and no authentic packet came back since, and any unexpected end of the owner task. Datagrams that fail
+  boringtun session expiry with active flows while data went out and no authentic packet came back since, and any unexpected end of the driver. Datagrams that fail
   authentication are dropped silently, as the kernel does (the source address is spoofable, so a flood of junk must
   not be able to end a tunnel). Local flow exhaustion (`FlowLimit`, `Memory`, `AddrInUse`) is a `Capacity`
   rejection, not a node failure. A tunnel closed by its owner (runtime close, replaced settings, process shutdown)
@@ -1442,10 +1453,13 @@ tunnel may use all of it while many idle ones cost only their floors, and the st
 exceed the share. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;
 a new flow then fails with a local `Capacity` rejection.
 
-Outside that budget, each tunnel reuses one 16-slot `recvmmsg` batch (65,535 bytes per slot with GRO,
-otherwise `clamp(MTU + 64, 2048, 65535)`). Scratch space is 65,567 bytes for decapsulation and one inner MTU
-for outbound plaintext. Only ciphertext output is double-buffered: each `OutBuf` has `min(64 × (MTU + 48), 256 KiB)`
-bytes and a table of 258 `u32` lengths. With GRO and the default MTU of 1420 these buffers total about 1.25 MiB.
+Outside that budget, all tunnels on the Linux or Android `honk-io` reactor share one receive batch
+(16 × 65,535 bytes), whether or not GRO is enabled. On other platforms, each tunnel's task uses one
+65,535-byte receive buffer.
+
+Each tunnel also keeps 65,567 bytes of decapsulation scratch and one inner MTU for outbound plaintext.
+Only ciphertext output is double-buffered: each `OutBuf` has `min(64 × (MTU + 48), 256 KiB)` bytes
+and a table of 258 `u32` lengths.
 
 Each registry limits live tunnels to `share / 4 MiB`, clamped to 1..128. The 4 MiB estimate leaves room for the
 socket, task and tunnel state; it is not a per-tunnel allocation. That is 16 tunnels at the 64 MiB minimum
