@@ -415,12 +415,11 @@ async fn wrap_ws<S: WsCarrier>(
     let mut request = uri
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("WebSocket request build failed: {}", e))?;
-    let tls = node.tls().unwrap();
     // A REALITY SNI names the borrowed site, not this server.
-    let sni = tls
-        .sni
-        .as_deref()
-        .filter(|_| tls.enabled && tls.effective_reality_public_key() == Ok(None));
+    let sni = node
+        .tls()
+        .filter(|_| node.uses_tls())
+        .and_then(|tls| tls.sni.as_deref());
     let ws_host = transport
         .ws_host
         .as_deref()

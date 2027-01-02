@@ -715,9 +715,15 @@ async fn ech_timeout_is_cached_but_keeps_a_concurrent_answer() {
     assert_eq!(queries(), 0, "a timeout must be cached");
 
     let late = tokio::spawn(discover_ech_config("raced.test"));
-    while queries() == 0 {
+    let mut saw_query = false;
+    for _ in 0..1024 {
+        if queries() != 0 {
+            saw_query = true;
+            break;
+        }
         tokio::task::yield_now().await;
     }
+    assert!(saw_query, "expected an in-flight ECH query");
     ECH_DISCOVERY_CACHE.lock().insert(
         "raced.test".into(),
         EchCacheEntry {
@@ -727,11 +733,40 @@ async fn ech_timeout_is_cached_but_keeps_a_concurrent_answer() {
             expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
         },
     );
-    assert!(late.await.unwrap().unwrap().is_none());
+    assert_eq!(late.await.unwrap().unwrap().as_deref(), Some(VALID_ECH));
     assert_eq!(
         discover_ech_config("raced.test").await.unwrap().as_deref(),
         Some(VALID_ECH)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn strict_ech_timeout_is_not_cached() {
+    if crate::bootstrap::run_global_test_in_child("tls::tests::strict_ech_timeout_is_not_cached") {
+        return;
+    }
+    struct SilentStrict(Arc<std::sync::atomic::AtomicUsize>);
+    impl crate::bootstrap::EchResolver for SilentStrict {
+        fn lookup(&self, _: &str) -> io::Result<Option<crate::bootstrap::EchLookup>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::pin(std::future::pending())))
+        }
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::bootstrap::set_ech_resolver(Some(Arc::new(SilentStrict(calls.clone()))));
+
+    for expected in 1..=2 {
+        let error = discover_ech_config("strict-timeout.test")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            !ECH_DISCOVERY_CACHE
+                .lock()
+                .contains_key("strict-timeout.test")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+    }
 }
 
 #[tokio::test]

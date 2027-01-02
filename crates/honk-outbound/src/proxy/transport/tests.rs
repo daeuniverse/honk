@@ -177,6 +177,28 @@ async fn vmess_json_empty_ws_host_uses_endpoint_in_handshake() {
 }
 
 #[tokio::test]
+async fn vmess_json_empty_ws_host_uses_sni_with_tls() {
+    use base64::Engine as _;
+
+    let payload = r#"{
+            "add": "192.0.2.1",
+            "port": 443,
+            "id": "00000000-0000-0000-0000-000000000001",
+            "net": "ws",
+            "tls": "tls",
+            "sni": "cdn.example",
+            "host": "",
+            "path": "/ws"
+        }"#;
+    let link = format!(
+        "vmess://{}",
+        base64::engine::general_purpose::STANDARD.encode(payload),
+    );
+    let node = Node::from_share_link(&link).unwrap();
+    assert_eq!(ws_upgrade_target_and_host(&node).await.1, "cdn.example");
+}
+
+#[tokio::test]
 async fn ws_ipv6_upgrade_preserves_host_and_request_target() {
     for (endpoint, ws_host, path, expected_target, expected_host) in [
         ("2001:db8::1", None, "/ws", "/ws", "[2001:db8::1]"),
