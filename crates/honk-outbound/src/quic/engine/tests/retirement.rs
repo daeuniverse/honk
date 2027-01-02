@@ -89,6 +89,28 @@ fn buffered_stream_reset_precedes_later_carrier_loss() {
 }
 
 #[tokio::test]
+async fn finishing_a_stream_the_peer_read_and_stopped_succeeds() {
+    peer::bounded(async {
+        let server = peer::Server::new(|c| {
+            for id in c.readable() {
+                if c.stream_recv(id, &mut [0; 32]).is_ok() {
+                    let _ = c.stream_shutdown(id, quiche::Shutdown::Read, 0);
+                }
+            }
+        })
+        .await;
+        let conn =
+            peer::connect(server.addr, peer::settings("auth-stop", Default::default())).await;
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(b"authenticate").await.unwrap();
+        assert_eq!(send.stopped().await.unwrap(), Some(0));
+        crate::quic::stream::finish_read_stream(&mut send).unwrap();
+        assert!(conn.close_reason().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn explicit_reset_after_finish_discards_only_unsubmitted_bytes() {
     peer::bounded(async {
         let (seen, mut reset) = tokio::sync::mpsc::unbounded_channel();

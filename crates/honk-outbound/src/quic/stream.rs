@@ -144,6 +144,15 @@ pub(crate) trait QuicConnState: Send + Sync + 'static {
     fn path_health(&self) -> &Arc<super::QuicPathHealth>;
 }
 
+/// Finish a fully written stream. A peer that has read it may already have sent
+/// STOP_SENDING, which leaves nothing to finish and does not refuse the data.
+pub(super) fn finish_read_stream(stream: &mut QuicSendStream) -> Result<(), super::StreamError> {
+    match stream.finish() {
+        Err(super::StreamError::Stopped(_)) => Ok(()),
+        result => result,
+    }
+}
+
 /// TUIC-style exporter authentication (sing `clientHandshake`,
 /// `client.go:197-214`): one uni stream carrying
 /// `[version, 0x00, uuid(16), token(32)]` where
@@ -180,11 +189,11 @@ pub(crate) async fn exporter_auth(
         .await
         .context("QUIC exporter auth: send authenticate")?;
     if finish {
-        stream
-            .finish()
+        finish_read_stream(&mut stream)
             .context("QUIC exporter auth: finish authenticate stream")?;
     }
     tokio::select! {
+        biased;
         e = conn.closed() => Err(anyhow::Error::new(e).context("QUIC exporter auth: connection closed during authentication")),
         _ = tokio::time::sleep(grace) => Ok(stream),
     }
