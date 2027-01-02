@@ -10,7 +10,7 @@ pub(super) struct Session {
 }
 
 pub(crate) enum Command {
-    SetUid(Option<UidResolver>, oneshot::Sender<()>),
+    SetUid(Option<UidResolver>, oneshot::Sender<anyhow::Result<()>>),
     Flush(oneshot::Sender<anyhow::Result<()>>),
 }
 impl std::fmt::Debug for Command {
@@ -116,8 +116,13 @@ impl ControlPlane {
         }
         match command {
             Command::SetUid(resolver, reply) => {
+                let install = resolver.is_some();
                 self.set_uid_resolver(resolver);
-                let _ = reply.send(());
+                let _ = reply.send(if install && self.uid_worker.is_none() {
+                    Err(anyhow::anyhow!("connection UID attribution is unavailable"))
+                } else {
+                    Ok(())
+                });
             }
             Command::Flush(reply) => {
                 let _reload = self.reload_lock.lock().await;
@@ -157,7 +162,7 @@ mod tests {
         tx.send(ControlCommand::Embedded(Command::SetUid(None, reply)))
             .await
             .unwrap();
-        ack.await.unwrap();
+        ack.await.unwrap().unwrap();
         let permit = tx.reserve().await.unwrap();
         tx.send(ControlCommand::Shutdown).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
