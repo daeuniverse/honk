@@ -109,7 +109,7 @@ fn response_stream(wire: Vec<u8>, session: Session) -> VmessStream {
 
 #[tokio::test]
 async fn shared_wake_header_survives_writer_cancellation() {
-    let (mut peer, tx) = tokio::io::simplex(1);
+    let (mut peer, tx) = tokio::io::duplex(1);
     let reply = hex(&format!("{RESP_HEADER_WIRE}{RCHUNK0}"));
     let carrier = tokio::io::join(io::Cursor::new(reply), tx);
     let stream = VmessStream::start(Box::new(carrier), vec![1, 2], fixed_session()).unwrap();
@@ -128,7 +128,7 @@ async fn shared_wake_header_survives_writer_cancellation() {
 
 #[tokio::test]
 async fn shared_wake_verify_survives_reader_cancellation() {
-    let (rx, mut peer) = tokio::io::simplex(128);
+    let (rx, mut peer) = tokio::io::duplex(128);
     let carrier = tokio::io::join(rx, tokio::io::sink());
     let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
     s.flush().await.unwrap();
@@ -152,7 +152,7 @@ async fn shared_wake_verify_survives_reader_cancellation() {
 
 #[tokio::test]
 async fn terminal_wake_shutdown_error_reaches_parked_reader() {
-    let (rx, mut peer) = tokio::io::simplex(8);
+    let (rx, mut peer) = tokio::io::duplex(8);
     let carrier = tokio::io::join(rx, io::Cursor::new(vec![0u8; 1].into_boxed_slice()));
     let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
     s.flush().await.unwrap();
@@ -172,7 +172,7 @@ async fn terminal_wake_shutdown_error_reaches_parked_reader() {
 
 #[tokio::test]
 async fn terminal_wake_read_error_reaches_parked_flush() {
-    let (_peer, tx) = tokio::io::simplex(1);
+    let (_peer, tx) = tokio::io::duplex(1);
     let carrier = tokio::io::join(io::Cursor::new(vec![0; 18]), tokio::io::BufWriter::new(tx));
     let mut s = VmessStream::start(Box::new(carrier), vec![1], fixed_session()).unwrap();
     s.write_all(b"x").await.unwrap();
