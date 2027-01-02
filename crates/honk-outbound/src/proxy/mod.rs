@@ -1,5 +1,6 @@
 //! Fixed-slot dispatch for built-in protocols and explicitly registered custom handlers.
 
+pub use crate::quic::bridge::{BindingClock, LocalBudget, LocalDatagramPort, notify_local};
 pub(crate) mod addr;
 pub mod anytls;
 pub mod block;

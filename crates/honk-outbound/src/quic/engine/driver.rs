@@ -15,11 +15,12 @@ use tokio::{sync::Notify, time};
 
 use super::{
     config::QuicClientConfig,
-    core::{CoreEvents, QuicConnCore, WaitSignal},
+    core::{CoreEvents, DatagramReader, QuicConnCore, WaitSignal},
     error::ConnectionError,
     io::{DriverIo, TxState},
 };
 use crate::{
+    quic::defrag::{DATAGRAM_BATCH_SIZE, DatagramPump},
     runtime::{SharedTask, TaskOwner, spawn_joinable},
     util::SocketAdmission,
 };
@@ -66,8 +67,7 @@ impl Timers {
         }
         true
     }
-    fn deadline(&mut self, shared: &Shared, pace: Option<Instant>) -> Option<Instant> {
-        let core = shared.core.lock();
+    fn deadline(&mut self, core: &QuicConnCore, pace: Option<Instant>) -> Option<Instant> {
         if core.close_reason().is_some() {
             self.grace
                 .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
@@ -77,6 +77,16 @@ impl Timers {
     }
 }
 impl Shared {
+    // At terminal handoff or teardown there may be no next reactor turn.
+    pub(super) fn drain_terminal(&self, pump: &mut dyn DatagramPump, seq: u64) {
+        let mut core = self.core.lock();
+        while core.drain_datagrams(pump.batch(), DATAGRAM_BATCH_SIZE, 256 * 1024) != 0 {
+            drop(core);
+            pump.dispatch_batch(seq);
+            core = self.core.lock();
+        }
+    }
+
     pub(super) fn wake_tx(&self) {
         match &self.tx_wake {
             TxWake::Async(n) => n.notify_one(),
@@ -186,13 +196,41 @@ pub(super) async fn until(deadline: Option<Instant>) {
 struct ExitGuard {
     shared: Arc<Shared>,
     error: Option<io::Error>,
+    pump: Option<Box<dyn DatagramPump>>,
+    rx_seq: u64,
+}
+
+impl ExitGuard {
+    fn finish_pump(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            drop(pump);
+            let mut c = self.shared.core.lock();
+            c.reader = DatagramReader::Drained;
+            drop(c.clock.take());
+            drop(c);
+            self.shared.signals[WaitSignal::Close as usize].notify_waiters();
+        }
+    }
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        let _turn = crate::quic::bridge::WakeTurn::start();
         let cause = self.error.take();
         let error = cause.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into());
-        let events = self.shared.core.lock().carrier_lost(error);
+        let mut core = self.shared.core.lock();
+        let terminal = core.close_reason().is_some();
+        let events = core.carrier_lost(error);
+        if self.pump.is_none()
+            && let DatagramReader::Direct(slot) = &mut core.reader
+        {
+            self.pump = slot.take();
+        }
+        drop(core);
+        if terminal && let Some(pump) = &mut self.pump {
+            self.shared.drain_terminal(pump.as_mut(), self.rx_seq);
+        }
+        self.finish_pump();
         self.shared.progress(events);
     }
 }
@@ -288,6 +326,8 @@ impl Driver {
         let exit = ExitGuard {
             shared,
             error: None,
+            pump: None,
+            rx_seq: 0,
         };
         Ok(Self {
             io,
@@ -341,7 +381,7 @@ impl Driver {
                     return;
                 };
                 let (done, wait) = tokio::sync::oneshot::channel();
-                let direct = Direct(self, done, timers, (state, Default::default()));
+                let direct = Direct(self, done, timers, Some((state, Default::default())));
                 if let Ok(_lease) = owner.register(direct, wake.clone()) {
                     let _ = wait.await;
                 }
@@ -349,7 +389,12 @@ impl Driver {
         }
     }
 
-    async fn drive(&self, notify: &Notify, state: TxState, timers: &mut Timers) -> io::Result<()> {
+    async fn drive(
+        &mut self,
+        notify: &Notify,
+        state: TxState,
+        timers: &mut Timers,
+    ) -> io::Result<()> {
         let shared = &self.exit.shared;
         // Each direction borrows its buffer for the entire carrier operation, even across timer turns.
         let mut receive = pin!(self.io.receive(shared));
@@ -394,7 +439,8 @@ impl Driver {
                 }
             };
             // Packing can move the PTO even when the carrier write is still pending.
-            if let Some(at) = timers.deadline(shared, pace).map(Into::into) {
+            let deadline = timers.deadline(&shared.core.lock(), pace);
+            if let Some(at) = deadline.map(Into::into) {
                 match timer.as_mut().as_pin_mut() {
                     None => timer.set(Some(time::sleep_until(at))),
                     Some(mut sleep) if sleep.deadline() != at => sleep.as_mut().reset(at),
@@ -429,7 +475,7 @@ mod direct {
     use tokio::sync::{OnceCell, oneshot::Sender};
     pub(super) static OWNER: OnceCell<Reactor> = OnceCell::const_new();
     type Output = (TxState, TxBatch);
-    pub(super) struct Direct(pub Driver, pub Sender<()>, pub Timers, pub Output);
+    pub(super) struct Direct(pub Driver, pub Sender<()>, pub Timers, pub Option<Output>);
     impl ReactorHandler for Direct {
         fn fd(&self) -> BorrowedFd<'_> {
             self.0.io.udp().unwrap().socket.as_fd()
@@ -438,10 +484,59 @@ mod direct {
             self.0.exit.error = Some(error);
         }
         fn drive(&mut self, events: u32, rx: &mut ReceiveBatch) -> io::Result<Option<Interest>> {
-            let Direct(driver, _done, timers, (tx, batch)) = self;
+            let _turn = crate::quic::bridge::WakeTurn::start();
+            let mut next = match self.3 {
+                Some(_) => self.drive_io(events, rx)?,
+                None => None,
+            };
+            let exit = &mut self.0.exit;
+            let mut core = exit.shared.core.lock();
+            if let Some(interest) = &mut next {
+                interest.deadline = self.2.deadline(&core, interest.deadline);
+            }
+            let DatagramReader::Direct(slot) = &mut core.reader else {
+                return Ok(next);
+            };
+            let pump = exit
+                .pump
+                .get_or_insert_with(|| slot.take().expect("unclaimed direct pump"));
+            let count = core.drain_datagrams(pump.batch(), DATAGRAM_BATCH_SIZE, 256 * 1024);
+            let more = core.conn.dgram_recv_front_len().is_some();
+            let terminal = core.close_reason().is_some();
+            let tx_done = next.as_ref().is_none_or(|i| !i.writable);
+            let drain_only = terminal && tx_done && (next.is_none() || core.conn.is_draining());
+            drop(core);
+            if count != 0 {
+                pump.dispatch_batch(exit.rx_seq);
+            }
+            if more {
+                // Once TX retires, only the queued prefix owns this slot, not new socket I/O.
+                if drain_only {
+                    self.3 = None;
+                }
+                let interest = next.get_or_insert_default();
+                interest.deadline = interest.deadline.into_iter().chain([Instant::now()]).min();
+            } else if terminal {
+                exit.finish_pump();
+            }
+            Ok(next)
+        }
+    }
+    impl Direct {
+        fn drive_io(&mut self, events: u32, rx: &mut ReceiveBatch) -> io::Result<Option<Interest>> {
+            let Direct(driver, _done, timers, output) = self;
+            let (tx, batch) = output.as_mut().unwrap();
             let shared = &driver.exit.shared;
             let io = &driver.io;
-            if events & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0 {
+            if events & (libc::EPOLLIN | libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0 && {
+                let c = shared.core.lock();
+                // Older frames keep the previous pre-syscall watermark until fully drained.
+                let read = c.clock.is_none() || c.conn.dgram_recv_front_len().is_none();
+                if read {
+                    driver.exit.rx_seq = c.clock.as_ref().map_or(0, |clock| clock.snapshot());
+                }
+                read
+            } {
                 let drained = io.receive_direct(shared, rx)?;
                 if events & libc::EPOLLHUP as u32 != 0 {
                     // Level-triggered HUP schedules another turn after a full batch.
@@ -452,11 +547,7 @@ mod direct {
                 return Ok(None);
             }
             let writable = events & libc::EPOLLOUT as u32 != 0;
-            let mut next = io.transmit_direct(shared, tx, batch, writable)?;
-            if let Some(interest) = &mut next {
-                interest.deadline = timers.deadline(shared, interest.deadline);
-            }
-            Ok(next)
+            io.transmit_direct(shared, tx, batch, writable)
         }
     }
 }

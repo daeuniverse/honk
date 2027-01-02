@@ -48,7 +48,7 @@ impl UdpEndpointPool {
         let peer = SocketAddr::new(key.dst_ip(), key.dst_port);
         for owner in self.sources.iter() {
             if owner.native_peer() && owner.scope.reply_key(peer) == key {
-                owner.binding_seq.fetch_add(1, Ordering::Release);
+                owner.advance();
             }
         }
     }
@@ -108,7 +108,10 @@ impl UdpEndpointPool {
         owner: &SourceOwner,
         peer: SocketAddr,
     ) {
-        assert!(self.admit_foreign_source_reply(owner, peer).is_none());
+        assert!(
+            self.admit_foreign_source_reply(owner, peer, u64::MAX)
+                .is_none()
+        );
         assert!(!owner.observed_reply());
     }
 
@@ -116,6 +119,7 @@ impl UdpEndpointPool {
         &self,
         owner: &'a SourceOwner,
         peer: SocketAddr,
+        seq: u64,
     ) -> Option<ForeignReplyGuard<'a>> {
         if self
             .sources
@@ -133,6 +137,7 @@ impl UdpEndpointPool {
         if !matches!(owner.scope.reply, ReplyProjection::ActualPeer)
             || state.retirement.is_some()
             || state.retired_reply_peers.contains(&peer)
+            || owner.binding_seq.load(Ordering::Acquire) > seq
             || state.active_foreign_reply.is_some()
         {
             return None;
@@ -643,7 +648,7 @@ pub(super) async fn deliver_source_reply_batch(
                     return SourceReplyDisposition::Observed;
                 }
             };
-            let Some(_reply) = pool.admit_foreign_source_reply(owner, peer) else {
+            let Some(_reply) = pool.admit_foreign_source_reply(owner, peer, u64::MAX) else {
                 return SourceReplyDisposition::Drop;
             };
             #[cfg(test)]
@@ -704,7 +709,7 @@ pub(in crate::control::udp_endpoint) struct DeliveryRun {
 impl SourceReplyLease {
     pub(in crate::control::udp_endpoint) fn discard_run(
         &self,
-        peer: SocketAddr,
+        (peer, seq): (SocketAddr, u64),
         target: &ReplyId,
         timed_out: bool,
     ) -> bool {
@@ -717,6 +722,7 @@ impl SourceReplyLease {
                 }
                 delivery_failed(&ep, &io::ErrorKind::TimedOut.into());
             }
+            (Foreign, Foreign) if owner.binding_seq.load(Ordering::Acquire) > seq => return true,
             (Foreign, Foreign) if timed_out => (),
             (Foreign, Foreign) => return false,
             _ => return true,
@@ -726,7 +732,7 @@ impl SourceReplyLease {
     }
     pub(in crate::control::udp_endpoint) fn publish(
         &self,
-        peer: SocketAddr,
+        (peer, seq): (SocketAddr, u64),
         target: &ReplyId,
         parts: &[&[u8]],
         (tun, waker): (&mut TunReplyCtx<'_>, &Waker),
@@ -769,7 +775,7 @@ impl SourceReplyLease {
                         return (1, true);
                     }
                 };
-                let Some(g) = pool.admit_foreign_source_reply(owner, peer) else {
+                let Some(g) = pool.admit_foreign_source_reply(owner, peer, seq) else {
                     return skip;
                 };
                 _foreign = g;

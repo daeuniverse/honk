@@ -919,11 +919,8 @@ pub(super) async fn send_before_deadline<F: Future>(
 #[cfg(test)]
 thread_local! { pub(super) static SEND_TIMER_ARMS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }
 
-pub(super) fn unadmitted_timeout(endpoint: &UdpEndpoint, error: io::Error) -> PacketSendFailure {
-    if endpoint
-        .source_uplink_stall()
-        .is_some_and(UplinkStall::unadmitted_deadline)
-    {
+fn unadmitted_timeout(stall: Option<&UplinkStall>, error: io::Error) -> PacketSendFailure {
+    if stall.is_some_and(UplinkStall::unadmitted_deadline) {
         PacketSendFailure::Transport(io::Error::new(
             io::ErrorKind::TimedOut,
             "UDP source uplink admitted no datagram within the stall limit",
@@ -1064,14 +1061,21 @@ impl<T> ViewTx<'_, T> {
                 _ => attempt.failure(),
             }
         }
+        let stall = match &endpoint.transport {
+            #[cfg(packet_datapath)]
+            EndpointTransport::Source(view) if view.owner.inbox().is_some() => {
+                Some(view.uplink_stall())
+            }
+            _ => endpoint.source_uplink_stall(),
+        };
         let (n, mut start, failure) = match sent {
             Ok(Ok((n, start))) => (n, start, None),
             Ok(Err(e)) if is_auxiliary_retirement(&e) => return Err(Transport(e)),
             _ if retired => return Err(closed()),
-            Err(e) if gate_only => (1, None, Some(unadmitted_timeout(endpoint, e))),
+            Err(e) if gate_only => (1, None, Some(unadmitted_timeout(stall, e))),
             Err(e) | Ok(Err(e)) => {
                 if admitted == Some(true)
-                    && let Some(stall) = endpoint.source_uplink_stall()
+                    && let Some(stall) = stall
                 {
                     stall.admitted();
                 }

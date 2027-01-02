@@ -21,14 +21,16 @@ const TEST_PACKET_SIZE: usize = 256;
 // QUIC counters are process-wide; a module mutex cannot isolate other suites.
 const CHILD: &str = "HONK_QUIC_SOURCE_METRICS_CHILD";
 
-struct Fixture {
-    peer: QuicUdpPeer,
+pub(super) struct Fixture {
+    #[cfg(packet_datapath)]
+    pub(super) tun: Option<crate::control::netstack::PacketScope>,
+    pub(super) peer: QuicUdpPeer,
     generation: Arc<OutboundRuntimeRegistry>,
     runtime: Arc<NodeRuntime>,
-    pool: Arc<UdpEndpointPool>,
+    pub(super) pool: Arc<UdpEndpointPool>,
     client: UdpSocket,
     targets: Vec<UdpSocket>,
-    stats: Arc<StatsManager>,
+    pub(super) stats: Arc<StatsManager>,
     alive: Arc<AliveDialerSet>,
     score: GroupManager,
     path: SharedSourceKey,
@@ -48,7 +50,7 @@ impl Fixture {
         Self::with_peer(bind, peer, scopes).await
     }
 
-    async fn with_peer(bind: SocketAddr, peer: QuicUdpPeer, scopes: &[ScopeId]) -> Self {
+    pub(super) async fn with_peer(bind: SocketAddr, peer: QuicUdpPeer, scopes: &[ScopeId]) -> Self {
         let ipv6 = bind.is_ipv6();
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&peer.node)).unwrap());
@@ -64,6 +66,8 @@ impl Fixture {
             std::slice::from_ref(&peer.node),
         );
         Self {
+            #[cfg(packet_datapath)]
+            tun: None,
             peer,
             generation,
             runtime,
@@ -88,7 +92,7 @@ impl Fixture {
         self.client.local_addr().unwrap()
     }
 
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         scope: ScopeId,
         client: SocketAddr,
@@ -96,6 +100,12 @@ impl Fixture {
         rewrite: Option<SocketAddr>,
         speculative: bool,
     ) -> SourcePreparation {
+        #[cfg(packet_datapath)]
+        let work = self
+            .tun
+            .as_ref()
+            .filter(|t| t.scope() == scope)
+            .map(|t| t.hold_udp_source(client).unwrap());
         self.pool
             .prepare_source(
                 scope,
@@ -112,6 +122,9 @@ impl Fixture {
                 Arc::clone(&self.stats),
                 self.family,
                 speculative,
+                #[cfg(packet_datapath)]
+                work,
+                #[cfg(not(packet_datapath))]
                 None,
             )
             .await
@@ -162,7 +175,7 @@ impl Fixture {
         Arc::new(endpoint)
     }
 
-    async fn install(
+    pub(super) async fn install(
         &self,
         mut lease: UdpInitLease,
         attachment: SourceAttachment,
@@ -207,14 +220,14 @@ impl Fixture {
         endpoint
     }
 
-    async fn packet(&mut self) -> QuicUdpPacket {
+    pub(super) async fn packet(&mut self) -> QuicUdpPacket {
         tokio::time::timeout(TEST_TIMEOUT, self.peer.packets.recv())
             .await
             .expect("proxy wire packet timed out")
             .expect("peer failed")
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         assert!(self.pool.shutdown().await.joined);
         self.generation.shutdown().await;
         assert!(!self.generation.tasks_failed());
@@ -667,3 +680,6 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
 mod association;
 mod dequeue;
 mod scopes;
+
+#[cfg(packet_datapath)]
+pub(super) mod bridge;

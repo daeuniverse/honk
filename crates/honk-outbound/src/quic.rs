@@ -14,6 +14,7 @@ use parking_lot::Mutex as SyncMutex;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Mutex;
 
+pub(crate) mod bridge;
 mod client;
 mod engine;
 mod flow_control;
@@ -254,6 +255,17 @@ pub struct TrackedState<C> {
 }
 
 impl<C> TrackedState<C> {
+    #[cfg(feature = "quic-test-support")]
+    pub(crate) fn fixture(conn: QuicConnection, protocol: C) -> Arc<Self> {
+        use metrics::spawn_quic_client_connection_monitor as monitor;
+        let monitor = monitor(conn, Default::default(), false, || (), None);
+        Arc::new(Self {
+            protocol,
+            monitor: Arc::new(monitor),
+            connections: Weak::new(),
+            _prefix_tasks: None,
+        })
+    }
     pub(crate) fn udp_path(&self) -> QuicPathRef<'_>
     where
         C: QuicConnState,

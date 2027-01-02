@@ -58,7 +58,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::{Defragmenter, ReceiveMutex, UDP_SESSION_QUEUE_CAP, datagram_loop};
+use crate::quic::defrag::{Defragmenter, ReceiveMutex, install_or_spawn, open_session};
 use crate::quic::{
     QuicClient, QuicConnState, QuicConnection, QuicSendStream, TrackedState, now_secs,
 };
@@ -99,7 +99,11 @@ pub(crate) fn test_hop_filter(ports: Vec<u16>) -> Box<dyn crate::quic::UdpFilter
     ))
 }
 
-type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, mpsc::Sender<UdpInbound>>>>;
+use crate::quic::{
+    bridge::{Codec, LocalBudget, LocalDatagramPort, Writer},
+    defrag::{Session, SessionSlot, remove},
+};
+type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, SessionSlot<UdpInbound>>>>;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
@@ -152,8 +156,8 @@ impl Hy2ConnState {
             // Inbound QUIC datagrams demultiplexed by session id
             // (`client_packet.go:5-19`).
             let mut addr_cache = AddrCache::default();
-            let _ = crate::runtime::spawn_owned(datagram_loop(
-                conn.clone(),
+            install_or_spawn(
+                &conn,
                 sessions,
                 path_health.clone(),
                 move |data| decode_udp_message_cached(data, Some(&mut addr_cache)),
@@ -163,7 +167,7 @@ impl Hy2ConnState {
                         "Hysteria2 UDP: datagram for unknown session dropped"
                     )
                 },
-            ));
+            );
             crate::quic::spawn_quic_path_watchdog(conn, path_health);
         }
         crate::quic::spawn_conn_reaper(
@@ -177,8 +181,11 @@ impl Hy2ConnState {
         state
     }
 
-    fn alloc_session(&self) -> u32 {
-        self.next_session.fetch_add(1, Ordering::Relaxed)
+    fn open_udp(&self, id: u32) -> anyhow::Result<Session<UdpInbound>> {
+        let rx = open_session(&self.conn, &self.sessions, id)
+            .map_err(|e| self.path_health.carrier_fault.classify_error(e.into()))?;
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Ok(rx)
     }
 }
 
@@ -637,35 +644,37 @@ impl Hysteria2Handler {
         connect_timeout: Duration,
         observe_request: bool,
     ) -> anyhow::Result<Arc<Hy2UdpTransport>> {
-        let (conn, state) = client.connection(connect_timeout).await?;
-        if state.udp_disabled {
-            anyhow::bail!("Hysteria2: UDP disabled by server");
-        }
-        conn.max_datagram_size()
-            .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
+        let (state, session_id) = loop {
+            let (conn, state) = client.connection(connect_timeout).await?;
+            if state.udp_disabled {
+                anyhow::bail!("Hysteria2: UDP disabled by server");
+            }
+            conn.max_datagram_size()
+                .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
+            if let Ok(id) =
+                state
+                    .next_session
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            {
+                break (state, id);
+            }
+            client.quic.invalidate(&conn).await;
+        };
         state.touch();
-        let session_id = state.alloc_session();
         let addr = target_string(target, target_domain);
         if addr.len() as u64 > MAX_ADDRESS_LENGTH {
             anyhow::bail!("Hysteria2: target address too long");
         }
-        let (tx, rx) = mpsc::channel::<UdpInbound>(UDP_SESSION_QUEUE_CAP);
-        state.sessions.lock().insert(session_id, tx);
-        state.open.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(Hy2UdpTransport {
+        let session = state.open_udp(session_id)?;
+        Ok(Hy2UdpTransport::session(
             state,
             session_id,
-            packet_id: AtomicU16::new(0),
-            rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
-            backlog: AtomicBool::new(false),
-            addr,
-            target_domain_len: target_domain.map(str::len),
-            reply_ports: Default::default(),
+            session,
             target,
-            request_observer: observe_request
-                .then(crate::runtime::flow_observation::target_observer)
-                .flatten(),
-        }))
+            observe_request,
+            addr,
+            target_domain.map(str::len),
+        ))
     }
 }
 
