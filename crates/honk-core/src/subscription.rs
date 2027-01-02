@@ -823,7 +823,13 @@ fn parse_subscription_content_attempt(
             parse_auto_subscription(content, Some(sub.id), |outcome| owner.emit(outcome))
         }
     };
-    let format = result.map_err(|_| {
+    let format = result.map_err(|error| {
+        if error
+            .downcast_ref::<yaml_budget::YamlError>()
+            .is_some_and(yaml_budget::YamlError::is_limit)
+        {
+            tracing::warn!(subscription = %sub.name, %error, "Rejected subscription YAML body");
+        }
         owner.finish_diagnostics();
         subscription_error(source, "invalid-subscription-body")
     })?;
@@ -879,7 +885,7 @@ fn parse_sip008_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<SubscriptionFormat> {
-    let value = parse_structured_value(content)??;
+    let value = parse_structured_value(content)?;
     match &value {
         serde_yaml::Value::Sequence(_) => {
             json::emit_json_subscription(value, subscription_id, emit)
@@ -896,17 +902,13 @@ fn parse_sip008_subscription(
     }
 }
 
-/// The outer error refuses the body; the inner one only says it is not JSON or YAML.
-fn parse_structured_value(
-    content: &str,
-) -> anyhow::Result<Result<serde_yaml::Value, serde_yaml::Error>> {
+fn parse_structured_value(content: &str) -> Result<serde_yaml::Value, yaml_budget::YamlError> {
     let content = content.trim_start().trim_start_matches('\u{feff}');
     // YAML's quoted-scalar decoder does not accept JSON UTF-16 surrogate pairs.
     if let Ok(value) = serde_json::from_str(content) {
-        return Ok(Ok(value));
+        return Ok(value);
     }
-    yaml_budget::check(content)?;
-    Ok(serde_yaml::from_str(content))
+    yaml_budget::parse_yaml(content)
 }
 
 fn parse_auto_subscription(
@@ -941,32 +943,36 @@ fn parse_structured_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: &mut impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<Option<SubscriptionFormat>> {
-    let Ok(value) = parse_structured_value(text)? else {
-        let first = text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
-            .unwrap_or_default();
-        let ini_header = first
-            .strip_prefix('[')
-            .and_then(|line| line.strip_suffix(']'))
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && name.chars().all(|ch| {
-                        ch.is_ascii_alphanumeric()
-                            || ch.is_ascii_whitespace()
-                            || matches!(ch, '_' | '-')
-                    })
-            });
-        if first.starts_with('{')
-            || (first.starts_with('[') && !ini_header)
-            || ["proxies:", "outbounds:", "endpoints:", "servers:"]
-                .iter()
-                .any(|key| first.starts_with(key))
-        {
-            anyhow::bail!("malformed structured subscription");
+    let value = match parse_structured_value(text) {
+        Ok(value) => value,
+        Err(error) if error.is_limit() => return Err(error.into()),
+        Err(_) => {
+            let first = text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
+                .unwrap_or_default();
+            let ini_header = first
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name.chars().all(|ch| {
+                            ch.is_ascii_alphanumeric()
+                                || ch.is_ascii_whitespace()
+                                || matches!(ch, '_' | '-')
+                        })
+                });
+            if first.starts_with('{')
+                || (first.starts_with('[') && !ini_header)
+                || ["proxies:", "outbounds:", "endpoints:", "servers:"]
+                    .iter()
+                    .any(|key| first.starts_with(key))
+            {
+                anyhow::bail!("malformed structured subscription");
+            }
+            return Ok(None);
         }
-        return Ok(None);
     };
     if let serde_yaml::Value::Mapping(root) = &value
         && let Some(proxies) = yaml_value(root, "proxies").and_then(serde_yaml::Value::as_sequence)
@@ -1113,7 +1119,7 @@ fn parse_clash_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<()> {
-    let yaml = parse_structured_value(content)??;
+    let yaml = parse_structured_value(content)?;
     let proxies = yaml
         .get("proxies")
         .and_then(serde_yaml::Value::as_sequence)

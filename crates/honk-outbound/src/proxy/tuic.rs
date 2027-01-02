@@ -17,11 +17,7 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use honk_config::node::Node;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt as _},
-    sync::mpsc,
-    time::Instant,
-};
+use tokio::{io::AsyncReadExt, sync::mpsc, time::Instant};
 use tracing::debug;
 
 use crate::quic::defrag::{
@@ -604,7 +600,7 @@ impl TuicHandler {
         let mut remaining = pkt;
         while !remaining.is_empty() {
             let written =
-                crate::proxy::while_current(current.take(), stream.write(remaining)).await?;
+                crate::proxy::while_current(current.take(), stream.write_fin(remaining)).await?;
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
@@ -613,7 +609,6 @@ impl TuicHandler {
             }
             remaining = &remaining[written..];
         }
-        stream.finish()?;
         Ok(())
     }
 
@@ -623,8 +618,7 @@ impl TuicHandler {
             buf.push(TUIC_VERSION);
             buf.push(CMD_DISSOCIATE);
             buf.extend_from_slice(&session_id.to_be_bytes());
-            let _ = stream.write_all(&buf).await;
-            let _ = stream.finish();
+            let _ = stream.write_all_fin(&buf).await;
         }
     }
 }

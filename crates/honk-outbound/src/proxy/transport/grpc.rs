@@ -33,18 +33,12 @@ pub(super) async fn wrap_grpc(
     let tls = node.tls().unwrap();
     let scheme = if tls.enabled { "https" } else { "http" };
     // A REALITY SNI names the borrowed site, not this server.
-    let host = match tls.sni.as_deref() {
-        Some(sni)
-            if tls.enabled && !sni.is_empty() && tls.effective_reality_public_key() == Ok(None) =>
-        {
-            sni
-        }
-        _ => node.host(),
-    };
-    let authority = match host.parse::<std::net::Ipv6Addr>() {
-        Ok(address) => http::uri::Authority::try_from(format!("[{address}]"))?,
-        Err(_) => http::uri::Authority::try_from(host)?,
-    };
+    let host = tls
+        .sni
+        .as_deref()
+        .filter(|sni| !sni.is_empty() && node.uses_tls())
+        .unwrap_or_else(|| node.host());
+    let authority = http::uri::Authority::try_from(super::bracket_ipv6_host(host).as_ref())?;
     let uri = http::Uri::builder()
         .scheme(scheme)
         .authority(authority)
