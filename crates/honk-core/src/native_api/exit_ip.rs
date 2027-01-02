@@ -510,6 +510,7 @@ async fn exchange(
         Err(reason) => Err(reason),
         Ok(Err(error)) => {
             *fact = PhysicalSocketError::extract(error.as_ref());
+            tracing::debug!(node = %target.node.name, target = %addr, error = %format_args!("{error:#}"), "exit IP dial failed");
             Err(
                 match diagnostic_dial::classify_dial_error(&error, by, &cancel) {
                     DialClassification::ProtocolUnsupported => Failure::ProtocolUnsupported,
