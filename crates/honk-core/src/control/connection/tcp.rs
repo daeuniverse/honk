@@ -104,7 +104,9 @@ impl RelayCompletion {
             Self::PrefixFailed(error) => {
                 FaultOrigin::from_cause(error, FaultPhase::PostSetupNoReply)
             }
-            Self::Relayed(Err(error)) if !error.is::<relay::ClientIoError>() => {
+            Self::Relayed(Err(error))
+                if should_record_outbound_relay_error(error, false, had_reply) =>
+            {
                 FaultOrigin::from_error(error, FaultPhase::after_setup(had_reply))
             }
             _ => return None,
@@ -112,6 +114,26 @@ impl RelayCompletion {
         match origin {
             FaultOrigin::NodeFault { episode } => Some(HealthEffect::TrafficFailure { episode }),
             _ => None,
+        }
+    }
+
+    fn bare_health(
+        &self,
+        alive: &honk_outbound::alive::AliveDialerSet,
+        id: uuid::Uuid,
+        family: IpVersion,
+        stopped: bool,
+        reply: bool,
+    ) {
+        if reply {
+            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
+                id,
+                ProbeDomain::Tcp,
+                family,
+            ));
+        }
+        if let Some(effect) = self.bare_failure(stopped, reply) {
+            alive.apply_bare_health_effect(id, ProbeDomain::Tcp, family, effect);
         }
     }
 
@@ -1279,7 +1301,10 @@ impl ControlPlaneHandle {
                     let selected = handoff_direct || proxy_relay_node.is_some();
                     match flow.try_handoff_reactor(
                         proxy_stream,
-                        selected,
+                        (
+                            selected.then_some(target.node.protocol()),
+                            &sniff_result.buffered,
+                        ),
                         &conn_progress,
                         flow_meter.is_some(),
                         close_signal.as_ref(),
@@ -1425,26 +1450,17 @@ impl ControlPlaneHandle {
                 terminal = Some(relay_result.terminal());
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
                 let had_reply = download.load(std::sync::atomic::Ordering::Relaxed) != 0;
-                if let Some(owner) = bare_health_owner
-                    && had_reply
-                {
-                    self.alive_set.apply_signal(
-                        honk_outbound::alive::HealthSignal::TrafficSuccess(
-                            owner,
-                            ProbeDomain::Tcp,
-                            health_ipver,
-                        ),
-                    );
-                }
-                if let Some(owner) = bare_health_owner
-                    && let Some(effect) =
-                        relay_result.bare_failure(runtime_generation.is_shutdown(), had_reply)
-                {
-                    self.alive_set.apply_bare_health_effect(
+                if let Some(owner) = bare_health_owner {
+                    let stopped = runtime_generation.is_shutdown()
+                        || close_signal.as_deref().is_some_and(CloseSignal::is_closing);
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    let stopped = stopped || flow.policy_stop().is_some_and(|s| s.is_closing());
+                    relay_result.bare_health(
+                        &self.alive_set,
                         owner,
-                        ProbeDomain::Tcp,
                         health_ipver,
-                        effect,
+                        stopped,
+                        had_reply,
                     );
                 }
                 if runtime_generation.is_shutdown()

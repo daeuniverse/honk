@@ -30,23 +30,14 @@ fn legacy_stream(
     send_cipher: AeadCipher,
     recv_cipher: AeadCipher,
 ) -> SsStream<TcpStream> {
-    SsStream::new(
-        server,
-        send_cipher,
-        vec![0u8; 12],
-        recv_cipher,
-        vec![0u8; 12],
-    )
+    SsStream::new(server, send_cipher, [0u8; 12], recv_cipher, [0u8; 12])
 }
 
 fn wire_stream(recv: AeadCipher) -> (SsStream<Box<dyn AsyncReadWrite>>, tokio::io::DuplexStream) {
     let (io, peer) = tokio::io::duplex(2 * RECV_BUF_CAP);
     let boxed: Box<dyn AsyncReadWrite> = Box::new(io);
     let send = AeadCipher::new(METHOD, &[7; 16]).unwrap();
-    (
-        SsStream::new(boxed, send, vec![0; 12], recv, vec![0; 12]),
-        peer,
-    )
+    (SsStream::new(boxed, send, [0; 12], recv, [0; 12]), peer)
 }
 
 fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut Vec<u8>) {
@@ -61,8 +52,9 @@ fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut 
 async fn idle_batches_release_and_ready_batches_reuse() {
     let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
     let (mut stream, mut peer) = wire_stream(cipher());
-    let capacities =
-        |s: &SsStream<Box<dyn AsyncReadWrite>>| (s.send_buf.capacity(), s.recv_buf.capacity());
+    let capacities = |s: &SsStream<Box<dyn AsyncReadWrite>>| {
+        (s.codec.send_buf.capacity(), s.codec.recv_buf.capacity())
+    };
     assert_eq!(capacities(&stream), (0, 0));
     let mut nonce = [0; 12];
     let mut warm = None;
@@ -73,10 +65,13 @@ async fn idle_batches_release_and_ready_batches_reuse() {
         peer.write_all(&wire).await.unwrap();
         stream.write_all(b"payload").await.unwrap();
         assert_eq!(stream.read(&mut [0; 42]).await.unwrap(), 7);
-        assert_eq!(stream.carry, 1);
+        assert_eq!(stream.codec.carry, 1);
         stream.read_exact(&mut [0; 4]).await.unwrap();
         assert_eq!(capacities(&stream), (SEND_BUF_CAP, RECV_BUF_CAP));
-        let pointers = (stream.send_buf.as_ptr(), stream.recv_buf.as_ptr());
+        let pointers = (
+            stream.codec.send_buf.as_ptr(),
+            stream.codec.recv_buf.as_ptr(),
+        );
         assert_eq!(*warm.get_or_insert(pointers), pointers);
     }
     stream.flush().await.unwrap();
@@ -147,8 +142,8 @@ async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
         );
         let mut expected_nonce = [0; 12];
         expected_nonce[0] = nonce_at_tail;
-        assert_eq!(stream.recv_nonce, expected_nonce);
-        assert_eq!(stream.recv_pending_len, (!legacy).then_some(9000));
+        assert_eq!(stream.codec.recv_nonce, expected_nonce);
+        assert_eq!(stream.codec.recv_pending_len, (!legacy).then_some(9000));
         assert_eq!(
             moves,
             (if legacy { size - CHUNK_MAX_LEN } else { 0 }, 0, tail),
@@ -159,7 +154,7 @@ async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
         received.clear();
         stream.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, next);
-        assert_eq!(stream.recv_nonce, nonce);
+        assert_eq!(stream.codec.recv_nonce, nonce);
     }
 }
 
@@ -209,10 +204,10 @@ async fn fill_buf_drains_without_copy() {
         let copies = STAGING_TO_CALLER.get();
         assert_eq!(
             (
-                stream.carry_start,
-                stream.carry,
-                stream.recv_pending_len,
-                stream.recv_nonce[0]
+                stream.codec.carry_start,
+                stream.codec.carry,
+                stream.codec.recv_pending_len,
+                stream.codec.recv_nonce[0]
             ),
             (0, 8159, Some(9000), 3)
         );
@@ -222,7 +217,7 @@ async fn fill_buf_drains_without_copy() {
         assert_eq!(stream.fill_buf().await.unwrap(), second);
         Pin::new(&mut stream).consume(second.len());
         assert!(stream.fill_buf().await.unwrap().is_empty());
-        assert_eq!(stream.recv_nonce, nonce);
+        assert_eq!(stream.codec.recv_nonce, nonce);
     }
 }
 
@@ -246,7 +241,7 @@ async fn buffered_owners_outlive_the_erased_socket_in_attachment_order() {
     let carrier: Box<dyn AsyncReadWrite> =
         Box::new(tokio::net::UnixStream::from_std(socket).unwrap());
     let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
-    let codec = SsStream::new(carrier, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+    let codec = SsStream::new(carrier, cipher(), [0; 12], cipher(), [0; 12]);
     let observed = Arc::new(Mutex::new(Vec::new()));
     let mut proxy = ProxyStream::new(Box::new(codec), "127.0.0.1:80".parse().unwrap(), None)
         .with_owner(Owner(1, peer.try_clone().unwrap(), observed.clone()))
@@ -280,7 +275,7 @@ async fn empty_records_yield_progress_or_real_eof() {
             let mut out = [0; 1];
             let n = stream.read(&mut out).await.unwrap();
             assert_eq!(&out[..n], last);
-            assert_eq!(stream.recv_nonce, nonce);
+            assert_eq!(stream.codec.recv_nonce, nonce);
             assert_eq!(stream.read(&mut out).await.unwrap(), 0);
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), local.run_until(reader))
@@ -325,7 +320,7 @@ async fn staged_tail_distinguishes_truncation_from_failed_authentication() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.get_ref().unwrap().is::<crate::proxy::NodeFailure>());
     assert_eq!(
-        (stream.recv_pending_len, stream.recv_nonce[0]),
+        (stream.codec.recv_pending_len, stream.codec.recv_nonce[0]),
         (Some(6), 3)
     );
 }
@@ -345,7 +340,7 @@ async fn pending_read_releases_caller_and_publishes_only_the_unfilled_prefix() {
     assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut old))).is_pending());
     old.fill(0xff);
     assert_eq!(
-        (stream.recv_pending_len, stream.recv_nonce[0]),
+        (stream.codec.recv_pending_len, stream.codec.recv_nonce[0]),
         (Some(3), 1)
     );
     peer.write_all(&wire[20..]).await.unwrap();
@@ -365,7 +360,7 @@ async fn pending_read_releases_caller_and_publishes_only_the_unfilled_prefix() {
         .await
         .unwrap();
     assert_eq!(out.filled(), b"prefix:onetwo");
-    assert_eq!(stream.recv_nonce, nonce);
+    assert_eq!(stream.codec.recv_nonce, nonce);
     assert_eq!(old, [0xff; 64]);
 }
 
@@ -376,7 +371,7 @@ async fn caller_carry_is_copied_once_across_pending_reads() {
         let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
         let (io, mut peer) = tokio::io::duplex(256);
         let transport: Box<dyn AsyncReadWrite> = Box::new(io);
-        let mut stream = SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+        let mut stream = SsStream::new(transport, cipher(), [0; 12], cipher(), [0; 12]);
         let (a, b) = (b"first", b"second");
         let mut nonce = [0; 12];
         let (mut prefix, mut next) = (Vec::new(), Vec::new());
@@ -389,8 +384,11 @@ async fn caller_carry_is_copied_once_across_pending_reads() {
         let n = stream.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], a);
         copies.push(super::super::CARRY_BYTES.get());
-        assert_eq!(stream.recv_pending_len, (r >= 18).then_some(b.len() as u16));
-        assert_eq!(stream.recv_nonce[0], 2 + u8::from(r >= 18));
+        assert_eq!(
+            stream.codec.recv_pending_len,
+            (r >= 18).then_some(b.len() as u16)
+        );
+        assert_eq!(stream.codec.recv_nonce[0], 2 + u8::from(r >= 18));
         assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut out))).is_pending());
         if truncate {
             drop(peer);
@@ -402,7 +400,7 @@ async fn caller_carry_is_copied_once_across_pending_reads() {
             peer.write_all(&next[r..]).await.unwrap();
             let n = stream.read(&mut out).await.unwrap();
             assert_eq!(&out[..n], b);
-            assert_eq!(&stream.recv_nonce[..], &nonce);
+            assert_eq!(&stream.codec.recv_nonce[..], &nonce);
             drop(peer);
             assert_eq!(stream.read(&mut out).await.unwrap(), 0);
         }
@@ -415,7 +413,7 @@ async fn truncated_tail_and_eof_in_one_read_turn_report_unexpected_eof() {
     let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
     let (io, mut peer) = tokio::io::duplex(64);
     let transport: Box<dyn AsyncReadWrite> = Box::new(io);
-    let mut stream = SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+    let mut stream = SsStream::new(transport, cipher(), [0; 12], cipher(), [0; 12]);
     peer.write_all(&[1, 2]).await.unwrap();
     drop(peer);
     let mut byte = [0];
@@ -434,15 +432,17 @@ async fn authenticated_stream_corruption_is_a_node_failure() {
     let master = ShadowsocksHandler::master_key(PASSWORD, conf.key_len);
     let (send, recv) = ciphers(&master, &[7; 16], &[9; 16]);
     let mut stream = legacy_stream(client, send, recv);
-    stream.prefill_plaintext(b"x");
+    stream.codec.recv_buf.resize(RECV_BUF_CAP, 0);
+    stream.codec.recv_buf[0] = b'x';
+    stream.codec.plain_end = 1;
     assert_eq!(stream.read_u8().await.unwrap(), b'x');
-    assert_eq!(stream.recv_buf.capacity(), RECV_BUF_CAP);
+    assert_eq!(stream.codec.recv_buf.capacity(), RECV_BUF_CAP);
     peer.write_all(&[0; 18]).await.unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut [0; 18]))
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(stream.recv_buf.capacity(), 0);
+    assert_eq!(stream.codec.recv_buf.capacity(), 0);
     assert_eq!(
         crate::group::ScoreOutcome::from_io_error(&error),
         crate::group::ScoreOutcome::NodeFailure
@@ -471,7 +471,7 @@ async fn poll_write_contract_under_backpressure() {
         let mut buf = vec![0u8; RECV_BUF_CAP];
         let mut carry = 0usize;
         let mut pending_len = None;
-        let mut nonce = vec![0u8; 12];
+        let mut nonce = [0u8; 12];
         let conf = CipherConf::for_method(METHOD).unwrap();
         let m = ShadowsocksHandler::master_key(PASSWORD, conf.key_len);
         let mut subkey = vec![0u8; conf.key_len];
@@ -592,18 +592,13 @@ async fn legacy_deferred_response_salt() {
 
     let mut server = node_server;
     server.write_all(&c2s_salt).await.unwrap();
-    let mut send_nonce = vec![0u8; conf.nonce_len];
+    let mut send_nonce = [0; 12];
     write_all_sealed(&mut server, &send_cipher, &mut send_nonce, b"t:80")
         .await
         .unwrap();
 
-    let prologue = LegacyPrologue {
-        conf,
-        master_key: send_master,
-        method: METHOD.to_string(),
-    };
-    // Emulate the handler's legacy dial tail through its production constructor.
-    let mut stream = SsStream::new_legacy(server, send_cipher, send_nonce, prologue);
+    let stage = Stage::LegacySalt(CipherKind::Aes128, fixed_key(&send_master));
+    let mut stream = SsStream::initial(server, send_cipher, send_nonce, stage);
     // The payload goes out BEFORE the server salt exists anywhere.
     stream.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 4];
@@ -643,12 +638,13 @@ async fn truncated_tail_is_unexpected_eof() {
     let mut sub = vec![0u8; conf.key_len];
     hkdf_sha1_derive(&peer_master, &s2c_salt, &mut sub);
     let s2c = AeadCipher::new(METHOD, &sub).unwrap();
-    let mut nonce = vec![0u8; 12];
+    let mut nonce = [0u8; 12];
     seal_chunks_into(&s2c, &mut nonce, b"hello-tail", &mut sealed).unwrap();
     stream
+        .codec
         .recv_buf
         .extend_from_slice(&sealed[..sealed.len() / 2]);
-    stream.carry = sealed.len() / 2;
+    stream.codec.carry = sealed.len() / 2;
     let mut buf = [0u8; 64];
     let err = stream
         .read(&mut buf)
@@ -658,12 +654,10 @@ async fn truncated_tail_is_unexpected_eof() {
 }
 
 #[tokio::test]
-async fn tcp_carrier_samples_transport_pressure() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (mut peer, _) = listener.accept().await.unwrap();
+async fn tcp_carrier_samples_transport_pressure() -> io::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let client = TcpStream::connect(listener.local_addr()?).await?;
+    let (mut peer, _) = listener.accept().await?;
     let quality = std::sync::Arc::new(crate::transport_quality::TransportQuality::default());
     quality.enable();
     let conf = CipherConf::for_method(METHOD).unwrap();
@@ -675,17 +669,32 @@ async fn tcp_carrier_samples_transport_pressure() {
     assert!(stream.pressure.delivered_sample().is_none());
 
     let started = std::time::Instant::now();
-    stream.write_all(b"ping").await.unwrap();
-    stream.flush().await.unwrap();
+    stream.write_all(b"ping").await?;
+    stream.flush().await?;
     let flushed = std::time::Instant::now();
     let mut sealed = [0; 2 + 16 + 4 + 16];
-    peer.read_exact(&mut sealed).await.unwrap();
+    peer.read_exact(&mut sealed).await?;
 
-    let sample = stream
-        .pressure
-        .delivered_sample()
-        .expect("the authenticated write samples the socket");
+    let sample = stream.pressure.delivered_sample().unwrap();
     assert!((started..=flushed).contains(&sample.at));
+    #[cfg(target_os = "linux")]
+    {
+        let p = crate::proxy::ProxyStream::new(Box::new(stream), peer.local_addr()?, None);
+        let native = p.packet_extra() - size_of::<Codec>();
+        assert_eq!(native, 1152);
+        let (socket, mut codec) = p.into_packet_tcp()?;
+        let rust = size_of::<SsStream<TcpStream>>();
+        assert_eq!(codec.restored_bytes(), rust + native);
+        let mailbox = codec.mailbox();
+        for sec in 1..=5 {
+            std::io::Write::write_all(&mut &socket, b"ping")?;
+            peer.read_exact(&mut [0; 4]).await?;
+            let at = flushed + std::time::Duration::from_secs(sec);
+            let wake = codec.observe(&socket, &mailbox, true, at);
+            assert!(!wake, "quiet pressure wake");
+        }
+    }
+    Ok(())
 }
 
 fn reset_after(wire: Vec<u8>) -> SsStream<Box<dyn AsyncReadWrite>> {
@@ -707,7 +716,7 @@ fn reset_after(wire: Vec<u8>) -> SsStream<Box<dyn AsyncReadWrite>> {
     let rd = std::io::Cursor::new(wire).chain(ResetOnce(true));
     let transport: Box<dyn AsyncReadWrite> = Box::new(tokio::io::join(rd, tokio::io::sink()));
     let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
-    SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12])
+    SsStream::new(transport, cipher(), [0; 12], cipher(), [0; 12])
 }
 
 #[tokio::test]
@@ -775,4 +784,78 @@ async fn carrier_reset_without_plaintext_does_not_hide_an_invalid_tag() {
     let err = stream.fill_buf().await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.get_ref().unwrap().is::<crate::proxy::NodeFailure>());
+}
+
+#[tokio::test]
+async fn t1b_ss_delayed_prologue() -> anyhow::Result<()> {
+    use super::super::aead2022::{Ss2022Method, dial_stream, unix_timestamp};
+    use crate::transport_quality::TransportQuality;
+    use tokio::time::{Duration, timeout};
+    let quality = std::sync::Arc::new(TransportQuality::default());
+    quality.enable();
+    for fault in [0, 1, 2, 3, 4, 5] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let fd = TcpStream::connect(l.local_addr().unwrap()).await?;
+        let (mut peer, _) = l.accept().await?;
+        let method = || {
+            Ss2022Method::new(
+                "2022-blake3-aes-128-gcm",
+                "AAECAwQFBgcICQoLDA0ODw==:AAAAAAAAAAAAAAAAAAAAAA==",
+            )
+            .unwrap()
+        };
+        let mut s = quality
+            .clone()
+            .scope(dial_stream(fd, method(), vec![1; 7]))
+            .await?;
+        assert_eq!(s.codec.buffered(), 0);
+        assert!(!std::mem::needs_drop::<Stage>());
+        s.write_all(b"q").await?;
+        s.flush().await?;
+        assert_eq!(s.codec.send_nonce[0], 4);
+        let mut echo = [0; 16];
+        peer.read_exact(&mut echo).await?;
+        echo[0] ^= u8::from(fault == 3);
+        let salt = [3; 16];
+        let key = method().aead(&method().session_subkey(&salt)).unwrap();
+        let ts = unix_timestamp() - if fault == 2 { 31 } else { 0 };
+        let mut fixed = vec![if fault == 1 { 0 } else { 1 }];
+        fixed.extend(ts.to_be_bytes());
+        fixed.extend(echo);
+        fixed.extend([255; 2]);
+        let mut header = key.seal(&[0; 12], &fixed).unwrap();
+        header[0] ^= u8::from(fault == 4);
+        for p in [&salt[..1], &salt[1..], &header[..1]] {
+            peer.write_all(p).await?;
+            assert!(
+                timeout(Duration::from_millis(5), s.read_u8())
+                    .await
+                    .is_err()
+            );
+            assert!(!s.codec.peer_authenticated && s.pressure.delivered_sample().is_none());
+        }
+        peer.write_all(&header[1..]).await?;
+        let payload = vec![9; 65535];
+        if fault == 0 || fault == 5 {
+            let mut nonce = [0; 12];
+            nonce[0] = 1;
+            let mut wire = key.seal(&nonce, &payload).unwrap();
+            wire[0] ^= u8::from(fault == 5);
+            assert_eq!(wire.len(), 65551);
+            peer.write_all(&wire).await?;
+        }
+        peer.shutdown().await?;
+        let mut body = vec![];
+        let r = s.read_to_end(&mut body).await;
+        if fault != 0 {
+            let e = r.unwrap_err();
+            assert!(e.get_ref().unwrap().is::<crate::proxy::NodeFailure>());
+            assert!(body.is_empty() && !s.codec.peer_authenticated);
+        } else {
+            assert_eq!(r.unwrap(), payload.len());
+            assert_eq!(body, payload);
+            assert!(s.codec.peer_authenticated && s.pressure.delivered_sample().is_some());
+        }
+    }
+    Ok(())
 }

@@ -99,3 +99,41 @@ async fn observed_tcp_loopback_preserves_cancelled_reads_payload_and_half_close(
     .await
     .unwrap();
 }
+
+#[test]
+fn t1a_pressure_dispatches_one_ipv6_episode() {
+    use crate::transport_quality::PressureReason;
+    let quality = Arc::new(TransportQuality::default());
+    quality.enable();
+    let mut pressure = TcpPressure {
+        sampler: Some(CarrierSampler::new(quality.clone(), true)),
+        last_sample: None,
+    };
+    let mailbox = pressure.mailbox();
+    let start = Instant::now();
+    for sec in 0..=3 {
+        let at = start + Duration::from_secs(sec);
+        let published = pressure.publish(&mailbox, at, || CarrierSample {
+            tx_bytes: Some(sec * 8192),
+            acknowledged: Some(sec * 8192),
+            snd_mss: Some(300),
+            advmss: Some(1440),
+            ..unknown_sample(at)
+        });
+        assert_eq!(published, sec == 3);
+    }
+    assert!(!quality.has_pending());
+    std::thread::scope(|s| s.spawn(|| mailbox.dispatch()).join().unwrap());
+    let [None, Some(event)] = quality.snapshot() else {
+        panic!("expected IPv6 only")
+    };
+    assert_eq!(event.reason, PressureReason::Loss);
+    assert_eq!(event.observed_at, start + Duration::from_secs(3));
+    assert!(quality.take_pending());
+    mailbox.dispatch();
+    assert!(!quality.take_pending());
+    // A duplicate report could be masked by the sink's 30 s deduplication.
+    let next = start + Duration::from_secs(4);
+    assert!(!pressure.publish(&mailbox, next, || unknown_sample(next)));
+    assert_eq!(pressure.last_sample, Some(next));
+}

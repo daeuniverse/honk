@@ -149,18 +149,73 @@ impl DirectIo for Box<dyn AsyncReadWrite> {}
 pub(super) struct ResponseHeaderStrip<S> {
     inner: S,
     state: StripState,
+    arm: bool,
 }
 
-#[derive(Debug)]
-enum StripState {
-    Header { filled: usize, buf: [u8; 2] },
-    Addon { remaining: usize },
-    Body,
+use crate::proxy::{RuntimeOwnedIo, SteadyTcp, steady::StripState};
+type Plain = RuntimeOwnedIo<Box<ObservedTcp>, Option<tokio::sync::OwnedSemaphorePermit>>;
+
+impl ProxyStream {
+    pub fn is_plain_vless(&self) -> bool {
+        self._owner.is_none()
+            && (*self.stream)
+                .as_any()
+                .downcast_ref::<ResponseHeaderStrip<Plain>>()
+                .is_some_and(|io| io.inner._owner.is_none())
+    }
+
+    pub fn into_steady(self) -> io::Result<(std::net::TcpStream, Box<SteadyTcp>)> {
+        if !self.is_plain_vless() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let ResponseHeaderStrip { inner, state, arm } = *self
+            .stream
+            .into_any()
+            .downcast::<ResponseHeaderStrip<Plain>>()
+            .unwrap();
+        let ObservedTcp {
+            inner,
+            pressure,
+            active,
+        } = *inner.inner;
+        Ok((
+            inner.into_std()?,
+            Box::new(SteadyTcp {
+                state,
+                arm,
+                pressure,
+                active,
+            }),
+        ))
+    }
 }
 
-impl<S: AsyncRead + Unpin> ResponseHeaderStrip<S> {
-    pub(super) fn new(inner: S) -> Self {
+impl SteadyTcp {
+    pub const RESTORED_BYTES: usize =
+        size_of::<ResponseHeaderStrip<Plain>>() + size_of::<ObservedTcp>();
+
+    pub fn restore(self, socket: std::net::TcpStream) -> io::Result<Box<dyn AsyncReadWrite>> {
+        let tcp = ObservedTcp {
+            inner: TcpStream::from_std(socket)?,
+            pressure: self.pressure,
+            active: self.active,
+        };
+        Ok(Box::new(ResponseHeaderStrip {
+            inner: Plain::new(Box::new(tcp), None),
+            state: self.state,
+            arm: self.arm,
+        }))
+    }
+}
+
+impl<S: 'static> ResponseHeaderStrip<S> {
+    pub(super) fn new(mut inner: S) -> Self {
+        // Keep the dial baseline but suspend both directions through framing.
+        let arm = (&mut inner as &mut dyn std::any::Any)
+            .downcast_mut::<Plain>()
+            .is_some_and(|io| std::mem::take(&mut io.inner.active));
         Self {
+            arm,
             inner,
             state: StripState::Header {
                 filled: 0,
@@ -170,67 +225,35 @@ impl<S: AsyncRead + Unpin> ResponseHeaderStrip<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ResponseHeaderStrip<S> {
+impl<S: AsyncRead + Unpin + 'static> AsyncRead for ResponseHeaderStrip<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { inner, state, .. } = &mut *self;
-        loop {
-            match state {
-                StripState::Header { filled, buf: hdr } => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut hdr[*filled..]);
-                        match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                            Poll::Ready(Ok(())) => {
-                                if rb.filled().is_empty() {
-                                    return Poll::Ready(Ok(()));
-                                }
-                                *filled += rb.filled().len();
-                            }
-                        }
-                    }
-                    let [version, addon_len] = *hdr;
-                    if version != 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            crate::proxy::NodeFailure(anyhow::anyhow!(
-                                "VLESS: server rejected request (code 0x{version:02x})"
-                            )),
-                        )));
-                    }
-                    *state = if addon_len > 0 {
-                        StripState::Addon {
-                            remaining: addon_len as usize,
-                        }
-                    } else {
-                        StripState::Body
-                    };
-                }
-                StripState::Addon { remaining } => {
-                    let mut scratch = [0u8; 256];
-                    let count = (*remaining).min(scratch.len());
-                    let mut rb = ReadBuf::new(&mut scratch[..count]);
-                    match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                        Poll::Ready(Ok(())) => {
-                            if rb.filled().is_empty() {
-                                return Poll::Ready(Ok(()));
-                            }
-                            *remaining -= rb.filled().len();
-                            if *remaining == 0 {
-                                *state = StripState::Body;
-                            }
-                        }
-                    }
-                }
-                StripState::Body => return Pin::new(&mut *inner).poll_read(cx, buf),
+        let Self { inner, state, arm } = &mut *self;
+        while !matches!(state, StripState::Body) {
+            let n = ready!(state.step(|part| {
+                let mut rb = ReadBuf::new(part);
+                Pin::new(&mut *inner)
+                    .poll_read(cx, &mut rb)
+                    .map_ok(|()| rb.filled().len())
+            }))?;
+            if n == 0 {
+                return Poll::Ready(Ok(()));
             }
         }
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut *inner).poll_read(cx, buf))?;
+        if *arm && buf.filled().len() > before {
+            *arm = false;
+            (inner as &mut dyn std::any::Any)
+                .downcast_mut::<Plain>()
+                .unwrap()
+                .inner
+                .activate();
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -343,12 +366,13 @@ impl ProxyStream {
 }
 
 pub(super) async fn start_plain<S: AsyncReadWrite + 'static>(
-    mut stream: S,
+    stream: S,
     header: &[u8],
 ) -> io::Result<Box<dyn AsyncReadWrite>> {
+    let mut stream = ResponseHeaderStrip::new(stream);
     stream.write_all(header).await?;
     stream.flush().await?;
-    Ok(Box::new(ResponseHeaderStrip::new(stream)))
+    Ok(Box::new(stream))
 }
 
 /// Sends the VLESS request before the carrier is handed out, so its failures
@@ -843,6 +867,41 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn t1a_pressure_and_alive() -> anyhow::Result<()> {
+        use crate::transport_quality::TransportQuality;
+        use tokio::time::{Duration, timeout};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let a = l.local_addr()?;
+        let q = Arc::new(TransportQuality::default());
+        q.enable();
+        let socket = TcpStream::connect(a).await?;
+        let mut tcp = q.scope(async { ObservedTcp::new(socket) }).await;
+        let mut peer = l.accept().await?.0;
+        tcp.activate();
+        let baseline = tcp.pressure.delivered_sample().unwrap().at;
+        let mut io = start_plain(Plain::new(Box::new(tcp), None), &[]).await?;
+        tokio::time::sleep(Duration::from_millis(1001)).await;
+        for part in [&[0][..], &[2, 1], &[2]] {
+            peer.write_all(part).await?;
+            let read = timeout(Duration::from_millis(20), io.read_u8());
+            assert!(read.await.is_err());
+            let (socket, codec) = ProxyStream::new(io, a, None).into_steady()?;
+            assert_eq!(codec.pressure.delivered_sample().unwrap().at, baseline);
+            io = codec.restore(socket)?;
+        }
+        peer.write_u8(42).await?;
+        assert_eq!(io.read_u8().await?, 42);
+        let owned = ProxyStream::new(io, a, None).with_owner(());
+        assert!(!owned.is_plain_vless());
+        let io = owned.stream.into_any();
+        let mut inner = io.downcast::<ResponseHeaderStrip<Plain>>().unwrap();
+        assert!(inner.inner.inner.pressure.delivered_sample().unwrap().at > baseline);
+        inner.inner._owner = Some(Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?);
+        assert!(!ProxyStream::new(inner, a, None).is_plain_vless());
+        Ok(())
+    }
 
     async fn tls_pair() -> (
         crate::tls::TlsStream<ObservedTcp>,

@@ -3,13 +3,14 @@ mod readiness;
 
 use super::*;
 use crate::relay::RelayProgress;
+use futures::task::{ArcWake, waker};
 use honk_netstack::{AcceptOpts, Config, ExcludeSet, Mode, StreamError, TcpState};
 use honk_quota::MemoryBudget;
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::os::fd::RawFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn client() -> Stack {
     let mut config = Config::new([17; 32]);
@@ -538,18 +539,17 @@ async fn reset_retains_original_error_and_socket_side() {
     }
 }
 
+#[derive(Default)]
+struct Count(AtomicUsize);
+impl ArcWake for Count {
+    fn wake_by_ref(w: &Arc<Self>) {
+        w.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn rate_completion_wakes_immediately() {
     use crate::control::netstack::RemoteProgress;
-    use futures::task::{ArcWake, waker};
-    use std::sync::atomic::AtomicUsize;
-    #[derive(Default)]
-    struct Count(AtomicUsize);
-    impl ArcWake for Count {
-        fn wake_by_ref(w: &Arc<Self>) {
-            w.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
     let (mut client, client_id, mut server, id, now) = connected();
     let budget = MemoryBudget::new(1 << 20);
     let mut reactor = bound_reactor(1, &budget);
@@ -561,7 +561,7 @@ fn rate_completion_wakes_immediately() {
     let at = |ms| start + Duration::from_millis(ms);
     // Last ordinary report at 950 ms; both windows finish only 50 ms later.
     for ms in (0..=8).map(|i| i * 100).chain([950]) {
-        writer.add(true, 65536, at(ms));
+        writer.add(true, 65536, at(ms), None);
         accept(65536, at(ms));
     }
     writer.publish();
@@ -887,4 +887,537 @@ fn standalone_tun_tso_wave_budget_gates_competing_flows_only() {
     reactor.finish_service(&one_flow);
     assert_eq!(reactor.last_bulk_active, 1);
     reactor.ready.clear();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod ss {
+    use super::*;
+    use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
+    use honk_config::node::{Node, OutboundConfig};
+    use honk_outbound::proxy::ProxyRegistry;
+    use io::ErrorKind::{ConnectionReset, InvalidData};
+    use md5::{Digest, Md5};
+    use socket2::SockRef;
+    const SALT: [u8; 16] = [12; 16];
+    pub(crate) fn cipher(salt: &[u8]) -> Aes128Gcm {
+        let mut key = [0; 16];
+        hkdf::Hkdf::<sha1::Sha1>::new(Some(salt), &Md5::digest(b"s"))
+            .expand(b"ss-subkey", &mut key)
+            .unwrap();
+        Aes128Gcm::new_from_slice(&key).unwrap()
+    }
+    pub(crate) fn wire(salt: &[u8], mut i: u128, parts: &[&[u8]]) -> Vec<u8> {
+        let c = cipher(salt);
+        let mut out = Vec::new();
+        for p in parts {
+            for b in [&(p.len() as u16).to_be_bytes()[..], p] {
+                let nonce = Nonce::try_from(&i.to_le_bytes()[..12]).unwrap();
+                out.extend(c.encrypt(&nonce, b).unwrap());
+                i += 1;
+            }
+        }
+        out
+    }
+    pub(crate) fn node(a: std::net::SocketAddr, legacy: bool) -> Node {
+        let mut node = Node {
+            name: "ss".into(),
+            host: a.ip().to_string(),
+            address: a.to_string(),
+            port: a.port(),
+            outbound: OutboundConfig::Shadowsocks(Default::default()),
+            ..Default::default()
+        };
+        let s = node.shadowsocks_mut().unwrap();
+        s.encryption = (!legacy).then(|| "2022-blake3-aes-128-gcm".into());
+        let psk = "AAECAwQFBgcICQoLDA0ODw==";
+        s.password = Some(if legacy { "s" } else { psk }.into());
+        node.id = node.derive_id();
+        node
+    }
+    async fn dial(b: &Arc<MemoryBudget>) -> (DirectAttach, DirectObserver, TcpStream, [u8; 16]) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        SockRef::from(&listener).set_tcp_mss(512).unwrap();
+        SockRef::from(&listener).set_recv_buffer_size(2048).unwrap();
+        let a = listener.local_addr().unwrap();
+        let reg = ProxyRegistry::default_resolver().unwrap();
+        let dial = reg
+            .dial(&node(a, true), a, None, Duration::from_secs(1))
+            .await;
+        let p = dial.unwrap();
+        assert!(p.is_plain_ss() && !p.is_unowned_tcp());
+        let mut peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut salt = [0; 16];
+        peer.read_exact(&mut salt).unwrap();
+        peer.read_exact(&mut [0; 41]).unwrap();
+        let size = DirectAttach::proxy_bytes() + p.packet_extra();
+        let extra = honk_quota::reserve_with_cap(b, None, size).unwrap();
+        let (fd, codec) = p.into_packet_tcp().unwrap();
+        let (_, _, _, progress) = attach(b);
+        let credit = DirectAttach::credit(|n| b.reserve(n)).unwrap();
+        let (a, o) = DirectAttach::proxy(fd, codec, &progress, credit, true, extra);
+        (a, o, peer, salt)
+    }
+    fn queue() -> (Arc<MemoryBudget>, DirectReactor) {
+        let b = MemoryBudget::new(4 << 20);
+        let mut r = bound_reactor(2, &b);
+        r.standalone_tun = true;
+        (b, r)
+    }
+    #[tokio::test]
+    async fn t1b_scratch_first_last() {
+        let (b, mut r) = queue();
+        let base = b.used();
+        let (_, _, _, id, now) = connected();
+        let (a, o, _, _) = dial(&b).await;
+        let bytes = b.used() - base - DirectAttach::required_bytes(true);
+        let (other, obs, _, _) = dial(&b).await;
+        let batch = 139264 + size_of::<WorkerScratch>();
+        let before = b.used();
+        let hold = b.reserve(b.available() - batch).unwrap();
+        let a = r.attach(id, a, now).unwrap_err();
+        drop(hold);
+        assert_eq!(b.used(), before);
+        let h = attach_flow(&mut r, id, a, now);
+        let cap = r.tcp_cap.upgrade().unwrap();
+        let used = cap.limit.used();
+        assert_eq!(used, bytes + batch);
+        assert_eq!(b.used() - before, batch + DirectAttach::CAP_BYTES);
+        let room = cap.limit.available();
+        let hold = cap.limit.reserve(room - bytes + 1).unwrap();
+        let other = r.attach(id, other, now).unwrap_err();
+        drop(hold);
+        let next = b.used();
+        let second = attach_flow(&mut r, id, other, now);
+        assert_eq!((b.used(), cap.limit.used()), (next, used + bytes));
+        r.abort(h);
+        assert_eq!(b.used(), next);
+        r.abort(second);
+        assert_eq!((b.used(), cap.limit.used()), (next - batch, bytes * 2));
+        r.close();
+        assert_eq!(Arc::weak_count(&cap), 0);
+        drop((cap, o, obs));
+        assert_eq!((r.tcp_cap.weak_count(), r.tcp_cap.strong_count()), (0, 0));
+        assert_eq!(b.used(), base);
+    }
+    #[tokio::test]
+    async fn t1b_ss_max_rx_carry() {
+        let (mut cl, cid, mut st, id, mut now) = connected();
+        let (b, mut r) = queue();
+        let (a, mut o, mut peer, _) = dial(&b).await;
+        let fd = attachment_fd(&a);
+        let h = attach_flow(&mut r, id, a, now);
+        let before = b.used();
+        let payload = (0..65535).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let bytes = wire(&SALT, 0, &[&payload, b"!"]);
+        let (record, tail) = bytes.split_at(65569);
+        for part in [&SALT[..], &record[..65536], &record[65536..], tail] {
+            peer.write_all(part).unwrap();
+            wait_for_fd(fd, libc::POLLIN);
+            dispatch(&mut r);
+            r.service(&mut st, now).unwrap();
+        }
+        let snapshot = expect_update(&mut o).0;
+        assert_eq!(snapshot.download, 4096);
+        assert!(snapshot.first_response.is_some());
+        assert_eq!(b.used() - before, 73728);
+        let mut out = vec![0; 65536];
+        let mut n = 0;
+        for _ in 0..200 {
+            now += Duration::from_millis(20);
+            transfer(&mut st, &mut cl, now);
+            n += cl.tcp_read(cid, &mut out[n..]).unwrap_or(0);
+            if n == out.len() {
+                break;
+            }
+            transfer(&mut cl, &mut st, now);
+            mark_stack_events(&mut st, &mut r, (id, h));
+            dispatch(&mut r);
+            r.service(&mut st, now).unwrap();
+        }
+        assert_eq!(n, 65536);
+        assert_eq!(out, [payload, vec![b'!']].concat());
+        assert_eq!(b.used(), before);
+    }
+    #[tokio::test]
+    async fn t1b_greeting_arrival() -> io::Result<()> {
+        let (mut cl, cid, mut st, id, now) = connected();
+        let (b, mut r) = queue();
+        let (a, mut obs, mut peer, _) = dial(&b).await;
+        let fd = attachment_fd(&a);
+        let h = attach_flow(&mut r, id, a, now);
+        let start = now + Duration::from_secs(5);
+        assert_eq!(st.tcp_write(id, &[1; 4096]), Ok(4096));
+        peer.write_all(&SALT)?;
+        for i in [0, 2] {
+            let at = start + Duration::from_secs(i);
+            peer.write_all(&wire(&SALT, i.into(), &[&[3; 4096]]))?;
+            wait_for_fd(fd, libc::POLLIN);
+            dispatch(&mut r);
+            r.service(&mut st, at)?;
+            if i == 0 {
+                let snap = expect_update(&mut obs).0;
+                assert_eq!((snap.download, snap.first_response), (0, None));
+                assert_eq!(cl.tcp_write(cid, b"q"), Ok(1));
+                transfer(&mut cl, &mut st, at);
+                r.mark_ready(h);
+                r.service(&mut st, at + Duration::from_millis(5))?;
+                let snap = expect_update(&mut obs).0;
+                assert_eq!((snap.upload, snap.first_response), (1, None));
+            }
+            let later = at + Duration::from_secs(1);
+            transfer(&mut st, &mut cl, at);
+            transfer(&mut cl, &mut st, later);
+            r.mark_ready(h);
+            r.service(&mut st, later)?;
+            r.slots[h.index].pump.as_ref().unwrap().progress.publish();
+            let snap = expect_update(&mut obs).0;
+            assert_eq!(snap.first_response, Some(start));
+            assert_eq!(snap.first_after_upload, (i != 0).then_some(at));
+            assert_eq!(snap.last_download, Some(later));
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn t1b_ss_short_write_fin() -> io::Result<()> {
+        let sec = DRAIN_DEADLINE / 30; // test builds compress the 30s timeout
+        let resets = ["reset", "unread", "again-reset", "out-reset", "out-unread"];
+        let cases = ["short", "blocked", "fault", "stall", "slow"];
+        for case in cases.into_iter().chain(resets) {
+            let reset = resets.contains(&case);
+            let writable = case.starts_with("out-");
+            let blocked = matches!(case, "blocked" | "again-reset");
+            let drain = matches!(case, "stall" | "slow");
+            let (mut cl, cid, mut st, id, mut now) = connected();
+            let (b, mut r) = queue();
+            let base = b.used();
+            let quality = Arc::new(honk_outbound::transport_quality::TransportQuality::default());
+            let (a, mut obs, mut peer, salt) = quality.clone().scope(dial(&b)).await;
+            let wakes = Arc::new(Count::default());
+            SockRef::from(&*a.socket).set_send_buffer_size(1024)?;
+            let fd = attachment_fd(&a);
+            let h = attach_flow(&mut r, id, a, now);
+            // Grow the initial 16-bit receive window before presenting one full loan.
+            let bulk = vec![71; 65536];
+            let expect = wire(&salt, 2, &bulk.chunks(16383).collect::<Vec<_>>());
+            assert_eq!(expect.len(), 65706);
+            for n in [32768, 65536] {
+                assert_eq!(cl.tcp_write(cid, &bulk[..n]), Ok(n));
+                if n == 65536 && !reset && case != "fault" {
+                    cl.tcp_shutdown(cid).unwrap();
+                }
+                for _ in 0..40 {
+                    now += Duration::from_millis(10);
+                    transfer(&mut cl, &mut st, now);
+                    transfer(&mut st, &mut cl, now);
+                }
+                if n == 32768 {
+                    assert_eq!(st.tcp_read(id, &mut vec![0; n]), Ok(n));
+                }
+            }
+            let mut prefix = 0;
+            if blocked || writable {
+                peer.write_all(&[SALT.to_vec(), wire(&SALT, 0, &[b"y"])].concat())?;
+                wait_for_fd(fd, libc::POLLIN);
+                dispatch(&mut r);
+            }
+            if blocked {
+                let mut socket = &r.slots[h.index].pump.as_ref().unwrap().socket;
+                for ms in [0, 60] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    while let Ok(n) = socket.write(&bulk) {
+                        prefix += n;
+                    }
+                }
+            }
+            if drain {
+                peer.write_all(&SALT)?;
+                peer.shutdown(Shutdown::Write)?;
+                wait_for_fd(fd, libc::POLLRDHUP);
+                dispatch(&mut r);
+            }
+            if case == "fault" {
+                let mut packet = SALT.to_vec();
+                packet.extend(wire(&SALT, 0, &[&[7; 8192]]));
+                packet.extend([0; 18]);
+                peer.write_all(&packet)?;
+                wait_for_fd(fd, libc::POLLIN);
+                dispatch(&mut r);
+            }
+            super::FLUSHES.set(0);
+            let before = b.used();
+            r.service(&mut st, now)?;
+            assert!(r.slots[h.index].epoll_out_armed);
+            assert_eq!(r.slots[h.index].pump.as_ref().unwrap().draining(), drain);
+            assert!(!r.slots[h.index].queued);
+            assert_eq!(super::FLUSHES.get(), 0, "extra tail write");
+            let snap = expect_update(&mut obs).0;
+            assert_eq!(snap.upload, 65536);
+            if case == "fault" {
+                assert_eq!(snap.download, 4096);
+                SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
+                drop(peer);
+                wait_for_fd(fd, libc::POLLERR);
+                dispatch(&mut r);
+                r.service(&mut st, now)?;
+                assert_eq!(super::FLUSHES.get(), 1);
+                let (end, result) = expect_update(&mut obs);
+                assert_eq!((end.upload, end.download), (65536, 4096));
+                let Some(DirectOutcome::Finished(Err(e))) = result else {
+                    panic!()
+                };
+                let e = e.downcast::<io::Error>().unwrap();
+                assert_eq!(e.kind(), InvalidData, "upload masked bad tag");
+                use honk_outbound::proxy::NodeFailure;
+                assert!(e.get_ref().unwrap().is::<NodeFailure>());
+                continue;
+            }
+            let retained = b.used() - before;
+            assert!((1..=65706).contains(&retained) && (retained == 65706) == blocked);
+            super::PRESSURE_CALLS.set(0);
+            if blocked || writable {
+                assert_eq!(snap.download, 1);
+                let proxy = &r.slots[h.index].pump.as_ref().unwrap().progress.proxy;
+                assert!(proxy.as_ref().unwrap().authenticated());
+                // Enable only now so the first eligible tail sample is due.
+                assert!(Arc::strong_count(&quality) > 1);
+                quality.enable();
+                let wake = waker(wakes.clone());
+                assert!(
+                    obs.poll_update(&mut Context::from_waker(&wake))
+                        .is_pending()
+                );
+            }
+            if blocked {
+                let pump = r.slots[h.index].pump.as_mut().unwrap();
+                pump.socket_ready(libc::EPOLLOUT as u32);
+                r.mark_ready(h);
+            }
+            if reset {
+                if writable {
+                    peer.read_exact(&mut vec![0; 65706 - retained])?;
+                    wait_for_fd(fd, libc::POLLOUT);
+                    assert_ne!(dispatch(&mut r), 0);
+                }
+                if case.ends_with("unread") {
+                    assert_eq!(cl.tcp_write(cid, b"x"), Ok(1));
+                    transfer(&mut cl, &mut st, now);
+                    assert_eq!(&*st.tcp_peek_rx(id, 1).unwrap().0[0], b"x");
+                }
+                cl.tcp_abort(cid);
+                transfer(&mut cl, &mut st, now);
+                if case.ends_with("unread") {
+                    assert_eq!(&*st.tcp_peek_rx(id, 1).unwrap().0[0], b"x");
+                }
+                mark_stack_events(&mut st, &mut r, (id, h));
+                assert_eq!(r.ready.len(), 1);
+                r.service_with_finish(&mut st, now, |_, _| {
+                    assert_eq!(wakes.0.load(Ordering::Relaxed), 0, "early wake");
+                })?;
+                assert_eq!(super::FLUSHES.get(), usize::from(writable || blocked));
+                assert_eq!(
+                    super::PRESSURE_CALLS.get(),
+                    usize::from(writable),
+                    "reset pressure: {case}"
+                );
+                assert_eq!(
+                    wakes.0.load(Ordering::Relaxed),
+                    usize::from(writable || blocked)
+                );
+                assert!(r.deadline().is_none());
+                assert!(r.scratch.is_none(), "blocked tail retained: {case}");
+                assert!(r.live_index(h).is_none());
+                let (end, outcome) = expect_update(&mut obs);
+                assert_eq!((end.upload, end.download), (snap.upload, snap.download));
+                assert!(!quality.has_pending());
+                let Some(DirectOutcome::Finished(Err(e))) = outcome else {
+                    panic!()
+                };
+                assert!(e.is::<crate::relay::ClientIoError>());
+                assert_eq!(e.downcast::<io::Error>().unwrap().kind(), ConnectionReset);
+                drop(obs);
+                assert_eq!(b.used(), base);
+                r.begin_service()?;
+                assert!(r.tcp_cap.ptr_eq(&std::sync::Weak::new()));
+                continue;
+            }
+            if case == "stall" {
+                r.service(&mut st, now + 31 * sec)?;
+                let end = expect_update(&mut obs).1;
+                assert!(matches!(end, Some(DirectOutcome::Cancelled)));
+                continue;
+            }
+            if blocked {
+                super::REARMS.set(0);
+                r.service(&mut st, now)?;
+                assert_eq!((super::FLUSHES.get(), super::REARMS.get()), (1, 0));
+                assert_eq!(super::PRESSURE_CALLS.get(), 0, "EAGAIN sampled");
+            }
+            // Prevent concurrent draining during the short tail write.
+            let mut got = vec![0; prefix + 65706 - retained];
+            peer.read_exact(&mut got)?;
+            wait_for_fd(fd, libc::POLLOUT);
+            dispatch(&mut r);
+            super::REARMS.set(0);
+            now += 20 * sec;
+            r.service(&mut st, now)?;
+            assert_eq!(super::REARMS.get(), 1, "no ET re-poll");
+            if blocked {
+                let progress = &r.slots[h.index].pump.as_ref().unwrap().progress;
+                let after = &progress.snapshot;
+                assert_eq!((after.upload, after.download), (snap.upload, snap.download));
+                assert!(progress.proxy.as_ref().unwrap().authenticated());
+                assert_eq!(super::PRESSURE_CALLS.get(), 1, "tail flush not sampled");
+                assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+                assert!(!quality.has_pending());
+            }
+            if drain {
+                let due = r.slots[h.index].timers[DRAIN].deadline;
+                assert_eq!(due, Some(now + DRAIN_DEADLINE), "tail did not renew");
+                now += 11 * sec;
+                r.service(&mut st, now)?;
+            } else {
+                let (h2, mut other, p2) = sibling(&b, &mut r, &mut cl, &mut st, now).await;
+                r.service(&mut st, now)?;
+                assert_eq!(expect_update(&mut other).0.download, 1);
+                r.abort(h2);
+                drop((other, p2));
+            }
+            let reader = std::thread::spawn(move || peer.read_to_end(&mut got).map(|_| got));
+            for _ in 0..256 {
+                let pump = r.slots[h.index].pump.as_ref();
+                if !pump.is_some_and(Pump::wants_write_epoll) {
+                    break;
+                }
+                wait_for_fd(fd, libc::POLLOUT);
+                dispatch(&mut r);
+                r.service(&mut st, now)?;
+            }
+            assert_eq!(&reader.join().unwrap()?[prefix..], expect);
+            if drain {
+                assert_eq!(expect_update(&mut obs).0.upload, 65536);
+            } else {
+                assert!(r.slots[h.index].timers[DRAIN].deadline.is_some());
+                assert_eq!(b.used(), before);
+            }
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn t1b_drain_latched_err() -> io::Result<()> {
+        for case in ["bad", "ack", "clean", "rst"] {
+            let (bad, ack) = (case != "clean", case == "ack");
+            let (mut cl, cid, mut st, id, mut now) = connected();
+            let (b, mut r) = queue();
+            let (a, mut obs, mut peer, _) = dial(&b).await;
+            let fd = attachment_fd(&a);
+            let h = attach_flow(&mut r, id, a, now);
+            cl.tcp_shutdown(cid).unwrap();
+            deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
+            let mut packet = SALT.to_vec();
+            packet.extend(wire(&SALT, 0, &[&[7; 8192]]));
+            packet.resize(packet.len() + 18 * usize::from(bad), 0);
+            peer.write_all(&packet)?;
+            wait_for_fd(fd, libc::POLLIN);
+            dispatch(&mut r);
+            r.service(&mut st, now)?;
+            assert_eq!(expect_update(&mut obs).0.download, 4096);
+            if case == "rst" {
+                SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
+                drop(peer);
+                wait_for_fd(fd, libc::POLLERR);
+            }
+            if ack {
+                deliver_client(&mut cl, &mut st, &mut r, (id, h), &mut now);
+            } else {
+                r.service(&mut st, now + DRAIN_DEADLINE + Duration::from_secs(1))?;
+            }
+            let (snap, end) = expect_update(&mut obs);
+            assert_eq!(snap.download, if ack { 8192 } else { 4096 });
+            match end.unwrap() {
+                DirectOutcome::Finished(Err(e)) if bad => {
+                    let e = e.downcast::<io::Error>().unwrap();
+                    assert_eq!(e.kind(), InvalidData);
+                    use honk_outbound::proxy::NodeFailure;
+                    assert!(e.get_ref().unwrap().is::<NodeFailure>());
+                }
+                DirectOutcome::Cancelled if !bad => (),
+                _ => panic!("lost latched error: bad={bad} ack={ack}"),
+            }
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn t1b_ss_latched_err_and_tso() {
+        for reset in [false, true] {
+            let (mut cl, _, mut st, id, now) =
+                connected_with_config(|c| c.tcp_snd_buf_max = 256 << 10);
+            let (b, mut r) = queue();
+            let (a, mut obs, mut peer, _) = dial(&b).await;
+            let h = attach_flow(&mut r, id, a, now);
+            let (sibling, mut other, _peer) = sibling(&b, &mut r, &mut cl, &mut st, now).await;
+            let mut input = SALT.to_vec();
+            input.extend(wire(&SALT, 0, &[&[][..]; 2048]));
+            input.extend(wire(&SALT, 4096, &[&[7; 8192]]));
+            if !reset {
+                input.extend([0; 18]);
+            }
+            peer.write_all(&input).unwrap();
+            if reset {
+                SockRef::from(&peer)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(peer);
+            }
+            dispatch(&mut r);
+            r.service(&mut st, now).unwrap();
+            assert_eq!(expect_update(&mut obs).0.download, 0);
+            assert!(r.slots[h.index].queued);
+            assert_eq!(expect_update(&mut other).0.download, 1);
+            r.mark_ready(sibling);
+            let mut caps = honk_netstack::TxCaps::NONE;
+            caps.tso4 = true;
+            caps.csum4 = true;
+            let mut turn = r.begin_service_with_caps(caps).unwrap();
+            assert!(turn.service.caps.tso4);
+            super::TSO_LOANS.set(0);
+            while r.step(&mut st, now, &mut turn).publish() {}
+            assert_eq!(super::TSO_LOANS.get(), 1);
+            let (snap, end) = expect_update(&mut obs);
+            assert_eq!(snap.download, 8192);
+            let Some(DirectOutcome::Finished(Err(err))) = end else {
+                panic!("missing terminal error")
+            };
+            let error = err.downcast_ref::<io::Error>().unwrap();
+            let kind = if reset { ConnectionReset } else { InvalidData };
+            assert_eq!(error.kind(), kind);
+        }
+    }
+    async fn sibling(
+        b: &Arc<MemoryBudget>,
+        r: &mut DirectReactor,
+        cl: &mut Stack,
+        st: &mut Stack,
+        now: Instant,
+    ) -> (DirectHandle, DirectObserver, TcpStream) {
+        let _ = connect(cl);
+        transfer(cl, st, now);
+        let id = st.poll_accept().unwrap().id;
+        st.tcp_accept(id, AcceptOpts::default()).unwrap();
+        transfer(st, cl, now);
+        transfer(cl, st, now);
+        let (a, o, mut peer, _) = dial(b).await;
+        peer.write_all(&SALT).unwrap();
+        peer.write_all(&wire(&SALT, 0, &[b"y"])).unwrap();
+        wait_for_fd(attachment_fd(&a), libc::POLLIN);
+        let h = attach_flow(r, id, a, now);
+        dispatch(r);
+        (h, o, peer)
+    }
+}
+thread_local! {
+    pub(super) static REARMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PRESSURE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TSO_LOANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -31,7 +31,7 @@ pub(super) use chain::SsExit;
 mod datagram;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod gro;
-mod stream;
+pub(super) mod stream;
 
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
@@ -113,6 +113,7 @@ impl CipherKind {
 pub(crate) struct CipherConf {
     pub(crate) key_len: usize,
     pub(crate) salt_len: usize,
+    #[cfg(test)]
     pub(crate) nonce_len: usize,
     #[cfg(test)]
     pub(crate) tag_len: usize,
@@ -124,7 +125,8 @@ impl CipherConf {
         Ok(Self {
             key_len,
             salt_len: key_len,
-            nonce_len: 12,
+            #[cfg(test)]
+            nonce_len: aead2022::NONCE_LEN,
             #[cfg(test)]
             tag_len: aead2022::TAG_LEN,
         })
@@ -186,27 +188,16 @@ impl AeadCipher {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, aes_gcm::aead::Error> {
-        use aes_gcm::aead::Aead;
-        match self {
-            AeadCipher::Aes128Gcm(_)
-            | AeadCipher::Aes256Gcm(_)
-            | AeadCipher::ChaCha20Poly1305(_) => {
-                let mut buf = ciphertext.to_vec();
-                let n = self.open_in_place(nonce, &mut buf)?;
-                buf.truncate(n);
-                Ok(buf)
-            }
-            AeadCipher::XChaCha20Poly1305(c) => {
-                let nonce: &chacha20poly1305::XNonce =
-                    nonce.try_into().map_err(|_| aes_gcm::aead::Error)?;
-                c.decrypt(nonce, ciphertext)
-            }
-        }
+        let mut buf = ciphertext.to_vec();
+        let n = self.open_in_place(nonce, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 
     /// Encrypt `plaintext`, appending ciphertext+tag to `out` (no allocation
@@ -377,16 +368,15 @@ impl ShadowsocksHandler {
             let send_cipher = AeadCipher::new(method, &send_subkey)?;
             server.write_all(&send_salt).await?;
 
-            let mut send_nonce = vec![0u8; conf.nonce_len];
+            let mut send_nonce = [0; aead2022::NONCE_LEN];
             stream::write_all_sealed(&mut server, &send_cipher, &mut send_nonce, &header).await?;
             server.flush().await?;
 
-            let prologue = stream::LegacyPrologue {
-                conf,
-                master_key,
-                method: method.to_string(),
-            };
-            stream::SsStream::new_legacy(server, send_cipher, send_nonce, prologue)
+            let stage = stream::Stage::LegacySalt(
+                CipherKind::parse(method)?,
+                stream::fixed_key(&master_key),
+            );
+            stream::SsStream::initial(server, send_cipher, send_nonce, stage)
         };
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TargetRequestSent,
@@ -816,7 +806,7 @@ impl MultiTargetTransport for SsUdpTransport {
     }
 }
 
-/// Steady-state relay read batch (64KB = 4 chunks): batched seal/decrypt
+/// Steady-state relay read batch (64 KiB spans up to five chunks): batched seal/decrypt
 /// without the per-connection memory cost of the old 256KB draft — see
 /// stream.rs for why it is not larger.
 pub(crate) const RELAY_BATCH: usize = 64 * 1024;
@@ -859,51 +849,65 @@ fn decrypt_batch<const STAGED: bool>(
     pending_len: &mut Option<u16>,
     buf: &mut [u8],
     tag_len: usize,
+    recv_err: &mut Option<io::Error>,
 ) -> anyhow::Result<(usize, usize, usize, usize)> {
     let total = buf.len();
     let len_field = 2 + tag_len;
     let mut pos = 0;
     let (mut plain_start, mut plain_end) = (0, 0);
-    loop {
-        let len = match *pending_len {
-            Some(len) => len as usize,
-            None => {
-                if pos + len_field > total {
-                    break; // no complete length field yet
+    let result = (|| -> anyhow::Result<()> {
+        loop {
+            let len = match *pending_len {
+                Some(len) => len as usize,
+                None => {
+                    if pos + len_field > total {
+                        break; // no complete length field yet
+                    }
+                    cipher
+                        .open_in_place(nonce, &mut buf[pos..pos + len_field])
+                        .map_err(|e| anyhow::anyhow!("decrypt length failed: {:?}", e))?;
+                    increment_nonce(nonce);
+                    let len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                    *pending_len = Some(len as u16);
+                    len
                 }
-                cipher
-                    .open_in_place(nonce, &mut buf[pos..pos + len_field])
-                    .map_err(|e| anyhow::anyhow!("decrypt length failed: {:?}", e))?;
-                increment_nonce(nonce);
-                let len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-                *pending_len = Some(len as u16);
-                len
+            };
+            let chunk_end = pos + len_field + len + tag_len;
+            if chunk_end > total {
+                break; // incomplete chunk: wait for more data (len kept pending)
             }
-        };
-        let chunk_end = pos + len_field + len + tag_len;
-        if chunk_end > total {
-            break; // incomplete chunk: wait for more data (len kept pending)
-        }
-        cipher
-            .open_in_place(nonce, &mut buf[pos + len_field..chunk_end])
-            .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
-        increment_nonce(nonce);
-        *pending_len = None;
-        if len != 0 {
-            let start = pos + len_field;
-            if STAGED && plain_end == 0 {
-                plain_start = start;
-                plain_end = start;
-            } else {
-                buf.copy_within(start..start + len, plain_end);
-                #[cfg(test)]
-                if STAGED {
-                    tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+            cipher
+                .open_in_place(nonce, &mut buf[pos + len_field..chunk_end])
+                .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
+            increment_nonce(nonce);
+            *pending_len = None;
+            if len != 0 {
+                let start = pos + len_field;
+                if STAGED && plain_end == 0 {
+                    plain_start = start;
+                    plain_end = start;
+                } else {
+                    buf.copy_within(start..start + len, plain_end);
+                    #[cfg(test)]
+                    if STAGED {
+                        tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+                    }
                 }
+                plain_end += len;
             }
-            plain_end += len;
+            pos = chunk_end;
         }
-        pos = chunk_end;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if plain_end == 0 {
+            return Err(error);
+        }
+        *recv_err = Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::proxy::NodeFailure(error),
+        ));
+        pos = total;
     }
     Ok((plain_start, plain_end, pos, total - pos))
 }
