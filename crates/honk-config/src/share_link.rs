@@ -620,9 +620,9 @@ fn decode_full_base64_authority(
     uuid::Uuid::parse_str(credential).map_err(|_| invalid())?;
     if endpoint.contains(['/', '?', '#', '@', '\\'])
         || endpoint.chars().any(char::is_whitespace)
-        || !endpoint.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
-        })
+        || !endpoint
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
     {
         return Err(invalid());
     }
