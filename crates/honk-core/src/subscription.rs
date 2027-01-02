@@ -21,6 +21,7 @@ pub(crate) mod route;
 mod settings;
 pub(crate) mod store;
 pub(crate) mod supervisor;
+mod yaml_budget;
 
 pub(crate) use settings::SubscriptionSettings;
 
@@ -878,7 +879,7 @@ fn parse_sip008_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<SubscriptionFormat> {
-    let value = parse_structured_value(content)?;
+    let value = parse_structured_value(content)??;
     match &value {
         serde_yaml::Value::Sequence(_) => {
             json::emit_json_subscription(value, subscription_id, emit)
@@ -895,10 +896,17 @@ fn parse_sip008_subscription(
     }
 }
 
-fn parse_structured_value(content: &str) -> Result<serde_yaml::Value, serde_yaml::Error> {
+/// The outer error refuses the body; the inner one only says it is not JSON or YAML.
+fn parse_structured_value(
+    content: &str,
+) -> anyhow::Result<Result<serde_yaml::Value, serde_yaml::Error>> {
     let content = content.trim_start().trim_start_matches('\u{feff}');
     // YAML's quoted-scalar decoder does not accept JSON UTF-16 surrogate pairs.
-    serde_json::from_str(content).or_else(|_| serde_yaml::from_str(content))
+    if let Ok(value) = serde_json::from_str(content) {
+        return Ok(Ok(value));
+    }
+    yaml_budget::check(content)?;
+    Ok(serde_yaml::from_str(content))
 }
 
 fn parse_auto_subscription(
@@ -933,7 +941,7 @@ fn parse_structured_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: &mut impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<Option<SubscriptionFormat>> {
-    let Ok(value) = parse_structured_value(text) else {
+    let Ok(value) = parse_structured_value(text)? else {
         let first = text
             .lines()
             .map(str::trim)
@@ -1105,7 +1113,7 @@ fn parse_clash_subscription(
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
 ) -> anyhow::Result<()> {
-    let yaml = parse_structured_value(content)?;
+    let yaml = parse_structured_value(content)??;
     let proxies = yaml
         .get("proxies")
         .and_then(serde_yaml::Value::as_sequence)

@@ -10,7 +10,7 @@ fn parse_clash_subscription(
     content: &str,
     subscription_id: Option<uuid::Uuid>,
 ) -> anyhow::Result<Vec<Node>> {
-    let yaml = parse_structured_value(content)?;
+    let yaml = parse_structured_value(content)??;
     let proxies = yaml
         .get("proxies")
         .and_then(serde_yaml::Value::as_sequence)
@@ -231,6 +231,31 @@ fn simple_and_custom_detect_structured_bodies_without_fallback() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn yaml_aliases_expand_only_within_the_budget() {
+    let body = |values: usize, aliases: usize| {
+        format!(
+            "defaults: &a [{}]\nlist: [{}]\nproxies:\n  - &node {{type: socks5, server: 127.0.0.1, port: 1080, name: yaml, x: !tag [1, 2]}}\n  - {{<<: *node, type: socks5, server: 127.0.0.1, port: 1081, name: second}}\n",
+            "x,".repeat(values),
+            "*a ,".repeat(aliases),
+        )
+    };
+    for sub_type in [SubscriptionType::Simple, SubscriptionType::Clash] {
+        let subscription = Subscription {
+            sub_type,
+            ..Default::default()
+        };
+        let nodes = parse_subscription_content(&subscription, &body(100, 1000)).unwrap();
+        let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["yaml", "second"]);
+        // 1,000,000 values from about 6 KB.
+        parse_subscription_content(&subscription, &body(1000, 1000)).unwrap_err();
+    }
+    // Terminal: the URI and record importers never see the body.
+    assert!(parse_structured_value(&body(1000, 1000)).is_err());
+    assert!(parse_structured_value(&body(100, 1000)).unwrap().is_ok());
 }
 
 #[test]
