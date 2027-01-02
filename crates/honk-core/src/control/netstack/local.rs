@@ -33,6 +33,15 @@ const DROP_SYN: u8 = 16;
 const DROP_SYN_CAP: u8 = 32;
 const SYN_COMMITTED: u8 = 32;
 const RX_CLEAN_EOF: u8 = 64;
+// Binding precedes admission. Snapshot the actual backend, not the requested policy.
+const EPOLL_TUN: u8 = 128;
+pub(in crate::control) fn tun_status(physical: bool, backend: Option<honk_io::BackendKind>) -> u8 {
+    if cfg!(target_os = "linux") && !physical && backend == Some(honk_io::BackendKind::Epoll) {
+        EPOLL_TUN
+    } else {
+        0
+    }
+}
 const ESTABLISHED: u8 = 1;
 const TERMINAL: u8 = 2;
 const RETIRED: u8 = 4;
@@ -488,6 +497,10 @@ impl LocalFlow {
         self.0.flags.fetch_or(bit, Ordering::Release);
         self.0.wake_by_ref();
     }
+    #[cfg(all(test, feature = "rprx", target_os = "linux"))]
+    pub(crate) fn aborting(&self) -> bool {
+        self.0.flags.load(Ordering::Acquire) & ABORT != 0
+    }
     pub(crate) fn abort(&self) {
         self.set(ABORT);
     }
@@ -664,6 +677,9 @@ impl LocalFlow {
         counters: Option<remote::RemoteCounters>,
     ) -> io::Result<remote::RemoteEndpoint> {
         self.request(|done| Request::Remote(counters, done)).await
+    }
+    pub(crate) fn epoll_tun(&self) -> bool {
+        self.0.status.load(Ordering::Acquire) & EPOLL_TUN != 0
     }
     pub(crate) fn submit_direct(&self, attach: DirectAttach) -> io::Result<()> {
         self.queue_direct(attach, None)
@@ -1256,7 +1272,7 @@ impl PacketDriver {
             scope: Arc::downgrade(&self.scope.0),
             id: syn.id,
             flags: AtomicU8::new(0),
-            status: AtomicU8::new(0),
+            status: AtomicU8::new(tun_status(owner.physical, owner.direct.udp_backend())),
             queued: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             changed: Notify::new(),

@@ -689,20 +689,17 @@ async fn speculative_udp_rejects_a_shutdown_generation_before_dispatch() {
 
 #[test]
 fn first_registration_keeps_custom_socks5_out_of_plain_packet_relay() {
-    let mut registry = ProxyRegistry::new();
-    registry.register(ProtocolEntry::new(
-        NodeProtocol::Socks5,
-        Arc::new(DirectHandler::new()),
-    ));
-    RegisteredProtocol::install_stock(&mut registry);
-    let node = registry_test_node("socks", NodeProtocol::Socks5);
-    let generation =
-        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
-    assert!(
-        registry
-            .plain_packet_relay_node(&generation, &crate::group::OwnedTarget::node(node))
-            .is_none()
-    );
+    for kind in [NodeProtocol::Socks5, NodeProtocol::SS] {
+        let mut r = ProxyRegistry::new();
+        r.register(ProtocolEntry::new(kind, Arc::new(DirectHandler::new())));
+        RegisteredProtocol::install_stock(&mut r);
+        let n = registry_test_node("custom", kind);
+        let g = crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&n)).unwrap();
+        assert!(
+            r.plain_packet_relay_node(&g, &crate::group::OwnedTarget::node(n))
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -745,5 +742,97 @@ pub(super) async fn assert_pmtud_echo(
     assert_eq!(conn.revalidate_pmtu_for_test(), !disabled);
     if disabled {
         assert_eq!(conn.stats().sent_pmtud_probes, 0);
+    }
+}
+
+#[cfg(all(feature = "rprx", target_os = "linux"))]
+#[tokio::test]
+async fn t1a_gate_and_no_remote() {
+    use crate::group::{ExitCollapse, OwnedTarget as Target, RoutedTarget};
+    use crate::runtime::OutboundRuntimeRegistry as Gen;
+    use NodeProtocol::VLess;
+    use honk_config::group_graph::{Composed, compose};
+    use honk_config::node::VlessMultiplex as Mux;
+    let r = ProxyRegistry::default_resolver().unwrap();
+    let mut custom = ProxyRegistry::new();
+    custom.register(ProtocolEntry::new(VLess, Arc::new(DirectHandler::new())));
+    for variant in "tcp ws grpc xhttp tls vision encrypted reality h2 cool".split_whitespace() {
+        let mut n = registry_test_node("plain", NodeProtocol::VLess);
+        let v = n.vless_mut().unwrap();
+        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+        v.tls.enabled = matches!(variant, "tls" | "vision");
+        match variant {
+            "vision" => v.flow = Some("xtls-rprx-vision".into()),
+            "xhttp" => {
+                v.transport.transport = variant.into();
+                v.transport.xhttp = Some(Default::default());
+                v.tls.alpn.push("h2".into());
+            }
+            "tls" => (),
+            "reality" => v.tls.reality_public_key = Some(key.into()),
+            "encrypted" => {
+                v.encryption = Some(format!("mlkem768x25519plus.native.1rtt.100-35-35.{key}"))
+            }
+            "h2" => v.multiplex = Mux::H2 { padding: false },
+            "cool" => v.multiplex = Mux::xray(8, 0, Default::default()),
+            other => v.transport.transport = other.into(),
+        }
+        n.id = n.derive_id();
+        let g = Gen::build(std::slice::from_ref(&n)).unwrap_or_else(|e| panic!("{variant}: {e:?}"));
+        assert_eq!(g.get_ref(&n.id).unwrap().node.vless(), n.vless());
+        let mut t = Target::node(n.clone());
+        let accepts = |g: &Gen, t: &Target| r.plain_packet_relay_node(g, t).is_some();
+        assert_eq!(accepts(&g, &t), variant == "tcp", "{variant}");
+        if variant != "tcp" {
+            continue;
+        }
+        assert!(custom.plain_packet_relay_node(&g, &t).is_none());
+        assert!(!accepts(&Gen::build(&[]).unwrap(), &t));
+        t.node.vless_mut().unwrap().uuid = None;
+        assert!(!accepts(&g, &t));
+        t = Target::node(n.clone());
+        t.collapse = ExitCollapse::Member;
+        assert!(!accepts(&g, &t));
+        let exit = registry_test_node("exit", NodeProtocol::Socks5);
+        let Composed::Routed(route) = compose(n.id, &[n.id], [exit.id]) else {
+            panic!()
+        };
+        t.collapse = ExitCollapse::None;
+        t.route = Some(Box::new(RoutedTarget {
+            route,
+            hop_names: Box::default(),
+        }));
+        assert!(!accepts(&g, &t));
+        let chain = crate::test_support::chain(&[&n, &exit]);
+        let full = Gen::build(&[n.clone(), exit, chain.clone()]).unwrap();
+        assert!(!accepts(&full, &Target::node(chain)));
+        g.shutdown().await;
+        assert!(!accepts(&g, &Target::node(n)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t1b_stock_ss() {
+    use crate::{group::OwnedTarget, runtime::OutboundRuntimeRegistry as Gen};
+    let r = ProxyRegistry::default_resolver().unwrap();
+    let mut ss = registry_test_node("ss", NodeProtocol::SS);
+    let mut uot = registry_test_node("uot", NodeProtocol::VMess);
+    uot.vmess_mut().unwrap().udp_over_tcp = true;
+    uot.id = uot.derive_id();
+    for mode in ["aes-128-gcm", "2022-blake3-aes-128-gcm", "plugin"] {
+        let s = ss.shadowsocks_mut().unwrap();
+        s.password = Some("AAECAwQFBgcICQoLDA0ODw==".into());
+        s.encryption = (mode != "plugin").then(|| mode.into());
+        s.plugin = (mode == "plugin").then(|| "obfs".into());
+        ss.id = ss.derive_id();
+        let chain = crate::test_support::chain(&[&ss, &uot]);
+        let g = Gen::build(&[ss.clone(), chain.clone(), uot.clone()]).unwrap();
+        let ok = |n| {
+            r.plain_packet_relay_node(&g, &OwnedTarget::node(n))
+                .is_some()
+        };
+        assert_eq!(ok(ss.clone()), mode != "plugin");
+        assert!(!ok(chain) && !ok(uot.clone()));
     }
 }

@@ -1,4 +1,5 @@
 use std::io;
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -31,22 +32,26 @@ impl TcpPressure {
     }
 
     pub(crate) fn observe(&mut self, socket: &TcpStream) {
-        let Some(sampler) = self.sampler.as_mut() else {
-            return;
-        };
+        if let Some((sampler, now)) = self.due(Instant::now) {
+            sampler.observe(read_sample(socket, now));
+        }
+    }
+
+    fn due(&mut self, now: impl FnOnce() -> Instant) -> Option<(&mut CarrierSampler, Instant)> {
+        let sampler = self.sampler.as_mut()?;
         if !sampler.quality.is_enabled() {
             sampler.reset();
-            return;
+            return None;
         }
-        let now = Instant::now();
+        let now = now();
         if self
             .last_sample
             .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
         {
-            return;
+            return None;
         }
         self.last_sample = Some(now);
-        sampler.observe(read_sample(socket, now));
+        Some((sampler, now))
     }
 }
 
@@ -63,9 +68,9 @@ impl TcpPressure {
 /// authority: it neither owns another descriptor nor changes a poll result.
 #[derive(Debug)]
 pub(crate) struct ObservedTcp {
-    inner: TcpStream,
-    pressure: TcpPressure,
-    active: bool,
+    pub(crate) inner: TcpStream,
+    pub(crate) pressure: TcpPressure,
+    pub(crate) active: bool,
 }
 
 impl std::os::fd::AsFd for ObservedTcp {
@@ -206,7 +211,7 @@ fn unknown_sample(at: Instant) -> CarrierSample {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_sample(_socket: &TcpStream, at: Instant) -> CarrierSample {
+pub(crate) fn read_sample(_socket: &impl AsFd, at: Instant) -> CarrierSample {
     unknown_sample(at)
 }
 
@@ -216,8 +221,8 @@ pub(crate) fn established_rtt(socket: &TcpStream) -> Option<Duration> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_sample(socket: &TcpStream, at: Instant) -> CarrierSample {
-    use std::os::fd::{AsFd, AsRawFd};
+pub(crate) fn read_sample(socket: &impl AsFd, at: Instant) -> CarrierSample {
+    use std::os::fd::AsRawFd;
 
     // SAFETY: tcp_info is a C integer-only struct with a valid zero value. The
     // borrowed fd cannot outlive this synchronous call or race owner teardown.
@@ -277,3 +282,73 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(any(target_os = "linux", target_os = "android", feature = "rprx"))]
+mod mailbox {
+    use super::*;
+    use crate::transport_quality::PressureReason;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    // The producer pauses sampling while the reader owes a report. Never replace
+    // an undispatched episode, even when completion stalls across dedup windows.
+    pub struct PressureMailbox {
+        sink: Option<(Arc<TransportQuality>, bool)>,
+        origin: Instant,
+        event: AtomicU64,
+    }
+
+    impl PressureMailbox {
+        pub fn dispatch(&self) {
+            let event = self.event.swap(0, Ordering::Acquire);
+            let reason = match event & 3 {
+                1 => PressureReason::Rtt,
+                2 => PressureReason::Loss,
+                3 => PressureReason::Both,
+                _ => return,
+            };
+            let (quality, ipv6) = self.sink.as_ref().unwrap();
+            quality.report(
+                *ipv6,
+                reason,
+                self.origin + Duration::from_nanos(event >> 2),
+            );
+        }
+    }
+
+    impl TcpPressure {
+        pub(crate) fn mailbox(&self) -> PressureMailbox {
+            PressureMailbox {
+                sink: self.sampler.as_ref().map(|s| (s.quality.clone(), s.ipv6)),
+                origin: Instant::now(),
+                event: AtomicU64::new(0),
+            }
+        }
+
+        pub(crate) fn publish(
+            &mut self,
+            mailbox: &PressureMailbox,
+            at: Instant,
+            sample: impl FnOnce() -> CarrierSample,
+        ) -> bool {
+            if mailbox.event.load(Ordering::Relaxed) != 0 {
+                return false;
+            }
+            let Some((sampler, now)) = self.due(|| at) else {
+                return false;
+            };
+            let Some(reason) = sampler.detect(sample()) else {
+                return false;
+            };
+            let ns = now.saturating_duration_since(mailbox.origin).as_nanos() as u64;
+            mailbox
+                .event
+                .store((ns << 2) | (reason as u64 + 1), Ordering::Release);
+            true
+        }
+    }
+}
+#[cfg(any(target_os = "linux", target_os = "android", feature = "rprx"))]
+pub use mailbox::PressureMailbox;

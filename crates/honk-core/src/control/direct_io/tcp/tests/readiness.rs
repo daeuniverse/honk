@@ -31,7 +31,7 @@ fn constrained_socket(
         .set_recv_buffer_size(FULL_CREDIT.len())
         .unwrap();
     let pair = attach_to(&listener, budget, false);
-    socket2::SockRef::from(&pair.0.socket)
+    socket2::SockRef::from(&*pair.0.socket)
         .set_send_buffer_size(FULL_CREDIT.len())
         .unwrap();
     pair
@@ -697,7 +697,7 @@ async fn worker_download_quota_keeps_the_unread_suffix_runnable() {
     let (a, _observer, mut peer, counts) = attach(&budget);
     // Preload one byte beyond the turn, with no subsequent edge to rely on.
     let mut bytes = vec![0x51; (256 << 10) + 1];
-    socket2::SockRef::from(&a.socket)
+    socket2::SockRef::from(&*a.socket)
         .set_recv_buffer_size(1 << 20)
         .unwrap();
     peer.write_all(&bytes).unwrap();
