@@ -31,7 +31,7 @@ use honk_config::node::{
 
 pub(crate) mod bridge;
 mod record;
-pub use bridge::TlsStream;
+pub use bridge::{TlsStep, TlsStream};
 pub use record::RecordReader;
 
 // BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
@@ -69,9 +69,9 @@ type RelayWrite<S> =
 /// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
-    inner: S,
-    pending_error: Option<io::Error>,
-    write: Option<RelayWrite<S>>,
+    pub(crate) inner: S,
+    pub(crate) pending_error: Option<io::Error>,
+    pub(crate) write: Option<RelayWrite<S>>,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
@@ -678,7 +678,9 @@ pub(crate) async fn discover_ech(
 /// override it for verification, leaving that copy resident. Replacing the
 /// store itself frees the copy and shares the process-wide one.
 fn base_builder(skip_cert_verify: bool) -> anyhow::Result<boring::ssl::SslConnectorBuilder> {
+    use boring::ssl::SslMode;
     let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER | SslMode::ENABLE_PARTIAL_WRITE);
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_cert_store(root_store()?);
@@ -892,7 +894,7 @@ pub fn build_http_probe_connector(skip_cert_verify: bool) -> anyhow::Result<TlsC
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod pin_tests;
