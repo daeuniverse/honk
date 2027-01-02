@@ -4,7 +4,7 @@ use honk_config::{
     node::{Group, Node},
     subscription::Subscription,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -254,28 +254,49 @@ pub(crate) fn validate_subscription_ids(subscriptions: &[Subscription]) -> anyho
     Ok(())
 }
 
+/// Drops nodes matching `filter_node` whose name duplicates a group, returning
+/// the exact dropped count and deduplicated group names (bounded by `groups`).
+pub(crate) fn filter_nodes_named_like_groups<'a>(
+    groups: &'a [Group],
+    nodes: &mut Vec<Node>,
+    mut filter_node: impl FnMut(&Node) -> bool,
+) -> (usize, Vec<&'a str>) {
+    if groups.is_empty() || nodes.is_empty() {
+        return (0, Vec::new());
+    }
+    let group_names: HashSet<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+    let mut dropped_count = 0usize;
+    let mut dropped_groups = BTreeSet::new();
+    nodes.retain(|node| {
+        if filter_node(node)
+            && let Some(&group_name) = group_names.get(node.name.as_str())
+        {
+            dropped_count += 1;
+            dropped_groups.insert(group_name);
+            return false;
+        }
+        true
+    });
+    (dropped_count, dropped_groups.into_iter().collect())
+}
+
 /// Drops the nodes named like a group, which validation refuses together with
-/// the rest of the publication.
+/// the rest of the publication. Returns the number of dropped nodes.
 pub(crate) fn drop_nodes_named_like_groups(
     groups: &[Group],
     subscription: &str,
     nodes: &mut Vec<Node>,
-) {
-    let mut dropped = Vec::new();
-    nodes.retain(|node| {
-        let clash = groups.iter().any(|group| group.name == node.name);
-        if clash {
-            dropped.push(node.name.clone());
-        }
-        !clash
-    });
-    if !dropped.is_empty() {
+) -> usize {
+    let (dropped_count, dropped_groups) = filter_nodes_named_like_groups(groups, nodes, |_| true);
+    if dropped_count > 0 {
         warn!(
             subscription,
-            nodes = %dropped.join(", "),
+            count = dropped_count,
+            groups = %dropped_groups.join(", "),
             "Subscription nodes have the name of a group; dropped"
         );
     }
+    dropped_count
 }
 
 /// Drops the nodes whose IDs another provider already published, so an

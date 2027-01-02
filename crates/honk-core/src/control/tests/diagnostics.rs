@@ -624,6 +624,41 @@ async fn c14_empty_refresh_has_no_body_snapshot() {
     assert_eq!(cp.published.load().config.as_ref(), &config);
 }
 
+#[tokio::test]
+async fn refresh_all_group_name_collisions_keeps_nodes_and_updates_diagnostics() {
+    let (mut config, buckets) = provider_config();
+    config.groups.push(honk_config::node::Group {
+        name: "Proxy".into(),
+        ..Default::default()
+    });
+    let provider = config.subscriptions[0].clone();
+    let cp = fixture(config.clone(), buckets).await;
+    let before = snapshot(&cp).await;
+    let colliding = canonical_socks5("Proxy", "127.0.0.1", 1099, Some(provider.id));
+    assert!(
+        refresh(
+            &cp,
+            &provider,
+            vec![colliding],
+            warning("replacement", 7),
+            false
+        )
+        .await
+        .unwrap()
+    );
+    let after = snapshot(&cp).await;
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(cp.published.load().config.as_ref(), &config);
+    assert_eq!(
+        after
+            .diagnostics
+            .iter()
+            .map(|row| row.code)
+            .collect::<Vec<_>>(),
+        ["static", "replacement", "second"]
+    );
+}
+
 #[cfg(feature = "clash-api")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c14_get_waits_for_a_consistent_reload_commit() {

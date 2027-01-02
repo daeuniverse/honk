@@ -261,25 +261,27 @@ fn capture_inner(
                 notice.related_indices.clear();
                 diagnostics.push(notice);
             }
-            let mut nodes = nodes.map_err(|_| {
+            config.nodes.extend(nodes.map_err(|_| {
                 error(
                     declared,
                     "subscription",
                     "invalid-offline-dependency",
                     "cached subscription contains no usable configuration",
                 )
-            })?;
-            crate::subscription::drop_nodes_named_like_groups(
-                &config.groups,
-                &subscription.name,
-                &mut nodes,
-            );
-            config.nodes.extend(nodes);
+            })?);
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
     let retained =
         crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
+    crate::subscription::supervisor::filter_nodes_named_like_groups(
+        &config.groups,
+        &mut config.nodes,
+        |node| {
+            node.subscription_id
+                .is_some_and(|id| !retained.contains(&id))
+        },
+    );
     drop_repeated_cached_nodes(&retained, &mut config.nodes);
     let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 

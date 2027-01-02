@@ -184,6 +184,8 @@ If a restored or first-fetched body contains a node ID already used by an inline
 
 The native API provider reports `last_error.code` as `publication_rejected` and `last_error.details.diagnostic_code` as `duplicate-node-id`. A restored body rejected this way still counts as restored: it skips the first-fetch wait. Background refresh still runs and repeats the check.
 
+A subscription node with the same name as a configured group is dropped with a warning reporting the dropped count and deduplicated group names, and its remaining nodes are published. If group-name collisions drop every node of a cached body at startup, that body does not count as restored: startup still waits for a direct first fetch and standby activation still fetches on resume. On a startup fetch or runtime refresh, an all-dropped body keeps any existing nodes for that subscription instead of clearing them, and runtime refresh still updates that provider's diagnostics. Offline validation silently drops only unretained cached nodes named like a group before deduplicating repeated endpoints across cached subscriptions; retained active subscription nodes stay intact, so a new group still cannot take the name of a node in use.
+
 On SIGHUP, subscriptions with the same fetch identity (URL + configured `ua` + headers) retain their runtime ID. The reload carries active nodes belonging to still-enabled subscriptions, commits the rebuilt configuration, and then starts an immediate background refresh. It does not read stored bodies, even when no nodes survive for a subscription. Stored-body recovery runs only at startup.
 
 Failure handling preserves a usable runtime rather than clearing it:
