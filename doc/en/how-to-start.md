@@ -666,12 +666,12 @@ sudo bpftool map show
 sudo journalctl -u honk-core --since '5 minutes ago'
 ```
 
-If you built `honk-tool` from source, run its read-only diagnosis, which checks the TC datapath's `daens`, `dae0` and pinned maps:
+If you built `honk-tool` from source, run its read-only diagnosis, which checks the TC datapath's `daens`, `dae0` and pinned maps. `--api ''` skips the Clash API check; if you enabled that API, pass its address and `--secret` instead:
 
 ```shell
 cargo build --release -p honk-tool
 sudo ./target/release/honk-tool diagnose \
-  --api http://127.0.0.1:9090 --pin-root /sys/fs/bpf
+  --api '' --pin-root /sys/fs/bpf
 ```
 
 Use a real client to exercise direct and proxied TCP, UDP, and DNS traffic, plus IPv4/IPv6 where required. The presence of `dae0` or a reachable API is not an end-to-end traffic check.

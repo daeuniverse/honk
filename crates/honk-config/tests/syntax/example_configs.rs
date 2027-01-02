@@ -69,14 +69,7 @@ fn test_config_dae_parses() {
     assert!(flat.fallback.is_some());
 
     // Experimental sections parsed from dae syntax.
-    let controller = config
-        .experimental
-        .clash_api
-        .external_controller
-        .parse::<std::net::SocketAddr>()
-        .expect("config.dae controller must be a numeric socket address");
-    assert!(controller.ip().is_loopback());
-    assert_eq!(config.experimental.clash_api.external_ui, "zashboard");
+    assert_eq!(config.experimental.clash_api.external_controller, "");
     assert_eq!(config.experimental.cache_file.enabled, Some(true));
 }
 
@@ -122,7 +115,7 @@ fn test_example_dae_parses() {
     assert_eq!(config.routing.rules.len(), 6);
     assert_eq!(config.routing.default_outbound, "auto");
 
-    // Tier 2 DNS pipeline; clash API on localhost; cache file enabled in sample.
+    // Tier 2 DNS pipeline; clash API off; cache file enabled in sample.
     assert_eq!(config.dns.upstream.len(), 3);
     assert!(config.dns.cache.policy.is_some());
     assert_eq!(config.dns.resolver.as_ref().map(|r| r.0.len()), Some(2));
@@ -134,11 +127,7 @@ fn test_example_dae_parses() {
         .expect("example.dae must use Tier 2 flat DNS routing");
     assert_eq!(flat.rules.len(), 4);
     assert!(flat.fallback.is_some());
-    assert_eq!(
-        config.experimental.clash_api.external_controller,
-        "127.0.0.1:9090"
-    );
-    assert_eq!(config.experimental.clash_api.external_ui, "zashboard");
+    assert_eq!(config.experimental.clash_api.external_controller, "");
     assert_eq!(config.experimental.cache_file.enabled, Some(true));
     assert_eq!(
         config.experimental.cache_file.legacy_cache_file(),

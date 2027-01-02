@@ -1646,7 +1646,7 @@ API 自身不提供 TLS。請把它繫結到 localhost，或在前方放一個 T
 
 Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Origin 檢查。
 
-隨附的 `config.dae` 繫結的是 `127.0.0.1:9090`。如果控制器位址不是 loopback、`secret` 又為空，啟動會發出一條 warning，但仍然允許監聽；這時不管有沒有設防火牆，通配位址與已分配的介面位址都適用。
+隨附的 `config.dae` 預設不啟用 Clash API。如果控制器位址不是 loopback、`secret` 又為空，啟動會發出一條 warning，但仍然允許監聽；這時不管有沒有設防火牆，通配位址與已分配的介面位址都適用。
 
 ## endpoint 表
 

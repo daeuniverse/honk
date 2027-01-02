@@ -158,7 +158,7 @@ clash-ci:
 
 # ── Run ──────────────────────────────────────────────────
 
-# Run honk-core with eBPF (clash API comes from config.dae experimental section)
+# Run honk-core with eBPF
 run-debug:
     cargo build --release -p honk-core --features "ebpf"
     @pkill honk-core 2>/dev/null || true
@@ -174,7 +174,7 @@ run-debug:
 run-dae:
     cargo run --release -p honk-core --features ebpf -- --config config.dae --mock-ebpf
 
-# ── Debug (clash API on :9090) ─────────────────────────────
+# ── Debug (clash API on :9090; enable clash_api in config.dae first; no secret is sent) ──
 
 # Query clash API version/status
 debug-status:

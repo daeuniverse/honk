@@ -1739,7 +1739,7 @@ The API has no TLS. Bind it to localhost or place a TLS reverse proxy in front o
 
 The Clash listener allows any CORS origin and has none of the native API's Host or Origin checks.
 
-The shipped `config.dae` binds to `127.0.0.1:9090`. A non-loopback controller with an empty `secret` emits a startup warning but is still allowed. The warning and the allowance cover wildcard and assigned addresses, regardless of firewall configuration.
+The shipped `config.dae` leaves the Clash API off. A non-loopback controller with an empty `secret` emits a startup warning but is still allowed. The warning and the allowance cover wildcard and assigned addresses, regardless of firewall configuration.
 
 ## Endpoint map
 

@@ -158,12 +158,6 @@ routing {
 
 # --- 7. 控制台 API 与状态持久化（<data_dir>/state/honk.db，参考 doc/zh/reference/experimental.md） ---
 experimental {
-    clash_api {
-        external_controller: '127.0.0.1:9090'
-        external_ui: 'zashboard'
-        secret: ''
-        default_mode: 'Rule'
-    }
     cache_file {
         enabled: true
         store_dns: false
@@ -178,5 +172,15 @@ experimental {
 #         password_auth: true
 #         config_write: true
 #         ui: 'embedded'
+#     }
+# }
+
+# 可选 Clash API，供 Clash 面板使用（默认关闭；请把 secret 换成一长串随机字符）：
+# experimental {
+#     clash_api {
+#         external_controller: '127.0.0.1:9090'
+#         external_ui: 'zashboard'
+#         secret: '<一长串随机字符>'
+#         default_mode: 'Rule'
 #     }
 # }
