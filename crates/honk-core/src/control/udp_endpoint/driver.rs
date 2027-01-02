@@ -11,6 +11,10 @@ use reply::{is_local_reply_error, receive_loop};
 #[cfg(packet_datapath)]
 mod direct_flow;
 #[cfg(packet_datapath)]
+mod local_view;
+#[cfg(packet_datapath)]
+pub(super) mod proxy_source;
+#[cfg(packet_datapath)]
 pub(super) use direct_flow::DirectUdpFlow;
 
 /// How long the endpoint driver waits for proxy data before giving up.
@@ -580,11 +584,6 @@ impl UdpEndpointPool {
                 task: None,
             };
         }
-        #[cfg(packet_datapath)]
-        let direct = match &endpoint.transport {
-            EndpointTransport::Direct(socket) => Some(Arc::clone(socket)),
-            _ => None,
-        };
         let launch = DriverLaunch {
             pool: Arc::clone(&pool),
             key,
@@ -607,26 +606,24 @@ impl UdpEndpointPool {
                 health_family: endpoint.health_family,
             },
         };
-        #[cfg(packet_datapath)]
-        let spawned = match direct {
-            Some(socket) => socket.launch(launch).map(|()| None),
-            None => drivers
+        let spawned = match &endpoint.transport {
+            #[cfg(packet_datapath)]
+            EndpointTransport::Direct(socket) => socket.launch(launch).map(|()| None),
+            #[cfg(packet_datapath)]
+            EndpointTransport::Source(view) if let Some(inbox) = view.owner.inbox() => {
+                inbox.push(launch).map(|()| None)
+            }
+            _ => drivers
                 .spawn_with(|| launch.run(), budget::SLOT_BYTES)
                 .map(Some),
         };
-        #[cfg(not(packet_datapath))]
-        let spawned = drivers
-            .spawn_with(|| launch.run(), budget::SLOT_BYTES)
-            .map(Some);
         let (task, admission_error) = match spawned {
             Ok(task) => (task, None),
-            Err(_) => (
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => (
                 None,
-                Some(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    honk_outbound::proxy::PacketRejection::Capacity,
-                )),
+                Some(io::Error::new(e.kind(), PacketRejection::Capacity)),
             ),
+            Err(_) => (None, None),
         };
         drop(drivers);
         if task.is_some() {
@@ -988,12 +985,12 @@ impl UdpEndpoint {
     }
 }
 
-pub(super) struct ViewTx<'a> {
+pub(super) struct ViewTx<'a, T = std::pin::Pin<&'a mut tokio::time::Sleep>> {
     pub(super) endpoint: &'a UdpEndpoint,
     pub(super) stats: &'a StatsManager,
     pub(super) tracker: &'a OutboundTracker,
     pub(super) bare_idle: Option<ReplyIdle>,
-    pub(super) timer: std::pin::Pin<&'a mut tokio::time::Sleep>,
+    pub(super) timer: T,
 }
 
 pub(super) enum Prefix<'a> {
@@ -1037,7 +1034,8 @@ impl ViewTx<'_> {
             sent,
         )
     }
-
+}
+impl<T> ViewTx<'_, T> {
     pub(super) fn settle(
         &self,
         mut prefix: Prefix<'_>,

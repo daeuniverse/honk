@@ -5,8 +5,7 @@ use honk_io::udp::{BackendKind, Buffer, MAX_RECEIVE};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
-use std::task::Poll;
-use tokio::net::UdpSocket;
+use wire::UdpSocket;
 
 #[derive(Default)]
 pub(super) struct Receiver {
@@ -107,35 +106,36 @@ impl Receiver {
         mut slots: PacketSlots<'a>,
     ) -> RecvUdpFuture<'a> {
         let queue = self.queue.get().unwrap().as_ref().unwrap();
-        RecvUdpFuture::new(std::future::poll_fn(move |cx| {
+        RecvUdpFuture::new(async move {
             let width = slots.len().min(MAX_RECEIVE);
             if width == 0 {
-                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+                return Err(io::ErrorKind::InvalidInput.into());
             }
             loop {
-                let mut guard = UnfundedSlabsGuard(queue.lock());
-                let q = &mut *guard.0;
-                let mut full = false;
-                if q.ready.is_empty() {
-                    let records = width.min(MAX_RECEIVE / 2 - 1);
-                    let n = std::task::ready!(wire::poll_readable(
-                        &transport.socket,
-                        cx,
-                        &|_| Ok(()),
-                        || {
-                            // At the largest tier, leave a slab's worth of headroom for
-                            // the compact reply burst. A GRO record may fill many slots.
-                            if q.slabs.len() < records {
-                                q.slabs
-                                    .resize_with(records, || Buffer::new(UDP_PACKET_BUFFER_SIZE));
-                            }
-                            BackendKind::Epoll.receive(&transport.socket, &mut q.slabs[..records])
-                        }
-                    ))?;
-                    full = n == records;
+                // Leave headroom for the compact reply burst. Never lock across readiness.
+                let records = width.min(MAX_RECEIVE / 2 - 1);
+                let socket = &transport.socket;
+                let read = || {
+                    let mut guard = UnfundedSlabsGuard(queue.lock());
+                    let q = &mut *guard.0;
+                    if !q.ready.is_empty() {
+                        return Ok::<_, io::Error>(((guard, false), false));
+                    }
+                    if q.slabs.len() < records {
+                        q.slabs
+                            .resize_with(records, || Buffer::new(UDP_PACKET_BUFFER_SIZE));
+                    }
+                    let n = BackendKind::Epoll.receive(socket, &mut q.slabs[..records])?;
                     q.ready = 0..n;
-                }
-                let mut decode = transport.decoder();
+                    Ok(((guard, n == records), records > 1 && n < records))
+                };
+                let (mut guard, full) = if self.pending() {
+                    (UnfundedSlabsGuard(queue.lock()), false)
+                } else {
+                    wire::readable!(socket, |_| Ok(()), read)
+                };
+                let q = &mut *guard.0;
+                let mut decode = transport.codec.decoder();
                 let mut filled = 0;
                 while !q.ready.is_empty() {
                     let i = q.ready.start;
@@ -160,7 +160,7 @@ impl Receiver {
                     match &mut slots {
                         PacketSlots::One(_) => {
                             if packet.is_some() {
-                                return Poll::Ready(Ok((1, packet)));
+                                return Ok((1, packet));
                             }
                         }
                         PacketSlots::Batch(slots) => {
@@ -174,10 +174,10 @@ impl Receiver {
                 }
                 if filled != 0 {
                     self.record_batch(full || filled == width);
-                    return Poll::Ready(Ok((filled, None)));
+                    return Ok((filled, None));
                 }
             }
-        }))
+        })
     }
 }
 
@@ -191,7 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_shrink_receive_releases_unfunded_gro_slabs() {
-        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = remote.local_addr().unwrap();
         let node = crate::test_support::node(
             "ss",
@@ -208,7 +208,7 @@ mod tests {
             ShadowsocksHandler::udp_transport(&node, target, None, Duration::from_secs(2))
                 .await
                 .unwrap();
-        let client_addr = transport.socket.local_addr().unwrap();
+        let client_addr = transport.socket.get_ref().local_addr().unwrap();
 
         let budget = MemoryBudget::new(1 << 20);
         let credit = Arc::new(honk_quota::reserve_with_cap(&budget, None, 3 * 65_536).unwrap());

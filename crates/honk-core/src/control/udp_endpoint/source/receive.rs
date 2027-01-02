@@ -41,23 +41,17 @@ pub(super) async fn deliver(
         };
         rest = tail;
         if let Some(peer) = decoded(slot) {
-            *target = match pool.classify_source_reply(owner, peer) {
-                Flow(endpoint) => {
-                    owner.valid_rx.store(true, Ordering::Release);
-                    endpoint.reply_received();
-                    rest = &tail[tail.iter().take_while(|s| decoded(s) == Some(peer)).count()..];
-                    Flow(Arc::downgrade(&endpoint))
-                }
-                Foreign => Foreign,
-                Drop => Drop,
-            };
+            *target = pool.reply_id(owner, peer, u64::MAX, Arc::downgrade);
+            if matches!(target, Flow(_)) {
+                rest = &tail[tail.iter().take_while(|s| decoded(s) == Some(peer)).count()..];
+            }
         }
         *remaining = rest.len();
     }
     let staged = burst.retain_current(pool, owner);
     if staged {
         let (used, room) = burst.extend(client, slots);
-        if room && burst_candidate && owner.transport.continue_receive_burst() {
+        if room && burst_candidate && owner.tokio().continue_receive_burst() {
             return Ok(());
         }
         flush(pool, pipe, burst).await;
@@ -103,7 +97,7 @@ pub(super) async fn deliver(
                     && run.len() == n
                     && pipe.pending_endpoint().is_none()
                     && owner.scope.reply.source(peer).is_ipv4() == client.is_ipv4()
-                    && owner.transport.continue_receive_burst()
+                    && owner.tokio().continue_receive_burst()
                     && burst.start(pool, socket, client, peer, run, || endpoint.clone())
                 {
                     return Ok(());

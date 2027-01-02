@@ -1,4 +1,13 @@
+#[cfg(packet_datapath)]
+use super::super::driver::proxy_source::LocalProxySource;
 use super::*;
+use honk_outbound::proxy::PacketRejection;
+
+pub(in crate::control) enum SourceCarrier<T> {
+    Tokio(T),
+    #[cfg(packet_datapath)]
+    Native(Box<honk_outbound::proxy::NativeUdpSource>),
+}
 
 #[allow(
     clippy::large_enum_variant,
@@ -8,7 +17,7 @@ pub(in crate::control) enum SourcePreparation {
     Reused(SourceAttachment),
     Fresh {
         scope: SourceScope,
-        prepared: PreparedUdpTransport<dyn MultiTargetTransport>,
+        prepared: SourceCarrier<PreparedUdpTransport<dyn MultiTargetTransport>>,
         source_permit: OwnedSemaphorePermit,
         packet_source: Option<SourceWork>,
         runtime: Arc<NodeRuntime>,
@@ -51,7 +60,7 @@ impl SourcePreparation {
                     attachment.owner.observe_reuse();
                     Ok(attachment)
                 } else {
-                    Err(honk_outbound::proxy::PacketRejection::Cancelled.into())
+                    Err(PacketRejection::Cancelled.into())
                 }
             }
             Self::Fresh {
@@ -83,7 +92,7 @@ impl SourcePreparation {
                     if pool.terminal.load(Ordering::Acquire)
                         || !packet_binding_active(packet_source.as_ref())
                     {
-                        return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                        return Err(PacketRejection::Cancelled.into());
                     }
                     let changed = pool.source_changed.notified();
                     if let Some(owner) = pool
@@ -99,7 +108,11 @@ impl SourcePreparation {
                     }
 
                     if let Some(prepared) = prepared.take() {
-                        transport = Some(prepared.commit().await?);
+                        transport = Some(match prepared {
+                            SourceCarrier::Tokio(t) => SourceCarrier::Tokio(t.commit().await?),
+                            #[cfg(packet_datapath)]
+                            SourceCarrier::Native(n) => SourceCarrier::Native(n),
+                        });
                     }
 
                     {
@@ -110,11 +123,11 @@ impl SourcePreparation {
                             }
                         }
                         if tasks.closed || pool.terminal.load(Ordering::Acquire) {
-                            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                            return Err(PacketRejection::Cancelled.into());
                         }
                         let entry = pool.sources.entry(scope.clone());
                         if !packet_binding_active(packet_source.as_ref()) {
-                            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                            return Err(PacketRejection::Cancelled.into());
                         }
                         match entry {
                             dashmap::mapref::entry::Entry::Occupied(entry) => {
@@ -126,10 +139,32 @@ impl SourcePreparation {
                                 }
                             }
                             dashmap::mapref::entry::Entry::Vacant(entry) => {
+                                #[cfg(packet_datapath)]
+                                let mut local = None;
+                                let carrier = match transport.unwrap() {
+                                    SourceCarrier::Tokio(t) => SourceTransport::Tokio(t),
+                                    #[cfg(packet_datapath)]
+                                    SourceCarrier::Native(n) => {
+                                        n.check_handoff()?;
+                                        let peer = n.socket().peer_addr()?;
+                                        let queue = packet_source
+                                            .as_ref()
+                                            .and_then(|p| p.tun_udp_queue(scope.client));
+                                        if let Some((watch, start)) = queue
+                                            .and_then(|q| q.register_source(&n, pool, &mut tasks))
+                                        {
+                                            let inbox = Inbox::new(watch.waker(), peer);
+                                            local = Some((n, watch, start));
+                                            SourceTransport::Native(inbox)
+                                        } else {
+                                            SourceTransport::Tokio(n.into_transport()?)
+                                        }
+                                    }
+                                };
                                 let owner = SourceOwner::new(
                                     pool.next_source_owner.fetch_add(1, Ordering::Relaxed),
                                     scope.clone(),
-                                    transport.expect("prepared source transport"),
+                                    carrier,
                                     runtime,
                                     pool,
                                     alive_set,
@@ -140,15 +175,19 @@ impl SourcePreparation {
                                     packet_source,
                                     evidence,
                                 )?;
-                                let receiver =
-                                    run_source_receiver(Arc::clone(pool), Arc::clone(&owner));
-                                drop(
-                                    tasks
+                                #[cfg(packet_datapath)]
+                                if let Some(registered) = local {
+                                    LocalProxySource::launch(registered, pool, &owner)?;
+                                    if owner.native_peer() {
+                                        pool.native_peers.fetch_add(1, Ordering::Release);
+                                    }
+                                }
+                                if owner.transport.tokio().is_some() {
+                                    let receiver = run_source_receiver(pool.clone(), owner.clone());
+                                    let _task = tasks
                                         .spawn(receiver, super::super::budget::SLOT_BYTES)
-                                        .map_err(|_| {
-                                            honk_outbound::proxy::PacketRejection::Capacity
-                                        })?,
-                                );
+                                        .map_err(|_| PacketRejection::Capacity)?;
+                                }
                                 entry.insert(Arc::clone(&owner));
                                 drop(tasks);
                                 pool.foreign_replies.janitor_work.notify_one();

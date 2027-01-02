@@ -15,17 +15,9 @@ async fn ready_and_pending_sends_keep_one_absolute_deadline() {
                 .unwrap(),
             result
         );
-        assert_eq!(
-            timer.deadline(),
-            sentinel,
-            "ready send touched the deadline"
-        );
+        assert_eq!(timer.deadline(), sentinel);
     }
-    assert_eq!(
-        SEND_TIMER_ARMS.get() - before,
-        0,
-        "ready sends armed the timer"
-    );
+    assert_eq!(SEND_TIMER_ARMS.get() - before, 0);
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
         let mut operation = std::pin::pin!(send_before_deadline(rx, timer.as_mut(), deadline));
@@ -34,11 +26,7 @@ async fn ready_and_pending_sends_keep_one_absolute_deadline() {
         assert!(futures::poll!(&mut operation).is_pending());
         advance(Duration::from_millis(8)).await;
         tx.send(42).unwrap();
-        assert_eq!(
-            operation.await.unwrap().unwrap(),
-            42,
-            "send wins simultaneous expiry"
-        );
+        assert_eq!(operation.await.unwrap().unwrap(), 42);
     }
     assert_eq!(SEND_TIMER_ARMS.get() - before, 1);
     assert_eq!(timer.deadline(), deadline);
@@ -97,38 +85,5 @@ async fn first_ack_counts_only_transport_failures() {
             kind
         );
         assert_eq!(tracker.snapshot().errors, errors, "{error}");
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "embedded"))]
-impl DriverLaunch {
-    // Keep the production cleanup guard, but let the test control the follower's Waker.
-    pub(in crate::control::udp_endpoint) fn run_for_test(
-        mut lease: UdpInitLease,
-        context: UdpDriverContext,
-        first_ack_tx: oneshot::Sender<io::Result<()>>,
-    ) -> impl Future<Output = ()> + Send {
-        let (start, start_rx) = oneshot::channel();
-        let initial = UdpDriverStart {
-            first: lease.take_first().unwrap(),
-            followers: vec![],
-        };
-        assert!(start.send(initial).is_ok());
-        Self {
-            pool: context.pool.clone(),
-            key: EndpointKey::new(
-                lease.scope(),
-                lease.client_addr(),
-                lease.original_dst(),
-                lease.packet_lineage(),
-            ),
-            generation: lease.generation(),
-            decision_token: lease.decision_token(),
-            ready_tx: oneshot::channel().0,
-            start_rx,
-            first_ack_tx,
-            context,
-        }
-        .run()
     }
 }

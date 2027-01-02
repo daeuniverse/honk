@@ -700,7 +700,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
             .unwrap();
         let SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared,
+            prepared: source::SourceCarrier::Tokio(prepared),
             source_permit,
             packet_source,
             runtime: prepared_runtime,
@@ -716,7 +716,9 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let transport = prepared.commit().await.unwrap();
         let attachment_a = SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared: honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
+            prepared: source::SourceCarrier::Tokio(
+                honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
+            ),
             source_permit,
             packet_source,
             runtime: prepared_runtime,

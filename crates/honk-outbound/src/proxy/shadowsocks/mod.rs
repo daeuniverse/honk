@@ -44,7 +44,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -511,6 +510,16 @@ impl ShadowsocksHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<SsUdpTransport> {
+        let ((socket, _), codec) =
+            Self::connect_udp(node, target, target_domain, connect_timeout).await?;
+        codec.transport(socket).map_err(Into::into)
+    }
+    pub(super) async fn connect_udp(
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: std::time::Duration,
+    ) -> anyhow::Result<(wire::Bound, SsUdpCodec)> {
         let socks = addr::encode_address(target, target_domain)?;
         let crypto = SsUdpCrypto::new(node)?;
 
@@ -534,7 +543,7 @@ impl ShadowsocksHandler {
         let (outbound, server_addr) = 'connect: {
             for ip in ips {
                 let addr = SocketAddr::new(ip, node.port);
-                let sock = match crate::util::udp_bind_tokio_for_peer(addr, epoch).await {
+                let sock = match wire::bind(addr, epoch).await {
                     Ok(sock) => sock,
                     Err(e) if crate::fault::is_local_refusal(&e) => return Err(e.into()),
                     Err(e) => {
@@ -542,7 +551,7 @@ impl ShadowsocksHandler {
                         continue;
                     }
                 };
-                match sock.connect(addr).await {
+                match sock.0.connect(addr) {
                     Ok(()) => {
                         epoch.check()?;
                         if let Some(s) = selection {
@@ -568,20 +577,19 @@ impl ShadowsocksHandler {
             "Shadowsocks UDP: session to {} for target {}",
             server_addr, target
         );
-        Ok(SsUdpTransport {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            gro: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            gso_refused: Default::default(),
-            socket: outbound,
-            crypto,
-            recv_buf: Default::default(),
-            socks,
-            target,
-            target_domain: target_domain.map(Box::from),
-            reply_ports: Default::default(),
-            server_addr,
-        })
+        Ok((
+            outbound,
+            SsUdpCodec {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                gso_refused: Default::default(),
+                crypto,
+                socks,
+                target,
+                target_domain: target_domain.map(Box::from),
+                reply_ports: Default::default(),
+                server_addr,
+            },
+        ))
     }
 }
 
@@ -594,11 +602,15 @@ impl ShadowsocksHandler {
 pub(super) struct SsUdpTransport {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
+    socket: wire::UdpSocket,
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
+    codec: SsUdpCodec,
+}
+
+pub(super) struct SsUdpCodec {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_refused: std::sync::atomic::AtomicBool,
-    socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
-    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Pre-encoded address of the default `target`.
     socks: Vec<u8>,
     target: SocketAddr,
@@ -610,50 +622,12 @@ pub(super) struct SsUdpTransport {
 impl fmt::Debug for SsUdpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SsUdpTransport")
-            .field("target", &self.target)
+            .field("target", &self.codec.target)
             .finish()
     }
 }
 
-/// Longest SOCKS address: ATYP, length, 255-byte domain, port.
-const MAX_SOCKS_ADDR_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
-
-/// Encode `target` (or its dialed `domain`) into `out`, returning the length.
-fn encode_socks_addr(
-    target: SocketAddr,
-    domain: Option<&str>,
-    out: &mut [u8; MAX_SOCKS_ADDR_LEN],
-) -> std::io::Result<usize> {
-    let port = target.port().to_be_bytes();
-    let len = match (domain, target) {
-        (Some(domain), _) => {
-            if domain.is_empty() || domain.len() > u8::MAX as usize {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "proxy target domain must contain 1..=255 bytes",
-                ));
-            }
-            out[0] = addr::ATYP_DOMAIN;
-            out[1] = domain.len() as u8;
-            out[2..2 + domain.len()].copy_from_slice(domain.as_bytes());
-            out[2 + domain.len()..4 + domain.len()].copy_from_slice(&port);
-            4 + domain.len()
-        }
-        (None, SocketAddr::V4(v4)) => {
-            out[0] = addr::ATYP_IPV4;
-            out[1..5].copy_from_slice(&v4.ip().octets());
-            out[5..7].copy_from_slice(&port);
-            7
-        }
-        (None, SocketAddr::V6(v6)) => {
-            out[0] = addr::ATYP_IPV6;
-            out[1..17].copy_from_slice(&v6.ip().octets());
-            out[17..19].copy_from_slice(&port);
-            19
-        }
-    };
-    Ok(len)
-}
+use addr::{MAX_SOCKS_ADDR_LEN, encode_socks_addr};
 
 impl SsUdpCrypto {
     fn new(node: &Node) -> anyhow::Result<Self> {
@@ -718,8 +692,22 @@ impl SsUdpCrypto {
     }
 }
 
-impl SsUdpTransport {
-    fn decoder(
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn padding_len(port: u16, n: usize) -> usize {
+    Ss2022UdpSession::padding_len(port, n)
+}
+
+impl SsUdpCodec {
+    pub(super) fn transport(self, socket: std::net::UdpSocket) -> io::Result<SsUdpTransport> {
+        Ok(SsUdpTransport {
+            socket: wire::register(socket)?,
+            codec: self,
+            recv_buf: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            gro: Default::default(),
+        })
+    }
+    pub(super) fn decoder(
         &self,
     ) -> impl FnMut(&mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> + '_ {
         self.crypto.decoder(
@@ -735,7 +723,7 @@ impl PacketTransport for SsUdpTransport {
         Some(self)
     }
     fn max_payload_size(&self) -> u16 {
-        65_507usize.saturating_sub(self.crypto.overhead() + self.socks.len()) as u16
+        65_507usize.saturating_sub(self.codec.crypto.overhead() + self.codec.socks.len()) as u16
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -748,7 +736,7 @@ impl PacketTransport for SsUdpTransport {
         if self.gro.pending() {
             return true;
         }
-        wire::backlog(&self.socket)
+        wire::pending(&self.socket)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -769,7 +757,7 @@ impl PacketTransport for SsUdpTransport {
         self.gro.release()
     }
     fn relay_addr(&self) -> SocketAddr {
-        self.target
+        self.codec.target
     }
     fn allows_full_cone_replies(&self) -> bool {
         true
@@ -782,7 +770,7 @@ impl PacketTransport for SsUdpTransport {
         if send.current.is_some() && send.destination.is_none() {
             return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
-        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let (target, domain) = send.target(self.codec.target, self.codec.target_domain.as_deref());
         SendUdpFuture::Atomic(self, target, domain, send)
     }
 
@@ -796,35 +784,27 @@ impl PacketTransport for SsUdpTransport {
         {
             return self.gro.receive(self, slots);
         }
-        if let PacketSlots::Batch(slots) = slots {
-            return RecvUdpFuture::new(std::future::poll_fn(move |cx| {
-                if slots.is_empty() {
-                    return std::task::Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-                }
-                wire::poll_readable(&self.socket, cx, &|_| Ok(()), || {
-                    let mut decode = self.decoder();
-                    wire::receive(&self.socket, slots, |packet| Ok(decode(packet))).map(|n| {
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        self.gro.record_batch(n == slots.len());
-                        (n, None)
-                    })
-                })
-            }));
-        }
-        wire::receive_packets(
+        wire::receive_batch(
             &self.socket,
             &self.recv_buf,
             slots,
             |_| Ok(()),
-            |wire| Ok(self.decoder()(wire)),
-            || Ok(()),
+            || {
+                let mut decode = self.codec.decoder();
+                move |wire: &mut [u8]| Ok(decode(wire))
+            },
+            |_full| {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                self.gro.record_batch(_full);
+            },
+            None,
         )
     }
 }
 
 impl MultiTargetTransport for SsUdpTransport {
     fn enable_dialed_domain_reply_ports(&self) {
-        self.reply_ports.enable();
+        self.codec.reply_ports.enable();
     }
 
     fn atomic_datagrams(&self) -> Option<&dyn super::AtomicDatagrams> {
@@ -832,7 +812,7 @@ impl MultiTargetTransport for SsUdpTransport {
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
-        Some(self.server_addr)
+        Some(self.codec.server_addr)
     }
 }
 

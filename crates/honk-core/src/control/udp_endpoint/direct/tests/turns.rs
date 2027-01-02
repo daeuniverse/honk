@@ -58,7 +58,7 @@ pub(super) async fn exercise(
                 .signal
                 .interest
                 .fetch_or(READ | WRITE, Ordering::Relaxed);
-            socket.wake();
+            socket.watch.wake();
             let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
             reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
             let delta = region.change();
@@ -85,7 +85,7 @@ pub(super) async fn exercise(
             for payload in batch {
                 enqueue(payload);
             }
-            socket.wake();
+            socket.watch.wake();
             reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
             for payload in batch {
                 let mut b = [0; 2];
@@ -98,7 +98,7 @@ pub(super) async fn exercise(
         honk_io::udp::test_reject_gso(socket);
         enqueue(b"aa");
         enqueue(b"b");
-        socket.wake();
+        socket.watch.wake();
         reactor.service(&mut cx, Instant::now(), &mut counts, Some(tun.reborrow()));
         assert_eq!((counts.send_batches, counts.submitted_packets), (8, 11));
         assert_eq!((counts.gso_batches, counts.gso_packets), (1, 2));
@@ -147,7 +147,7 @@ pub(super) async fn exercise(
         .as_mut()
         .unwrap()
         .as_mut()
-        .borrow_mut()
+        .direct_mut()
         .stage_received(cells);
     // Exactly one readiness notification. Subsequent turns can run only if the flow requeues itself.
     socket
@@ -155,7 +155,7 @@ pub(super) async fn exercise(
         .signal
         .interest
         .fetch_or(READ | WRITE, Ordering::Relaxed);
-    socket.wake();
+    socket.watch.wake();
     let wakes = Arc::new(DeviceWakes::default());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
@@ -196,7 +196,7 @@ pub(super) async fn exercise(
             Some(now + REPLY_IDLE_TIMEOUT),
             "discarded tail lost the reply idle deadline"
         );
-        assert!(!socket.interested(READ));
+        assert!(!socket.watch.interested(READ));
         if check == Check::Followup {
             assert_eq!(
                 down.load(Ordering::Relaxed),
@@ -210,10 +210,10 @@ pub(super) async fn exercise(
         }
     }
     assert!(!reactor.service(&mut cx, now, &mut counts, Some(tun.reborrow())));
-    assert!(!socket.interested(READ));
+    assert!(!socket.watch.interested(READ));
     let before = wakes.0.load(Ordering::SeqCst);
     std::thread::scope(|s| {
-        s.spawn(|| socket.wake());
+        s.spawn(|| socket.watch.wake());
     });
     assert_eq!(
         wakes.0.load(Ordering::SeqCst),

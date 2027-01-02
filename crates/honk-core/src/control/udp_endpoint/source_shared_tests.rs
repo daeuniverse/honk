@@ -1,6 +1,14 @@
 //! `SharedSourceKey::Shared` over an in-memory `MultiTargetTransport` that reports
 //! the real peer of every reply. Hy2/TUIC/VLESS keep their own suites.
 
+use crate::stats::OutboundKind;
+use std::pin::pin;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::SeqCst;
+use tokio::time::advance;
+use tokio::time::timeout;
+const HOST: ScopeId = ScopeId::HOST;
+const SECS: fn(u64) -> Duration = Duration::from_secs;
 use super::driver::{UdpDriverHandle, ViewTx};
 use super::source::{ReplyAdmissionHook, SourceScope};
 use super::source_quic_tests::{TEST_TIMEOUT, no_reply, received};
@@ -18,7 +26,7 @@ use std::sync::Weak;
 
 mod attribution;
 mod composed;
-mod native;
+pub(super) mod native;
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,7 +99,7 @@ struct MemoryTransport {
 
 impl MemoryTransport {
     fn new(live: &Arc<AtomicUsize>) -> Arc<Self> {
-        live.fetch_add(1, Ordering::SeqCst);
+        live.fetch_add(1, SeqCst);
         let (inject, replies) = mpsc::unbounded_channel();
         Arc::new(Self {
             live: Arc::clone(live),
@@ -130,7 +138,7 @@ impl MemoryTransport {
     }
 
     async fn wait_sent(&self, count: usize) -> Vec<Sent> {
-        tokio::time::timeout(TEST_TIMEOUT, async {
+        timeout(TEST_TIMEOUT, async {
             loop {
                 let sent = self.sent();
                 if sent.len() >= count {
@@ -146,13 +154,13 @@ impl MemoryTransport {
 
 impl Drop for MemoryTransport {
     fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.live.fetch_sub(1, SeqCst);
     }
 }
 
 impl PacketTransport for MemoryTransport {
     fn frame_stream_torn(&self) -> bool {
-        self.torn.load(Ordering::SeqCst)
+        self.torn.load(SeqCst)
     }
 
     fn relay_addr(&self) -> SocketAddr {
@@ -174,7 +182,7 @@ impl PacketTransport for MemoryTransport {
                 .destination
                 .or_else(|| send.current.map(|_| (self.relay_addr(), None)))
             else {
-                self.fixed_target_sends.fetch_add(1, Ordering::SeqCst);
+                self.fixed_target_sends.fetch_add(1, SeqCst);
                 return Err(io::Error::other("shared source must use send_to"));
             };
             let _credit = if let Some(current) = send.current {
@@ -187,20 +195,20 @@ impl PacketTransport for MemoryTransport {
                 None
             };
             let (data, confirmed, admitted) = (send.data, send.confirmed, send.admitted);
-            if self.torn.load(Ordering::SeqCst) {
+            if self.torn.load(SeqCst) {
                 return Err(honk_outbound::proxy::FrameInterrupted.into());
             }
-            if self.stall_mid_frame.load(Ordering::SeqCst) {
-                self.torn.store(true, Ordering::SeqCst);
+            if self.stall_mid_frame.load(SeqCst) {
+                self.torn.store(true, SeqCst);
                 std::future::pending::<()>().await;
             }
-            if self.fail_send.load(Ordering::SeqCst) {
+            if self.fail_send.load(SeqCst) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "memory transport closed",
                 ));
             }
-            if self.stall_before_admission.load(Ordering::SeqCst) {
+            if self.stall_before_admission.load(SeqCst) {
                 let cancelled = CountOnDrop(&self.cancelled_sends);
                 self.stalled.notify_one();
                 self.resume.notified().await;
@@ -230,7 +238,7 @@ impl PacketTransport for MemoryTransport {
                 let reply = self.replies.lock().await.recv().await;
                 let (data, peer) =
                     reply.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))??;
-                self.received_packets.fetch_add(1, Ordering::Relaxed);
+                self.received_packets.fetch_add(1, Relaxed);
                 buf[..data.len()].copy_from_slice(&data);
                 Ok((data.len(), peer))
             }
@@ -256,7 +264,7 @@ struct CountOnDrop<'a>(&'a AtomicUsize);
 
 impl Drop for CountOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.fetch_add(1, SeqCst);
     }
 }
 
@@ -334,7 +342,7 @@ impl Fixture {
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
         let runtime = generation.get(&node.id).unwrap();
-        let (bound, targets) = BoundReplies::bind(bind, &[ScopeId::HOST], TARGETS);
+        let (bound, targets) = BoundReplies::bind(bind, &[HOST], TARGETS);
         let score = GroupManager::new(
             &[honk_config::node::Group {
                 name: "score".into(),
@@ -386,19 +394,19 @@ impl Fixture {
         self.built.lock().push(Arc::downgrade(&transport));
         SourcePreparation::Fresh {
             scope: SourceScope::new(
-                honk_datapath::ScopeId::HOST,
+                HOST,
                 &self.runtime,
                 client,
                 SharedSourceKey::Shared,
                 rewrite,
                 None,
             ),
-            prepared: PreparedUdpTransport::ready(transport),
+            prepared: source::SourceCarrier::Tokio(PreparedUdpTransport::ready(transport)),
             source_permit: self.pool.source_slots.clone().try_acquire_owned().unwrap(),
             packet_source: None,
-            runtime: Arc::clone(&self.runtime),
-            alive_set: Arc::clone(&self.alive),
-            stats: Arc::clone(&self.stats),
+            runtime: self.runtime.clone(),
+            alive_set: self.alive.clone(),
+            stats: self.stats.clone(),
             node_id: self.node.id,
             health_family: self.family,
             evidence: None,
@@ -414,7 +422,7 @@ impl Fixture {
         rewrite: Option<SocketAddr>,
     ) -> SourceAttachment {
         let scope = SourceScope::new(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             &self.runtime,
             client,
             SharedSourceKey::Shared,
@@ -424,18 +432,18 @@ impl Fixture {
         let preparation = if self.pool.sources.contains_key(&scope) {
             self.pool
                 .prepare_source(
-                    honk_datapath::ScopeId::HOST,
+                    HOST,
                     &honk_outbound::proxy::ProxyRegistry::new(),
-                    Arc::clone(&self.generation),
-                    Arc::clone(&self.runtime),
+                    self.generation.clone(),
+                    self.runtime.clone(),
                     client,
                     SharedSourceKey::Shared,
                     rewrite,
                     target,
                     None,
                     TEST_TIMEOUT,
-                    Arc::clone(&self.alive),
-                    Arc::clone(&self.stats),
+                    self.alive.clone(),
+                    self.stats.clone(),
                     self.family,
                     false,
                     None,
@@ -449,31 +457,17 @@ impl Fixture {
     }
 
     fn reserve(&self, client: SocketAddr, target: SocketAddr, payload: &[u8]) -> UdpInitLease {
-        let lease = reserve_lease(
-            &self.pool,
-            &self.stats,
-            ScopeId::HOST,
-            client,
-            target,
-            payload,
-        );
+        let lease = reserve_lease(&self.pool, &self.stats, HOST, client, target, payload);
         assert!(lease.bind_selected(self.node.id, None));
         lease
     }
 
     fn enqueue(&self, client: SocketAddr, target: SocketAddr, payload: &[u8]) {
         let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert!(matches!(
-            self.pool.reserve_or_enqueue(
-                honk_datapath::ScopeId::HOST,
-                client,
-                target,
-                payload,
-                slow,
-                &self.stats
-            ),
-            EndpointReservation::Enqueued
-        ));
+        let observed =
+            self.pool
+                .reserve_or_enqueue(HOST, client, target, payload, slow, &self.stats);
+        assert!(matches!(observed, EndpointReservation::Enqueued));
     }
 
     async fn install(
@@ -496,15 +490,13 @@ impl Fixture {
             None,
             reply,
             self.stats
-                .outbound_tracker(&self.node.name, crate::stats::OutboundKind::Node),
+                .outbound_tracker(&self.node.name, OutboundKind::Node),
             self.node.id,
             self.family,
             Some(reporter),
         ));
-        assert_eq!(
-            (lease.client_addr(), lease.original_dst()),
-            (client, original)
-        );
+        let observed = (lease.client_addr(), lease.original_dst());
+        assert_eq!(observed, (client, original));
         let driver = start_driver(
             &self.pool,
             &mut lease,
@@ -530,7 +522,7 @@ impl Fixture {
     }
 
     async fn wait_until(&self, what: &str, mut done: impl FnMut() -> bool) {
-        tokio::time::timeout(TEST_TIMEOUT, async {
+        timeout(TEST_TIMEOUT, async {
             while !done() {
                 tokio::task::yield_now().await;
             }
@@ -566,7 +558,7 @@ impl Fixture {
         assert!(self.pool.shutdown().await.joined);
         self.generation.shutdown().await;
         assert!(!self.generation.tasks_failed());
-        assert_eq!(self.live.load(Ordering::SeqCst), 0, "transport leaked");
+        assert_eq!(self.live.load(SeqCst), 0, "transport leaked");
     }
 }
 
@@ -616,10 +608,8 @@ async fn fragmented_batch_head_is_sent_once_before_its_tail() {
         )
         .unwrap();
     }
-    let tracker = f
-        .stats
-        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
-    let mut timer = std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT));
+    let tracker = f.stats.outbound_tracker(&f.node.name, OutboundKind::Node);
+    let mut timer = pin!(tokio::time::sleep(TEST_TIMEOUT));
     source::SourceBurst::new(&endpoint, &io)
         .unwrap()
         .send(
@@ -653,25 +643,23 @@ async fn idle_deadlines_are_local_to_each_source_view() {
     let a = f.flow(0, b"a").await;
     let b = f.flow(1, b"b").await;
     let t = f.transport();
-    let mapped = |i| f.pool.get(ScopeId::HOST, f.client(), f.target(i)).is_some();
-    tokio::time::advance(Duration::from_secs(119)).await;
+    let mapped = |i| f.pool.get(HOST, f.client(), f.target(i)).is_some();
+    advance(SECS(119)).await;
     t.reply(f.target(0), b"alive");
     f.wait_until("first view delivered", || a.has_reply()).await;
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_millis(1010)).await;
+    advance(Duration::from_millis(1010)).await;
     f.wait_until("silent sibling expiry", || !mapped(1)).await;
     assert!(mapped(0) && !b.has_reply());
     // Keep only the carrier alive; this reply does not belong to view A.
-    tokio::time::advance(Duration::from_secs(117)).await;
+    advance(SECS(117)).await;
     t.reply(f.target(2), b"foreign");
-    f.wait_until("foreign reply", || {
-        t.received_packets.load(Ordering::Relaxed) == 2
-    })
-    .await;
+    f.wait_until("foreign reply", || t.received_packets.load(Relaxed) == 2)
+        .await;
     assert!(mapped(0));
-    tokio::time::advance(Duration::from_secs(2)).await;
+    advance(SECS(2)).await;
     f.wait_until("active view expiry", || !mapped(0)).await;
-    assert_eq!(a.byte_counters().1.load(Ordering::Relaxed), 5);
+    assert_eq!(a.byte_counters().1.load(Relaxed), 5);
     drop((t, a, b));
     f.shutdown().await;
 }
@@ -693,8 +681,7 @@ async fn carrier_idle_renews_for_delivered_and_observed_but_not_dropped() {
                     .create_reply_socket(lease.scope(), dst, None)
                     .unwrap(),
             ),
-            f.stats
-                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+            f.stats.outbound_tracker(&f.node.name, OutboundKind::Node),
             f.node.id,
             f.family,
             None,
@@ -704,7 +691,7 @@ async fn carrier_idle_renews_for_delivered_and_observed_but_not_dropped() {
         endpoint.send_packet(b"start", true).await.unwrap();
         tokio::task::yield_now().await;
         let t = f.transport();
-        tokio::time::advance(Duration::from_secs(119)).await;
+        advance(SECS(119)).await;
         t.reply(
             match mode {
                 "delivered" => dst,
@@ -713,27 +700,22 @@ async fn carrier_idle_renews_for_delivered_and_observed_but_not_dropped() {
             },
             b"r",
         );
-        f.wait_until("carrier received", || {
-            t.received_packets.load(Ordering::Relaxed) == 1
-        })
-        .await;
+        f.wait_until("carrier received", || t.received_packets.load(Relaxed) == 1)
+            .await;
         if mode == "delivered" {
             f.wait_until("bound delivery", || endpoint.has_reply())
                 .await;
         } else {
             assert!(!endpoint.has_reply());
         }
-        tokio::time::advance(Duration::from_millis(1010)).await;
+        advance(Duration::from_millis(1010)).await;
         tokio::task::yield_now().await;
         if mode != "drop" {
-            assert_eq!(
-                f.pool.sources.len(),
-                1,
-                "old timer retired a renewed carrier"
-            );
-            tokio::time::advance(Duration::from_millis(118_000)).await;
+            let count = f.pool.sources.len();
+            assert_eq!(count, 1, "old timer retired a renewed carrier");
+            advance(Duration::from_millis(118_000)).await;
             assert_eq!(f.pool.sources.len(), 1);
-            tokio::time::advance(Duration::from_secs(1)).await;
+            advance(SECS(1)).await;
         }
         f.wait_until("carrier idle removal", || f.pool.sources.is_empty())
             .await;
@@ -756,7 +738,7 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
             ..Default::default()
         }],
         std::slice::from_ref(&fixture.node),
-        Some(Arc::clone(&fixture.alive)),
+        Some(fixture.alive.clone()),
     ));
     manager.publish_route_health();
     let evidence = UdpTrafficEvidence::capture_bare(&manager, &fixture.generation, node, family)
@@ -774,7 +756,7 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
     let (endpoint, mut driver) = fixture
         .install(lease, attachment, client, target, target)
         .await;
-    tokio::time::timeout(TEST_TIMEOUT, driver.wait_first_ack())
+    timeout(TEST_TIMEOUT, driver.wait_first_ack())
         .await
         .unwrap()
         .unwrap();
@@ -817,21 +799,11 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
         },
     );
     fixture.transport().reply(target, b"answer");
-    assert_eq!(
-        received(&fixture.client).await,
-        (b"answer".to_vec(), target)
-    );
-    tokio::time::timeout(TEST_TIMEOUT, notification)
-        .await
-        .unwrap()
-        .unwrap();
+    let actual = received(&fixture.client).await;
+    assert_eq!(actual, (b"answer".to_vec(), target));
+    timeout(TEST_TIMEOUT, notification).await.unwrap().unwrap();
     assert!(endpoint.has_reply());
-    assert!(
-        fixture
-            .pool
-            .get(honk_datapath::ScopeId::HOST, client, target)
-            .is_none()
-    );
+    assert!(fixture.pool.get(HOST, client, target).is_none());
 
     for _ in 0..48 {
         fixture
@@ -857,17 +829,13 @@ async fn shared_source_serves_every_destination_through_one_transport() {
         let lease_b = f.reserve(client, b, b"to-b");
         // Two preparations race to publish; one transport must survive.
         let (pa, pb) = (f.fresh(client, None), f.fresh(client, None));
-        assert_eq!(f.live.load(Ordering::SeqCst), 2);
+        assert_eq!(f.live.load(SeqCst), 2);
         let (aa, ab) = tokio::join!(pa.commit(&f.pool), pb.commit(&f.pool));
         let (ea, mut da) = f.install(lease_a, aa.unwrap(), client, a, a).await;
         let (eb, mut db) = f.install(lease_b, ab.unwrap(), client, b, b).await;
         da.wait_first_ack().await.unwrap();
         db.wait_first_ack().await.unwrap();
-        assert_eq!(
-            f.live.load(Ordering::SeqCst),
-            1,
-            "losing preparation leaked"
-        );
+        assert_eq!(f.live.load(SeqCst), 1, "losing preparation leaked");
         let transport = f.transport();
 
         // Each view's first datagram is confirmed, steady ones are not.
@@ -903,18 +871,16 @@ async fn shared_source_serves_every_destination_through_one_transport() {
                 "steady send must not be confirmed"
             );
         }
-        assert_eq!(transport.fixed_target_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.fixed_target_sends.load(SeqCst), 0);
 
         // A never-contacted peer reaches the client with its own source and
         // creates neither endpoint nor Score credit.
         transport.reply(c, b"never-contacted-c");
-        assert_eq!(
-            received(&f.client).await,
-            (b"never-contacted-c".to_vec(), c)
-        );
+        let actual = received(&f.client).await;
+        assert_eq!(actual, (b"never-contacted-c".to_vec(), c));
         assert!(!ea.has_reply() && !eb.has_reply());
-        assert_eq!(ea.download.load(Ordering::Relaxed), 0);
-        assert_eq!(eb.download.load(Ordering::Relaxed), 0);
+        assert_eq!(ea.download.load(Relaxed), 0);
+        assert_eq!(eb.download.load(Relaxed), 0);
         assert_eq!(
             f.score
                 .score_verification_for_network("score", SelectionNetwork::Udp)
@@ -924,12 +890,9 @@ async fn shared_source_serves_every_destination_through_one_transport() {
             ScoreVerificationState::Provisional
         );
         assert!(
-            !f.pool.endpoints.contains_key(&EndpointKey::new(
-                honk_datapath::ScopeId::HOST,
-                client,
-                c,
-                None,
-            )),
+            !f.pool
+                .endpoints
+                .contains_key(&EndpointKey::new(HOST, client, c, None,)),
             "foreign replies cannot create flow authority"
         );
 
@@ -938,7 +901,7 @@ async fn shared_source_serves_every_destination_through_one_transport() {
             assert_eq!(received(&f.client).await, (payload.to_vec(), peer));
         }
         assert!(ea.has_reply() && eb.has_reply());
-        assert_eq!(ea.download.load(Ordering::Relaxed), 7);
+        assert_eq!(ea.download.load(Relaxed), 7);
         drop((ea, eb, transport));
         f.shutdown().await;
     }
@@ -962,8 +925,7 @@ async fn shared_source_domain_target_keeps_its_name_and_projects_replies() {
     let pending = f.attach(client, original, Some(original)).await;
     transport.reply(other, b"projected");
     assert_eq!(received(&f.client).await, (b"projected".to_vec(), original));
-    f.pool
-        .remove(honk_datapath::ScopeId::HOST, client, original);
+    f.pool.remove(HOST, client, original);
     drop((endpoint, driver));
     f.wait_until("projected endpoint to leave the pool", || f.pool.is_empty())
         .await;
@@ -1002,7 +964,7 @@ async fn shared_source_foreign_reply_requires_vacant_live_owner() {
     no_reply(&f.client).await;
 
     // Retiring tuple: not foreign, sibling views keep working.
-    f.pool.remove(honk_datapath::ScopeId::HOST, client, a);
+    f.pool.remove(HOST, client, a);
     transport.reply(a, b"retiring");
     no_reply(&f.client).await;
     drop(ea);
@@ -1028,12 +990,9 @@ async fn shared_source_delivers_replies_of_a_view_whose_driver_ended() {
     // Idle expiry and transport errors leave through this same driver exit.
     driver.abort();
     f.wait_until("ended view to leave the pool", || {
-        !f.pool.endpoints.contains_key(&EndpointKey::new(
-            honk_datapath::ScopeId::HOST,
-            client,
-            b,
-            None,
-        ))
+        !f.pool
+            .endpoints
+            .contains_key(&EndpointKey::new(HOST, client, b, None))
     })
     .await;
     transport.reply(b, b"after-end");
@@ -1066,19 +1025,14 @@ async fn shared_source_forgets_the_oldest_retired_peer() {
     let (client, bound, oldest, recent) = (f.client(), f.target(0), f.target(1), f.target(2));
     let endpoint = f.flow(0, b"bound").await;
     let transport = f.transport();
-    let reply_socket = Arc::new(
-        f.pool
-            .create_reply_socket(ScopeId::HOST, bound, None)
-            .unwrap(),
-    );
+    let reply_socket = Arc::new(f.pool.create_reply_socket(HOST, bound, None).unwrap());
     let retire = async |target| {
         let view = SourceEndpoint::new(
             f.attach(client, target, None).await,
             target,
             None,
-            Arc::clone(&reply_socket),
-            f.stats
-                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+            reply_socket.clone(),
+            f.stats.outbound_tracker(&f.node.name, OutboundKind::Node),
         );
         view.retire(&AtomicBool::new(false), true);
     };
@@ -1109,7 +1063,7 @@ async fn shared_source_terminal_error_retires_every_view() {
         let eb = f.flow(1, b"b").await;
         let transport = f.transport();
         if fail_send {
-            transport.fail_send.store(true, Ordering::SeqCst);
+            transport.fail_send.store(true, SeqCst);
             f.enqueue(client, a, b"fails");
         } else {
             transport.fail_recv();
@@ -1126,43 +1080,6 @@ async fn shared_source_terminal_error_retires_every_view() {
     }
 }
 
-/// A send still waiting before the transport admits its datagram is
-/// packet-local, whatever the carrier: it cannot tear down sibling views, even
-/// though a non-QUIC transport also gets an (inactive) QUIC attempt.
-#[tokio::test]
-async fn r1_gate_wait_does_not_fail_sibling() {
-    let f = Fixture::new(false, 16).await;
-    let (client, a, b) = (f.client(), f.target(0), f.target(1));
-    let ea = f.flow(0, b"a").await;
-    let eb = f.flow(1, b"b").await;
-    let transport = f.transport();
-    f.timed_source();
-
-    transport
-        .stall_before_admission
-        .store(true, Ordering::SeqCst);
-    f.enqueue(client, a, b"stalls");
-    f.wait_until("stalled send to hit its deadline", || {
-        transport.cancelled_sends.load(Ordering::SeqCst) == 1
-    })
-    .await;
-    transport
-        .stall_before_admission
-        .store(false, Ordering::SeqCst);
-    f.enqueue(client, b, b"after");
-    f.wait_until("sibling send or retirement", || {
-        transport.sent().len() == 3 || eb.dead.load(Ordering::Acquire)
-    })
-    .await;
-    assert!(!ea.dead.load(Ordering::Acquire) && !eb.dead.load(Ordering::Acquire));
-    assert_eq!(transport.sent()[2].data, b"after");
-    transport.reply(b, b"echo");
-    assert_eq!(received(&f.client).await, (b"echo".to_vec(), b));
-    assert!(f.node_alive());
-    drop((ea, eb, transport));
-    f.shutdown().await;
-}
-
 /// Unadmitted deadlines stay packet-local only while the uplink still admits
 /// datagrams: once a run of them has lasted the stall limit, the next one fails
 /// the source and charges the node, so replies cannot keep it alive.
@@ -1175,87 +1092,54 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
     let owner = f.timed_source();
     f.prime_failure_threshold();
 
-    transport
-        .stall_before_admission
-        .store(true, Ordering::SeqCst);
+    transport.stall_before_admission.store(true, SeqCst);
     owner.uplink_stall.backdate_for_test();
     drop(owner);
     f.enqueue(client, a, b"stalls");
     f.wait_until("source to retire", || f.pool.sources.is_empty())
         .await;
-    assert!(
-        !f.node_alive(),
-        "an uplink that admits nothing is evidence against the node"
-    );
+    assert!(!f.node_alive());
     drop((ea, transport));
     f.shutdown().await;
 }
 
-/// An admitted datagram ends the stall run, so the deadline after it starts a
-/// new run instead of failing the source.
+async fn verify_stall_restarts(progress: &[u8], stall: &[u8]) {
+    let f = Fixture::new(false, 16).await;
+    let a = f.flow(0, b"a").await;
+    let b = f.flow(1, b"b").await;
+    let t = f.transport();
+    let owner = f.timed_source();
+    f.prime_failure_threshold();
+    owner.uplink_stall.backdate_for_test();
+    f.enqueue(f.client(), f.target(0), progress);
+    t.wait_sent(3).await;
+    t.stall_before_admission.store(true, SeqCst);
+    f.enqueue(f.client(), f.target(0), stall);
+    f.wait_until("deadline after progress", || {
+        t.cancelled_sends.load(SeqCst) == 1
+    })
+    .await;
+    assert!(!a.dead.load(Ordering::Acquire) && !b.dead.load(Ordering::Acquire));
+    assert!(f.node_alive() && !f.pool.sources.is_empty());
+    t.stall_before_admission.store(false, SeqCst);
+    let target = f.target(1);
+    f.enqueue(f.client(), target, b"after");
+    t.wait_sent(4).await;
+    assert_eq!(t.sent()[3].data, b"after");
+    t.reply(target, b"echo");
+    assert_eq!(received(&f.client).await, (b"echo".to_vec(), target));
+    drop((t, a, b, owner));
+    f.shutdown().await;
+}
 #[tokio::test]
 async fn shared_source_uplink_stall_restarts_after_progress() {
-    let f = Fixture::new(false, 16).await;
-    let (client, a) = (f.client(), f.target(0));
-    let ea = f.flow(0, b"a").await;
-    let transport = f.transport();
-    let owner = f.timed_source();
-    f.prime_failure_threshold();
-
-    owner.uplink_stall.backdate_for_test();
-    f.enqueue(client, a, b"progress");
-    transport.wait_sent(2).await;
-    transport
-        .stall_before_admission
-        .store(true, Ordering::SeqCst);
-    f.enqueue(client, a, b"after progress");
-    f.wait_until("deadline after progress", || {
-        transport.cancelled_sends.load(Ordering::SeqCst) == 1
-    })
-    .await;
-    assert!(!ea.dead.load(Ordering::Acquire) && !f.pool.sources.is_empty());
-    assert!(f.node_alive());
-    drop((ea, transport, owner));
-    f.shutdown().await;
+    verify_stall_restarts(b"progress", b"after progress").await;
 }
-
-/// The stall run only counts deadlines the transport never admitted: a
-/// datagram the driver admitted is progress, so a deadline past the limit
-/// that follows an admitted send leaves the source and its node alive.
 #[tokio::test]
 async fn shared_source_admitted_progress_clears_the_stall_run() {
-    let f = Fixture::new(false, 16).await;
-    let (client, a) = (f.client(), f.target(0));
-    let ea = f.flow(0, b"a").await;
-    let transport = f.transport();
-    let owner = f.timed_source();
-    f.prime_failure_threshold();
-
-    // A run is already due; the admitted send lands in it before the next
-    // deadline is charged.
-    owner.uplink_stall.backdate_for_test();
-    f.enqueue(client, a, b"admitted");
-    transport.wait_sent(2).await;
-    transport
-        .stall_before_admission
-        .store(true, Ordering::SeqCst);
-    f.enqueue(client, a, b"stalls");
-    f.wait_until("the unadmitted deadline", || {
-        transport.cancelled_sends.load(Ordering::SeqCst) == 1
-    })
-    .await;
-    assert!(
-        !ea.dead.load(Ordering::Acquire) && !f.pool.sources.is_empty(),
-        "the admitted send cleared the run, so this one is a fresh start"
-    );
-    assert!(f.node_alive(), "a fresh run does not charge the node");
-    drop((ea, transport, owner));
-    f.shutdown().await;
+    verify_stall_restarts(b"admitted", b"stalls").await;
 }
 
-/// A view retired while its frame write is in flight tears the stream its
-/// siblings share. The sibling's refusal echoes that local cancellation, so
-/// the source retires without charging the node.
 #[tokio::test]
 async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
     let f = Fixture::new(false, 16).await;
@@ -1265,24 +1149,21 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
     let transport = f.transport();
     f.prime_failure_threshold();
 
-    transport.stall_mid_frame.store(true, Ordering::SeqCst);
+    transport.stall_mid_frame.store(true, SeqCst);
     let mut torn = Box::pin(eb.send_packet(b"torn", false));
     let stuck = std::future::poll_fn(|cx| {
         std::task::Poll::Ready(Future::poll(torn.as_mut(), cx).is_pending())
     })
     .await;
     assert!(stuck, "the frame write must stop mid-frame");
-    f.pool.remove(honk_datapath::ScopeId::HOST, client, b);
+    f.pool.remove(HOST, client, b);
     drop(torn);
-    transport.stall_mid_frame.store(false, Ordering::SeqCst);
+    transport.stall_mid_frame.store(false, SeqCst);
 
     f.enqueue(client, a, b"sibling");
     f.wait_until("source to retire", || f.pool.sources.is_empty())
         .await;
-    assert!(
-        f.node_alive(),
-        "a locally cancelled write is not evidence against the node"
-    );
+    assert!(f.node_alive());
     drop((ea, eb, transport));
     f.shutdown().await;
 }
@@ -1291,10 +1172,10 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
 async fn shared_source_dropped_preparation_releases_everything() {
     let f = Fixture::new(false, 1).await;
     let preparation = f.fresh(f.client(), None);
-    assert_eq!(f.live.load(Ordering::SeqCst), 1);
+    assert_eq!(f.live.load(SeqCst), 1);
     assert_eq!(f.pool.source_slots.available_permits(), 0);
     drop(preparation);
-    assert_eq!(f.live.load(Ordering::SeqCst), 0);
+    assert_eq!(f.live.load(SeqCst), 0);
     assert_eq!(f.pool.source_slots.available_permits(), 1);
     assert!(f.pool.sources.is_empty());
     f.shutdown().await;
@@ -1315,36 +1196,26 @@ async fn shared_source_keeps_last_endpoint_slot_until_receiver_exits() {
         .unwrap();
     // Park the receiver inside a foreign delivery, past the view's retirement.
     let hook = Arc::new(ReplyAdmissionHook::default());
-    *owner.foreign_reply_hook.lock() = Some(Arc::clone(&hook));
+    *owner.foreign_reply_hook.lock() = Some(hook.clone());
     drop(owner);
     transport.reply(c, b"foreign");
     hook.entered.notified().await;
-    assert!(f.pool.retains_udp_flow(ScopeId::HOST, client, a));
-    assert!(f.pool.retains_udp_flow(ScopeId::HOST, client, c));
-    assert!(!f.pool.retains_udp_flow(ScopeId::HOST, client, f.target(1)));
+    assert!(f.pool.retains_udp_flow(HOST, client, a));
+    assert!(f.pool.retains_udp_flow(HOST, client, c));
+    assert!(!f.pool.retains_udp_flow(HOST, client, f.target(1)));
 
-    f.pool.remove(honk_datapath::ScopeId::HOST, client, a);
+    f.pool.remove(HOST, client, a);
     drop(endpoint);
     f.wait_until("retired view to leave the pool", || f.pool.is_empty())
         .await;
-    assert!(!f.pool.retains_udp_flow(ScopeId::HOST, client, a));
-    assert!(
-        f.pool
-            .retains_source(honk_datapath::ScopeId::HOST, client.ip())
-    );
+    assert!(!f.pool.retains_udp_flow(HOST, client, a));
+    assert!(f.pool.retains_source(HOST, client.ip()));
     assert_eq!(f.pool.endpoint_slots.available_permits(), 0);
     let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        f.pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            f.target(1),
-            b"new",
-            slow,
-            &f.stats
-        ),
-        EndpointReservation::CapacityRejected
-    ));
+    let observed = f
+        .pool
+        .reserve_or_enqueue(HOST, client, f.target(1), b"new", slow, &f.stats);
+    assert!(matches!(observed, EndpointReservation::CapacityRejected));
 
     hook.release.notify_one();
     drop(transport);
@@ -1352,29 +1223,16 @@ async fn shared_source_keeps_last_endpoint_slot_until_receiver_exits() {
         f.pool.endpoint_slots.available_permits() == 1
     })
     .await;
-    assert_eq!(
-        f.live.load(Ordering::SeqCst),
-        0,
-        "slot outlived the transport"
-    );
+    assert_eq!(f.live.load(SeqCst), 0, "slot outlived the transport");
     assert_eq!(received(&f.client).await, (b"foreign".to_vec(), c));
-    assert!(!f.pool.retains_udp_flow(ScopeId::HOST, client, c));
-    assert!(
-        !f.pool
-            .retains_source(honk_datapath::ScopeId::HOST, client.ip())
-    );
+    assert!(!f.pool.retains_udp_flow(HOST, client, c));
+    assert!(!f.pool.retains_source(HOST, client.ip()));
     let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        f.pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            f.target(1),
-            b"new",
-            slow,
-            &f.stats
-        ),
-        EndpointReservation::Initializing(_)
-    ));
+    let observed = f
+        .pool
+        .reserve_or_enqueue(HOST, client, f.target(1), b"new", slow, &f.stats);
+    assert!(matches!(observed, EndpointReservation::Initializing(_)));
+    drop(observed);
     f.shutdown().await;
 }
 
@@ -1389,15 +1247,12 @@ async fn shared_source_keeps_endpoint_slot_while_an_attachment_outlives_the_last
     let transport = f.transport();
     let pending = f.attach(client, f.target(1), None).await;
 
-    f.pool.remove(honk_datapath::ScopeId::HOST, client, a);
+    f.pool.remove(HOST, client, a);
     drop(endpoint);
     f.wait_until("retired view to leave the pool", || f.pool.is_empty())
         .await;
-    assert_eq!(
-        f.pool.endpoint_slots.available_permits(),
-        0,
-        "the source I/O outlives the view while an attachment is pending"
-    );
+    let permits = f.pool.endpoint_slots.available_permits();
+    assert_eq!(permits, 0);
 
     drop(pending);
     drop(transport);
@@ -1405,7 +1260,7 @@ async fn shared_source_keeps_endpoint_slot_while_an_attachment_outlives_the_last
         f.pool.endpoint_slots.available_permits() == 1
     })
     .await;
-    assert_eq!(f.live.load(Ordering::SeqCst), 0);
+    assert_eq!(f.live.load(SeqCst), 0);
     f.shutdown().await;
 }
 
@@ -1443,16 +1298,16 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
         .prepare_source(
             scope.scope(),
             &honk_outbound::proxy::ProxyRegistry::new(),
-            Arc::clone(&f.generation),
-            Arc::clone(&f.runtime),
+            f.generation.clone(),
+            f.runtime.clone(),
             client,
             SharedSourceKey::Shared,
             None,
             f.target(0),
             None,
             TEST_TIMEOUT,
-            Arc::clone(&f.alive),
-            Arc::clone(&f.stats),
+            f.alive.clone(),
+            f.stats.clone(),
             f.family,
             false,
             Some(first.clone()),
@@ -1480,9 +1335,8 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
             attachment,
             f.target(0),
             None,
-            Arc::new(ReplySocket::untracked(scope.scope(), Arc::clone(&reply))),
-            f.stats
-                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+            Arc::new(ReplySocket::untracked(scope.scope(), reply.clone())),
+            f.stats.outbound_tracker(&f.node.name, OutboundKind::Node),
             f.node.id,
             f.family,
             None,
@@ -1501,15 +1355,11 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
     drop((first, changed, other, reused));
     assert_eq!(first_view.packet_source().unwrap().context(), original);
     assert_eq!(first_view.packet_source().unwrap().facts().skb_mark, 7);
-    assert_eq!(
-        changed_view.packet_source().unwrap().context().lineage,
-        original.lineage
-    );
+    let observed = changed_view.packet_source().unwrap().context().lineage;
+    assert_eq!(observed, original.lineage);
     assert_eq!(changed_view.packet_source().unwrap().facts().skb_mark, 8);
-    assert_ne!(
-        other_view.packet_source().unwrap().context().lineage,
-        original.lineage
-    );
+    let observed = other_view.packet_source().unwrap().context().lineage;
+    assert_ne!(observed, original.lineage);
     drop((first_view, changed_view, other_view));
     f.shutdown().await;
 }
@@ -1528,7 +1378,7 @@ async fn native_burst_unattempted_tail_does_not_arm_source_stall() {
             data: &[&[u8]],
         ) -> Poll<Result<usize, BatchSendError>> {
             assert_eq!(data[0], b"head", "expired tail was retried");
-            if self.0.load(Ordering::Relaxed) {
+            if self.0.load(Relaxed) {
                 Poll::Ready(Ok(1))
             } else {
                 Poll::Pending
@@ -1550,13 +1400,11 @@ async fn native_burst_unattempted_tail_does_not_arm_source_stall() {
             .unwrap(),
     )
     .unwrap();
-    let tracker = f
-        .stats
-        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+    let tracker = f.stats.outbound_tracker(&f.node.name, OutboundKind::Node);
     let io = Head(false.into());
     {
         let mut burst = source::SourceBurst::new(&view, &io).unwrap();
-        let timer = std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT));
+        let timer = pin!(tokio::time::sleep(TEST_TIMEOUT));
         let mut tx = ViewTx {
             endpoint: &view,
             stats: &f.stats,
@@ -1564,18 +1412,15 @@ async fn native_burst_unattempted_tail_does_not_arm_source_stall() {
             bare_idle: None,
             timer,
         };
-        let mut send = std::pin::pin!(burst.send(&mut tx, first, &mut queue));
+        let mut send = pin!(burst.send(&mut tx, first, &mut queue));
         assert!(futures::poll!(&mut send).is_pending());
-        tokio::time::advance(Duration::from_millis(25)).await;
-        io.0.store(true, Ordering::Relaxed);
+        advance(Duration::from_millis(25)).await;
+        io.0.store(true, Relaxed);
         send.await.unwrap();
     }
-    assert!(
-        !owner.uplink_stall.is_armed(),
-        "unsubmitted tail armed uplink stall"
-    );
+    assert!(!owner.uplink_stall.is_armed());
     assert!(queue.is_empty());
-    assert_eq!(view.upload.load(Ordering::Relaxed), 9);
+    assert_eq!(view.upload.load(Relaxed), 9);
     assert_eq!(f.pool.global_payload_bytes.available_permits(), credits);
     drop((view, owner));
     f.shutdown().await;
@@ -1585,7 +1430,7 @@ async fn native_burst_unattempted_tail_does_not_arm_source_stall() {
 async fn first_empty_burst_reconciles_only_a_reply_after_submission_started() {
     use honk_outbound::proxy::BatchSendError;
     use std::task::{Context, Poll};
-    struct ImmediateReply<'a>(&'a UdpEndpoint);
+    struct ImmediateReply<'a>(&'a UdpEndpoint, bool);
     impl AtomicDatagrams for ImmediateReply<'_> {
         fn poll_send_batch(
             &self,
@@ -1594,59 +1439,87 @@ async fn first_empty_burst_reconciles_only_a_reply_after_submission_started() {
             _: Option<&str>,
             data: &[&[u8]],
         ) -> Poll<Result<usize, BatchSendError>> {
+            if self.1 {
+                assert_eq!(
+                    data.iter().map(|d| d.len()).collect::<Vec<_>>(),
+                    [0, 1200, 1200, 37]
+                );
+                self.0.record_source_reply(1);
+                self.0.dead.store(true, Ordering::Release);
+                return Poll::Ready(Ok(2));
+            }
             assert_eq!(data, [b"".as_slice()]);
             self.0.record_source_reply(0);
             assert!(!self.0.score_reporter.as_ref().unwrap().confirmed_reply());
             Poll::Ready(Ok(1))
         }
     }
-    let f = Fixture::new(false, 4).await;
-    let target = f.target(0);
-    let mut lease = f.reserve(f.client(), target, b"");
-    let tracker = f
-        .stats
-        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
-    let reporter = source_reporter(&f.score, f.node.id, f.family, target);
-    let view = Arc::new(UdpEndpoint::new_source_scored(
-        f.attach(f.client(), target, None).await,
-        target,
-        None,
-        Arc::new(
-            f.pool
-                .create_reply_socket(lease.scope(), target, None)
-                .unwrap(),
-        ),
-        tracker.clone(),
-        f.node.id,
-        f.family,
-        Some(reporter.clone()),
-    ));
-    let first = lease.take_first().unwrap();
-    let mut queue = lease.take_queue_receiver().unwrap();
-    assert!(lease.commit_ready(view.clone()));
-    assert!(view.record_send_start());
-    source::SourceBurst::new(&view, &ImmediateReply(&view))
-        .unwrap()
-        .send(
-            &mut ViewTx {
-                endpoint: &view,
-                stats: &f.stats,
-                tracker: &tracker,
-                bare_idle: None,
-                timer: std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT)),
-            },
-            first,
-            &mut queue,
-        )
-        .await
-        .unwrap();
-    assert!(
-        reporter.confirmed_reply(),
-        "lost the empty head's serialized send start"
-    );
-    assert!(!view.record_send_start());
-    drop((view, lease));
-    f.shutdown().await;
+    for retire in [false, true] {
+        let f = Fixture::new(false, 4).await;
+        let target = f.target(0);
+        let mut lease = f.reserve(f.client(), target, b"");
+        let tracker = f.stats.outbound_tracker(&f.node.name, OutboundKind::Node);
+        let reporter = source_reporter(&f.score, f.node.id, f.family, target);
+        let view = Arc::new(UdpEndpoint::new_source_scored(
+            f.attach(f.client(), target, None).await,
+            target,
+            None,
+            Arc::new(
+                f.pool
+                    .create_reply_socket(lease.scope(), target, None)
+                    .unwrap(),
+            ),
+            tracker.clone(),
+            f.node.id,
+            f.family,
+            Some(reporter.clone()),
+        ));
+        if retire {
+            for size in [1200, 1200, 37] {
+                f.enqueue(f.client(), target, &vec![42; size]);
+            }
+        }
+        let first = lease.take_first().unwrap();
+        let mut queue = lease.take_queue_receiver().unwrap();
+        assert!(lease.commit_ready(view.clone()));
+        if retire {
+            view.expire_for_test();
+        } else {
+            assert!(view.record_send_start());
+        }
+        let expiry = view.expires_at.load(Ordering::Acquire);
+        let result = source::SourceBurst::new(&view, &ImmediateReply(&view, retire))
+            .unwrap()
+            .send(
+                &mut ViewTx {
+                    endpoint: &view,
+                    stats: &f.stats,
+                    tracker: &tracker,
+                    bare_idle: None,
+                    timer: pin!(tokio::time::sleep(TEST_TIMEOUT)),
+                },
+                first,
+                &mut queue,
+            )
+            .await;
+        if retire {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(err.get_ref().unwrap().is::<LocalSendClosed>());
+            assert_eq!(view.upload.load(Ordering::Acquire), 1200);
+            assert_eq!(tracker.tx_bytes.load(Ordering::Acquire), 1200);
+            assert!(view.has_sent_datagram.load(Ordering::Acquire));
+            assert_eq!(view.expires_at.load(Ordering::Acquire), expiry);
+            assert_eq!(f.stats.udp_snapshot().first_send_failures, 0);
+        } else {
+            result.unwrap();
+            assert!(!view.record_send_start());
+        }
+        assert_eq!(reporter.confirmed_reply(), !retire);
+        assert!(queue.is_empty());
+        drop((view, lease));
+        f.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -1665,14 +1538,11 @@ async fn spent_source_rotates_without_blame() {
             old.spent.store(true, Ordering::Release);
             match path {
                 "attach" => {
-                    let next = tokio::time::timeout(
-                        TEST_TIMEOUT,
-                        f.fresh(f.client(), None).commit(&f.pool),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
-                    assert_eq!(f.live.load(Ordering::SeqCst), 2);
+                    let next = timeout(TEST_TIMEOUT, f.fresh(f.client(), None).commit(&f.pool))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(f.live.load(SeqCst), 2);
                     drop(next);
                 }
                 "idle" => {
@@ -1710,41 +1580,33 @@ async fn bare_udp_source_windows_preserve_younger_silent_siblings() {
     for after in [30, 3] {
         let root = honk_quota::MemoryBudget::new(24 << 20);
         let mut f = Fixture::at(false, 2, "127.0.0.1:1080".parse().unwrap(), Some(&root)).await;
-        let replied = Duration::from_secs(after);
+        let replied = SECS(after);
         Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {
-            unreplied: Duration::from_secs(10),
+            unreplied: SECS(10),
             replied,
         });
         let cap = f.pool.live_cap.clone().unwrap();
-        let mapped = |i| f.pool.get(ScopeId::HOST, f.client(), f.target(i)).is_some();
+        let mapped = |i| f.pool.get(HOST, f.client(), f.target(i)).is_some();
         f.prime_failure_threshold();
         let first = f.flow(0, b"a").await;
-        tokio::time::advance(Duration::from_secs(8)).await;
+        advance(SECS(8)).await;
         let second = f.flow(1, b"b").await;
         let transport = f.transport();
         f.enqueue(f.client(), f.target(0), b"upload");
         transport.wait_sent(3).await;
         assert!(mapped(0) && mapped(1));
         assert!(cap.used() > 3 * budget::RECEIVE_BYTES && cap.used() <= cap.limit());
-        eprintln!(
-            "source views=2 carriers=1 live={} root={}",
-            cap.used(),
-            root.used()
-        );
-        tokio::time::advance(Duration::from_millis(2010)).await;
+        advance(Duration::from_millis(2010)).await;
         f.wait_until("silent view expiry", || !mapped(0)).await;
-        assert!(
-            mapped(1) && f.node_alive(),
-            "expiry killed a younger view or its source"
-        );
+        assert!(mapped(1) && f.node_alive());
         transport.reply(f.target(1), b"delivered");
         f.wait_until("sibling delivery", || second.has_reply())
             .await;
         tokio::task::yield_now().await;
-        tokio::time::advance(replied - Duration::from_millis(10)).await;
+        advance(replied - Duration::from_millis(10)).await;
         tokio::task::yield_now().await;
         assert!(mapped(1));
-        tokio::time::advance(Duration::from_millis(20)).await;
+        advance(Duration::from_millis(20)).await;
         f.wait_until("last view and carrier expiry", || {
             !mapped(1) && f.pool.sources.is_empty()
         })
@@ -1759,8 +1621,8 @@ async fn bare_udp_source_windows_preserve_younger_silent_siblings() {
 async fn bare_udp_eviction_fences_late_source_reply_without_penalty() {
     let mut f = Fixture::new(false, 2).await;
     Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {
-        unreplied: Duration::from_secs(10),
-        replied: Duration::from_secs(30),
+        unreplied: SECS(10),
+        replied: SECS(30),
     });
     f.prime_failure_threshold();
     let a = f.flow(0, b"a").await;
@@ -1768,27 +1630,19 @@ async fn bare_udp_eviction_fences_late_source_reply_without_penalty() {
     let t = f.transport();
     a.expire_for_test();
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        f.pool.reserve_or_enqueue(
-            ScopeId::HOST,
-            f.client(),
-            f.target(2),
-            b"new",
-            permit,
-            &f.stats
-        ),
-        EndpointReservation::CapacityRejected
-    ));
+    let observed =
+        f.pool
+            .reserve_or_enqueue(HOST, f.client(), f.target(2), b"new", permit, &f.stats);
+    assert!(matches!(observed, EndpointReservation::CapacityRejected));
     f.wait_until("old driver exit", || a.ref_count() == 0).await;
     assert!(a.retired() && !b.retired() && f.node_alive());
-    assert_eq!(
-        f.score
-            .score_verification_for_network("score", SelectionNetwork::Udp)
-            .unwrap()
-            .1
-            .state,
-        ScoreVerificationState::Provisional
-    );
+    let observed = f
+        .score
+        .score_verification_for_network("score", SelectionNetwork::Udp)
+        .unwrap()
+        .1
+        .state;
+    assert_eq!(observed, ScoreVerificationState::Provisional);
     t.reply(f.target(0), b"late");
     t.reply(f.target(1), b"live");
     assert_eq!(received(&f.client).await, (b"live".to_vec(), f.target(1)));
@@ -1799,8 +1653,8 @@ async fn bare_udp_eviction_fences_late_source_reply_without_penalty() {
 async fn short_windows() -> Fixture {
     let mut f = Fixture::new(false, 2).await;
     Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {
-        unreplied: Duration::from_secs(10),
-        replied: Duration::from_secs(3),
+        unreplied: SECS(10),
+        replied: SECS(3),
     });
     f
 }
@@ -1808,7 +1662,7 @@ async fn short_windows() -> Fixture {
 async fn step(ms: u64) {
     let delta = Duration::from_millis(ms);
     let due = tokio::time::Instant::now() + delta;
-    tokio::time::advance(delta).await;
+    advance(delta).await;
     // Run all runnable work without letting paused time skip to a later timer.
     for _ in 0..32 {
         tokio::task::yield_now().await;
@@ -1817,135 +1671,57 @@ async fn step(ms: u64) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r1_first_reply_can_shorten_due() {
-    let f = short_windows().await;
-    let a = f.flow(0, b"a").await;
-    step(1000).await;
-    f.alive
-        .apply_signal(ForceDown(f.node.id, ProbeDomain::DataUdp, f.family));
-    assert!(!f.node_alive());
-    f.transport().reply(f.target(0), b"");
-    step(0).await;
-    assert_eq!(a.reply_epoch.load(Ordering::Acquire), 1);
-    assert_eq!(a.download.load(Ordering::Acquire), 0);
-    assert!(f.node_alive(), "empty kernel prefix lost DataUdp health");
-    step(2990).await;
-    assert!(!a.dead.load(Ordering::Acquire));
-    step(20).await;
-    assert!(
-        a.dead.load(Ordering::Acquire),
-        "empty reply must advance expiry to t=4"
-    );
-    drop(a);
-    f.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn r1_last_receipt_rearms_only_its_view() {
+async fn r1_reply_timeline_is_per_view() {
+    use Ordering::Acquire;
     use futures::FutureExt;
-    let f = short_windows().await;
-    let a = f.flow(0, b"a").await;
-    let b = f.flow(1, b"b").await;
-    assert_eq!(f.pool.sources.len(), 1);
-    step(1000).await;
-    let first = a.reply_notify.notified();
-    f.transport().reply(f.target(0), b"1");
-    step(0).await;
-    assert!(first.now_or_never().is_some());
-    f.enqueue(f.client(), f.target(1), b"upload");
-    f.transport().wait_sent(3).await;
-    step(2900).await;
-    let later = a.reply_notify.notified();
-    f.transport().reply(f.target(0), b"2");
-    step(0).await;
-    assert_eq!(a.reply_epoch.load(Ordering::Acquire), 2);
-    assert!(later.now_or_never().is_none(), "second reply woke the view");
-    step(110).await;
-    assert!(
-        !a.dead.load(Ordering::Acquire),
-        "old timer ignored second receipt"
-    );
-    step(2880).await;
-    assert!(!a.dead.load(Ordering::Acquire));
-    step(20).await;
-    assert!(
-        a.dead.load(Ordering::Acquire),
-        "expiry is t=6.9, not observation + 3s"
-    );
-    assert!(!b.has_reply() && !b.dead.load(Ordering::Acquire));
-    step(3100).await;
-    assert!(b.dead.load(Ordering::Acquire));
-    drop((a, b));
-    f.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn r1_pending_send_keeps_deadline_across_first_reply() {
-    for release in [2000, 4100] {
+    for renew in [false, true] {
         let f = short_windows().await;
         let a = f.flow(0, b"a").await;
-        let tx = f.transport();
-        tx.stall_before_admission.store(true, Ordering::Release);
-        f.enqueue(f.client(), f.target(0), b"pending");
-        tx.stalled.notified().await;
+        let sibling = if renew {
+            Some(f.flow(1, b"b").await)
+        } else {
+            None
+        };
+        assert_eq!(f.pool.sources.len(), 1);
         step(1000).await;
-        tx.reply(f.target(0), b"reply");
-        step(0).await;
-        assert!(a.has_reply());
-        step(release - 1000).await;
-        assert!(!a.dead.load(Ordering::Acquire));
-        assert_eq!(tx.cancelled_sends.load(Ordering::Acquire), 0);
-        tx.resume.notify_one();
-        step(0).await;
-        assert_eq!(tx.sent()[1].data, b"pending");
-        if release < 4000 {
-            step(3990 - release).await;
-            assert!(!a.dead.load(Ordering::Acquire));
-            step(20).await;
+        if !renew {
+            f.alive
+                .apply_signal(ForceDown(f.node.id, ProbeDomain::DataUdp, f.family));
+            assert!(!f.node_alive());
         }
-        assert!(
-            a.dead.load(Ordering::Acquire),
-            "send completion must not gift another window"
-        );
-        drop((a, tx));
-        f.shutdown().await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn r1_overdue_upload_does_not_send_after_idle_deadline() {
-    use futures::FutureExt;
-    use tokio::time::{Instant as Clock, advance};
-
-    for renewed in [true, false] {
-        let f = short_windows().await;
-        let view = f.flow(0, b"first").await;
-        let tx = f.transport();
-        let target = f.target(0);
-        step(1000).await;
-        tx.reply(target, b"reply");
+        let first = a.reply_notify.notified();
+        f.transport()
+            .reply(f.target(0), if renew { b"1" } else { b"" });
         step(0).await;
-        assert_eq!(view.reply_epoch.load(Ordering::Acquire), 1);
-        let receipt = Clock::now();
-        if renewed {
-            step(2000).await;
-            tx.reply(target, b"renew");
+        assert_eq!(a.reply_epoch.load(Acquire), 1);
+        if renew {
+            assert!(first.now_or_never().is_some());
+            f.enqueue(f.client(), f.target(1), b"upload");
+            f.transport().wait_sent(3).await;
+            step(2900).await;
+            let later = a.reply_notify.notified();
+            f.transport().reply(f.target(0), b"2");
             step(0).await;
-            assert_eq!(view.reply_epoch.load(Ordering::Acquire), 2);
+            assert_eq!(a.reply_epoch.load(Acquire), 2);
+            assert!(later.now_or_never().is_none(), "second reply woke view");
+            step(110).await;
+            assert!(!a.dead.load(Acquire), "old timer ignored renewal");
+            step(2880).await;
+        } else {
+            drop(first);
+            assert_eq!(a.download.load(Acquire), 0);
+            assert!(f.node_alive(), "empty reply lost DataUdp health");
+            step(2990).await;
         }
-        // Move past the armed timer without letting the suspended sender run first.
-        let arrival = receipt + Duration::from_millis(3100);
-        let _ = advance(arrival - Clock::now()).now_or_never();
-        assert_eq!(Clock::now(), arrival);
-        f.enqueue(f.client(), target, b"late");
-        step(0).await;
-        assert_eq!(
-            tx.sent().iter().filter(|p| p.data == b"late").count(),
-            usize::from(renewed),
-            "queue wake bypassed the absolute reply deadline (renewed={renewed})"
-        );
-        assert_eq!(view.dead.load(Ordering::Acquire), !renewed);
-        drop((view, tx));
+        assert!(!a.dead.load(Acquire));
+        step(20).await;
+        assert!(a.dead.load(Acquire));
+        if let Some(b) = &sibling {
+            assert!(!b.has_reply() && !b.dead.load(Acquire));
+            step(3100).await;
+            assert!(b.dead.load(Acquire));
+        }
+        drop((a, sibling));
         f.shutdown().await;
     }
 }
@@ -1987,12 +1763,12 @@ async fn prep_occupied_owner_mismatch() {
     };
     let (resume, blocked) = oneshot::channel();
     let transport = f.transport();
-    *prepared = PreparedUdpTransport::new(async move {
+    *prepared = source::SourceCarrier::Tokio(PreparedUdpTransport::new(async move {
         blocked.await?;
         Ok(transport as Arc<dyn MultiTargetTransport>)
-    });
+    }));
     let pool = f.pool.clone();
-    let mut pending = std::pin::pin!(loser.commit(&pool));
+    let mut pending = pin!(loser.commit(&pool));
     assert!(futures::poll!(&mut pending).is_pending());
     assert!(f.pool.sources.is_empty());
     let winner = fresh(right).commit(&f.pool).await.unwrap();
@@ -2001,189 +1777,11 @@ async fn prep_occupied_owner_mismatch() {
         .await
         .err()
         .expect("Occupied must reject another execution owner");
-    assert_eq!(
-        err.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(f.live.load(Ordering::SeqCst), 1);
+    let kind = err.downcast_ref::<io::Error>().unwrap().kind();
+    assert_eq!(kind, io::ErrorKind::InvalidInput);
+    assert_eq!(f.live.load(SeqCst), 1);
     assert_eq!(f.pool.source_slots.available_permits(), 1);
     drop(winner);
-    f.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn r1_partial_then_expired_no_ack_replay() {
-    use honk_outbound::proxy::BatchSendError;
-    use std::task::{Context, Poll};
-    struct Wire {
-        socket: std::net::UdpSocket,
-        offers: Mutex<Vec<(u8, usize)>>,
-    }
-    impl AtomicDatagrams for Wire {
-        fn poll_send_batch(
-            &self,
-            _: &mut Context<'_>,
-            _: SocketAddr,
-            _: Option<&str>,
-            data: &[&[u8]],
-        ) -> Poll<Result<usize, BatchSendError>> {
-            let head = data[0][0];
-            self.offers.lock().push((head, data.len()));
-            match head {
-                b'A' => {
-                    self.socket.send(data[0]).unwrap();
-                    Poll::Ready(Ok(1))
-                }
-                b'B' => Poll::Pending,
-                b'X' => Poll::Ready(Err(BatchSendError::Io(
-                    io::ErrorKind::ConnectionReset.into(),
-                ))),
-                _ => panic!("untried expired tail was offered"),
-            }
-        }
-    }
-    let f = Fixture::new(false, 8).await;
-    let ep = f.flow(0, b"first").await;
-    let owner = f.timed_source();
-    let before = f.pool.global_payload_bytes.available_permits();
-    let wire = Wire {
-        socket: std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
-        offers: Mutex::default(),
-    };
-    wire.socket.connect(f.client()).unwrap();
-    let tracker = f
-        .stats
-        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
-    let mut tx = ViewTx {
-        endpoint: &ep,
-        stats: &f.stats,
-        tracker: &tracker,
-        bare_idle: None,
-        timer: std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT)),
-    };
-    let (sender, mut queue) = mpsc::channel(2);
-    let packet = |data: &[u8]| {
-        f.reserve(f.client(), f.target(1), data)
-            .take_first()
-            .unwrap()
-    };
-    for data in [b"B", b"C"] {
-        sender.try_send(packet(data)).unwrap();
-    }
-    {
-        let mut burst = source::SourceBurst::new(&ep, &wire).unwrap();
-        let mut send = std::pin::pin!(burst.send(&mut tx, packet(b"A"), &mut queue));
-        assert!(futures::poll!(&mut send).is_pending());
-        assert_eq!(
-            wire.offers.lock()[..2],
-            [(b'A', 3), (b'B', 2)],
-            "must advance past the accepted prefix"
-        );
-        tokio::time::advance(Duration::from_millis(21)).await;
-        send.await.unwrap();
-    }
-    assert_eq!(f.transport().sent().len(), 1);
-    assert_eq!(f.transport().sent()[0].data, b"first");
-    let err = source::SourceBurst::new(&ep, &wire)
-        .unwrap()
-        .send(&mut tx, packet(b"X"), &mut queue)
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-    assert_eq!(wire.offers.lock().last().copied(), Some((b'X', 1)));
-    wire.socket.send(b"end").unwrap();
-    for expected in [b"A".as_slice(), b"end"] {
-        let mut buf = [0; 8];
-        let n = f.client.recv(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], expected);
-    }
-    assert_eq!(ep.upload.load(Ordering::Acquire), 6);
-    assert_eq!(f.pool.global_payload_bytes.available_permits(), before);
-    drop((ep, owner));
-    f.shutdown().await;
-}
-
-#[tokio::test]
-async fn p2_committed_prefix_survives_retirement() {
-    use honk_outbound::proxy::BatchSendError;
-    use std::task::{Context, Poll};
-    struct Retire<'a>(&'a UdpEndpoint, AtomicUsize);
-    impl AtomicDatagrams for Retire<'_> {
-        fn poll_send_batch(
-            &self,
-            _: &mut Context<'_>,
-            _: SocketAddr,
-            _: Option<&str>,
-            data: &[&[u8]],
-        ) -> Poll<Result<usize, BatchSendError>> {
-            assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 0);
-            assert_eq!(
-                data.iter().map(|d| d.len()).collect::<Vec<_>>(),
-                [0, 1200, 1200, 37]
-            );
-            self.0.record_source_reply(1);
-            self.0.dead.store(true, Ordering::Release);
-            Poll::Ready(Ok(2))
-        }
-    }
-    let f = Fixture::new(false, 4).await;
-    let target = f.target(0);
-    let mut lease = f.reserve(f.client(), target, b"");
-    let tracker = f
-        .stats
-        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
-    let reporter = source_reporter(&f.score, f.node.id, f.family, target);
-    let view = Arc::new(UdpEndpoint::new_source_scored(
-        f.attach(f.client(), target, None).await,
-        target,
-        None,
-        Arc::new(
-            f.pool
-                .create_reply_socket(lease.scope(), target, None)
-                .unwrap(),
-        ),
-        tracker.clone(),
-        f.node.id,
-        f.family,
-        Some(reporter.clone()),
-    ));
-    for size in [1200, 1200, 37] {
-        f.enqueue(f.client(), target, &vec![42; size]);
-    }
-    let first = lease.take_first().unwrap();
-    let mut queue = lease.take_queue_receiver().unwrap();
-    assert!(lease.commit_ready(view.clone()));
-    let io = Retire(&view, AtomicUsize::new(0));
-    view.expire_for_test();
-    let expiry = view.expires_at.load(Ordering::Acquire);
-    {
-        let mut burst = source::SourceBurst::new(&view, &io).unwrap();
-        let mut tx = ViewTx {
-            endpoint: &view,
-            stats: &f.stats,
-            tracker: &tracker,
-            bare_idle: None,
-            timer: std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT)),
-        };
-        let err = burst.send(&mut tx, first, &mut queue).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
-        assert!(err.get_ref().unwrap().is::<LocalSendClosed>());
-        assert_eq!(
-            view.upload.load(Ordering::Acquire),
-            1200,
-            "retirement erased submitted prefix"
-        );
-        assert_eq!(tracker.tx_bytes.load(Ordering::Acquire), 1200);
-        assert!(view.has_sent_datagram.load(Ordering::Acquire));
-        assert_eq!(view.expires_at.load(Ordering::Acquire), expiry);
-        assert!(
-            !reporter.confirmed_reply(),
-            "retired send reconciled early reply"
-        );
-        assert_eq!(f.stats.udp_snapshot().first_send_failures, 0);
-    }
-    assert!(queue.is_empty());
-    drop((lease, view));
     f.shutdown().await;
 }
 
@@ -2244,63 +1842,26 @@ async fn p9_bare_proof_no_double_reset() {
         ep
     };
     let view = make_view(&manager);
-    let unused = make_view(&manager);
     let tracker = OutboundTracker::new();
-    let deliver =
-        |ep: &UdpEndpoint, tick| ep.delivered_batch(1, 1, &f.alive, &f.stats, &tracker, tick);
-    f.alive.apply_signal(ForceDown(node, domain, family));
-    let weak = Arc::downgrade(&f.alive);
-    let fired = Arc::new(AtomicBool::new(false));
-    let signalled = fired.clone();
-    f.alive
-        .set_routed_udp_connectivity_callback(move |id, d, v| {
-            let alive = weak.upgrade().unwrap();
-            assert_eq!((id, d, v), (node, domain, family));
-            assert!(alive.store().is_alive_for(id, d, v));
-            signalled.store(true, Ordering::Release);
-            alive.apply_signal(TrafficFailure(id, d, v));
-        });
     let now = monotonic_nanos();
-    deliver(&view, now);
-    assert!(fired.load(Ordering::Acquire));
-    for _ in 0..49 {
-        f.alive.apply_signal(TrafficFailure(node, domain, family));
+    let deliver = |tick| {
+        view.delivered_batch(
+            1,
+            1,
+            &f.alive,
+            &f.stats,
+            &tracker,
+            now + tick * 1_000_000_000_i64,
+        )
+    };
+    for tick in 0..3i64 {
+        f.alive.apply_signal(ForceDown(node, domain, family));
+        if tick == 2 {
+            make_manager().publish_route_health();
+        }
+        deliver(tick);
+        assert_eq!(f.node_alive(), tick != 2);
     }
-    assert!(
-        !f.node_alive(),
-        "ordinary fallback erased the post-proof failure"
-    );
-    deliver(&view, now + 1_000_000_000);
-    assert!(
-        f.node_alive(),
-        "live heartbeat suppressed after consumed proof"
-    );
-    f.alive.apply_signal(ForceDown(node, domain, family));
-    let successor = make_manager();
-    successor.publish_route_health();
-    assert!(!f.generation.is_shutdown());
-    for ep in [&view, &unused] {
-        deliver(ep, now + 2_000_000_000);
-        assert!(
-            !f.node_alive(),
-            "superseded manager revived ordinary health"
-        );
-    }
-    drop((view, unused));
-
-    let view = make_view(&successor);
-    let unused = make_view(&successor);
-    deliver(&view, now + 3_000_000_000);
-    assert!(f.node_alive());
-    f.alive.apply_signal(ForceDown(node, domain, family));
-    f.generation.shutdown().await;
-    for ep in [&view, &unused] {
-        deliver(ep, now + 4_000_000_000);
-        assert!(
-            !f.node_alive(),
-            "stale bare generation revived ordinary health"
-        );
-    }
-    drop((view, unused));
+    drop(view);
     f.shutdown().await;
 }

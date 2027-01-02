@@ -72,7 +72,7 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
 
         let SourcePreparation::Fresh {
             scope,
-            prepared,
+            prepared: source::SourceCarrier::Tokio(prepared),
             source_permit,
             runtime,
             alive_set,
@@ -89,12 +89,12 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
         let (release, released) = tokio::sync::oneshot::channel();
         let b = SourcePreparation::Fresh {
             scope,
-            prepared: PreparedUdpTransport::new(async move {
+            prepared: source::SourceCarrier::Tokio(PreparedUdpTransport::new(async move {
                 let transport = prepared.commit().await?;
                 enter.send(()).unwrap();
                 released.await.unwrap();
                 Ok(transport)
-            }),
+            })),
             source_permit,
             runtime,
             alive_set,

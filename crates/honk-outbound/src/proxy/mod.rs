@@ -5,6 +5,10 @@ pub mod anytls;
 pub mod block;
 mod chain;
 mod datagram;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod native_udp;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use native_udp::NativeUdpSource;
 pub mod direct;
 pub mod hysteria2;
 pub mod juicity;

@@ -872,6 +872,12 @@ impl UdpInitLease {
             raw_dns_route: initializing.raw_dns_route.clone(),
             memory: initializing.memory.clone(),
         })));
+        // Publish the receive identity only after Ready is installed, still under the shard guard.
+        if let EndpointEntry::Ready(ready) = occupied.get()
+            && let EndpointTransport::Source(view) = &ready.endpoint.transport
+        {
+            view.publish();
+        }
         self.committed = true;
         true
     }
