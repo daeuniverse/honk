@@ -75,7 +75,7 @@ honk-core --version
 sudo apt install ./honk-core-<version>-x86_64.deb       # Debian、Ubuntu
 sudo dnf install ./honk-core-<version>-x86_64.rpm       # Fedora、RHEL
 sudo pacman -U ./honk-core-<version>-x86_64.pkg.tar.zst # Arch Linux
-sudo cp /etc/honk/example.dae /etc/honk/config.dae      # 然后按需修改
+sudo install -m 0600 /etc/honk/example.dae /etc/honk/config.dae # 然后按需修改
 sudo systemctl enable --now honk-core
 ```
 

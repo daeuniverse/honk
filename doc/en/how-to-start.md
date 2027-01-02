@@ -75,7 +75,7 @@ Formal releases also attach packages of the static musl full build for `x86_64` 
 sudo apt install ./honk-core-<version>-x86_64.deb       # Debian, Ubuntu
 sudo dnf install ./honk-core-<version>-x86_64.rpm       # Fedora, RHEL
 sudo pacman -U ./honk-core-<version>-x86_64.pkg.tar.zst # Arch Linux
-sudo cp /etc/honk/example.dae /etc/honk/config.dae      # then edit it
+sudo install -m 0600 /etc/honk/example.dae /etc/honk/config.dae # then edit it
 sudo systemctl enable --now honk-core
 ```
 

@@ -149,7 +149,7 @@ Owned nftables names and firewall restrictions: `crates/honk-nfqueue`.
 CLI (`honk-core` binary):
 
 - Flags: `--config/-c` (default `/etc/honk/config.dae`), `--log-file` (process-local override of `global.log_file`), `--bpf-object/-b`, `--bpf-pin-root` (default `/sys/fs/bpf`), `--debug/-d`, `--mock-ebpf`. Log-level order: a valid `RUST_LOG` wins (`EnvFilter::try_from_default_env`), else `--debug` → `debug`, else `global.log_level`, else `info`.
-- Subcommands: `reload` sends SIGHUP to the real-datapath PID published in `/run/honk-core.lock`; `mode <rule|global|direct>` rewrites `global.dial_mode` in the config file; `proxy <group> <node>` validates existence and prints but persists nothing; `delay <node> [--url HOST:PORT]` performs raw TCP timing rather than a proxied urltest. The latter three are local-only and do not talk to the running engine.
+- Subcommands: `reload` sends SIGHUP to the real-datapath PID published in `/run/honk-core.lock`; `mode <rule|global|direct>` rewrites `experimental.clash_api.default_mode` in a TOML, YAML or JSON config file and refuses `.dae`; `proxy <group> <node>` validates existence and prints but persists nothing; `delay <node> [--url HOST:PORT]` performs raw TCP timing rather than a proxied urltest. The latter three are local-only and do not talk to the running engine.
 
 ### `crates/honk-tool`
 

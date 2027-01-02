@@ -216,11 +216,6 @@ impl PacketSnifferPool {
         self.is_dcid_failed_at(Self::shard_index(key), key)
     }
 
-    /// Record a failed DCID with a soft bypass duration.
-    pub fn mark_dcid_failed_soft(&self, key: PacketSnifferKey) {
-        self.mark_dcid_failed_for(key, NO_SNI_BYPASS_TTL);
-    }
-
     /// Record a failed DCID due to decrypt failure (longer bypass).
     pub fn mark_dcid_failed_decrypt(&self, key: PacketSnifferKey) {
         self.mark_dcid_failed_for(key, Duration::from_secs(30));
