@@ -49,7 +49,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `flow` | string? | `null` | VLESS `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`；Shadowrocket `xtls=2` 選擇基礎 flow。 |
 | `network` | string? | `null` | 受支援協定的封包 capability；與 VMess JSON `net` 等流傳輸欄位獨立。 |
 | `udp_over_tcp` | bool | `false`（輸出時省略） | 僅適用於 VMess。啟用且 `network` 允許 UDP 時，使用非連線模式的 UoT v2。 |
-| `ws_path` / `ws_host` | string? | `null` | WebSocket 交握時，空路徑使用 `/`，相對路徑會補上開頭的 `/`，保留既有的跳脫字元與查詢字串。請求 URI 與 Host 標頭會替裸 IPv6 位址加上方括號，明確指定的 Host 會保留連接埠。 |
+| `ws_path` / `ws_host` | string? | `null` | WebSocket 交握時，空路徑使用 `/`，相對路徑會補上開頭的 `/`，保留既有的跳脫字元與查詢字串。請求 URI 與 Host 標頭會替裸 IPv6 位址加上方括號，明確指定的 Host 會保留連接埠。缺失或為空時，使用普通 TLS 且設定了 `sni` 則採用 `sni`，否則採用節點位址。 |
 | `ws_headers` | object | `{}`；輸出時省略空 map | 附加的 WebSocket 升級 header。見 [`ws_headers`](#ws_headers)。 |
 | `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
 | `xhttp` | object? | 省略 | 扁平結構化輸入與輸出中的標準 XHTTP 參數。見 [`xhttp`](#xhttp)。 |
@@ -253,7 +253,7 @@ sing-box 的 `hop_interval`、`idle_session_timeout` 和 `idle_session_check_int
 
 詳細的 Config 載入介面以及設定／registry admission 會保留節點驗證給出的欄位和原因，並補上從 1 開始的原始節點序號，不再用籠統的無效節點錯誤代替。憑據衝突會指向標準別名欄位，不輸出任何一個值。獨立的 `NodeSeed` 和 Node 反序列化仍傳回去識別化的通用 serde 錯誤。
 
-VMess JSON 使用 `net: "ws"` 時，缺失或為空的 `host` 會讓 WebSocket 握手使用節點伺服器主機；提供非空 `host` 時仍以它為明確覆蓋值。
+VMess JSON 使用 `net: "ws"` 時，缺失或為空的 `host` 會讓 WebSocket 握手在使用 TLS 且設定了 `sni` 時採用 `sni`，否則採用節點伺服器主機；提供非空 `host` 時仍以它為明確覆蓋值。
 
 ## `node {}` 宣告
 

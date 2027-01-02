@@ -49,7 +49,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `flow` | string? | `null` | VLESS `xtls-rprx-vision` or `xtls-rprx-vision-udp443`; Shadowrocket `xtls=2` selects the base flow. |
 | `network` | string? | `null` | Packet capability for supported protocols; independent of VMess JSON `net` and other stream-transport fields. |
 | `udp_over_tcp` | bool | `false` (omitted on output) | Enables non-connect UoT v2 for VMess when `network` permits UDP. |
-| `ws_path` / `ws_host` | string? | `null` | At upgrade time an empty path becomes `/` and a relative path gains a leading `/`. Existing escapes and the query are preserved. The request URI and Host header bracket bare IPv6 literals. An explicit Host keeps its port. |
+| `ws_path` / `ws_host` | string? | `null` | At upgrade time an empty path becomes `/` and a relative path gains a leading `/`. Existing escapes and the query are preserved. The request URI and Host header bracket bare IPv6 literals. An explicit Host keeps its port. When omitted or empty, Host is `sni` over ordinary TLS when set, otherwise the node address. |
 | `ws_headers` | object | `{}`; empty maps are omitted on output | Additional WebSocket upgrade headers. See [`ws_headers`](#ws_headers). |
 | `grpc_service` | string? | `null` | gRPC `serviceName` or `service_name`. |
 | `xhttp` | object? | omitted | Canonical XHTTP options in flat structured input and output. See [`xhttp`](#xhttp). |
@@ -253,7 +253,7 @@ Direct `Node::validate()` calls return the same static, redacted errors as adapt
 
 Detailed Config loaders and configuration/registry admission keep the intrinsic field and cause. They add the original one-based node ordinal instead of replacing the reason with a generic invalid-node error. Credential conflicts name the canonical alias field without exposing either value. Standalone `NodeSeed` and Node serde still return redacted generic serde errors.
 
-For VMess JSON with `net: "ws"`, an omitted or empty `host` uses the endpoint host in the WebSocket handshake. A supplied nonempty `host` remains the explicit override.
+For VMess JSON with `net: "ws"`, an omitted or empty `host` uses `sni` over TLS when set, otherwise the endpoint host, in the WebSocket handshake. A supplied nonempty `host` remains the explicit override.
 
 ## `node {}` declarations
 

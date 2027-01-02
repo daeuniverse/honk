@@ -415,10 +415,17 @@ async fn wrap_ws<S: WsCarrier>(
     let mut request = uri
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("WebSocket request build failed: {}", e))?;
+    let tls = node.tls().unwrap();
+    // A REALITY SNI names the borrowed site, not this server.
+    let sni = tls
+        .sni
+        .as_deref()
+        .filter(|_| tls.enabled && tls.effective_reality_public_key() == Ok(None));
     let ws_host = transport
         .ws_host
         .as_deref()
         .filter(|name| !name.is_empty())
+        .or(sni.filter(|name| !name.is_empty()))
         .map_or(host, bracket_ipv6_host);
     request.headers_mut().insert(
         tokio_tungstenite::tungstenite::http::header::HOST,
