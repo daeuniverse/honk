@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use honk_ebpf_common::host::HostSourceFacts;
 use honk_ebpf_common::{ROUTING_PROCESS_MAX_LEN, normalize_process_name};
 use honk_netstack::SourceContext;
+use honk_quota::sizing::map_peak;
 
 use super::*;
 
@@ -129,19 +130,8 @@ impl Sources {
             .ok_or_else(capacity)?;
         let max_generation = u64::MAX.checked_shr(index_bits).ok_or_else(capacity)?;
         let index_capacity = count.checked_mul(2).ok_or_else(capacity)?;
-        let buckets = index_capacity
-            .max(4)
-            .checked_next_power_of_two()
-            .ok_or_else(capacity)?;
-        // At most N live entries in 2N reserved capacity; the existing 3B bound covers cold backing.
-        let map_bytes = buckets
-            .checked_mul(
-                size_of::<(HostSourceFacts, SourceContext)>()
-                    + size_of::<(SourceKey, Lineage)>()
-                    + 2,
-            )
-            .and_then(|n| n.checked_add(32))
-            .and_then(|n| n.checked_mul(3))
+        let map_bytes = map_peak::<HostSourceFacts, SourceContext>(count)
+            .and_then(|n| n.checked_add(map_peak::<SourceKey, Lineage>(count)?))
             .ok_or_else(capacity)?;
         let bytes = count
             .checked_mul(size_of::<SourceCell>())

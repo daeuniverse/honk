@@ -435,7 +435,7 @@ pub async fn relay_auto<S1, S2>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: super::OptionalRelayProgress,
-    budget: Option<&std::sync::Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&std::sync::Arc<honk_quota::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats>
 where
     S1: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,

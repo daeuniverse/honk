@@ -21,7 +21,7 @@ use aya_obj::generated::{
     bpf_prog_type::*,
 };
 use honk_ebpf_common::host::{HostSkDecision, HostSkIdentity};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use std::{
     fs::File,

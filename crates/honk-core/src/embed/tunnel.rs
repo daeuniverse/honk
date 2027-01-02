@@ -6,7 +6,7 @@ use crate::control::{
 };
 use crate::tun::worker::{PumpError, READ, ReceiveBuffer, TUN, run_bare_tun};
 use honk_io::epoll::Poller;
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use std::{
     net::IpAddr,
     os::fd::AsRawFd,

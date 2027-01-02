@@ -20,7 +20,7 @@
 
 ## Crate 分工
 
-根 workspace 包含十二個 crate。`honk-ebpf` 的目標是 `bpfel-unknown-none`，因此不在 workspace 內，單獨作為一個 Cargo 專案並維護自己的 `Cargo.lock`。
+根 workspace 包含十三個 crate。`honk-ebpf` 的目標是 `bpfel-unknown-none`，因此不在 workspace 內，單獨作為一個 Cargo 專案並維護自己的 `Cargo.lock`。
 
 | Crate | Workspace | 職責 |
 | --- | --- | --- |
@@ -29,7 +29,8 @@
 | `honk-dns` | 成員 | 與傳輸無關的 DNS 策略編譯器、執行器與回應快取；socket、持久化與投影所有權留在 `honk-core`。 |
 | `honk-ebpf-common` | 成員 | 核心程式與使用者態 map 寫入端共享的 `no_std`、`#[repr(C)]` 常數和 ABI 型別。 |
 | `honk-nfqueue` | 成員 | raw `NETLINK_NETFILTER` 佇列 `320`、verdict 所有權和自有 nftables 交易。 |
-| `honk-netstack` | 成員 | sans-I/O IPv4/IPv6 TCP/UDP 堆疊，用於 WireGuard 及 scoped packet Endpoint，包括設定的 XDP/TUN；只依賴 `blake3` 與 `thiserror`。見[使用者空間網路堆疊](./netstack.md)。 |
+| `honk-quota` | 成員 | 共用位元組預算、預留憑證與固定槽位的彙總記帳。僅使用 Rust 標準函式庫。 |
+| `honk-netstack` | 成員 | sans-I/O IPv4/IPv6 TCP/UDP 堆疊，用於 WireGuard 及 scoped packet Endpoint，包括設定的 XDP/TUN；只依賴 `blake3`、`thiserror` 與 `honk-quota`。見[使用者空間網路堆疊](./netstack.md)。 |
 | `honk-io` | 成員 | 提供受預算限制的 Linux 與 Android epoll、Linux `io_uring` 核心、UDP 批次收發與封包中繼資料。對於 Direct UDP，Linux 原生 XDP 工作執行緒會為自己持有的每個域分片嘗試建立一個 `io_uring`；Linux 一般 TUN（1 到 8 個佇列）在未設定或設為 `auto` 時預設使用 epoll，僅在明確設定 `HONK_UDP_IO_BACKEND=io_uring` 時嘗試啟用 `io_uring`。協調器會先為所有佇列保留 TCP 所需的最低記憶體。若剩餘預算不足以為每個佇列建立最小環形佇列，所有佇列都使用 epoll。啟用 HostFacts 的 TUN 和嵌入式裸 TUN 一律使用 epoll。明確設定 `HONK_UDP_IO_BACKEND=io_uring` 後，若啟動時無法啟用，常駐程式會記錄警告並改用 epoll。執行中的請求不會移轉至其他後端。設定 `HONK_UDP_IO_BACKEND=epoll` 則完全略過 ring 建立程序。 |
 | `honk-datapath` | 成員 | 作用域身分、有限幀與描述符所有權、L2 回應標頭。 |
 | `honk-xsk` | 成員 | 已設定 daemon 與明確實驗消費端共用的 Linux XDP/AF_XDP 原語；不承諾提供延遲 DMA 釋放柵欄，也不聲稱已通過硬體驗收。 |
@@ -53,10 +54,17 @@ flowchart LR
   CORE --> DNS
   CORE --> NS[honk-netstack]
   OUT --> NS
-  CORE --> IO[honk-io] --> NS
+  CORE --> IO[honk-io]
   OUT --> IO
-  CORE --> DP[honk-datapath] --> NS
+  CORE --> DP[honk-datapath]
   CORE --> XSK --> DP
+  XSK --> NS
+  NS --> Q[honk-quota]
+  IO --> Q
+  DP --> Q
+  XSK --> Q
+  OUT --> Q
+  CORE --> Q
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG

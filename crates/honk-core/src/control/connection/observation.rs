@@ -167,7 +167,7 @@ const _: () = assert!(size_of::<ConnectionObservation>() == size_of::<usize>());
 
 pub(super) struct RecordedConnection {
     facts: ConnectionFacts,
-    _memory: Option<honk_netstack::MemoryReservation>,
+    _memory: Option<honk_quota::MemoryReservation>,
 }
 
 #[derive(Clone)]
@@ -202,7 +202,7 @@ impl ConnectionObservation {
         network: Network,
         source: SocketAddr,
         destination: SocketAddr,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> Self {
         let Some(native) = native.filter(|native| native.flows.recording()) else {
             return Self::default();
@@ -321,7 +321,7 @@ impl ConnectionObservation {
 
     pub(super) fn shared(
         &self,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> Option<Arc<RecordedConnection>> {
         let facts = self.record()?;
         let memory = budget.and_then(|budget| {
@@ -1346,7 +1346,7 @@ mod tests {
             )
         };
         let bytes = size_of::<RecordedConnection>();
-        let short = honk_netstack::MemoryBudget::new(bytes - 1);
+        let short = honk_quota::MemoryBudget::new(bytes - 1);
         let unrecorded = begin(&short);
         assert!(!unrecorded.is_recording());
         assert!(unrecorded.shared(Some(&short)).is_none());
@@ -1354,7 +1354,7 @@ mod tests {
         native.flows.set_recording(true);
         assert!(!begin(&short).is_recording());
         assert_eq!(short.used(), 0);
-        let budget = honk_netstack::MemoryBudget::new(bytes);
+        let budget = honk_quota::MemoryBudget::new(bytes);
         let record = begin(&budget);
         assert_eq!(budget.used(), bytes);
         assert!(record.shared(Some(&budget)).is_none());
@@ -1366,7 +1366,7 @@ mod tests {
             serde_json::json!(["buffer_overflow"])
         );
         let shared_bytes = bytes + 2 * size_of::<usize>();
-        let shared_budget = honk_netstack::MemoryBudget::new(shared_bytes);
+        let shared_budget = honk_quota::MemoryBudget::new(shared_bytes);
         let shared = record.shared(Some(&shared_budget)).unwrap();
         drop(record);
         assert_eq!(budget.used(), 0);

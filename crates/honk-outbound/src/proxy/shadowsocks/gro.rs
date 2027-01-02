@@ -31,7 +31,7 @@ fn tune(socket: &UdpSocket) -> Option<()> {
 struct Queue {
     slabs: Vec<Buffer>,
     ready: std::ops::Range<usize>,
-    credits: [Option<Arc<honk_io::udp::BufferCharge>>; 2],
+    credits: [Option<Arc<honk_quota::MemoryCharge>>; 2],
 }
 
 struct UnfundedSlabsGuard<'a>(parking_lot::MutexGuard<'a, Queue>);
@@ -71,7 +71,7 @@ impl Receiver {
             .is_some()
     }
 
-    pub(super) fn retain(&self, funded: usize, credit: &Arc<honk_io::udp::BufferCharge>) {
+    pub(super) fn retain(&self, funded: usize, credit: &Arc<honk_quota::MemoryCharge>) {
         let queue = self.queue.get().unwrap().as_ref().unwrap();
         queue.lock().credits[usize::from(funded == MAX_RECEIVE)] = Some(Arc::clone(credit));
     }
@@ -186,7 +186,7 @@ mod tests {
     use super::*;
     use crate::proxy::{DatagramSlot, PacketTransport};
     use honk_config::node::{OutboundConfig, ShadowsocksConfig};
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::time::Duration;
 
     #[tokio::test]
@@ -211,7 +211,7 @@ mod tests {
         let client_addr = transport.socket.local_addr().unwrap();
 
         let budget = MemoryBudget::new(1 << 20);
-        let credit = Arc::new((budget.reserve(3 * 65_536).unwrap(), None));
+        let credit = Arc::new(honk_quota::reserve_with_cap(&budget, None, 3 * 65_536).unwrap());
         let width = transport.receive_batch_width(4, &credit);
         assert!(width >= 1);
         assert!(

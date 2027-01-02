@@ -140,7 +140,7 @@ impl Drop for DatagramAccounting {
 
 struct FundedPayload {
     bytes: Box<[u8]>,
-    _memory: honk_netstack::MemoryReservation,
+    _memory: honk_quota::MemoryReservation,
 }
 
 impl AsRef<[u8]> for FundedPayload {
@@ -152,7 +152,7 @@ impl AsRef<[u8]> for FundedPayload {
 struct FundedPacket {
     packet: honk_netstack::OwnedPacket,
     payload: std::ops::Range<usize>,
-    _memory: honk_netstack::MemoryReservation,
+    _memory: honk_quota::MemoryReservation,
 }
 
 impl AsRef<[u8]> for FundedPacket {
@@ -164,7 +164,7 @@ impl AsRef<[u8]> for FundedPacket {
 #[cfg_attr(not(test), derive(Clone))]
 pub(in crate::control) struct FundedDatagram {
     data: DatagramData,
-    budget: Arc<honk_netstack::MemoryBudget>,
+    budget: Arc<honk_quota::MemoryBudget>,
 }
 
 #[cfg(test)]
@@ -187,7 +187,7 @@ impl FundedDatagram {
 
     pub(in crate::control) fn copy_from(
         data: &[u8],
-        budget: &Arc<honk_netstack::MemoryBudget>,
+        budget: &Arc<honk_quota::MemoryBudget>,
     ) -> Option<Self> {
         let memory = budget.reserve(data.len().checked_add(size_of::<FundedPayload>() + 64)?)?;
         Some(Self {
@@ -215,7 +215,7 @@ impl FundedDatagram {
         scope: &crate::control::netstack::PacketScope,
         packet: &[u8],
         payload: std::ops::Range<usize>,
-        budget: &Arc<honk_netstack::MemoryBudget>,
+        budget: &Arc<honk_quota::MemoryBudget>,
     ) -> Option<Self> {
         let bytes = packet.get(..payload.end)?;
         let memory = budget.reserve(bytes.len().checked_add(
@@ -240,7 +240,7 @@ impl FundedDatagram {
     pub(in crate::control) fn from_packet(
         packet: honk_netstack::OwnedPacket,
         payload: std::ops::Range<usize>,
-        budget: &Arc<honk_netstack::MemoryBudget>,
+        budget: &Arc<honk_quota::MemoryBudget>,
     ) -> Option<Self> {
         if !packet.charged_to(budget) || packet.get(payload.clone()).is_none() {
             return None;
@@ -314,7 +314,7 @@ impl DatagramPayload<'_> {
 
     pub(in crate::control) fn fund(
         self,
-        budget: &Arc<honk_netstack::MemoryBudget>,
+        budget: &Arc<honk_quota::MemoryBudget>,
     ) -> Option<FundedDatagram> {
         match self {
             Self::Funded(data) => Arc::ptr_eq(budget, &data.budget).then_some(data),

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::port::{BindMode, Port, PortBudget, PortConfig, rx_frame_capacity};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 mod features;
 pub use features::{FeatureQuery, VlanOffload, prepare_vlan_offload, select_xsk_mode};
 

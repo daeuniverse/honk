@@ -21,6 +21,7 @@ honk-matcher.workspace = true
 honk-ebpf-common = { workspace = true, default-features = false }
 honk-datapath.workspace = true
 honk-netstack.workspace = true
+honk-quota.workspace = true
 honk-outbound.workspace = true
 honk-nfqueue = { workspace = true, optional = true }
 

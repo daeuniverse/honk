@@ -1113,7 +1113,7 @@ TCP 沿用 `Stack` 默认值：8 MiB 接收与 6 MiB 发送缓冲；空闲流每
 `MTU + 32` 字节。槽位或字节不足都会返回 `WouldBlock`。
 
 进程预算约束的是栈承诺的内存，不是 RSS。honk-core 启动时设置一次份额（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
-内存的 1/8，限制在 64 MiB..4 GiB，内存未知时 256 MiB）。该份额成为一个 `honk_netstack::MemoryBudget`，所有隧道的栈都使用它
+内存的 1/8，限制在 64 MiB..4 GiB，内存未知时 256 MiB）。该份额成为一个 `honk_quota::MemoryBudget`，所有隧道的栈都使用它
 （`Config::shared_budget`），每个栈自己的 `memory_limit` 也等于份额：流无论位于哪条隧道，都无锁地向预算计费，因此一条繁忙的隧道可以用满它，
 许多空闲隧道只占各自的 floor，各栈的承诺之和永远不会超过份额。预算内被接纳的流保有自己的 floor，预算耗尽时仍能推进；
 此后的新流以本地 `Capacity` 拒绝失败。

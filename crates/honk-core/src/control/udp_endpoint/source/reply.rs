@@ -182,7 +182,7 @@ async fn send_reply(
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
-    let root = honk_netstack::MemoryBudget::new(4 << 20);
+    let root = honk_quota::MemoryBudget::new(4 << 20);
     let (scope, owner) = crate::control::netstack::auxiliary_scope(
         1500,
         honk_netstack::CongestionControl::Cubic,

@@ -1,6 +1,6 @@
 //! A single-threaded wait set with independently owned registration and wake handles.
 
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;

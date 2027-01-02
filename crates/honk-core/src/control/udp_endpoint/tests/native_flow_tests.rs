@@ -61,8 +61,8 @@ impl NativeFlowApi {
         self.server.shutdown().await;
     }
 }
-use honk_netstack::MemoryBudget;
 use honk_outbound::alive::HealthSignal::TrafficFailure;
+use honk_quota::MemoryBudget;
 
 #[tokio::test]
 async fn unfunded_terminal_preserves_udp_payload_and_marks_only_its_flow() {
@@ -408,7 +408,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
 #[tokio::test]
 async fn auxiliary_pause_before_udp_ready_commit_preserves_retirement_reason() {
     let api = NativeFlowApi::new().await;
-    let budget = honk_netstack::MemoryBudget::new(4 << 20);
+    let budget = honk_quota::MemoryBudget::new(4 << 20);
     let (scope, owner) = crate::control::netstack::auxiliary_scope(
         1500,
         honk_netstack::CongestionControl::Cubic,

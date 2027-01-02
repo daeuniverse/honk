@@ -1,5 +1,5 @@
 use honk_ebpf_common::xdp_gateway::GatewayKey;
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use honk_xsk::{GATEWAY_HOLD_ENTRIES, GatewayArbitration, GatewayMaps, HoldSweepOutcome};
 use std::io;
 use std::sync::Arc;

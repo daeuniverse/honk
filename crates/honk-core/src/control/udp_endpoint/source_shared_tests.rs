@@ -234,7 +234,7 @@ struct Fixture {
 
 #[tokio::test]
 async fn source_owner_and_receiver_need_live_credit_before_publication() {
-    let root = honk_netstack::MemoryBudget::new(384 << 20);
+    let root = honk_quota::MemoryBudget::new(384 << 20);
     let fixture = Fixture::at(false, 2, "127.0.0.1:1080".parse().unwrap(), Some(&root)).await;
     let pool = &fixture.pool;
     let cap = pool.live_cap.as_ref().unwrap();
@@ -274,7 +274,7 @@ impl Fixture {
         ipv6: bool,
         capacity: usize,
         server: SocketAddr,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> Self {
         let bind: SocketAddr = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" }
             .parse()
@@ -1650,7 +1650,7 @@ async fn spent_source_rotates_without_blame() {
 #[tokio::test(start_paused = true)]
 async fn bare_udp_source_windows_preserve_younger_silent_siblings() {
     for after in [30, 3] {
-        let root = honk_netstack::MemoryBudget::new(24 << 20);
+        let root = honk_quota::MemoryBudget::new(24 << 20);
         let mut f = Fixture::at(false, 2, "127.0.0.1:1080".parse().unwrap(), Some(&root)).await;
         let replied = Duration::from_secs(after);
         Arc::get_mut(&mut f.pool).unwrap().bare_idle = Some(ReplyIdle {

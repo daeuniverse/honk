@@ -75,19 +75,11 @@ fn is_normal_post_reply_teardown(error: &io::Error) -> bool {
 const BARE_MAX_DEFERRED: Duration = Duration::from_secs(8);
 
 enum TcpOwner<'a, 'b> {
-    Task(
-        Option<(
-            honk_netstack::MemoryReservation,
-            honk_netstack::MemoryReservation,
-        )>,
-    ),
+    Task(Option<(honk_quota::MemoryReservation, honk_quota::MemoryReservation)>),
     Auxiliary(&'a AuxiliaryWork, AbortRegistration),
-    Direct(&'a mut DirectRelay<'b>, honk_netstack::MemoryReservation),
+    Direct(&'a mut DirectRelay<'b>, honk_quota::MemoryReservation),
     #[cfg(packet_datapath)]
-    Worker(
-        &'a mut worker::WorkerTcp<'b>,
-        honk_netstack::MemoryReservation,
-    ),
+    Worker(&'a mut worker::WorkerTcp<'b>, honk_quota::MemoryReservation),
 }
 
 struct SniffPrefix {
@@ -323,10 +315,7 @@ impl ControlPlaneHandle {
         &self,
         stream: FlowIo,
         auxiliary: Option<(&AuxiliaryWork, AbortRegistration)>,
-        bare_buffers: Option<(
-            honk_netstack::MemoryReservation,
-            honk_netstack::MemoryReservation,
-        )>,
+        bare_buffers: Option<(honk_quota::MemoryReservation, honk_quota::MemoryReservation)>,
     ) -> anyhow::Result<()> {
         let owner = match auxiliary {
             Some((binding, cancel)) if binding.is_active() => TcpOwner::Auxiliary(binding, cancel),
@@ -343,7 +332,7 @@ impl ControlPlaneHandle {
         stream: FlowIo,
         (owner, credit): (
             crate::control::netstack::DirectRelayOwner,
-            honk_netstack::MemoryReservation,
+            honk_quota::MemoryReservation,
         ),
         cancel: AbortRegistration,
     ) -> anyhow::Result<()> {

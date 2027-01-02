@@ -12,9 +12,9 @@ use crate::stats::{TunDiagnostics, read::TunQueue};
 use anyhow::{Context as _, ensure};
 use honk_datapath::buffer::TxClass;
 use honk_io::epoll::{Poller, TOKEN_WAKE, earliest};
-#[cfg(target_os = "linux")]
-use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_netstack::{RxMeta, Transmit, TxCsum};
+#[cfg(target_os = "linux")]
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::{
     io,
     os::fd::{AsFd, AsRawFd, RawFd},

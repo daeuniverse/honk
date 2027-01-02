@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use honk_io::udp::{BackendKind, BatchGrant};
-use honk_netstack::MemoryBudget;
+use honk_quota::{MemoryBudget, reserve_with_cap};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::UdpSocket;
@@ -53,7 +53,7 @@ fn warmed_direct_batch_borrows_the_original_receive_slab_without_allocating() {
     let peer = b.local_addr().unwrap().into();
     let credit = MemoryBudget::new(1 << 20);
     let (mut cells, owner) =
-        BatchGrant::reserve(|n| credit.reserve(n).map(|r| (r, None)), 2, 1024, 0)
+        BatchGrant::reserve(|n| reserve_with_cap(&credit, None, n), 2, 1024, 0)
             .unwrap()
             .allocate();
     let packets: &[&[u8]] = &[b"0123", b"4567", b"8"];
@@ -94,7 +94,7 @@ fn warmed_io_uring_batch_round_trips_without_allocating() {
 
     let budget = MemoryBudget::new(2 << 20);
     let mut ring = match UdpRing::<UdpSocket, Box<[u8]>>::new(
-        |n| budget.reserve(n).map(|r| (r, None)),
+        |n| reserve_with_cap(&budget, None, n),
         2,
         4,
         1024,

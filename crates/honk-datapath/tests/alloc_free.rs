@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use honk_datapath::buffer::{FrameConfig, FrameLedger, LedgerError, TxClass};
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 

@@ -25,8 +25,7 @@ const TCP_FLOW_DESCRIPTOR_COST: usize = 6;
 const UDP_ENDPOINT_DESCRIPTOR_COST: usize = 2 + MAX_REPLY_SOCKETS_PER_ENDPOINT;
 // Keep half of the non-TCP budget available for bursty gateway DNS/UDP work.
 const ELASTIC_NON_TCP_RESERVE_DIVISOR: usize = 2;
-// The netstack's own default limit when RAM is unknown; otherwise 1/8 of RAM within bounds.
-const WIREGUARD_MEMORY_DEFAULT: u64 = 256 << 20;
+// With known RAM, WireGuard gets 1/8 of it within these bounds.
 const WIREGUARD_MEMORY_MIN: u64 = 64 << 20;
 const MAX_MEMORY_SHARE: u64 = 4 << 30;
 pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
@@ -207,7 +206,7 @@ impl ResourceBudget {
             udp_slow_path: udp_endpoints.min(MAX_UDP_SLOW_PATH),
             dns_sockets,
             dns_udp_queries: MAX_UDP_CLIENT_QUERIES,
-            wireguard_memory: WIREGUARD_MEMORY_DEFAULT,
+            wireguard_memory: honk_outbound::proxy::wireguard::DEFAULT_SHARE as u64,
             capture_memory: CAPTURE_MEMORY,
             memory_source: "default",
         }

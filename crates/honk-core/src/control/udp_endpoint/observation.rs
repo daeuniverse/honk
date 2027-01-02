@@ -6,10 +6,10 @@ use std::sync::{Arc, OnceLock, Weak};
 #[cfg(packet_datapath)]
 use std::time::{Instant, SystemTime};
 
-use crate::control::task_registry::{MemoryCharge, reserve_with_cap};
-#[cfg(packet_datapath)]
-use honk_netstack::MemoryBudget;
 use honk_outbound::runtime::flow_observation::FlowObserver;
+#[cfg(packet_datapath)]
+use honk_quota::MemoryBudget;
+use honk_quota::{MemoryCharge, reserve_with_cap};
 use parking_lot::Mutex;
 #[cfg(packet_datapath)]
 use tokio::sync::Notify;
@@ -397,7 +397,7 @@ impl EndpointObservation {
 mod tests {
     use super::*;
     use crate::control::udp_endpoint::SystemUdpReplySocketFactory;
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
 
     #[test]
     fn empty_native_udp_observation_setters_do_not_allocate() {

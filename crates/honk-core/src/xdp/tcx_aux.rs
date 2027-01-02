@@ -12,7 +12,7 @@ use crate::tun::{self, TunDevice};
 use anyhow::{Context as _, ensure};
 use futures::FutureExt as _;
 use honk_datapath::ScopeId;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
     AuxDevicePair, AuxReturnLink, AuxTunGuard, HostCleanupProgress, HostFifo,
     topology::{AuxLinkInfo, AuxLinkWatch, HostLinkChange},

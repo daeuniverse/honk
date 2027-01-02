@@ -1436,7 +1436,7 @@ aside one more slot (leaving 255) and another `MTU + 32` bytes. Either limit can
 The process budget covers stack commitments, not RSS. honk-core sets the share once at startup
 (`proxy::wireguard::init_memory_share`,
 from `ResourceBudget.wireguard_memory`: one eighth of RAM, within 64 MiB..4 GiB, 256 MiB if RAM is unknown). The
-share becomes one `honk_netstack::MemoryBudget` that every tunnel's stack uses (`Config::shared_budget`), and each
+share becomes one `honk_quota::MemoryBudget` that every tunnel's stack uses (`Config::shared_budget`), and each
 stack's own `memory_limit` is the share too: flows are charged lock-free to the budget wherever they are, so one busy
 tunnel may use all of it while many idle ones cost only their floors, and the stacks' commitments together never
 exceed the share. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;

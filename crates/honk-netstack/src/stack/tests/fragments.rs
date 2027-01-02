@@ -78,7 +78,7 @@ fn excluded_fragments_never_acquire_reassembly_state_or_emit_time_exceeded() {
     ] {
         let now = Instant::now();
         let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
-        let budget = crate::MemoryBudget::new(20 * 1024);
+        let budget = honk_quota::MemoryBudget::new(20 * 1024);
         let mut exclude = crate::ExcludeSet::default();
         exclude.insert(dst.ip(), if dst.is_ipv6() { 128 } else { 32 });
         let mut cfg = Config::new([7; 32]);
@@ -105,8 +105,8 @@ fn excluded_fragments_never_acquire_reassembly_state_or_emit_time_exceeded() {
 #[test]
 fn fragment_dispatch_finishes_without_entering_owner_zero_transport() {
     let now = Instant::now();
-    let budget = crate::MemoryBudget::new(32 << 20);
-    let pending = crate::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
+    let budget = honk_quota::MemoryBudget::new(32 << 20);
+    let pending = honk_quota::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
     let mut cfg = Config::new([81; 32]);
     cfg.mode = Mode::Transparent {
         exclude: crate::ExcludeSet::default(),
@@ -188,8 +188,8 @@ fn fragment_dispatch_finishes_without_entering_owner_zero_transport() {
 fn fragment_timeout_output_receipt_keeps_exact_quote_and_resets_on_next_poll() {
     let now = Instant::now();
     for workers in [1, 2] {
-        let budget = crate::MemoryBudget::new(32 << 20);
-        let pending = crate::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
+        let budget = honk_quota::MemoryBudget::new(32 << 20);
+        let pending = honk_quota::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
         let mut cfg = Config::new([82; 32]);
         cfg.mode = Mode::Transparent {
             exclude: crate::ExcludeSet::default(),

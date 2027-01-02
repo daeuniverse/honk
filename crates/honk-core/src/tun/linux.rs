@@ -15,7 +15,8 @@ use crate::control::{
 use anyhow::{Context as _, ensure};
 use honk_config::{Config, datapath::DatapathConfig};
 use honk_datapath::ScopeId;
-use honk_netstack::{MemoryBudget, TxCaps};
+use honk_netstack::TxCaps;
+use honk_quota::MemoryBudget;
 use honk_xsk::{TopologyDrain, topology::Topology};
 use std::{
     future::poll_fn,
@@ -111,7 +112,7 @@ struct HostPump {
     first_group: usize,
     pressure_retry: Option<Instant>,
     pressure_streak: u8,
-    _memory: honk_netstack::MemoryReservation,
+    _memory: honk_quota::MemoryReservation,
     host_scope: ScopeId,
 }
 

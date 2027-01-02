@@ -1,8 +1,8 @@
 use super::admission::{InitializingEndpoint, ReadyEndpoint};
 use super::*;
 use crate::control::task_registry::capacity_error;
-use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
+use honk_quota::{MemoryBudget, MemoryReservation, sizing::churn_table_peak};
 
 pub(super) const fn map_shards(capacity: usize) -> usize {
     if capacity <= 256 { 2 } else { 8 }
@@ -163,35 +163,6 @@ pub(in crate::control) struct PoolMemory {
     pub(super) maps: MemoryReservation,
 }
 
-fn hashbrown_churn_buckets(max_entries: usize) -> Option<usize> {
-    let mut buckets: usize = 4;
-    loop {
-        let full = if buckets < 8 {
-            buckets - 1
-        } else {
-            (buckets / 8).checked_mul(7)?
-        };
-        if max_entries <= full / 2 {
-            return Some(buckets);
-        }
-        buckets = buckets.checked_mul(2)?;
-    }
-}
-
-fn hashbrown_table_bytes(buckets: usize, elem_size: usize, elem_align: usize) -> Option<usize> {
-    buckets
-        .checked_mul(elem_size)?
-        .checked_next_multiple_of(elem_align.max(16))?
-        .checked_add(buckets)?
-        .checked_add(16)
-}
-
-fn table_peak<T>(entries: usize) -> Option<usize> {
-    let table = |b| hashbrown_table_bytes(b, size_of::<T>(), align_of::<T>());
-    let buckets = hashbrown_churn_buckets(entries)?;
-    table(buckets)?.checked_add(table((buckets / 2).max(4))?)
-}
-
 impl PoolMemory {
     fn registries(capacity: usize) -> Option<usize> {
         TaskRegistry::fixed_bytes(capacity, true)?
@@ -203,8 +174,8 @@ impl PoolMemory {
         let map_shards = map_shards(capacity);
         // DashMap entry reserves one insertion even for an occupied key or a discarded vacancy.
         let probe = capacity.checked_add(1)?;
-        let shards = table_peak::<(EndpointKey, EndpointEntry)>(probe)?
-            .checked_add(table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
+        let shards = churn_table_peak::<(EndpointKey, EndpointEntry)>(probe)?
+            .checked_add(churn_table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
             .checked_mul(map_shards)?;
         let replies = capacity.checked_mul(MAX_REPLY_SOCKETS_PER_ENDPOINT - 1)?;
         type Node = (
@@ -219,8 +190,8 @@ impl PoolMemory {
             .checked_add(replies.checked_mul(size_of::<ReplySocket>() + 2 * size_of::<usize>())?)?;
         shards
             .checked_add(cached)?
-            .checked_add(table_peak::<[usize; 2]>(replies)?)?
-            .checked_add(table_peak::<EndpointRemoval>(capacity)?)?
+            .checked_add(churn_table_peak::<[usize; 2]>(replies)?)?
+            .checked_add(churn_table_peak::<EndpointRemoval>(capacity)?)?
             .checked_add(Self::registries(capacity)?)?
             .checked_add(
                 2 * map_shards * 256

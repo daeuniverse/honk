@@ -313,7 +313,7 @@ mod tests {
         client.tcp_shutdown(client_id).unwrap();
         transfer(&mut client, &mut stack, now);
         let (attach, _observer, _peer, _) =
-            attach_with_live_observation(&honk_netstack::MemoryBudget::new(1 << 20), false);
+            attach_with_live_observation(&honk_quota::MemoryBudget::new(1 << 20), false);
         let (mut pump, _) = Pump::new(id, attach, now);
         pump.socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
             .unwrap()
@@ -346,7 +346,7 @@ mod tests {
         ] {
             let (_client, _, mut stack, id, now) = connected();
             let (attach, _observer, peer, _) =
-                attach_with_live_observation(&honk_netstack::MemoryBudget::new(1 << 20), true);
+                attach_with_live_observation(&honk_quota::MemoryBudget::new(1 << 20), true);
             let (mut pump, _) = Pump::new(id, attach, now);
             if sent {
                 pump.progress.add(true, 1, now);

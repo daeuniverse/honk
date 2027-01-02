@@ -313,11 +313,7 @@ pub trait PacketTransport: Send + Sync + Debug {
     /// Split a funded tier between caller slots and transport-owned receive slabs.
     /// Keep a credit reference for as long as transport buffers outlive their receiver.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(
-        &self,
-        funded: usize,
-        _credit: &Arc<honk_io::udp::BufferCharge>,
-    ) -> usize {
+    fn receive_batch_width(&self, funded: usize, _credit: &Arc<honk_quota::MemoryCharge>) -> usize {
         funded
     }
     /// Releases any transport-retained receive slabs/credits when no decoded datagrams
@@ -735,7 +731,7 @@ macro_rules! forward_carrier {
             quic_stall_episode() -> Option<u64>;
             send_timeout_is_congestion() -> bool;
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            receive_batch_width(funded: usize, credit: &Arc<honk_io::udp::BufferCharge>) -> usize;
+            receive_batch_width(funded: usize, credit: &Arc<honk_quota::MemoryCharge>) -> usize;
             release_receive_batch() -> bool;
             continue_receive_burst() -> bool;
             receive_backlog() -> bool;

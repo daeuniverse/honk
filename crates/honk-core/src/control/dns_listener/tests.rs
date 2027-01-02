@@ -902,7 +902,7 @@ async fn bound_dns_facts_survive_host_pause_and_rebind() {
         ))),
         16,
     ));
-    let budget = honk_netstack::MemoryBudget::new(8 << 20);
+    let budget = honk_quota::MemoryBudget::new(8 << 20);
     let (_port, owner) =
         auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let bound = BoundDnsListener::bind(

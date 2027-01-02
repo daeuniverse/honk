@@ -45,10 +45,8 @@ fn metadata_source_gating_preserves_lock_verification_and_rx_admission() {
     assert_eq!(rx, Rx::Consumed);
     assert_eq!(accepted.source, refused.source);
     assert!(accepted.qualified_rx);
-    assert!(matches!(
-        Pin::new(&mut flow).poll_read(&mut context(), &mut read),
-        Poll::Ready(Ok(()))
-    ));
+    let observed = Pin::new(&mut flow).poll_read(&mut context(), &mut read);
+    assert!(matches!(observed, Poll::Ready(Ok(()))));
     assert_eq!(read.filled(), b"metadata");
 }
 
@@ -123,15 +121,11 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     let server = header.seq.wrapping_add(1);
     synack.release();
     let now = now + Duration::from_millis(10);
-    assert_eq!(
-        scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now),
-        Rx::Consumed
-    );
+    let observed = scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now);
+    assert_eq!(observed, Rx::Consumed);
     let payload = [73; 8192];
-    assert!(matches!(
-        Pin::new(&mut flow).poll_write(&mut context(), &payload),
-        Poll::Ready(Ok(8192))
-    ));
+    let observed = Pin::new(&mut flow).poll_write(&mut context(), &payload);
+    assert!(matches!(observed, Poll::Ready(Ok(8192))));
     scope.drive(now);
     let held = output(&scope);
     let transmit = held.transmit();
@@ -152,12 +146,57 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     drop(scope);
     assert_eq!(held.transmit(), transmit);
     assert_eq!(held.packet(), bytes);
-    assert!(
-        budget.used() >= control_capacity + capacity,
-        "exported backing stays funded"
-    );
+    assert!(budget.used() >= control_capacity + capacity);
     held.release();
     assert_eq!(budget.used(), 0);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn udp_send_limits_and_wire_prefix_agree() {
+    use honk_io::udp::{MAX_GSO_SEGMENTS, MAX_SEND, gso_prefix};
+    use honk_netstack::{MAX_TX_BURST, MAX_USO_TX};
+
+    assert_eq!((MAX_SEND, MAX_GSO_SEGMENTS), (MAX_TX_BURST, MAX_USO_TX));
+    assert_eq!((MAX_SEND, MAX_GSO_SEGMENTS), (32, 64));
+    let mut stack = Stack::new(config(), Instant::now());
+    let mut out = vec![0; 65_576];
+    let full = &[7; 1024][..];
+    for (peer, cap) in [
+        ("192.0.2.1:9", 65_507),
+        ("[::ffff:192.0.2.1]:9", 65_507),
+        ("[2001:db8::1]:9", 65_527),
+    ] {
+        // Socket peers may be mapped, but the stack emits the canonical wire family.
+        let peer: SocketAddr = peer.parse().unwrap();
+        let dst = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        let src = if dst.is_ipv4() {
+            "192.0.2.2:53"
+        } else {
+            "[2001:db8::2]:53"
+        };
+        let pair = (src.parse().unwrap(), dst);
+        let mut parts = [full; 64];
+        let tail = cap - 63 * full.len();
+        parts[63] = &full[..tail];
+        for (extra, count) in [(0, 64), (1, 63)] {
+            parts[63] = &full[..tail + extra];
+            let (n, bytes) = gso_prefix(&parts, cap);
+            assert_eq!(n, count);
+            let tx = stack
+                .udp_send_gso_slices_from(pair, &parts[..n], TxCaps::ALL, &mut out)
+                .unwrap();
+            let gso = tx.gso.unwrap();
+            assert_eq!(gso.size, 1024);
+            let offset = usize::from(gso.hdr_len);
+            assert_eq!(tx.len, offset + bytes);
+            assert_eq!(&out[offset..tx.len], parts[..n].concat());
+            if extra != 0 {
+                let bad = stack.udp_send_gso_slices_from(pair, &parts, TxCaps::ALL, &mut out);
+                assert_eq!(bad, Err(UdpError::TooLarge));
+            }
+        }
+    }
 }
 
 #[cfg(packet_datapath)]
@@ -260,14 +299,10 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         let server = decode(&synack).0.seq.wrapping_add(1);
         synack.release();
         let now = now + Duration::from_millis(10);
-        assert_eq!(
-            scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now),
-            Rx::Consumed
-        );
-        assert!(matches!(
-            Pin::new(&mut flow).poll_write(&mut context(), b"warm"),
-            Poll::Ready(Ok(4))
-        ));
+        let observed = scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now);
+        assert_eq!(observed, Rx::Consumed);
+        let observed = Pin::new(&mut flow).poll_write(&mut context(), b"warm");
+        assert!(matches!(observed, Poll::Ready(Ok(4))));
         scope.drive(now);
         let warm = output(&scope);
         let (header, data) = decode(&warm);
@@ -281,10 +316,8 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         );
         let mut bytes = [0; 1];
         let mut read = tokio::io::ReadBuf::new(&mut bytes);
-        assert!(matches!(
-            Pin::new(&mut flow).poll_read(&mut context(), &mut read),
-            Poll::Ready(Ok(()))
-        ));
+        let observed = Pin::new(&mut flow).poll_read(&mut context(), &mut read);
+        assert!(matches!(observed, Poll::Ready(Ok(()))));
         assert!(read.filled().is_empty());
         scope.drive(now);
         let ack = output(&scope);
@@ -292,14 +325,10 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         ack.release();
 
         let payload = [73; 2000];
-        assert!(matches!(
-            Pin::new(&mut flow).poll_write(&mut context(), &payload),
-            Poll::Ready(Ok(2000))
-        ));
-        assert!(matches!(
-            Pin::new(&mut flow).poll_shutdown(&mut context()),
-            Poll::Ready(Ok(()))
-        ));
+        let observed = Pin::new(&mut flow).poll_write(&mut context(), &payload);
+        assert!(matches!(observed, Poll::Ready(Ok(2000))));
+        let observed = Pin::new(&mut flow).poll_shutdown(&mut context());
+        assert!(matches!(observed, Poll::Ready(Ok(()))));
         scope.drive(now);
         let original = output(&scope);
         let tx = original.transmit();
@@ -334,10 +363,8 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         assert_eq!(data, payload[1000..]);
 
         // The original FIN is ACKed before the already materialized probe reaches the peer.
-        assert_eq!(
-            scope.receive(&segment(client, 102, end, tcp::ACK, &[]), due),
-            Rx::Consumed
-        );
+        let observed = scope.receive(&segment(client, 102, end, tcp::ACK, &[]), due);
+        assert_eq!(observed, Rx::Consumed);
         let retiring = flow.retire();
         let mut retiring = pin!(retiring);
         assert!(retiring.as_mut().poll(&mut context()).is_pending());
@@ -359,10 +386,8 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         assert!(retiring.as_mut().poll(&mut context()).is_pending());
 
         // TIME_WAIT's ACK of that late duplicate reaches the correctly retired passive closer.
-        assert_eq!(
-            scope.receive(&segment(client, 102, end, tcp::ACK, &[]), due),
-            Rx::Dropped(DropReason::NoFlow)
-        );
+        let observed = scope.receive(&segment(client, 102, end, tcp::ACK, &[]), due);
+        assert_eq!(observed, Rx::Dropped(DropReason::NoFlow));
         scope.drive(due);
         let reset = output(&scope);
         let (header, bytes) = decode(&reset);

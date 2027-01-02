@@ -477,12 +477,12 @@ fn short_fragment_yields_to_a_smaller_control_and_retries_the_original() {
 #[test]
 fn accounted_shards_partition_controls_and_reserve_reassembly_for_zero() {
     let now = Instant::now();
-    let budget = crate::MemoryBudget::new(8 << 20);
+    let budget = honk_quota::MemoryBudget::new(8 << 20);
     let mut cfg = Config::new([81; 32]);
     cfg.memory_limit = 512 << 10;
     cfg.max_flows = 4;
     cfg.shared_budget = Some(Arc::clone(&budget));
-    let pending = crate::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
+    let pending = honk_quota::MemoryBudget::new(crate::udp_t::MAX_PENDING_BYTES);
     for workers in [1, 2, 3, MAX_ACCOUNTED_SHARDS] {
         let mut controls = 0;
         for worker in 0..workers {

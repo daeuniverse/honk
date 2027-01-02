@@ -428,7 +428,7 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: RelayProgress,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     if let Some(buffered) = proxy.buffered_duplex_mut() {
         relay_buffered(
@@ -471,7 +471,7 @@ pub(crate) async fn relay_tun_proxy(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: RelayProgress,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     if let Some(stream) = anytls_stream(&mut proxy) {
         let chunk = client
@@ -514,7 +514,7 @@ async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: &RelayProgress,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
 ) -> anyhow::Result<RelayStats> {
     relay_with(
         client,
@@ -534,7 +534,7 @@ async fn relay_with<C, P>(
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: &RelayProgress,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
     download: impl FnMut(
         &mut transfer::Way<'_>,
         &mut Context<'_>,

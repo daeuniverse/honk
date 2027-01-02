@@ -18,7 +18,7 @@ type Retransmit = (u32, u64);
 #[derive(Default)]
 struct Retransmits {
     entries: VecDeque<Retransmit>,
-    reservation: Option<crate::MemoryReservation>,
+    reservation: Option<honk_quota::MemoryReservation>,
 }
 
 impl std::ops::Deref for Retransmits {
@@ -118,7 +118,7 @@ impl Rack {
         };
         let old_bytes = old
             .and_then(|q| q.reservation.as_ref())
-            .map_or(0, crate::MemoryReservation::bytes);
+            .map_or(0, honk_quota::MemoryReservation::bytes);
         let Some(reservation) = budget.reserve(bytes.saturating_sub(old_bytes)) else {
             return Room::Refused;
         };
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn second_fifo_growth_needs_only_its_incremental_credit() {
         let unit = FIFO_FLOOR * std::mem::size_of::<Retransmit>() * 3;
-        let budget = crate::MemoryBudget::new(3 * unit);
+        let budget = honk_quota::MemoryBudget::new(3 * unit);
         let pool = super::super::ring::Pool::with_limits(0, 0)
             .with_budget(Some(budget.clone()))
             .with_index_accounting();
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn fifo_growth_is_funded_before_retransmission_and_refunded_after_storage_drop() {
-        let budget = crate::MemoryBudget::new(64 * 1024);
+        let budget = honk_quota::MemoryBudget::new(64 * 1024);
         let pool = super::super::ring::Pool::with_limits(0, 0)
             .with_budget(Some(budget.clone()))
             .with_index_accounting();

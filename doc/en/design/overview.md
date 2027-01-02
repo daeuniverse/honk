@@ -20,7 +20,7 @@ The configuration syntax and TC datapath derive from dae and stay dae-compatible
 
 ## Crate map
 
-The root workspace contains twelve crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; the workspace excludes it and it keeps its own `Cargo.lock`.
+The root workspace contains thirteen crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; the workspace excludes it and it keeps its own `Cargo.lock`.
 
 | Crate | Workspace | Responsibility |
 | --- | --- | --- |
@@ -29,7 +29,8 @@ The root workspace contains twelve crates. `honk-ebpf` is a separate Cargo proje
 | `honk-dns` | member | Transport-independent DNS policy compiler, executor and answer cache; socket, persistence and projection owners stay in `honk-core`. |
 | `honk-ebpf-common` | member | `no_std`, `#[repr(C)]` constants and ABI types shared by kernel programs and userspace map writers. |
 | `honk-nfqueue` | member | Raw `NETLINK_NETFILTER` queue `320`, verdict ownership, and the owned nftables transaction. |
-| `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3` and `thiserror`. See [Userspace network stack](./netstack.md). |
+| `honk-quota` | member | Shared byte budgets, reservations and fixed-slot accounts. Uses only the Rust standard library. |
+| `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3`, `thiserror` and `honk-quota`. See [Userspace network stack](./netstack.md). |
 | `honk-io` | member | Budgeted epoll on Linux and Android, the Linux `io_uring` core, UDP batches and packet metadata. For Direct UDP, native Linux XDP workers try one `io_uring` per owned realm shard; plain Linux TUN (1–8 queues) defaults to epoll under unset or `auto` `HONK_UDP_IO_BACKEND` and enables `io_uring` only when `HONK_UDP_IO_BACKEND=io_uring` is explicitly set. The coordinator reserves all TCP floors first. If the remaining budget cannot fund a minimum ring on every queue, all queues use epoll. HostFacts and embedded bare TUN always use epoll. If an explicit `HONK_UDP_IO_BACKEND=io_uring` request fails at startup, the daemon warns and uses epoll. Active requests never migrate between backends. `HONK_UDP_IO_BACKEND=epoll` skips ring setup entirely. |
 | `honk-datapath` | member | Scoped identities, bounded frame/descriptor ownership and L2 output headers. |
 | `honk-xsk` | member | Linux XDP/AF_XDP primitives used by the configured daemon and explicit experimental consumers; no deferred-DMA release fence or hardware acceptance claim. |
@@ -53,10 +54,17 @@ flowchart LR
   CORE --> DNS
   CORE --> NS[honk-netstack]
   OUT --> NS
-  CORE --> IO[honk-io] --> NS
+  CORE --> IO[honk-io]
   OUT --> IO
-  CORE --> DP[honk-datapath] --> NS
+  CORE --> DP[honk-datapath]
   CORE --> XSK --> DP
+  XSK --> NS
+  NS --> Q[honk-quota]
+  IO --> Q
+  DP --> Q
+  XSK --> Q
+  OUT --> Q
+  CORE --> Q
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG

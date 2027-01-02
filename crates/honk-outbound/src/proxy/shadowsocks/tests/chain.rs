@@ -562,7 +562,7 @@ impl PacketTransport for BatchCarrier {
         })
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn receive_batch_width(&self, funded: usize, _: &Arc<honk_io::udp::BufferCharge>) -> usize {
+    fn receive_batch_width(&self, funded: usize, _: &Arc<honk_quota::MemoryCharge>) -> usize {
         funded / 2
     }
     fn release_receive_batch(&self) -> bool {
@@ -681,10 +681,9 @@ async fn chained_batch_preserves_valid_slots_and_forwards_carrier_state() {
         assert!(!io.release_receive_batch());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let credit = Arc::new((
-                honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
-                None,
-            ));
+            let credit = Arc::new(
+                honk_quota::reserve_with_cap(&honk_quota::MemoryBudget::new(1), None, 1).unwrap(),
+            );
             assert_eq!(io.receive_batch_width(8, &credit), 4);
         }
         let mut batch = [0u8, 1, 2, 3].map(|i| {

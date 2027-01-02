@@ -3,7 +3,8 @@ mod readiness;
 
 use super::*;
 use crate::relay::RelayProgress;
-use honk_netstack::{AcceptOpts, Config, ExcludeSet, MemoryBudget, Mode, StreamError, TcpState};
+use honk_netstack::{AcceptOpts, Config, ExcludeSet, Mode, StreamError, TcpState};
+use honk_quota::MemoryBudget;
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};

@@ -41,7 +41,7 @@ mod tests;
 mod tunnel;
 mod udp;
 
-pub use registry::init_memory_share;
+pub use registry::{DEFAULT_SHARE, init_memory_share};
 pub(crate) use registry::{Registry as TunnelRegistry, TunnelConfig};
 use stream::refusal;
 pub use tunnel::RuntimeClosed;

@@ -52,7 +52,7 @@ mod shared_direct;
 #[cfg(test)]
 #[test]
 fn native_probes_yield_at_the_epoll_turn_limit() {
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::io::Write as _;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;

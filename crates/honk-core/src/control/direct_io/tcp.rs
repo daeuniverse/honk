@@ -11,7 +11,8 @@ use crate::control::udp_endpoint::direct::{
 };
 use crate::relay::{RelayStats, splice::DRAIN_DEADLINE};
 use honk_io::epoll::{EpollFd, WATCH_BYTES};
-use honk_netstack::{FlowId, MemoryReservation, Stack};
+use honk_netstack::{FlowId, Stack};
+use honk_quota::MemoryReservation;
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
@@ -215,7 +216,7 @@ impl DirectReactor {
         &mut self,
         scope: &crate::control::netstack::PacketScope,
         fence: Arc<crate::control::netstack::DirectRelayFence>,
-        live_cap: Option<&Arc<honk_netstack::MemoryBudget>>,
+        live_cap: Option<&Arc<honk_quota::MemoryBudget>>,
         ring: UdpRingBudget,
     ) {
         let Some(epoll) = &self.epoll else { return };

@@ -21,10 +21,8 @@ use std::time::{Duration, Instant};
 use crate::icmp_out::{IcmpEmit, IcmpOut, Reject};
 use crate::tcp::output::Output;
 use crate::wire::frag::{self, Fragment};
-use crate::{
-    DropReason, IcmpState, IovTransmit, MemoryBudget, MemoryReservation, Rx, SourceContext,
-    Transmit,
-};
+use crate::{DropReason, IcmpState, IovTransmit, Rx, SourceContext, Transmit};
+use honk_quota::{MemoryAccount, MemoryBudget, MemoryReservation};
 
 /// Fixed bookkeeping charged per datagram next to its data, header and range storage.
 const ENTRY_OVERHEAD: usize = 256;
@@ -289,25 +287,24 @@ pub(crate) struct Reassembler {
     limits: FragmentLimits,
     /// Arrival order; age follows each datagram's earliest original ingress.
     entries: Vec<Entry>,
-    bytes: usize,
-    /// The process-wide budget `bytes` is also charged to (and refunded to on drop).
-    budget: Option<Arc<MemoryBudget>>,
     /// Quotes of timed-out datagrams that had fragment 0.
     expired: VecDeque<ExpiredQuote>,
+    // Return credit only after both entries and expired quotes drop.
+    account: MemoryAccount<1>,
     last_incarnation: u64,
     pub(crate) stats: FragmentStats,
 }
 
 impl Reassembler {
     pub(crate) fn overhead_bound(limits: FragmentLimits) -> Option<usize> {
-        crate::budget::collection_peak::<Entry>(limits.max_entries)?.checked_add(
-            crate::budget::collection_peak::<ExpiredQuote>(MAX_PENDING_ICMP)?,
+        honk_quota::sizing::collection_peak::<Entry>(limits.max_entries)?.checked_add(
+            honk_quota::sizing::collection_peak::<ExpiredQuote>(MAX_PENDING_ICMP)?,
         )
     }
 
     pub(crate) fn scratch_bound(limits: FragmentLimits) -> Option<usize> {
         // Retain scratch for overlapping old and new range and packet allocations.
-        crate::budget::collection_peak::<(usize, usize)>(limits.max_holes.checked_add(2)?)?
+        honk_quota::sizing::collection_peak::<(usize, usize)>(limits.max_holes.checked_add(2)?)?
             .checked_add(
                 usize::from(u16::MAX)
                     .checked_mul(2)?
@@ -322,22 +319,13 @@ impl Default for Reassembler {
     }
 }
 
-impl Drop for Reassembler {
-    fn drop(&mut self) {
-        self.entries.clear();
-        self.expired.clear();
-        self.shrink(self.bytes);
-    }
-}
-
 impl Reassembler {
     pub(crate) fn new(limits: FragmentLimits) -> Reassembler {
         Reassembler {
             limits,
             entries: Vec::new(),
-            bytes: 0,
-            budget: None,
             expired: VecDeque::new(),
+            account: MemoryAccount::new([None]),
             last_incarnation: 0,
             stats: FragmentStats::default(),
         }
@@ -345,36 +333,13 @@ impl Reassembler {
 
     /// Also charges every buffered byte to `budget` (refunded as datagrams leave and on drop).
     pub(crate) fn with_budget(mut self, budget: Option<Arc<MemoryBudget>>) -> Self {
-        debug_assert_eq!(self.bytes, 0);
-        self.budget = budget;
+        assert_eq!(self.account.bytes(), 0);
+        self.account = MemoryAccount::new([budget]);
         self
     }
 
-    /// Charges `n` bytes to the shared budget and this table; `false` leaves both unchanged.
     fn grow(&mut self, n: usize) -> bool {
-        if n == 0 {
-            return true;
-        }
-        if self
-            .bytes
-            .checked_add(n)
-            .is_none_or(|v| v > self.limits.max_bytes)
-            || self.budget.as_ref().is_some_and(|b| !b.try_charge(n))
-        {
-            return false;
-        }
-        self.bytes += n;
-        true
-    }
-
-    fn shrink(&mut self, n: usize) {
-        if n == 0 {
-            return;
-        }
-        self.bytes -= n;
-        if let Some(b) = &self.budget {
-            b.refund(n);
-        }
+        n <= self.limits.max_bytes - self.account.bytes() && self.account.try_grow(n)
     }
 
     /// Feeds one decoded fragment after the stack applies its destination filter.
@@ -660,7 +625,7 @@ impl Reassembler {
             && live.ranges.len() == 1
             && live.ranges[0] == (0, live.data.len());
         if charge < old_charge {
-            self.shrink(old_charge - charge);
+            self.account.release(old_charge - charge);
         }
         if complete {
             let entry = self.entries.remove(idx);
@@ -682,7 +647,7 @@ impl Reassembler {
                 ),
             );
             drop(live);
-            self.shrink(charged);
+            self.account.release(charged);
             return Ok(Some(result));
         }
         Ok(None)
@@ -701,7 +666,7 @@ impl Reassembler {
             self.stats.invalid += 1;
             return Push::Dropped(DropReason::Fragment);
         };
-        let reservation = match &self.budget {
+        let reservation = match &self.account.budgets()[0] {
             Some(budget) => match budget.reserve(len) {
                 Some(reservation) => Some(reservation),
                 None => return Push::Dropped(DropReason::Capacity),
@@ -731,7 +696,7 @@ impl Reassembler {
         entry.live = None;
         let freed = entry.charged - ENTRY_OVERHEAD;
         entry.charged = ENTRY_OVERHEAD;
-        self.shrink(freed);
+        self.account.release(freed);
     }
 
     /// Silently evicts the oldest entry other than `keep`.
@@ -748,7 +713,7 @@ impl Reassembler {
         let entry = self.entries.remove(i);
         let charged = entry.charged;
         drop(entry);
-        self.shrink(charged);
+        self.account.release(charged);
         self.stats.evicted += 1;
     }
 
@@ -837,7 +802,7 @@ impl Reassembler {
                     },
                 });
             }
-            self.shrink(entry.charged - retained);
+            self.account.release(entry.charged - retained);
         }
     }
 
@@ -907,7 +872,7 @@ impl Reassembler {
         let charged = quote.bytes.capacity();
         let result = (quote.source, quote.fragment);
         drop(quote);
-        self.shrink(charged);
+        self.account.release(charged);
         result
     }
 
@@ -922,7 +887,7 @@ impl Reassembler {
 
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.account.bytes()
     }
 
     /// Recounts the charge and checks the limits and range invariants.
@@ -930,7 +895,7 @@ impl Reassembler {
     pub(crate) fn check(&self) {
         assert!(std::mem::size_of::<Entry>() <= ENTRY_OVERHEAD);
         assert!(self.entries.len() <= self.limits.max_entries);
-        assert!(self.bytes <= self.limits.max_bytes);
+        assert!(self.account.bytes() <= self.limits.max_bytes);
         assert!(self.expired.len() <= MAX_PENDING_ICMP);
         for (index, quote) in self.expired.iter().enumerate() {
             let incarnation = quote
@@ -975,13 +940,13 @@ impl Reassembler {
                 assert_eq!(l.ranges.last().map_or(0, |r| r.1), l.data.len());
             }
         }
-        assert_eq!(sum, self.bytes);
+        assert_eq!(sum, self.account.bytes());
     }
 
     #[cfg(any(test, feature = "fuzz-checks"))]
     pub(crate) fn assert_idle(&self) {
         self.check();
-        assert!(self.entries.is_empty() && self.expired.is_empty() && self.bytes == 0);
+        assert!(self.entries.is_empty() && self.expired.is_empty() && self.account.bytes() == 0);
     }
 }
 
@@ -1442,8 +1407,7 @@ mod tests {
         r.expire(t + Duration::from_secs(30));
         assert_eq!(held(&r, 0), 0);
         // Another stack holds most of the budget: eviction makes room, refusal drops the rest.
-        let hog = budget.try_charge(100_000);
-        assert!(hog);
+        let hog = budget.reserve(100_000).unwrap();
         for id in 0..3u32 {
             let f = split(&datagram(src, dst, 20_000, 2), id, 1400);
             pending(push(&mut r, t, f.last().unwrap()));
@@ -1464,7 +1428,7 @@ mod tests {
             100_000,
             "dropping the table refunds its bytes"
         );
-        budget.refund(100_000);
+        drop(hog);
         assert_eq!(budget.used(), 0);
         for limits in [
             FragmentLimits {

@@ -3,7 +3,7 @@ use futures::{
     future::{AbortHandle, AbortRegistration},
     task::AtomicWaker,
 };
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryCharge, MemoryReservation, reserve_with_cap};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,20 +15,6 @@ pub(crate) const TASK_BOOKKEEPING: usize = 512;
 
 // The abort pair shares an Arc allocation for the waker and flag, including header and padding.
 const ABORT_PAIR_MEMORY: usize = size_of::<AtomicWaker>() + 5 * size_of::<usize>();
-
-pub(super) type MemoryCharge = (MemoryReservation, Option<MemoryReservation>);
-
-pub(super) fn reserve_with_cap(
-    budget: &Arc<MemoryBudget>,
-    cap: Option<&Arc<MemoryBudget>>,
-    bytes: usize,
-) -> Option<MemoryCharge> {
-    let cap = match cap {
-        Some(cap) => Some(cap.reserve(bytes)?),
-        None => None,
-    };
-    Some((budget.reserve(bytes)?, cap))
-}
 
 #[derive(Default)]
 pub(super) struct TaskRegistry {

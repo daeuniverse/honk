@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use honk_io::udp::{BackendKind, MAX_SEND, ReceiveBatch};
+use honk_io::udp::{BackendKind, MAX_GSO_SEGMENTS, MAX_SEND, ReceiveBatch};
 use parking_lot::Mutex;
 use socket2::SockAddr;
 use tokio::io::Interest;
@@ -13,8 +13,6 @@ use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 /// Messages per `recvmmsg`; with GRO each may carry up to 64 datagrams.
 pub(super) const RX_MSGS: usize = 16;
-/// Kernel UDP GSO limits a send to 64 segments and 65535 payload bytes.
-const MAX_GSO_SEGMENTS: usize = honk_netstack::MAX_USO_TX;
 const MAX_GSO_BYTES: usize = 65_000;
 /// A stuck socket drops the batch instead of freezing the driver: this is UDP.
 const WRITABLE_TIMEOUT: Duration = Duration::from_secs(5);

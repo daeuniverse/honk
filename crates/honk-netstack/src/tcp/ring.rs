@@ -8,7 +8,10 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::budget::MemoryBudget;
+use honk_quota::{MemoryAccount, MemoryBudget, MemoryReservation};
+
+#[cfg(test)]
+thread_local! { static CHARGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Endpoint-mode chunk size and the default of a [`Pool`] built without [`Pool::with_chunk`].
 pub const CHUNK: usize = 16 * 1024;
@@ -108,7 +111,7 @@ type Chunk = Box<[u8]>;
 // pool chunk. Its charge follows the last owner, even across Stack drop.
 struct Bank {
     chunks: [Chunk; MAX_PARTS],
-    _memory: crate::MemoryReservation,
+    _memory: MemoryReservation,
 }
 
 /// Immutable payload lifetime independent of ACK, flow or Stack retirement.
@@ -178,10 +181,8 @@ pub struct Pool {
     live: usize,
     metadata: usize,
     total_limit: usize,
-    /// Process-wide budget, charged for floors and shared reservations next to this pool's own
-    /// limits; `held` is what this pool owes it back.
-    budget: Option<Arc<MemoryBudget>>,
-    held: usize,
+    /// Floors and shared reservations. Drop after the cached chunks in `free`.
+    account: MemoryAccount<1>,
     account_indices: bool,
     index_held: usize,
 }
@@ -206,15 +207,15 @@ impl Pool {
             live: 0,
             metadata: 0,
             total_limit,
-            budget: None,
-            held: 0,
+            account: MemoryAccount::new([None]),
             account_indices: false,
             index_held: 0,
         }
     }
 
     pub fn with_budget(mut self, budget: Option<Arc<MemoryBudget>>) -> Pool {
-        self.budget = budget;
+        assert_eq!(self.account.bytes(), 0);
+        self.account = MemoryAccount::new([budget]);
         self
     }
 
@@ -225,7 +226,7 @@ impl Pool {
 
     pub fn index_budget(&self) -> Option<&Arc<MemoryBudget>> {
         if self.account_indices {
-            self.budget.as_ref()
+            self.budget()
         } else {
             None
         }
@@ -237,7 +238,7 @@ impl Pool {
         }
         let cache_chunks = cache_limit(chunk, transparent).min(memory_limit / chunk);
         let cache_bytes = cache_chunks.checked_mul(chunk)?;
-        crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(cache_bytes)
+        honk_quota::sizing::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(cache_bytes)
     }
 
     /// Chunk size for every chunk this pool hands out; call before the first allocation.
@@ -287,32 +288,30 @@ impl Pool {
         self.refund(self.floor());
     }
 
+    fn budget(&self) -> Option<&Arc<MemoryBudget>> {
+        self.account.budgets()[0].as_ref()
+    }
+
     fn charge(&mut self, bytes: usize) -> bool {
-        if let Some(b) = &self.budget {
-            if !b.try_charge(bytes) {
-                return false;
-            }
-            self.held += bytes;
+        if self.budget().is_none() {
+            return true;
         }
-        true
+        #[cfg(test)]
+        CHARGE_CALLS.set(CHARGE_CALLS.get() + 1);
+        self.account.try_grow(bytes)
     }
 
     fn refund(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(b) = &self.budget {
-            debug_assert!(bytes <= self.held);
-            b.refund(bytes);
-            self.held -= bytes;
-        } else {
+        if self.budget().is_some() {
+            self.account.release(bytes);
+        } else if bytes != 0 {
             self.local_release_epoch = self.local_release_epoch.wrapping_add(1);
         }
     }
 
     pub fn release_epochs(&self) -> (u64, u64) {
         (
-            self.budget.as_ref().map_or(0, |b| b.release_epoch()),
+            self.budget().map_or(0, |b| b.release_epoch()),
             self.local_release_epoch,
         )
     }
@@ -352,7 +351,7 @@ impl Pool {
 
     pub fn shared_free(&self) -> usize {
         let own = self.shared_limit - self.shared_used;
-        self.budget.as_ref().map_or(own, |b| own.min(b.available())) / self.chunk
+        self.budget().map_or(own, |b| own.min(b.available())) / self.chunk
     }
 
     #[cfg(test)]
@@ -373,7 +372,12 @@ impl Pool {
     #[cfg(feature = "fuzz-checks")]
     pub fn assert_idle(&self) {
         assert_eq!(
-            (self.shared_used, self.live, self.metadata, self.held),
+            (
+                self.shared_used,
+                self.live,
+                self.metadata,
+                self.account.bytes()
+            ),
             (0, 0, 0, 0),
             "pool charges leaked"
         );
@@ -394,9 +398,9 @@ impl Pool {
             self.live == 0 && self.free.len() > 1
         );
         assert!(floors != 0 || self.free.len() <= 1);
-        if self.budget.is_some() {
+        if self.budget().is_some() {
             assert_eq!(
-                self.held,
+                self.account.bytes(),
                 floors * self.floor() + self.shared_used + self.index_held
             );
         }
@@ -448,13 +452,6 @@ impl Pool {
         if self.live == 0 && self.free.len() > 1 {
             self.idle_until = self.cache_clock.map(|now| now + CACHE_GRACE);
         }
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        self.free.clear();
-        self.refund(self.held);
     }
 }
 
@@ -512,8 +509,7 @@ impl SendRing {
         };
         payload <= pool.shared_limit - pool.shared_used
             && pool
-                .budget
-                .as_ref()
+                .budget()
                 .is_none_or(|budget| payload + indices <= budget.available())
     }
 

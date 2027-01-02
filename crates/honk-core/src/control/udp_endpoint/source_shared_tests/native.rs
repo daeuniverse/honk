@@ -13,7 +13,7 @@ struct Wire {
 }
 impl Wire {
     async fn association(
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
         domain: ScopeId,
     ) -> (Fixture, UdpSocket, TcpStream, SourceAttachment) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -71,7 +71,7 @@ impl Wire {
         let attachment = prep.unwrap().commit(&f.pool).await.unwrap();
         (f, relay, control, attachment)
     }
-    async fn new(budget: Option<&Arc<honk_netstack::MemoryBudget>>) -> Self {
+    async fn new(budget: Option<&Arc<honk_quota::MemoryBudget>>) -> Self {
         let (f, relay, control, attachment) = Self::association(budget, ScopeId::HOST).await;
         let owner = attachment.owner();
         let lease = f.reserve(f.client(), f.target(0), b"first");
@@ -157,7 +157,7 @@ async fn native_ready_prefix_has_no_replay_and_keeps_the_unsubmitted_tail() {
 async fn native_follower_size_refusal_preserves_view_with_or_without_burst_credit() {
     let burst_bytes = honk_outbound::proxy::MAX_NATIVE_DATAGRAMS * size_of::<QueuedDatagram>();
     for grant in [burst_bytes, 0] {
-        let budget = honk_netstack::MemoryBudget::new(16 << 20);
+        let budget = honk_quota::MemoryBudget::new(16 << 20);
         let w = Wire::new(Some(&budget)).await;
         let (client, target) = (w.f.client(), w.f.target(2));
         let mut lease = w.f.reserve(client, target, b"prime");
@@ -369,7 +369,7 @@ impl Wire {
 #[tokio::test]
 async fn native_receive_slots_grow_only_under_funded_backlog_and_refund_on_close() {
     for tight in [false, true] {
-        let budget = honk_netstack::MemoryBudget::new(16 << 20);
+        let budget = honk_quota::MemoryBudget::new(16 << 20);
         let w = Wire::new(Some(&budget)).await;
         let target = w.f.target(0);
         let baseline = budget.used();
@@ -400,7 +400,7 @@ async fn native_receive_slots_grow_only_under_funded_backlog_and_refund_on_close
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
-    let budget = honk_netstack::MemoryBudget::new(16 << 20);
+    let budget = honk_quota::MemoryBudget::new(16 << 20);
     let w = Wire::new(Some(&budget)).await;
     let a = w.f.target(0);
     let b = w.f.target(1);
@@ -446,7 +446,7 @@ async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
-    let budget = honk_netstack::MemoryBudget::new(16 << 20);
+    let budget = honk_quota::MemoryBudget::new(16 << 20);
     let w = Wire::new(Some(&budget)).await;
     let (a, b, foreign) = (w.f.target(0), w.f.target(1), w.f.target(2));
     for n in [2, 5] {
@@ -479,7 +479,7 @@ async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn tun_accounts_same_peer_prefix_before_tail_credit() {
-    let budget = honk_netstack::MemoryBudget::new(32 << 20);
+    let budget = honk_quota::MemoryBudget::new(32 << 20);
     let (scope, tun_owner) = crate::control::netstack::capture_scope(1500, 1, 1, &budget).unwrap();
     let domain = scope.scope();
     let (f, relay, control, attachment) = Wire::association(Some(&budget), domain).await;
@@ -549,7 +549,7 @@ mod physical {
     use super::*;
     use crate::control::netstack::{PacketDriver, PacketOwner, PacketScope, capture_realm};
     use honk_datapath::buffer::TxClass;
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::task::{Context, Poll, Waker};
 
     struct PhysicalWire {
