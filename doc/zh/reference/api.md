@@ -1643,7 +1643,7 @@ API 自身不提供 TLS。请把它绑定到 localhost，或在前面放一个 T
 
 Clash listener 允许任意 CORS 来源，没有原生 API 那样的 Host 和 Origin 检查。
 
-随附的 `config.dae` 绑定的是 `127.0.0.1:9090`。如果控制器地址不是 loopback、`secret` 又为空，启动会发一条 warning，但仍然允许监听；这时不管有没有配防火墙，通配地址和已分配的接口地址都适用。
+随附的 `config.dae` 默认不启用 Clash API。如果控制器地址不是 loopback、`secret` 又为空，启动会发一条 warning，但仍然允许监听；这时不管有没有配防火墙，通配地址和已分配的接口地址都适用。
 
 ## endpoint 表
 

@@ -666,12 +666,12 @@ sudo bpftool map show
 sudo journalctl -u honk-core --since '5 minutes ago'
 ```
 
-若從原始碼建置了 `honk-tool`，可執行一次唯讀診斷（它檢查 TC 資料路徑的 `daens`、`dae0` 與已固定 map）：
+若從原始碼建置了 `honk-tool`，可執行一次唯讀診斷（它檢查 TC 資料路徑的 `daens`、`dae0` 與已固定 map）。`--api ''` 跳過 Clash API 檢查；啟用了該 API 時，改為傳入它的位址和 `--secret`：
 
 ```shell
 cargo build --release -p honk-tool
 sudo ./target/release/honk-tool diagnose \
-  --api http://127.0.0.1:9090 --pin-root /sys/fs/bpf
+  --api '' --pin-root /sys/fs/bpf
 ```
 
 最後必須從真實用戶端分別驗證應直連和應代理的 TCP、UDP、DNS，以及部署需要的 IPv4/IPv6。`dae0` 存在或 API 可存取，都不能取代端對端驗證。
