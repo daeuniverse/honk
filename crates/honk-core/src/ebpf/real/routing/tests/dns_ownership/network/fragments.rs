@@ -1,4 +1,6 @@
 use super::*;
+use honk_ebpf_common::conn::{FragmentKey, FragmentVerdict};
+use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
@@ -400,6 +402,361 @@ fn fragmented_dns_parser_state_does_not_capture_following_unfragmented_packets()
                 assert_eq!(
                     result.verdict, TC_ACT_REDIRECT,
                     "IPv6 atomic fragments need no reassembly"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn udp_header_beyond_the_ip_length_never_reaches_the_queue() {
+    isolated(|| {
+        pin_to_current_cpu();
+        let (mut backend, _, _listeners) = publish(&dns_ordering_rules());
+        backend
+            .set_datapath_flags(DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            .unwrap();
+        // The IP length that ends with the UDP header. IPv6 counts its fragment header.
+        for (source, destination, field, whole) in [
+            ("10.81.0.2:43000", "10.81.0.1:53", 16, 28u16),
+            ("[fd81::2]:43000", "[fd81::1]:53", 18, 16),
+        ] {
+            // 256 bytes are enough for the direct-access parser; 64 use the other one.
+            for split in [256, 64] {
+                let [mut frame, _] = fragment_frames(
+                    source.parse().unwrap(),
+                    destination.parse().unwrap(),
+                    &padded_query(),
+                    DSCP_ORDINARY,
+                    200,
+                    split,
+                );
+                frame[6] = 2;
+                for (length, queued) in [(whole, true), (whole - 1, false), (0, false)] {
+                    frame[field..field + 2].copy_from_slice(&length.to_be_bytes());
+                    let result = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                    assert_eq!(result.verdict, TC_ACT_OK, "{source} {split} {length}");
+                    assert_eq!(
+                        UdpDnsRoute::from_nfqueue_mark(result.mark).is_some(),
+                        queued,
+                        "{source} {split} {length}"
+                    );
+                    if !queued {
+                        assert_eq!(result.mark, CLASSIFIED_MARK);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn ipv4_set_total_len(frame: &mut [u8], ihl: usize, total_len: u16) {
+    frame[16..18].copy_from_slice(&total_len.to_be_bytes());
+    frame[24..26].fill(0);
+    let checksum = internet_checksum(&[&frame[14..14 + ihl]]);
+    frame[24..26].copy_from_slice(&checksum.to_be_bytes());
+}
+
+fn ipv6_insert_dstopts(frame: &mut Vec<u8>) {
+    frame[20] = 60; // IPPROTO_DSTOPTS
+    frame.splice(54..54, [IPPROTO_UDP, 0, 1, 4, 0, 0, 0, 0]);
+    let payload_len = (frame.len() - 54) as u16;
+    frame[18..20].copy_from_slice(&payload_len.to_be_bytes());
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn ordinary_udp_and_ipv4_options_cut_by_ip_length_never_stage_to_nfqueue() {
+    isolated(|| {
+        pin_to_current_cpu();
+        let (mut backend, _, _listeners) = publish(&[rule(
+            "ambiguous",
+            RoutingCondition {
+                domain_suffix: vec!["example.test".into()],
+                ..Default::default()
+            },
+            "proxy",
+            0,
+            false,
+        )]);
+        backend
+            .set_datapath_flags(DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            .unwrap();
+
+        let cases: [(&str, IpAddr, IpAddr, usize, usize, u16); 3] = [
+            (
+                "ipv4",
+                "192.0.2.10".parse().unwrap(),
+                "198.51.100.20".parse().unwrap(),
+                20,
+                16,
+                28,
+            ),
+            (
+                "ipv4-options",
+                "192.0.2.11".parse().unwrap(),
+                "198.51.100.21".parse().unwrap(),
+                24,
+                16,
+                32,
+            ),
+            (
+                "ipv6",
+                "2001:db8:1::10".parse().unwrap(),
+                "2001:db8:2::20".parse().unwrap(),
+                40,
+                18,
+                8,
+            ),
+        ];
+
+        let mut port = 47100u16;
+        for (label, src, dst, ihl, field, whole) in cases {
+            for padded in [false, true] {
+                port += 1;
+                let mut frame = packet(src, dst, IPPROTO_UDP, port, 443, 0, 0);
+                if src.is_ipv4() && ihl == 24 {
+                    frame[14] = 0x46;
+                    frame.splice(34..34, [1u8; 4]);
+                }
+                if padded {
+                    frame.resize(300, 0);
+                }
+
+                let key = tuple(src, dst, port, 443, IPPROTO_UDP);
+                let before_conn = flow_count::<TuplesKey, ConnState>(&backend, "CONN_STATE_MAP");
+                let before_seq = backend.udp_decision_sequence_status().unwrap();
+
+                for cut_len in [whole - 1, 0] {
+                    if src.is_ipv4() {
+                        ipv4_set_total_len(&mut frame, ihl, cut_len);
+                    } else {
+                        frame[field..field + 2].copy_from_slice(&cut_len.to_be_bytes());
+                    }
+                    let result = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                    assert_eq!(
+                        result.verdict, TC_ACT_OK,
+                        "{label} padded={padded} len={cut_len}"
+                    );
+                    assert_eq!(
+                        result.mark, CLASSIFIED_MARK,
+                        "{label} padded={padded} len={cut_len}"
+                    );
+                    assert_eq!(
+                        extract_nfqueue_token(result.mark),
+                        None,
+                        "{label} padded={padded} len={cut_len}"
+                    );
+                    assert!(
+                        backend.conn_state_lookup(&key).unwrap().is_none(),
+                        "{label} padded={padded} len={cut_len}: cut UDP must not write CONN_STATE_MAP"
+                    );
+                    assert_eq!(
+                        flow_count::<TuplesKey, ConnState>(&backend, "CONN_STATE_MAP"),
+                        before_conn
+                    );
+                    assert_eq!(
+                        backend.udp_decision_sequence_status().unwrap(),
+                        before_seq,
+                        "{label} padded={padded} len={cut_len}: cut UDP must not stage a token"
+                    );
+                }
+
+                // Exact intact boundary stages to NFQUEUE and writes Pending conn state.
+                if src.is_ipv4() {
+                    ipv4_set_total_len(&mut frame, ihl, whole);
+                } else {
+                    frame[field..field + 2].copy_from_slice(&whole.to_be_bytes());
+                }
+                let staged = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                assert_eq!(staged.verdict, TC_ACT_OK, "{label} padded={padded} intact");
+                let token = extract_nfqueue_token(staged.mark)
+                    .unwrap_or_else(|| panic!("{label} padded={padded}: intact UDP did not stage"));
+                let state = backend.conn_state_lookup(&key).unwrap().unwrap();
+                assert_eq!(state.state, UdpDecisionState::Pending as u8);
+                assert_eq!(state.decision_token, token);
+
+                // A cut follower on the Pending tuple must also stay out of NFQUEUE.
+                if src.is_ipv4() {
+                    ipv4_set_total_len(&mut frame, ihl, whole - 1);
+                } else {
+                    frame[field..field + 2].copy_from_slice(&(whole - 1).to_be_bytes());
+                }
+                let follower = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                assert_eq!(
+                    follower.verdict, TC_ACT_OK,
+                    "{label} padded={padded} follower"
+                );
+                assert_eq!(
+                    follower.mark, CLASSIFIED_MARK,
+                    "{label} padded={padded} cut Pending follower must not get NFQUEUE mark"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, TUN, HONK_ROUTING_TEST_OBJECT, NFQUEUE, and isolated netns support"]
+fn l3_lan_ingress_cut_udp_never_reaches_nfqueue() {
+    isolated(|| {
+        let mut fixture = NetworkFixture::new(1);
+        let mut tun = fixture.l3_tun();
+        let (service, receiver) = queue();
+        fixture
+            .backend
+            .set_datapath_flags(DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            .unwrap();
+
+        let cases: [(&str, IpAddr, IpAddr, bool, u16); 3] = [
+            (
+                "ipv4",
+                "10.82.0.2".parse().unwrap(),
+                "198.51.100.53".parse().unwrap(),
+                false,
+                27,
+            ),
+            (
+                "ipv6",
+                "fd83::2".parse().unwrap(),
+                "2001:db8:81::53".parse().unwrap(),
+                false,
+                7,
+            ),
+            (
+                "ipv6-dstopts",
+                "fd83::2".parse().unwrap(),
+                "2001:db8:81::53".parse().unwrap(),
+                true,
+                15,
+            ),
+        ];
+
+        let mut port = 47200u16;
+        for (label, src, dst, with_dstopts, cut_len) in cases {
+            let before_conn =
+                flow_count::<TuplesKey, ConnState>(&fixture.backend, "CONN_STATE_MAP");
+            let before_seq = fixture.backend.udp_decision_sequence_status().unwrap();
+            let mut cut_keys = Vec::new();
+            for padded in [false, true] {
+                port += 1;
+                let mut frame = packet(src, dst, IPPROTO_UDP, port, 443, 0, 0);
+                if with_dstopts {
+                    ipv6_insert_dstopts(&mut frame);
+                }
+                if padded {
+                    frame.resize(300, 0);
+                }
+                if src.is_ipv4() {
+                    ipv4_set_total_len(&mut frame, 20, cut_len);
+                } else {
+                    frame[18..20].copy_from_slice(&cut_len.to_be_bytes());
+                }
+                tun.write_all(&frame[14..]).unwrap();
+                cut_keys.push(tuple(src, dst, port, 443, IPPROTO_UDP));
+            }
+
+            // An intact bare-IP UDP datagram on the same L3 TUN proves ordering,
+            // NFQUEUE survival, and that lan_ingress_l3 stages intact traffic.
+            port += 1;
+            let mut intact = packet(src, dst, IPPROTO_UDP, port, 443, 0, 0);
+            if with_dstopts {
+                ipv6_insert_dstopts(&mut intact);
+            }
+            tun.write_all(&intact[14..]).unwrap();
+            let (event, mut guard) = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+            let honk_nfqueue::PacketEvent::Datagram(datagram) = event else {
+                panic!("{label}: intact bare-IP UDP rejected: {event:?}");
+            };
+            assert_eq!(datagram.tuple.client, SocketAddr::new(src, port));
+            assert_eq!(datagram.tuple.destination, SocketAddr::new(dst, 443));
+            assert!(extract_nfqueue_token(datagram.mark).is_some());
+            guard.drop_packet().unwrap();
+
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            for key in cut_keys {
+                assert!(
+                    fixture.backend.conn_state_lookup(&key).unwrap().is_none(),
+                    "{label}: cut L3 UDP must not write CONN_STATE_MAP"
+                );
+            }
+            assert_eq!(
+                flow_count::<TuplesKey, ConnState>(&fixture.backend, "CONN_STATE_MAP"),
+                before_conn + 1,
+                "{label}: only the intact L3 UDP flow may occupy CONN_STATE_MAP"
+            );
+            assert_eq!(
+                fixture.backend.udp_decision_sequence_status().unwrap().next,
+                before_seq.next + 1,
+                "{label}: cut L3 UDP must not consume a decision token"
+            );
+        }
+
+        fixture.backend.set_datapath_ready(false).unwrap();
+        service.shutdown().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn cut_udp_first_fragment_preserves_existing_frag_verdict() {
+    isolated(|| {
+        pin_to_current_cpu();
+        let (backend, _, _listeners) = publish(&[rule(
+            "block-443",
+            RoutingCondition {
+                port: vec!["443".into()],
+                ..Default::default()
+            },
+            "block",
+            0,
+            true,
+        )]);
+
+        let mut id = 500u16;
+        let mut expected_entries = 0usize;
+        for (source, destination, field, cut_len) in [
+            ("10.81.0.2:43000", "10.81.0.1:443", 16usize, 27u16),
+            ("[fd81::2]:43000", "[fd81::1]:443", 18, 15),
+        ] {
+            for split in [256, 64] {
+                id += 1;
+                expected_entries += 1;
+                let [mut first, tail] = fragment_frames(
+                    source.parse().unwrap(),
+                    destination.parse().unwrap(),
+                    &padded_query(),
+                    DSCP_ORDINARY,
+                    id,
+                    split,
+                );
+                first[6] = 2;
+
+                let blocked = run(&backend, "lan_ingress_l2", &first, SkbInput::default());
+                assert_eq!(blocked.verdict, TC_ACT_SHOT, "{source} {split} intact");
+                assert_eq!(
+                    hash_count::<FragmentKey, FragmentVerdict>(&backend, "FRAG_VERDICT"),
+                    expected_entries
+                );
+
+                first[field..field + 2].copy_from_slice(&cut_len.to_be_bytes());
+                let cut = run(&backend, "lan_ingress_l2", &first, SkbInput::default());
+                assert_eq!(cut.verdict, TC_ACT_OK, "{source} {split} cut");
+                assert_eq!(cut.mark, CLASSIFIED_MARK, "{source} {split} cut");
+                assert_eq!(
+                    hash_count::<FragmentKey, FragmentVerdict>(&backend, "FRAG_VERDICT"),
+                    expected_entries,
+                    "{source} {split}: cut first fragment must not remove FRAG_VERDICT"
+                );
+
+                let trailing = run(&backend, "lan_ingress_l2", &tail, SkbInput::default());
+                assert_eq!(
+                    trailing.verdict, TC_ACT_SHOT,
+                    "{source} {split}: trailing fragment must remain condemned"
                 );
             }
         }
