@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 
 use super::{BindMode, FRAME_SIZE, PortConfig, RingSnapshot, SocketStats};
 

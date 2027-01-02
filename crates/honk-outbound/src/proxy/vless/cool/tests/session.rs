@@ -933,8 +933,8 @@ async fn mux_reader_preserves_complete_prefix_before_truncated_xudp() {
 #[tokio::test]
 async fn xudp_reader_exposes_one_uso_run_before_yielding() {
     use crate::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
-    use honk_netstack::{MAX_USO_TX, udp_gso_prefix};
-    for (size, count) in [(64, MAX_USO_TX), (1200, 54)] {
+    use honk_io::udp::{MAX_GSO_SEGMENTS, gso_prefix};
+    for (size, count) in [(64, MAX_GSO_SEGMENTS), (1200, 54)] {
         let (client, mut wire) = tokio::io::duplex(4096);
         let udp = connect_single_xudp(Box::new(client), udp_target(), None, [1; 8])
             .await
@@ -969,7 +969,7 @@ async fn xudp_reader_exposes_one_uso_run_before_yielding() {
             }
         }
         let payloads: Vec<_> = run.iter().map(Vec::as_slice).collect();
-        assert_eq!(udp_gso_prefix(&payloads, 65_507), (count, count * size));
+        assert_eq!(gso_prefix(&payloads, 65_507), (count, count * size));
         assert_eq!(run.len(), count);
         // The next turn ends with a pending header, not another full burst.
         assert!(futures_util::poll!(&mut pump).is_pending());
@@ -1012,7 +1012,7 @@ async fn xudp_reader_yields_at_pressure_and_keeps_tcp_sibling_live() {
     let mut pump = std::pin::pin!(run_reader(reader, Arc::downgrade(&session)));
     let data = response_frame(hot, STATUS_KEEP, OPTION_DATA, None, Some(b"u"));
     // Pre-fill complete USO turns, then leave half a turn before the TCP marker.
-    let quantum = honk_netstack::MAX_USO_TX;
+    let quantum = honk_io::udp::MAX_GSO_SEGMENTS;
     for i in 1..UDP_QUEUE_CAPACITY / quantum {
         feed.write_all(&data.repeat(quantum)).await.unwrap();
         assert!(futures_util::poll!(&mut pump).is_pending());

@@ -460,7 +460,7 @@ pub(crate) mod xdp {
     use crate::control::udp_endpoint::direct::DirectUdpCounters;
     use honk_ebpf_common::xdp_gateway::GatewayReason;
     pub(crate) use honk_io::epoll::WaitEdges;
-    use honk_netstack::{MemoryBudget, MemoryReservation};
+    use honk_quota::{MemoryBudget, MemoryReservation};
     use honk_xsk::{GatewayMaps, PortCounters, RingSnapshot, SocketStats, Wakeups};
     use parking_lot::Mutex;
     pub(crate) mod wire;

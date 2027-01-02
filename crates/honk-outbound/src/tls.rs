@@ -29,11 +29,10 @@ use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, has_selectable_ech_v13,
 };
 
+pub(crate) mod bridge;
 mod record;
+pub use bridge::{TlsStep, TlsStream};
 pub use record::RecordReader;
-
-/// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
 
 // BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
 // record header and ciphertext below SSL_read. Vision may lend the raw fd
@@ -70,9 +69,9 @@ type RelayWrite<S> =
 /// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
-    inner: S,
-    pending_error: Option<io::Error>,
-    write: Option<RelayWrite<S>>,
+    pub(crate) inner: S,
+    pub(crate) pending_error: Option<io::Error>,
+    pub(crate) write: Option<RelayWrite<S>>,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
@@ -326,44 +325,18 @@ impl TlsConnector {
         if discovered.required {
             cfg.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         }
-        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
-            Ok(stream) => {
-                if discovered.required && !stream.ssl().ech_accepted() {
-                    anyhow::bail!("TLS peer did not accept required ECH");
-                }
-                if ech.is_some() {
-                    tracing::debug!(
-                        ech_accepted = stream.ssl().ech_accepted(),
-                        sni = domain,
-                        "TLS handshake completed"
-                    );
-                }
-                Ok(stream)
-            }
-            Err(e) => {
-                // ECH rejection: the server may hand us fresh retry configs.
-                // NB: SSL_get0_ech_retry_configs asserts unless the failure
-                // reason really is ECH_REJECTED — gate on the error text.
-                let rejected = e.to_string().contains("ECH_REJECTED");
-                if rejected
-                    && let Some(ssl) = e.ssl()
-                    && ssl.get_ech_retry_configs().is_some()
-                {
-                    tracing::debug!(
-                        sni = domain,
-                        "ECH rejected; server offered retry ECH configs (not persisted)"
-                    );
-                }
-                if let Some(cause) = e
-                    .as_io_error()
-                    .and_then(crate::proxy::retain_typed_io_error)
-                {
-                    return Err(anyhow::Error::new(cause)
-                        .context(format!("TLS handshake with {domain} failed")));
-                }
-                Err(anyhow::anyhow!("TLS handshake with {domain} failed: {e}"))
-            }
+        let stream = bridge::connect(cfg, domain, self.reads.wrap(stream), "TLS").await?;
+        if discovered.required && !stream.ssl().ech_accepted() {
+            anyhow::bail!("TLS peer did not accept required ECH");
         }
+        if ech.is_some() {
+            tracing::debug!(
+                ech_accepted = stream.ssl().ech_accepted(),
+                sni = domain,
+                "TLS handshake completed"
+            );
+        }
+        Ok(stream)
     }
 }
 
@@ -705,7 +678,9 @@ pub(crate) async fn discover_ech(
 /// override it for verification, leaving that copy resident. Replacing the
 /// store itself frees the copy and shares the process-wide one.
 fn base_builder(skip_cert_verify: bool) -> anyhow::Result<boring::ssl::SslConnectorBuilder> {
+    use boring::ssl::SslMode;
     let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER | SslMode::ENABLE_PARTIAL_WRITE);
     builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_cert_store(root_store()?);
@@ -919,7 +894,7 @@ pub fn build_http_probe_connector(skip_cert_verify: bool) -> anyhow::Result<TlsC
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod pin_tests;

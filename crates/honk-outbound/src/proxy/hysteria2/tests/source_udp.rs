@@ -735,15 +735,39 @@ async fn ss_udp_route_reuses_authoritative_quic_entry_and_isolates_cold_candidat
                 let next = prepare(false).await.commit().await.unwrap();
                 accepted().await;
                 assert_ne!(connection, next.quic_path().unwrap().1.stable_id());
-                assert_eq!(
-                    prefix.warm_counts().sessions,
-                    1,
-                    "redial must publish the XHTTP prefix"
-                );
+                assert_eq!(prefix.warm_counts().sessions, 1);
             }
         }
         generation.shutdown().await;
     }
     peer.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn high_session_bits_and_empty_body_cannot_alias_a_valid_reply() {
+    let addr = "192.0.2.1:53";
+    let target = addr.parse().unwrap();
+    let (_endpoint, transport, conn, session) = udp_wire_peer(target, None).await;
+    for (id, packet, data) in [
+        (session ^ (1 << 31), 1, b"foreign".as_slice()),
+        (session, 2, b""),
+        (session, 3, b"ok"),
+    ] {
+        conn.send_datagram(reply_frame(id, packet, 0, 1, addr, data))
+            .await
+            .unwrap();
+    }
+    let mut buf = [0; 16];
+    let (n, peer) = receive(transport.as_ref(), &mut buf).await;
+    assert_eq!(peer, target);
+    assert_eq!(&buf[..n], b"ok");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn qb1_direct_demux() {
+    let target = "192.0.2.1:53".parse().unwrap();
+    let (_server, udp, _peer, _) = udp_wire_peer(target, None).await;
+    udp.quic_path().unwrap().1.assert_datagram_reader(true);
 }

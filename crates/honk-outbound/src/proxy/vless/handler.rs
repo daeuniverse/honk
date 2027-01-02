@@ -34,7 +34,7 @@
 
 mod carrier;
 mod packet;
-mod stream;
+pub(in crate::proxy) mod stream;
 
 #[cfg(test)]
 use crate::proxy::RuntimeOwnedIo;

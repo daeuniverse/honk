@@ -354,7 +354,7 @@ fn kernel_gateway_g17_tcp_non_syn_miss_and_monotonic_hold_refresh() {
         "VM paused across the refresh interval"
     );
     assert_eq!(fixture.maps.lookup_hold(&key).unwrap().unwrap(), refreshed);
-    let budget = honk_netstack::MemoryBudget::new(1 << 20);
+    let budget = honk_quota::MemoryBudget::new(1 << 20);
     assert_eq!(
         fixture
             .maps

@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::tcp::ring::TRANSPARENT_CHUNK;
 use crate::tcp::sent::{Acked, FLOOR_SLOTS, RETRANS};
-use crate::{Config, FlowId, MemoryBudget, SourceContext};
+use crate::{Config, FlowId, SourceContext};
+use honk_quota::MemoryBudget;
 
 use super::*;
 

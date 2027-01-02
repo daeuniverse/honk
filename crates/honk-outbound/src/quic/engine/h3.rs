@@ -230,7 +230,7 @@ impl Drop for Doh3RequestGuard<'_> {
             drop(lock);
             drop(submit);
             drop(slot);
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
         }
     }
 }
@@ -255,7 +255,7 @@ impl H3Client {
         drop(c);
         drop(submit);
         events.notify();
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         Ok(Self(Arc::new(Session(conn))))
     }
 
@@ -321,11 +321,11 @@ impl H3Client {
                     Err(e) => return Err(protocol(e)),
                 }
             }
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
             progress.await;
         };
         let _guard = Doh3RequestGuard { conn, id };
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         while !body.is_empty() {
             let mut progress = pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
@@ -351,7 +351,7 @@ impl H3Client {
                     Err(e) => return Err(protocol(e)),
                 }
             }
-            shared.tx_wake.notify_one();
+            shared.wake_tx();
             if !body.is_empty() {
                 tokio::select! { r = &mut reply => return r.map_err(protocol)?, _ = progress => () }
             }

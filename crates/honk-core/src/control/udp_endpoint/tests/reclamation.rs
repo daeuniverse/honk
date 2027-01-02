@@ -63,7 +63,7 @@ fn accounted_pool(capacity: usize, idle: Option<ReplyIdle>) -> Arc<UdpEndpointPo
     let pool = UdpEndpointPool::with_packet_reply_factory(
         (capacity, idle),
         Arc::new(SystemUdpReplySocketFactory),
-        honk_netstack::MemoryBudget::new(24 << 20),
+        honk_quota::MemoryBudget::new(24 << 20),
     )
     .unwrap();
     Arc::new(pool)

@@ -1,5 +1,8 @@
 use super::*;
 use crate::proxy::PacketRejection;
+use std::sync::{OnceLock, atomic::AtomicU8};
+
+static NEXT_FLOW: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::group) enum PoolBinding {
@@ -166,24 +169,10 @@ impl ScoreRoute {
                 {
                     return Err(SpeculativeIneligible);
                 }
-                Ok(Admitted {
-                    shard: shard.clone(),
-                    node,
-                    incarnation: member.incarnation,
-                    tenure: s.tenure,
-                    calibration: None,
-                    trial_settled: AtomicBool::new(false),
-                    lease: None,
-                    canary: None,
-                })
+                Ok(Admitted::new(shard, node, member.incarnation, s.tenure))
             })
             .collect::<Result<_, _>>()?;
-        Ok(SpeculativeScore(ScoreFlow {
-            route: self.clone(),
-            replied: AtomicBool::new(false),
-            started,
-            scopes,
-        }))
+        Ok(SpeculativeScore(ScoreFlow::new(self, started, scopes)))
     }
 
     pub fn admit(&self, now: Instant) -> Result<ScoreFlow, PacketRejection> {
@@ -225,22 +214,13 @@ impl ScoreRoute {
                 .admit(node, now, scope.tripped_fallback)
                 .ok_or(PacketRejection::Cancelled)?;
             reservations.0.push(Admitted {
-                shard: shard.clone(),
-                node,
-                incarnation: s.members[&node].incarnation,
-                tenure: s.tenure,
                 calibration,
-                trial_settled: AtomicBool::new(false),
                 lease: lease.map(|id| (id, s.lease_epoch)),
                 canary,
+                ..Admitted::new(shard, node, s.members[&node].incarnation, s.tenure)
             });
         }
-        let flow = ScoreFlow {
-            route: self.clone(),
-            replied: AtomicBool::new(false),
-            started: now,
-            scopes: std::mem::take(&mut reservations.0),
-        };
+        let flow = ScoreFlow::new(self, now, std::mem::take(&mut reservations.0));
         flow.count_start();
         self.admission.complete.store(true, Ordering::Release);
         Ok(flow)
@@ -271,15 +251,63 @@ pub(super) struct Admitted {
     pub(super) canary: Option<u64>,
     pub(super) tenure: u64,
     pub(super) calibration: Option<model::Calibration>,
+    fast_seen: AtomicBool,
+    consumed: OnceLock<Arc<AtomicU8>>,
+    rate_settled: AtomicBool,
     trial_settled: AtomicBool,
 }
 
 impl Admitted {
+    fn new(shard: &Arc<Mutex<Score>>, node: Uuid, incarnation: u64, tenure: u64) -> Self {
+        Self {
+            shard: shard.clone(),
+            node,
+            incarnation,
+            tenure,
+            calibration: None,
+            lease: None,
+            canary: None,
+            fast_seen: AtomicBool::new(false),
+            consumed: OnceLock::new(),
+            rate_settled: AtomicBool::new(false),
+            trial_settled: AtomicBool::new(false),
+        }
+    }
+    fn is_live_tenure(&self, s: &Score) -> bool {
+        self.lease.is_none() && self.tenure == s.tenure && s.members[&self.node].closed()
+    }
+
     fn current(&self, s: &Score) -> bool {
         !s.retired
             && s.members
                 .get(&self.node)
                 .is_some_and(|m| m.incarnation == self.incarnation)
+    }
+
+    fn compare(
+        &self,
+        s: &mut Score,
+        c: model::Calibration,
+        rates: &[AtomicU64; 2],
+        closing: bool,
+        now: Instant,
+    ) {
+        let rates = rates
+            .each_ref()
+            .map(|v| Some(v.load(Ordering::Relaxed)).filter(|v| *v != 0));
+        if !self.rate_settled.load(Ordering::Relaxed)
+            && rates != [None; 2]
+            && let Some(result) = s.compare_rate(
+                self.node,
+                c,
+                rates,
+                closing || rates.iter().all(Option::is_some),
+                now,
+            )
+        {
+            self.rate_settled.store(true, Ordering::Relaxed);
+            self.settle_trial(s, result);
+        }
     }
 
     // Reply, transfer and close may all have a verdict for the same admission.
@@ -332,12 +360,24 @@ impl SpeculativeScore {
 
 /// Owns the admitted shard leases, not I/O progress. Dropping it cannot release a replacement lease.
 pub struct ScoreFlow {
+    flow_id: u64,
+    trial_rates: [AtomicU64; 2],
     route: ScoreRoute,
     started: Instant,
     scopes: Vec<Admitted>,
     replied: AtomicBool,
 }
 impl ScoreFlow {
+    fn new(route: &ScoreRoute, started: Instant, scopes: Vec<Admitted>) -> Self {
+        Self {
+            route: route.clone(),
+            started,
+            scopes,
+            flow_id: NEXT_FLOW.fetch_add(1, Ordering::Relaxed),
+            trial_rates: Default::default(),
+            replied: AtomicBool::new(false),
+        }
+    }
     fn count_start(&self) {
         let first = !self.route.path.original.swap(true, Ordering::AcqRel);
         if first {
@@ -373,7 +413,7 @@ impl ScoreFlow {
     }
     fn live(&self, mut apply: impl FnMut(&mut Score, Uuid, &Admitted)) {
         self.each(|s, id, a| {
-            if a.lease.is_none() && a.tenure == s.tenure && s.members[&id].closed() {
+            if a.is_live_tenure(s) {
                 apply(s, id, a);
             }
         });
@@ -390,21 +430,31 @@ impl ScoreFlow {
     pub fn is_calibration(&self) -> bool {
         self.scopes.first().is_some_and(|a| a.calibration.is_some())
     }
-    pub fn rate(&self, sample: [Option<u64>; 2], distinct: bool, now: Instant) {
+    /// A completed sustained window, in bytes/s. Direction 0 is upload, 1 download.
+    pub fn rate_dir(&self, dir: usize, bytes_per_sec: u64, now: Instant) {
         let host = self
             .route
             .context
             .target
             .as_ref()
             .map(ScoreTarget::host_key);
-        self.live(|s, id, a| match a.calibration {
-            Some(c) if distinct => {
-                if let Some(result) = s.compare_rate(id, c, sample, now) {
-                    a.settle_trial(s, result);
+        self.live(|s, id, scope| {
+            if let Some(c) = scope.calibration {
+                // Calibration compares against the incumbent without training ordinary rates.
+                if self.trial_rates[dir].load(Ordering::Relaxed) == 0 {
+                    self.trial_rates[dir].store(bytes_per_sec, Ordering::Relaxed);
+                    scope.compare(s, c, &self.trial_rates, false, now);
                 }
+            } else {
+                s.transfer_flow(
+                    id,
+                    dir,
+                    bytes_per_sec,
+                    (self.flow_id, host, now),
+                    &scope.fast_seen,
+                    &scope.consumed,
+                );
             }
-            None => s.transfer_with_host(id, sample, distinct, host, now),
-            _ => (),
         });
     }
     pub fn fresh_dial(&self, rtt: Duration, now: Instant) {
@@ -440,8 +490,14 @@ impl ScoreFlow {
     }
     fn retain_leases(&mut self) {
         self.scopes.retain(|scope| {
-            if scope.calibration.is_some() && !scope.trial_settled.load(Ordering::Relaxed) {
-                scope.settle_trial(&mut scope.shard.lock(), model::TrialOutcome::Cancelled);
+            if scope.calibration.is_some() {
+                if !scope.trial_settled.load(Ordering::Relaxed) {
+                    scope.settle_trial(&mut scope.shard.lock(), model::TrialOutcome::Cancelled);
+                }
+            } else if scope.lease.is_none()
+                && let Some(m) = scope.shard.lock().members.get_mut(&scope.node)
+            {
+                m.remove_vote(self.flow_id);
             }
             scope.lease.is_some()
         });
@@ -454,6 +510,11 @@ impl ScoreFlow {
         for scope in self.scopes.drain(..) {
             let mut s = scope.shard.lock();
             if scope.current(&s) {
+                if let Some(c) = scope.calibration
+                    && scope.is_live_tenure(&s)
+                {
+                    scope.compare(&mut s, c, &self.trial_rates, true, now);
+                }
                 let udp_was_closed = s.network == SelectionNetwork::Udp
                     && s.members
                         .get(&scope.node)
@@ -465,6 +526,15 @@ impl ScoreFlow {
                     self.started,
                     now,
                 );
+                // A circuit trip or reliability failover invalidates the old tenure's vote.
+                if scope.calibration.is_none()
+                    && scope.is_live_tenure(&s)
+                    && !scope.fast_seen.load(Ordering::Relaxed)
+                {
+                    s.close_votes(scope.node, self.flow_id, now);
+                } else if outcome != ScoreOutcome::Shutdown {
+                    s.try_slow_escape(now);
+                }
                 wake_recovery |=
                     udp_was_closed && s.members.get(&scope.node).is_some_and(|m| !m.closed());
             } else if scope.calibration.is_some() {

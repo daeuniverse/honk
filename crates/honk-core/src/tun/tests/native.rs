@@ -9,9 +9,10 @@ use crate::control::{
 use crate::stats::StatsManager;
 use crate::tun::pump::decode_record;
 use honk_netstack::{
-    CongestionControl, MemoryBudget,
+    CongestionControl,
     wire::{self, tcp},
 };
+use honk_quota::MemoryBudget;
 use std::{
     future::poll_fn,
     io::{Read, Write},
@@ -21,6 +22,7 @@ use std::{
         unix::net::UnixDatagram,
     },
 };
+use tokio::time::timeout;
 
 struct Queue {
     native: TunWorkers<UnixDatagram>,
@@ -75,10 +77,8 @@ impl Queue {
         wire.set_read_timeout(Some(TIMEOUT)).unwrap();
         if blocked {
             while let Ok(1) = fd.send(&[42]) {}
-            assert_eq!(
-                fd.send(&[42]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
+            let kind = fd.send(&[42]).unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::WouldBlock);
         }
         let stats = Arc::new(StatsManager::new());
         let mut native = TunWorkers::new(vec![fd], admission.clone(), &scope.budget()).unwrap();
@@ -110,10 +110,7 @@ impl Queue {
         let budget = scope.budget();
         native.drain();
         endpoints.close();
-        tokio::time::timeout(TIMEOUT, owner.run())
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(TIMEOUT, owner.run()).await.unwrap().unwrap();
         native.join().await.unwrap();
         assert!(stats.tun_json().is_none());
         drop((endpoints, scope));
@@ -179,10 +176,8 @@ async fn native_active_tx_retains_lease_and_resumes_on_epollout() {
         }
     }
     queue.wire.set_nonblocking(true).unwrap();
-    assert_eq!(
-        queue.wire.recv(&mut buf).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let kind = queue.wire.recv(&mut buf).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::WouldBlock);
     queue.stop().await;
 }
 
@@ -192,23 +187,17 @@ async fn native_owner_shutdown_drains_direct_before_closing_fd() {
     let fd = Arc::downgrade(&queue.native.devices[0]);
     let lease = queue.native.gate.fence.hold_for_test().unwrap();
     queue.native.drain();
-    assert!(
-        queue.native.gate.fence.hold_for_test().is_none(),
-        "Direct fence admitted after drain"
-    );
+    assert!(queue.native.gate.fence.hold_for_test().is_none());
     let mut joining = Box::pin(queue.stop());
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut joining)
+        timeout(Duration::from_millis(50), &mut joining)
             .await
             .is_err(),
         "worker joined with a live Direct lease"
     );
-    assert!(
-        fd.upgrade().is_some(),
-        "TUN FD closed before Direct retirement"
-    );
+    assert!(fd.upgrade().is_some());
     drop(lease);
-    tokio::time::timeout(TIMEOUT, joining).await.unwrap();
+    timeout(TIMEOUT, joining).await.unwrap();
     assert!(fd.upgrade().is_none());
 }
 
@@ -278,21 +267,13 @@ async fn native_worker_fatal_or_panic_joins_cleanly_without_deadlock_or_tid_pani
             worker.activate(&StatsManager::new()).unwrap();
             peer.send(&[]).unwrap();
         }
-        tokio::time::timeout(TIMEOUT, worker.stopped())
-            .await
-            .unwrap();
+        timeout(TIMEOUT, worker.stopped()).await.unwrap();
         ep.close();
-        let outcome = tokio::time::timeout(TIMEOUT, owner.run())
+        let outcome = timeout(TIMEOUT, owner.run())
             .await
             .expect("parked owner deadlocked");
-        let failure = tokio::time::timeout(TIMEOUT, worker.join())
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            scope.local_failed(),
-            "fatal driver abandoned without failing local applications"
-        );
+        let failure = timeout(TIMEOUT, worker.join()).await.unwrap().unwrap_err();
+        assert!(scope.local_failed());
         assert!(!admission.load(Ordering::Acquire));
         assert!(outcome.is_err());
         assert!(
@@ -313,18 +294,10 @@ async fn native_setup_failure_returns_all_fixed_and_floor_grants() {
     let stats = StatsManager::new();
     let file = Arc::new(std::fs::File::open("/dev/null").unwrap());
     let mut worker = TunWorkers::new(vec![file], admission.clone(), &budget).unwrap();
-    assert!(
-        worker.start(vec![driver], &ep, false).await.is_err(),
-        "epoll accepted a non-pollable file"
-    );
+    assert!(worker.start(vec![driver], &ep, false).await.is_err());
     worker.drain();
     ep.close();
-    assert!(
-        tokio::time::timeout(TIMEOUT, owner.run())
-            .await
-            .unwrap()
-            .is_err()
-    );
+    assert!(timeout(TIMEOUT, owner.run()).await.unwrap().is_err());
     assert!(worker.join().await.is_err());
     drop(ep);
     assert!(!admission.load(Ordering::Acquire));
@@ -365,7 +338,7 @@ async fn native_tun_worker_advances_acks_and_timers_under_outbound_tokio_stall()
     let ack = synack.seq.wrapping_add(1);
     queue.tcp(dst, 101, ack, tcp::ACK, b"a");
     listener.set_nonblocking(true).unwrap();
-    let mut upstream = tokio::time::timeout(
+    let mut upstream = timeout(
         TIMEOUT,
         tokio::net::TcpListener::from_std(listener)
             .unwrap()
@@ -439,10 +412,7 @@ async fn native_tun_worker_advances_acks_and_timers_under_outbound_tokio_stall()
         "RTO stall={:?}, retransmit lateness={lateness:?}",
         until - from
     );
-    assert!(
-        lateness < Duration::from_millis(2) && received < until,
-        "late retransmit"
-    );
+    assert!(lateness < Duration::from_millis(2) && received < until);
     assert_eq!(rtx.seq, next);
     assert_eq!(data, b"probe");
     drop(upstream);
@@ -475,11 +445,7 @@ async fn plain_tun_auto_defaults_epoll_and_explicit_io_uring_opts_in() {
         match queue.scope.bound_native_udp_buffers().unwrap() {
             Ok(_) => {
                 assert_eq!(reported, "io_uring");
-                assert_eq!(
-                    during_fds,
-                    before_fds + 1,
-                    "explicit io_uring opt-in must allocate one io_uring FD"
-                );
+                assert_eq!(during_fds, before_fds + 1);
             }
             Err(Some(libc::EPERM | libc::ENOSYS)) => {
                 assert_eq!(reported, "epoll");
@@ -528,4 +494,141 @@ impl<D> TunWorkers<D> {
     pub(in crate::tun) fn exited(&self, index: usize) -> bool {
         self.threads[index].is_finished()
     }
+}
+
+async fn drive_edges(busy_arrival: Option<usize>) {
+    use futures::FutureExt;
+    let busy = busy_arrival.is_some();
+    use std::cell::Cell;
+    let (ep, mut owner, mut driver, admission) = prepare().await;
+    let budget = driver.owner_scope().budget();
+    let (device, peer) = nonblocking_pair();
+    let poller = Poller::new(&budget, 1).unwrap();
+    let fd = device.as_raw_fd();
+    poller.add_fd(fd, READ, TUN).unwrap();
+    let floor = driver.make_local_tun(1).unwrap();
+    driver
+        .bind_worker_epoll(poller.fd.clone(), 0, None)
+        .unwrap();
+    let handoffs = Arc::new(Handoffs::prepare(2, &budget).unwrap());
+    handoffs.register(0, poller.wake.clone());
+    poll_fn(|cx| owner.poll_ready(cx)).await.unwrap();
+    admission.store(true, Ordering::Release);
+    ep.capture_ready().unwrap();
+    let mut rx = ReceiveBuffer::new(RX_BYTES, false);
+    let sender = driver
+        .owner_scope()
+        .datagram_sender("203.0.113.9:443".parse().unwrap());
+    let client = "192.0.2.1:43210".parse().unwrap();
+    // Alternating lengths keep the TX batch from collapsing into a single USO record.
+    let batch: [&[u8]; BATCH] = std::array::from_fn(|i| &b"reply"[..1 + i % 2]);
+    peer.set_nonblocking(true).unwrap();
+    let mut tx = Box::pin(sender.send_batch(&batch, client));
+    if busy {
+        assert!(futures::poll!(&mut tx).is_pending());
+    }
+    let turn = Cell::new(0);
+    let last = busy_arrival.unwrap_or(3);
+    let mut outbound = 0;
+    let mut record = [0; 128];
+    let len = wire::udp::emit_packet(
+        &mut record[VNET_BYTES..],
+        client,
+        "203.0.113.9:443".parse().unwrap(),
+        b"single",
+    )
+    .unwrap();
+    let packet = &record[..VNET_BYTES + len];
+    run_queue::<true>(
+        QueueRun {
+            device: &*device,
+            poller: &poller,
+            driver: &mut driver,
+            endpoints: &ep,
+            admission: &admission,
+        },
+        |_| {
+            let n = turn.get();
+            if busy && n > 0 {
+                let before = outbound;
+                while let Ok(bytes) = peer.recv(&mut [0; 128]) {
+                    assert!(bytes > VNET_BYTES);
+                    outbound += 1;
+                }
+                assert!(outbound > before, "no TX in preceding turn {n}");
+            }
+            // phase runs after the preceding poll, before the next device read.
+            if busy_arrival == Some(n) {
+                peer.send(packet)?;
+            }
+            Ok(if n > last { JOINED } else { ACTIVE })
+        },
+        |driver, input, now| {
+            let n = turn.get();
+            turn.set(n + 1);
+            if !busy && n == 2 {
+                assert!(!handoffs.inbox_empty());
+            }
+            let more = handoffs.receive(input, &mut rx, driver, &ep, &admission, now)?;
+            assert!(!more && handoffs.inbox_empty());
+            if n == last {
+                assert_eq!(
+                    handoffs.local_udp(),
+                    1,
+                    "single arrival missed service turn {n}"
+                );
+                return Ok(true);
+            }
+            if busy {
+                assert_eq!(tx.as_mut().now_or_never().unwrap().accepted, BATCH);
+                tx.set(sender.send_batch(&batch, client));
+                assert!(tx.as_mut().now_or_never().is_none());
+            } else if n + 1 == last {
+                peer.send(packet)?;
+            } else {
+                handoffs.post_inbox();
+            }
+            Ok(more)
+        },
+        None,
+    )
+    .unwrap();
+
+    if busy {
+        assert_eq!(tx.as_mut().await.accepted, BATCH);
+    }
+    drop(tx);
+    drop(sender);
+    ep.close();
+    let mut join = std::pin::pin!(owner.run());
+    poll_fn(|cx| {
+        driver.service_closing(cx, Instant::now());
+        join.as_mut().poll(cx)
+    })
+    .await
+    .unwrap();
+    drop((driver, floor));
+}
+
+#[tokio::test]
+async fn r1_et_reply_only_and_busy_tx_service_turns() {
+    // Turn 15 is the nonblocking poll when there are no Direct waiters.
+    for arrival in [None, Some(1), Some(16)] {
+        drive_edges(arrival).await;
+    }
+    let mut rx = ReceiveBuffer::new(RX_BYTES, false);
+    let mut attempts = 0;
+    let (more, any) = rx
+        .receive::<true, ()>(
+            Instant::now(),
+            || true,
+            |_| {
+                attempts += 1;
+                Err(io::ErrorKind::Interrupted.into())
+            },
+            || panic!("EINTR cleared readiness"),
+            |_, _, _| unreachable!(),
+        )
+        .unwrap();
+    assert!(more && !any && attempts > 0 && attempts <= BATCH);
 }

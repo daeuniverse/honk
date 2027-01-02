@@ -5,7 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::tcp::{TIME_WAIT, Tcb};
-use crate::{ConstructionError, FlowId, MemoryBudget, MemoryReservation, Ready, SourceContext};
+use crate::{ConstructionError, FlowId, Ready, SourceContext};
+use honk_quota::{MemoryBudget, MemoryReservation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FourTuple {
@@ -149,7 +150,7 @@ impl Table {
     }
 
     pub fn overhead_bound(slots: usize) -> Option<usize> {
-        use crate::budget::{collection_peak, map_peak};
+        use honk_quota::sizing::{collection_peak, map_peak};
         collection_peak::<Slot>(slots)?
             .checked_add(collection_peak::<u32>(slots)?)?
             .checked_add(map_peak::<FourTuple, u32>(slots)?.checked_mul(2)?)?

@@ -77,7 +77,7 @@ impl ProxyRegistry {
                 .is_none_or(|runtime| runtime.node.protocol() == NodeProtocol::Direct)
     }
 
-    /// The pinned proxy node whose successful single-hop dial leaves a bare worker socket.
+    /// The pinned proxy node whose successful single-hop dial can supply a worker carrier.
     pub fn plain_packet_relay_node<'a>(
         &self,
         generation: &'a crate::runtime::OutboundRuntimeRegistry,
@@ -88,9 +88,47 @@ impl ProxyRegistry {
         }
         let node = &generation.get_ref(&target.node.id)?.node;
         let protocol = node.protocol();
-        (protocol == target.node.protocol()
-            && matches!(self.find(protocol)?, RegisteredProtocol::Socks5))
-        .then_some(node)
+        if protocol != target.node.protocol() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let tcp = || {
+            node.transport()
+                .is_some_and(|t| matches!(t.transport.as_str(), "" | "tcp"))
+                && node
+                    .tls()
+                    .is_some_and(|t| t.effective_reality_public_key().is_ok())
+        };
+        match self.find(protocol)? {
+            RegisteredProtocol::Socks5 => Some(node),
+            #[cfg(target_os = "linux")]
+            RegisteredProtocol::Trojan if tcp() && node.trojan() == target.node.trojan() => {
+                Some(node)
+            }
+            #[cfg(all(target_os = "linux", feature = "rprx"))]
+            RegisteredProtocol::VMess if tcp() && node.vmess() == target.node.vmess() => Some(node),
+            #[cfg(target_os = "linux")]
+            RegisteredProtocol::Shadowsocks
+                if node.shadowsocks() == target.node.shadowsocks()
+                    && node
+                        .shadowsocks()
+                        .is_some_and(|s| s.plugin.is_none() && s.plugin_opts.is_none()) =>
+            {
+                Some(node)
+            }
+            #[cfg(all(target_os = "linux", feature = "rprx"))]
+            RegisteredProtocol::VLess(_)
+                if node.vless() == target.node.vless()
+                    && node.vless().is_some_and(|v| {
+                        v.tcp_path() == honk_config::node::VlessTcpPath::Direct
+                            && !v.is_encrypted()
+                            && tcp()
+                    }) =>
+            {
+                Some(node)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn register_chain(&mut self) {
@@ -738,7 +776,7 @@ impl ProxyRegistry {
         Ok((runtime, packet))
     }
 
-    fn packet_for_runtime<'a>(
+    pub(super) fn packet_for_runtime<'a>(
         runtime: &crate::runtime::NodeRuntime,
         entry: &'a RegisteredProtocol,
         target_port: u16,

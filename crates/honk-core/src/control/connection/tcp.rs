@@ -75,19 +75,11 @@ fn is_normal_post_reply_teardown(error: &io::Error) -> bool {
 const BARE_MAX_DEFERRED: Duration = Duration::from_secs(8);
 
 enum TcpOwner<'a, 'b> {
-    Task(
-        Option<(
-            honk_netstack::MemoryReservation,
-            honk_netstack::MemoryReservation,
-        )>,
-    ),
+    Task(Option<(honk_quota::MemoryReservation, honk_quota::MemoryReservation)>),
     Auxiliary(&'a AuxiliaryWork, AbortRegistration),
-    Direct(&'a mut DirectRelay<'b>, honk_netstack::MemoryReservation),
+    Direct(&'a mut DirectRelay<'b>, honk_quota::MemoryReservation),
     #[cfg(packet_datapath)]
-    Worker(
-        &'a mut worker::WorkerTcp<'b>,
-        honk_netstack::MemoryReservation,
-    ),
+    Worker(&'a mut worker::WorkerTcp<'b>, honk_quota::MemoryReservation),
 }
 
 struct SniffPrefix {
@@ -112,7 +104,9 @@ impl RelayCompletion {
             Self::PrefixFailed(error) => {
                 FaultOrigin::from_cause(error, FaultPhase::PostSetupNoReply)
             }
-            Self::Relayed(Err(error)) if !error.is::<relay::ClientIoError>() => {
+            Self::Relayed(Err(error))
+                if should_record_outbound_relay_error(error, false, had_reply) =>
+            {
                 FaultOrigin::from_error(error, FaultPhase::after_setup(had_reply))
             }
             _ => return None,
@@ -120,6 +114,26 @@ impl RelayCompletion {
         match origin {
             FaultOrigin::NodeFault { episode } => Some(HealthEffect::TrafficFailure { episode }),
             _ => None,
+        }
+    }
+
+    fn bare_health(
+        &self,
+        alive: &honk_outbound::alive::AliveDialerSet,
+        id: uuid::Uuid,
+        family: IpVersion,
+        stopped: bool,
+        reply: bool,
+    ) {
+        if reply {
+            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
+                id,
+                ProbeDomain::Tcp,
+                family,
+            ));
+        }
+        if let Some(effect) = self.bare_failure(stopped, reply) {
+            alive.apply_bare_health_effect(id, ProbeDomain::Tcp, family, effect);
         }
     }
 
@@ -134,17 +148,25 @@ impl RelayCompletion {
     }
 }
 
-fn accepted_transfer(
+fn first_response(
     meter: Option<&crate::observe::meter::CoreFlowMeter>,
-) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
-    let meter = meter?.clone();
-    Some(Arc::new(move |upload, download| {
-        if upload == 0 && download == 0 {
-            meter.upstream_eof();
-        } else {
-            meter.transfer(upload, download);
+    route: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let Some(meter) = meter.filter(|m| m.records_flow()).cloned() else {
+        return route;
+    };
+    Some(Arc::new(move || {
+        meter.first_response();
+        if let Some(report) = &route {
+            report();
         }
     }))
+}
+
+fn accepted_transfer(
+    meter: Option<&crate::observe::meter::CoreFlowMeter>,
+) -> Option<Arc<dyn relay::TransferObserver>> {
+    Some(Arc::new(meter?.clone()))
 }
 
 async fn write_prefix(
@@ -323,10 +345,7 @@ impl ControlPlaneHandle {
         &self,
         stream: FlowIo,
         auxiliary: Option<(&AuxiliaryWork, AbortRegistration)>,
-        bare_buffers: Option<(
-            honk_netstack::MemoryReservation,
-            honk_netstack::MemoryReservation,
-        )>,
+        bare_buffers: Option<(honk_quota::MemoryReservation, honk_quota::MemoryReservation)>,
     ) -> anyhow::Result<()> {
         let owner = match auxiliary {
             Some((binding, cancel)) if binding.is_active() => TcpOwner::Auxiliary(binding, cancel),
@@ -343,7 +362,7 @@ impl ControlPlaneHandle {
         stream: FlowIo,
         (owner, credit): (
             crate::control::netstack::DirectRelayOwner,
-            honk_netstack::MemoryReservation,
+            honk_quota::MemoryReservation,
         ),
         cancel: AbortRegistration,
     ) -> anyhow::Result<()> {
@@ -1282,7 +1301,10 @@ impl ControlPlaneHandle {
                     let selected = handoff_direct || proxy_relay_node.is_some();
                     match flow.try_handoff_reactor(
                         proxy_stream,
-                        selected,
+                        (
+                            selected.then_some(target.node.protocol()),
+                            &sniff_result.buffered,
+                        ),
                         &conn_progress,
                         flow_meter.is_some(),
                         close_signal.as_ref(),
@@ -1349,7 +1371,7 @@ impl ControlPlaneHandle {
                     flow: observation.flow().filter(|_| has_prefix).cloned(),
                 };
 
-                let first_response =
+                let route_response =
                     if let Some(traffic) = route_traffic.filter(|traffic| !traffic.confirmed) {
                         let manager = Arc::clone(generation_group_manager);
                         let generation = Arc::clone(&runtime_generation);
@@ -1369,7 +1391,7 @@ impl ControlPlaneHandle {
                     } else {
                         None
                     };
-                conn_progress.first_response = observation.first_response(first_response);
+                conn_progress.first_response = first_response(flow_meter.as_ref(), route_response);
                 conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
                 #[cfg(packet_datapath)]
@@ -1428,26 +1450,17 @@ impl ControlPlaneHandle {
                 terminal = Some(relay_result.terminal());
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
                 let had_reply = download.load(std::sync::atomic::Ordering::Relaxed) != 0;
-                if let Some(owner) = bare_health_owner
-                    && had_reply
-                {
-                    self.alive_set.apply_signal(
-                        honk_outbound::alive::HealthSignal::TrafficSuccess(
-                            owner,
-                            ProbeDomain::Tcp,
-                            health_ipver,
-                        ),
-                    );
-                }
-                if let Some(owner) = bare_health_owner
-                    && let Some(effect) =
-                        relay_result.bare_failure(runtime_generation.is_shutdown(), had_reply)
-                {
-                    self.alive_set.apply_bare_health_effect(
+                if let Some(owner) = bare_health_owner {
+                    let stopped = runtime_generation.is_shutdown()
+                        || close_signal.as_deref().is_some_and(CloseSignal::is_closing);
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    let stopped = stopped || flow.policy_stop().is_some_and(|s| s.is_closing());
+                    relay_result.bare_health(
+                        &self.alive_set,
                         owner,
-                        ProbeDomain::Tcp,
                         health_ipver,
-                        effect,
+                        stopped,
+                        had_reply,
                     );
                 }
                 if runtime_generation.is_shutdown()

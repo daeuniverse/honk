@@ -1,10 +1,9 @@
 //! Native readiness, completion and socket I/O. Callers own scheduling and delivery receipts.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use honk_netstack::MemoryReservation;
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod epoll;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod reactor;
 pub mod udp;
 #[cfg(target_os = "linux")]
 mod uring;
@@ -23,7 +22,3 @@ pub enum BackendKind {
     #[cfg(target_os = "linux")]
     IoUring,
 }
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-/// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
-pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);

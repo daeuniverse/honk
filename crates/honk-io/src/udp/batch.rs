@@ -1,5 +1,5 @@
 use super::{BackendKind, UdpRxMeta, UdpTxMeta, sys};
-use crate::BufferCharge;
+use honk_quota::MemoryCharge;
 use socket2::{SockAddr, SockAddrStorage};
 use std::io;
 use std::net::SocketAddr;
@@ -8,7 +8,7 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
+pub const MAX_SEND: usize = 32;
 pub const MAX_RECEIVE: usize = 16;
 
 /// Reserve before registration, allocate only after registration succeeds. The owner and
@@ -16,12 +16,12 @@ pub const MAX_RECEIVE: usize = 16;
 pub struct BatchGrant {
     count: usize,
     capacity: usize,
-    credit: BufferCharge,
+    credit: MemoryCharge,
 }
 
 impl BatchGrant {
     pub fn reserve(
-        reserve: impl FnOnce(usize) -> Option<BufferCharge>,
+        reserve: impl FnOnce(usize) -> Option<MemoryCharge>,
         count: usize,
         capacity: usize,
         owner_bytes: usize,
@@ -33,7 +33,7 @@ impl BatchGrant {
             .checked_add(size_of::<Buffer>())?
             .checked_mul(count)?
             .checked_add(sys::BATCH_OVERHEAD)?
-            .checked_add(size_of::<BufferCharge>() + 2 * size_of::<usize>())?
+            .checked_add(size_of::<MemoryCharge>() + 2 * size_of::<usize>())?
             .checked_add(owner_bytes)?;
         Some(Self {
             count,
@@ -43,7 +43,7 @@ impl BatchGrant {
     }
 
     /// Keep the returned owner credit with the pool's slots, waiters and syscall scratch.
-    pub fn allocate(self) -> (Vec<Buffer>, Arc<BufferCharge>) {
+    pub fn allocate(self) -> (Vec<Buffer>, Arc<MemoryCharge>) {
         let credit = Arc::new(self.credit);
         let cells = (0..self.count)
             .map(|_| Buffer {
@@ -66,7 +66,7 @@ pub struct Buffer {
     pub(super) control: sys::Control<32>,
     #[cfg(target_os = "linux")]
     pub(super) provided: Option<NonZeroU16>,
-    pub(super) _credit: Option<Arc<BufferCharge>>,
+    pub(super) _credit: Option<Arc<MemoryCharge>>,
 }
 
 impl Buffer {

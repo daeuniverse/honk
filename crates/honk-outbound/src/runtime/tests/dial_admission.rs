@@ -481,3 +481,24 @@ async fn captured_factory_keeps_pinned_server_address_outside_initial_scope() {
     assert_eq!(&received, b"pinned");
     factory.await.unwrap();
 }
+
+#[tokio::test]
+async fn drain_does_not_bind_udp_or_reuse_a_retained_permit() {
+    let registry = OutboundRuntimeRegistry::build(&[]).unwrap();
+    let scope = registry.dial_scope(|| {});
+    let bind = || crate::util::marked_udp_socket("127.0.0.1:0".parse().unwrap()).now_or_never();
+    scope
+        .scope(async {
+            admit_physical_dial(ready(Ok::<_, ()>(()))).await.unwrap();
+            fence_new_physical_dials(|| {
+                assert!(bind().is_none());
+                assert!(
+                    admit_replacement_dial(ready(Ok::<_, ()>(())), true)
+                        .now_or_never()
+                        .is_none()
+                );
+            });
+            assert!(bind().unwrap().is_ok());
+        })
+        .await;
+}

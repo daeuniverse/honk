@@ -5,7 +5,7 @@ fn pair(now: Instant, contextual: bool) -> (Stack, Stack, FlowId, FlowId) {
     let mut cfg = Config::new([4; 32]);
     cfg.local_v4 = Some("192.0.2.1".parse().unwrap());
     if contextual {
-        cfg.shared_budget = Some(crate::MemoryBudget::new(cfg.memory_limit));
+        cfg.shared_budget = Some(honk_quota::MemoryBudget::new(cfg.memory_limit));
     }
     let mut client = Stack::new(cfg, now);
     if contextual {

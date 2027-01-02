@@ -348,7 +348,7 @@ mod gro {
             (cfg.mtu, cfg.tcp_chunk) = (1500, Some(CHUNK as usize));
             (cfg.tcp_rcv_buf_max, cfg.tcp_gro_flight_cap) = (max as usize, cap);
             let mut s = if acc {
-                cfg.shared_budget = Some(honk_netstack::MemoryBudget::new(64 << 20));
+                cfg.shared_budget = Some(honk_quota::MemoryBudget::new(64 << 20));
                 Stack::new_accounted(cfg, now, 1).unwrap()
             } else {
                 Stack::new(cfg, now)

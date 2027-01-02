@@ -1,6 +1,6 @@
 use super::*;
 use crate::udp::{BackendKind, BatchGrant};
-use honk_netstack::MemoryBudget;
+use honk_quota::{MemoryBudget, reserve_with_cap};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ const IO: BackendKind = BackendKind::Epoll;
 
 fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
     BatchGrant::reserve(
-        |bytes| MemoryBudget::new(1 << 20).reserve(bytes).map(|r| (r, None)),
+        |bytes| reserve_with_cap(&MemoryBudget::new(1 << 20), None, bytes),
         n,
         cap,
         0,
@@ -75,12 +75,11 @@ fn contiguous_slab_checks_segment_count_and_family_payload_limit_before_io() {
         let target = peer.parse::<SocketAddr>().unwrap().into();
         for (len, stride) in [(0, 1), (1, 0), (65, 1), (cap + 1, u16::MAX)] {
             let mut gso = true;
-            assert_eq!(
-                IO.send_segmented(&socket, &target, &vec![1; len], stride, &mut gso)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
+            let observed = IO
+                .send_segmented(&socket, &target, &vec![1; len], stride, &mut gso)
+                .unwrap_err()
+                .kind();
+            assert_eq!(observed, io::ErrorKind::InvalidInput);
             assert!(gso);
         }
     }
@@ -96,18 +95,16 @@ fn single_slab_gso_keeps_the_short_last_datagram() {
         IO.enable_gro(&fd).unwrap();
         let dest = peer.local_addr().unwrap().into();
         let mut gso = true;
-        assert_eq!(
-            IO.send_segmented(&sender.as_fd(), &dest, b"abcdef!", 3, &mut gso)
-                .unwrap(),
-            3
-        );
+        let observed = IO
+            .send_segmented(&sender.as_fd(), &dest, b"abcdef!", 3, &mut gso)
+            .unwrap();
+        assert_eq!(observed, 3);
         assert!(gso);
         let mut buf = [Buffer::new(32)];
-        assert_eq!(
-            IO.receive_with_meta(&fd, &mut buf, &mut [UdpRxMeta::default()])
-                .unwrap(),
-            1
-        );
+        let observed = IO
+            .receive_with_meta(&fd, &mut buf, &mut [UdpRxMeta::default()])
+            .unwrap();
+        assert_eq!(observed, 1);
         assert!(buf[0].segments().eq([&b"abc"[..], b"def", b"!"]));
     }
 }
@@ -125,25 +122,19 @@ fn refused_contiguous_gso_returns_one_exact_mmsg_prefix() {
         .send_segmented(&sender, &dest, &slab, 2, &mut gso)
         .unwrap();
     assert_eq!(k, MAX_SEND);
-    assert!(
-        !gso,
-        "kernel refusal must disable GSO for the remaining suffix"
-    );
-    assert_eq!(
-        IO.send_segmented(&sender, &dest, &slab[k * 2..], 2, &mut gso)
-            .unwrap(),
-        32
-    );
+    assert!(!gso);
+    let observed = IO
+        .send_segmented(&sender, &dest, &slab[k * 2..], 2, &mut gso)
+        .unwrap();
+    assert_eq!(observed, 32);
     peer.set_nonblocking(true).unwrap();
     let mut data = [0; 8];
     for segment in slab.chunks(2) {
         let n = peer.recv(&mut data).unwrap();
         assert_eq!(&data[..n], segment);
     }
-    assert_eq!(
-        peer.recv(&mut data).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let observed = peer.recv(&mut data).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -166,16 +157,13 @@ fn eopnotsupp_segmented_fallback_submits_only_the_reported_prefix() {
         let n = peer.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], expected);
     }
-    assert_eq!(
-        peer.recv(&mut buf).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let observed = peer.recv(&mut buf).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
 
-    assert_eq!(
-        IO.send_segmented(&sender, &dest, tail, 2, &mut gso)
-            .unwrap(),
-        1
-    );
+    let observed = IO
+        .send_segmented(&sender, &dest, tail, 2, &mut gso)
+        .unwrap();
+    assert_eq!(observed, 1);
     let n = peer.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n], tail);
 }
@@ -202,12 +190,11 @@ fn blocked_first_slab_datagram_returns_would_block() {
         }
     }
     let dest = SockRef::from(&peer).local_addr().unwrap();
-    assert_eq!(
-        IO.send_segmented(&sender, &dest, b"ab", 1, &mut false)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let observed = IO
+        .send_segmented(&sender, &dest, b"ab", 1, &mut false)
+        .unwrap_err()
+        .kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -219,17 +206,15 @@ fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
         let target = peer.local_addr().unwrap().into();
         let oversized = vec![0; 65_536];
         let data: &[&[u8]] = &[b"first", b"", &oversized, b"last"];
-        assert_eq!(
-            IO.send(&sender.as_fd() as &dyn AsFd, &target, data, &mut false)
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            IO.send(&sender, &target, &data[2..3], &mut false)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EMSGSIZE)
-        );
+        let observed = IO
+            .send(&sender.as_fd() as &dyn AsFd, &target, data, &mut false)
+            .unwrap();
+        assert_eq!(observed, 2);
+        let observed = IO
+            .send(&sender, &target, &data[2..3], &mut false)
+            .unwrap_err()
+            .raw_os_error();
+        assert_eq!(observed, Some(libc::EMSGSIZE));
         other.send_to(b"last", peer.local_addr().unwrap()).unwrap();
         let mut buf = buffers(MAX_RECEIVE, 128);
         assert_eq!(IO.receive(&peer.as_fd(), &mut buf).unwrap(), 3);
@@ -238,16 +223,12 @@ fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
             .zip([b"first".as_slice(), b"", b"last"])
             .zip([&sender, &sender, &other])
         {
-            assert_eq!(
-                (b.segments().next().unwrap(), b.peer()),
-                (bytes, source.local_addr().unwrap())
-            );
+            let observed = (b.segments().next().unwrap(), b.peer());
+            assert_eq!(observed, (bytes, source.local_addr().unwrap()));
             assert!(b.invalid.is_none());
         }
-        assert_eq!(
-            IO.receive(&peer, &mut buf).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let observed = IO.receive(&peer, &mut buf).unwrap_err().kind();
+        assert_eq!(observed, io::ErrorKind::WouldBlock);
     }
 }
 
@@ -302,7 +283,7 @@ fn oversized_batch_is_refused_before_selecting_a_syscall() {
 
 #[test]
 fn gso_keeps_empty_short_tail_and_next_size_separate() {
-    use honk_netstack::udp_gso_prefix as prefix;
+    use crate::udp::gso_prefix as prefix;
     assert_eq!(prefix(&[b"abcd", b"efgh", b"i", b"jklm"], 65507), (3, 9));
     assert_eq!(prefix(&[b"abcd", b"", b"efgh"], 65507), (1, 4));
     assert_eq!(prefix(&[b"", b"abcd"], 65507), (1, 0));
@@ -319,16 +300,13 @@ fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
     set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
     let mut gso = true;
     let data: &[&[u8]] = &[b"left", b"next", b"!"];
-    assert_eq!(
-        IO.send_reported(&sender, &target, data, &mut gso)
-            .expect("refused GSO must retry the unsent datagrams"),
-        (3, false)
-    );
+    let observed = IO
+        .send_reported(&sender, &target, data, &mut gso)
+        .expect("refused GSO must retry the unsent datagrams");
+    assert_eq!(observed, (3, false));
     assert!(!gso, "refused GSO must disable segmentation for this flow");
-    assert_eq!(
-        IO.send(&sender, &target, &[b"", b"end"], &mut gso).unwrap(),
-        2
-    );
+    let observed = IO.send(&sender, &target, &[b"", b"end"], &mut gso).unwrap();
+    assert_eq!(observed, 2);
     peer.set_nonblocking(true).unwrap();
     let mut buf = [0; 32];
     for expected in [b"left".as_slice(), b"next", b"!", b"", b"end"] {
@@ -338,10 +316,8 @@ fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
             (expected, sender.local_addr().unwrap())
         )
     }
-    assert_eq!(
-        peer.recv(&mut buf).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let observed = peer.recv(&mut buf).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -388,11 +364,7 @@ fn truncated_ancillary_data_is_not_delivered_as_plain_udp() {
         .unwrap();
     let mut b = buffers(1, 128);
     assert_eq!(IO.receive(&peer, &mut b).unwrap(), 1);
-    assert_eq!(
-        b[0].invalid,
-        Some("truncated_udp_datagram"),
-        "partial ancillary record was accepted"
-    );
+    assert_eq!(b[0].invalid, Some("truncated_udp_datagram"));
     assert!(b[0].segments().next().is_none());
 }
 
@@ -423,11 +395,10 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
         tx.ecn = Some(3);
         tx.gso_stride = NonZeroU16::new(4);
         let mut enabled = true;
-        assert_eq!(
-            IO.send_with_meta(&sender, &tx, &[b"abcd", b"EFGH", b"!"], &mut enabled)
-                .unwrap(),
-            3
-        );
+        let observed = IO
+            .send_with_meta(&sender, &tx, &[b"abcd", b"EFGH", b"!"], &mut enabled)
+            .unwrap();
+        assert_eq!(observed, 3);
         assert!(enabled);
         let mut b = buffers(1, 128);
         let mut m = [UdpRxMeta::default()];
@@ -445,35 +416,28 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
             }
         );
         tx.ecn = Some(0);
-        assert_eq!(
-            IO.send_with_meta(&sender, &tx, &[b""], &mut enabled)
-                .unwrap(),
-            1
-        );
+        let observed = IO
+            .send_with_meta(&sender, &tx, &[b""], &mut enabled)
+            .unwrap();
+        assert_eq!(observed, 1);
         assert_eq!(IO.receive_with_meta(&peer, &mut b, &mut m).unwrap(), 1);
-        assert_eq!(
-            (m[0].ecn, m[0].gro_stride, b[0].segments().next()),
-            (Some(0), None, Some(&b""[..]))
-        );
+        let observed = (m[0].ecn, m[0].gro_stride, b[0].segments().next());
+        assert_eq!(observed, (Some(0), None, Some(&b""[..])));
         tx.ecn = Some(4);
-        assert_eq!(
-            IO.send_with_meta(&sender, &tx, &[b"no"], &mut enabled)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        let observed = IO
+            .send_with_meta(&sender, &tx, &[b"no"], &mut enabled)
+            .unwrap_err()
+            .kind();
+        assert_eq!(observed, io::ErrorKind::InvalidInput);
         tx.ecn = None;
         tx.not_before = Some(Instant::now() + Duration::from_secs(60));
-        assert_eq!(
-            IO.send_with_meta(&sender, &tx, &[b"late"], &mut enabled)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            IO.receive(&peer, &mut b).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let observed = IO
+            .send_with_meta(&sender, &tx, &[b"late"], &mut enabled)
+            .unwrap_err()
+            .kind();
+        assert_eq!(observed, io::ErrorKind::WouldBlock);
+        let observed = IO.receive(&peer, &mut b).unwrap_err().kind();
+        assert_eq!(observed, io::ErrorKind::WouldBlock);
     }
 }
 
@@ -481,18 +445,14 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
 fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
     let budget = MemoryBudget::new(1 << 20);
     let cap = MemoryBudget::new(1 << 18);
-    let (cells, owner) = BatchGrant::reserve(
-        |n| Some((budget.reserve(n)?, Some(cap.reserve(n)?))),
-        2,
-        4096,
-        64,
-    )
-    .unwrap()
-    .allocate();
-    let bytes = owner.0.bytes();
+    let (cells, owner) =
+        BatchGrant::reserve(|n| reserve_with_cap(&budget, Some(&cap), n), 2, 4096, 64)
+            .unwrap()
+            .allocate();
+    let bytes = owner.bytes();
     assert!(bytes >= 2 * (4096 + size_of::<Buffer>()) + SCRATCH_BYTES + 64);
     let tight = MemoryBudget::new(bytes - 1);
-    assert!(BatchGrant::reserve(|n| tight.reserve(n).map(|r| (r, None)), 2, 4096, 64).is_none());
+    assert!(BatchGrant::reserve(|n| reserve_with_cap(&tight, None, n), 2, 4096, 64).is_none());
     assert_eq!(tight.used(), 0);
     let mut cells = cells;
     let last = cells.pop().unwrap();
@@ -555,10 +515,8 @@ fn receive_batch_reuses_prewired_descriptors_across_varying_batch_sizes_and_send
 
     let mut batch = ReceiveBatch::new(16, 2048);
     // Initial empty receive hits WouldBlock and dirties slot 0 only.
-    assert_eq!(
-        batch.receive(&receiver).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let observed = batch.receive(&receiver).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
 
     // Send 16 -> 1 -> 5 datagrams via send_one and verify exact payload & peer after each wave.
     for wave in [16usize, 1, 5] {
@@ -739,4 +697,91 @@ fn receive_batch_freshly_derives_pointers_and_decodes_across_repeated_calls() {
         batch.single_segment_mut(1).map(|(p, s)| (p, &*s)),
         Some((peer1, &b"plain-again"[..]))
     );
+}
+
+fn connected_pair() -> [UdpSocket; 2] {
+    let [a, b] = std::array::from_fn(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    a.connect(b.local_addr().unwrap()).unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+    b.set_nonblocking(true).unwrap();
+    [a, b]
+}
+
+#[test]
+fn connected_scatter_commits_only_the_wire_prefix() {
+    let [a, b] = connected_pair();
+    let huge = vec![0; u16::MAX as usize];
+    let data: [&[u8]; 4] = [b"body", b"", &huge, b"last"];
+    let calls = std::cell::Cell::new(0);
+    let n = IO.send_connected(&a, data.len(), |i| {
+        assert_eq!(i, calls.get());
+        calls.set(i + 1);
+        [b"head".as_slice(), data[i]]
+    });
+    assert_eq!(n.unwrap(), 2);
+    assert_eq!(calls.get(), data.len());
+    let mut wire = [0; 32];
+    for expected in [b"headbody".as_slice(), b"head"] {
+        let n = b.recv(&mut wire).unwrap();
+        assert_eq!(&wire[..n], expected);
+    }
+    assert_eq!(
+        IO.send_connected(&a, 2, |i| [data[2 + i]])
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EMSGSIZE)
+    );
+    let observed = b.recv(&mut wire).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn connected_short_message_is_not_a_short_batch() {
+    // SAFETY: zero is an empty header. Only lengths are examined here.
+    let mut msgs: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+    msgs[0].msg_len = 3;
+    msgs[1].msg_len = 1;
+    let rows = [[vector(b"a"), vector(b"bc")]; 2];
+    let observed = submitted(0, &msgs, &rows).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::WriteZero);
+    assert_eq!(submitted(1, &msgs, &rows).unwrap(), 1);
+    let observed = submitted(2, &msgs, &rows).unwrap_err().kind();
+    assert_eq!(observed, io::ErrorKind::Other);
+    assert_eq!(received_len(&msgs[0], 2), None);
+}
+
+#[test]
+fn connected_truncation_is_per_slot() {
+    for control in [false, true] {
+        let [a, b] = connected_pair();
+        let frames: &[&[u8]] = if control {
+            set(&b, libc::IPPROTO_IP, libc::IP_PKTINFO, 1).unwrap();
+            &[b"ok"]
+        } else {
+            &[b"abcd!", b"abcd", b"", b"ok"]
+        };
+        for bytes in frames {
+            a.send(bytes).unwrap();
+        }
+        let mut wire = [[0; 4]; 5];
+        let mut lengths = [Some(99); 5];
+        let slots = if control { 1 } else { 5 };
+        let count = IO.receive_connected(
+            &b,
+            wire[..slots].iter_mut().map(|w| &mut w[..]),
+            &mut lengths[..frames.len() + 1],
+        );
+        assert_eq!(count.unwrap(), frames.len());
+        let expected = if control {
+            &[None, Some(99)][..]
+        } else {
+            &[None, Some(4), Some(0), Some(2), Some(99)]
+        };
+        assert_eq!(&lengths[..expected.len()], expected);
+        if !control {
+            assert_eq!(&wire[0], b"abcd");
+        }
+        let wire = &wire[frames.len() - 1];
+        assert_eq!(&wire[..2], b"ok");
+    }
 }

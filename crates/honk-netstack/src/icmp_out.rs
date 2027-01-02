@@ -116,7 +116,7 @@ impl Default for IcmpOut {
 
 impl IcmpOut {
     pub fn overhead_bound(limits: IcmpLimits) -> Option<usize> {
-        crate::budget::collection_peak::<Target>(limits.max_targets)
+        honk_quota::sizing::collection_peak::<Target>(limits.max_targets)
     }
 
     pub fn new(limits: IcmpLimits) -> IcmpOut {

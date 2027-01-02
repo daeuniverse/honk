@@ -3,6 +3,7 @@
 mod observation;
 mod pump;
 
+use observation::WorkerScratch;
 pub(crate) use observation::{DirectAttach, DirectObserver, DirectOutcome, DirectSnapshot};
 use pump::Pump;
 
@@ -11,7 +12,8 @@ use crate::control::udp_endpoint::direct::{
 };
 use crate::relay::{RelayStats, splice::DRAIN_DEADLINE};
 use honk_io::epoll::{EpollFd, WATCH_BYTES};
-use honk_netstack::{FlowId, MemoryReservation, Stack};
+use honk_netstack::{FlowId, Stack};
+use honk_quota::MemoryReservation;
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
@@ -58,17 +60,16 @@ struct Slot {
 }
 
 impl Slot {
-    fn drive(
+    fn rearm(
         &mut self,
         epoll: &SharedEpoll,
         index: usize,
-        stack: &mut Stack,
-        now: Instant,
-        service: DirectService,
-    ) -> anyhow::Result<bool> {
-        let pump = self.pump.as_mut().expect("active Direct socket");
-        let more = pump.drive(stack, now, self.epoll_et, service)?;
-        let arm_write = pump.wants_write_epoll() && !self.epoll_out_armed;
+        short_write: bool,
+    ) -> anyhow::Result<()> {
+        let pump = self.pump.as_ref().expect("active Direct socket");
+        // A positive short write did not observe EAGAIN. MOD re-polls for
+        // an ACK racing the write even when ET was already armed.
+        let arm_write = short_write || (pump.wants_write_epoll() && !self.epoll_out_armed);
         // Level triggering rechecks ordinary short reads. Use edge triggering for
         // terminal and credit-blocked sockets, or when adding writable interest.
         if arm_write || (!self.epoll_et && !pump.done() && pump.needs_edge_epoll()) {
@@ -77,7 +78,7 @@ impl Slot {
                     anyhow::Error::new(error).context("updating Direct socket interest")
                 })?;
         }
-        Ok(more)
+        Ok(())
     }
 
     fn modify_watch(
@@ -92,10 +93,14 @@ impl Slot {
             | libc::EPOLLET as u32
             | if out_armed { libc::EPOLLOUT as u32 } else { 0 };
         epoll.fd.modify(
-            pump.socket.as_raw_fd(),
+            pump.socket().as_raw_fd(),
             events,
             epoll.token(self.watch_generation, index),
         )?;
+        #[cfg(test)]
+        if self.epoll_out_armed && arm_write {
+            tests::REARMS.update(|n| n + 1);
+        }
         self.epoll_et = true;
         self.epoll_out_armed = out_armed;
         Ok(())
@@ -163,13 +168,16 @@ pub(crate) struct DirectReactor {
     // Keep the last owner totals available after the reactor has been closed.
     pub(in crate::control) udp_counts: Option<DirectUdpCounters>,
     epoll_waiters: usize,
-    slots: Vec<Slot>,
+    slots: Box<[Slot]>,
+    tcp_cap: std::sync::Weak<observation::TcpCap>,
+    scratch: Option<Box<WorkerScratch>>,
     free: Vec<usize>,
     ready: VecDeque<usize>,
     first: [Option<usize>; 2],
     last: [Option<usize>; 2],
     pub(in crate::control) standalone_tun: bool,
-    last_bulk_active: usize,
+    // Bounded by max_slots (at most UDP_INDEX_BIT).
+    last_bulk_active: u32,
     closed: bool,
     _credit: MemoryReservation,
     watch_credit: Option<MemoryReservation>,
@@ -198,6 +206,8 @@ impl DirectReactor {
             udp: None,
             udp_counts: None,
             epoll_waiters: 0,
+            tcp_cap: Default::default(),
+            scratch: None,
             slots: (0..max_slots).map(|_| Slot::default()).collect(),
             free: (0..max_slots).rev().collect(),
             ready: VecDeque::with_capacity(max_slots),
@@ -215,7 +225,7 @@ impl DirectReactor {
         &mut self,
         scope: &crate::control::netstack::PacketScope,
         fence: Arc<crate::control::netstack::DirectRelayFence>,
-        live_cap: Option<&Arc<honk_netstack::MemoryBudget>>,
+        live_cap: Option<&Arc<honk_quota::MemoryBudget>>,
         ring: UdpRingBudget,
     ) {
         let Some(epoll) = &self.epoll else { return };
@@ -312,7 +322,7 @@ impl DirectReactor {
     pub(crate) fn attach_deferred(
         &mut self,
         id: FlowId,
-        attach: DirectAttach,
+        mut attach: DirectAttach,
         now: Instant,
     ) -> Result<(DirectHandle, Option<std::task::Waker>), DirectAttach> {
         if self.closed {
@@ -336,10 +346,13 @@ impl DirectReactor {
             return Err(attach);
         };
         let token = epoll.token(watch_generation, index);
-        if let Err(error) = epoll
-            .fd
-            .add(attach.socket.as_raw_fd(), READ_INTEREST, token)
-        {
+        let registered = match &mut attach.socket {
+            observation::Pending::Proxy(p) => {
+                p.register(&mut self.tcp_cap, &mut self.scratch, epoll, token)
+            }
+            observation::Pending::Raw(s, _) => epoll.fd.add(s.as_raw_fd(), READ_INTEREST, token),
+        };
+        if let Err(error) = registered {
             tracing::debug!(%error, "Direct socket registration refused");
             return Err(attach);
         }
@@ -461,14 +474,27 @@ impl DirectReactor {
         timer.deadline = Some(now + interval);
     }
 
+    fn reap_tcp_cap(&mut self) {
+        if self.tcp_cap.strong_count() == 0 {
+            self.tcp_cap = std::sync::Weak::new();
+        }
+    }
+
     fn detach(&mut self, index: usize) -> (FlowId, observation::Progress) {
         self.remove_deadline(index, DRAIN);
         self.remove_deadline(index, REPORT);
         let slot = &mut self.slots[index];
-        let pump = slot.pump.take().expect("active Direct socket");
+        let mut pump = slot.pump.take().expect("active Direct socket");
+        if pump.used_scratch {
+            let batch = self.scratch.as_mut().unwrap();
+            batch.users -= 1;
+            if batch.users == 0 {
+                self.scratch = None;
+            }
+        }
         // Explicitly deregister even if another subsystem kept a duplicate of the open file.
         let epoll = &self.epoll.as_ref().expect("registered socket").fd;
-        if let Err(error) = epoll.delete(&pump.socket)
+        if let Err(error) = epoll.delete(pump.socket())
             && error.raw_os_error() != Some(libc::ENOENT)
         {
             slot.watch_generation = POISONED_WATCH_GENERATION;
@@ -477,20 +503,33 @@ impl DirectReactor {
             }
             tracing::error!(%error, "failed to remove Direct socket watch");
         }
-        drop(pump.socket);
+        pump.socket = None;
+        pump.progress.proxy = None;
         slot.epoll_out_armed = false;
         if slot.generation != u64::MAX && slot.watch_generation != POISONED_WATCH_GENERATION {
             self.free.push(index);
         }
         self.sync_epoll_waiter(index);
+        self.reap_tcp_cap();
         (pump.id, pump.progress)
     }
 
-    fn finish(&mut self, index: usize, result: anyhow::Result<RelayStats>) -> DirectStep {
-        // Half-close expiry can also return Ok, but only a pump with both EOFs is done.
-        let tun_eof =
-            self.standalone_tun && self.slots[index].pump.as_ref().is_some_and(Pump::done);
+    fn finish(
+        &mut self,
+        stack: &mut Stack,
+        index: usize,
+        result: anyhow::Result<RelayStats>,
+    ) -> DirectStep {
+        let pump = self.slots[index].pump.as_ref().unwrap();
+        let abort = pump.progress.proxy.is_some() && (result.is_err() || !pump.done());
+
+        if abort {
+            // A zero window can keep unsent data and FIN alive after tcp_close.
+            stack.tcp_abort(pump.id);
+        }
+        let tun_eof = self.standalone_tun && pump.done();
         let outcome = match result {
+            Ok(_) if abort => DirectOutcome::Cancelled,
             Ok(stats) if tun_eof => DirectOutcome::TunEof(stats),
             other => DirectOutcome::Finished(other),
         };
@@ -505,6 +544,7 @@ impl DirectReactor {
     }
 
     pub(crate) fn close(&mut self) {
+        self.tcp_cap = std::sync::Weak::new();
         if !std::mem::replace(&mut self.closed, true) {
             self.udp.take();
             self.close_pumps(true);
@@ -554,10 +594,11 @@ impl DirectReactor {
         &mut self,
         caps: honk_netstack::TxCaps,
     ) -> io::Result<ServiceTurn> {
+        self.reap_tcp_cap();
         self.epoll.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let ready_len = self.ready.len();
         let ready = ready_len.min(BATCH);
-        let competing = ready_len.max(self.last_bulk_active);
+        let competing = ready_len.max(self.last_bulk_active as usize);
         let tso = self.standalone_tun && competing >= 2 && (caps.tso4 || caps.tso6);
         Ok(ServiceTurn {
             ready,
@@ -584,7 +625,7 @@ impl DirectReactor {
             self.ready.len()
         } else {
             turn.active_bulk
-        };
+        } as u32;
     }
 
     /// The caller closes and reaps the original flow before waking its completion task.
@@ -620,21 +661,42 @@ impl DirectReactor {
             let index = self.ready.pop_front().expect("counted Direct work");
             let slot = &mut self.slots[index];
             slot.queued = false;
-            let Some(pump) = &slot.pump else {
+            let Some(pump) = &mut slot.pump else {
                 return DirectStep::More(None);
             };
             let before = (
                 pump.progress.snapshot.upload,
                 pump.progress.snapshot.download,
             );
-            let result = slot.drive(
-                self.epoll.as_ref().expect("registered socket"),
-                index,
-                stack,
-                now,
-                turn.service,
-            );
-            let pump = slot.pump.as_ref().expect("active Direct socket");
+            // A later pump or watch error cannot undo a successful carrier write.
+            let mut writes = pump::WriteProgress::default();
+            let result = pump
+                .drive(
+                    stack,
+                    now,
+                    slot.epoll_et,
+                    turn.service,
+                    self.scratch.as_deref_mut(),
+                    &mut writes,
+                )
+                .and_then(|more| {
+                    let epoll = self.epoll.as_ref().expect("registered socket");
+                    slot.rearm(epoll, index, writes.rearm)?;
+                    Ok(more)
+                });
+            let pump = slot.pump.as_mut().expect("active Direct socket");
+            pump.report |= pump.progress.take_request();
+            if pump.progress.proxy.is_some()
+                && (pump.report
+                    || writes.tail_flushed
+                    || before
+                        != (
+                            pump.progress.snapshot.upload,
+                            pump.progress.snapshot.download,
+                        ))
+            {
+                pump.report |= pump.progress.pressure(Instant::now());
+            }
             let outcome = match result {
                 Err(error) => {
                     let _ = stack.tcp_shutdown(pump.id);
@@ -658,11 +720,16 @@ impl DirectReactor {
                         }
                     }
                     let progressed = before != after;
-                    let renew =
-                        pump.draining() && (progressed || slot.timers[DRAIN].deadline.is_none());
+                    let renew = pump.draining()
+                        && (progressed
+                            || writes.tail_flushed
+                            || slot.timers[DRAIN].deadline.is_none());
                     let mut wake = None;
-                    if pump.progress.observe_live && progressed {
-                        if (before.0 == 0 && after.0 != 0) || (before.1 == 0 && after.1 != 0) {
+                    if (pump.progress.live() && progressed) || pump.report {
+                        if std::mem::take(&mut pump.report)
+                            || (before.0 == 0 && after.0 != 0)
+                            || (before.1 == 0 && after.1 != 0)
+                        {
                             wake = pump.progress.publish();
                             self.remove_deadline(index, REPORT);
                         } else if slot.timers[REPORT].deadline.is_none() {
@@ -681,7 +748,7 @@ impl DirectReactor {
                     return DirectStep::More(wake);
                 }
             };
-            return self.finish(index, outcome);
+            return self.finish(stack, index, outcome);
         }
         if turn.timers != 0
             && let Some((index, at)) = self.head(DRAIN)
@@ -689,12 +756,12 @@ impl DirectReactor {
         {
             let pump = self.slots[index]
                 .pump
-                .as_ref()
+                .as_mut()
                 .expect("draining Direct socket");
             let result = pump.finish_drain(stack, now);
             turn.timers -= 1;
             turn.worked = true;
-            return self.finish(index, result);
+            return self.finish(stack, index, result);
         }
         if turn.timers != 0
             && let Some((index, at)) = self.head(REPORT)

@@ -10,8 +10,6 @@ use std::sync::Weak;
 use tokio::net::UdpSocket;
 
 thread_local! {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(in crate::proxy::shadowsocks) static REFUSE_GSO: Cell<Option<usize>> = const { Cell::new(None) };
     // A test may inspect the exact socket/session returned through the erased registry interface.
     static PREPARED: RefCell<Option<Weak<SsUdpTransport>>> = const { RefCell::new(None) };
 }
@@ -85,18 +83,16 @@ impl Wire {
             .expect("SS native datagrams")
     }
     fn session(&self) -> &Ss2022UdpSession {
-        let SsUdpCrypto::V2022(s) = &self.exact.crypto else {
+        let SsUdpCrypto::V2022(s) = &self.exact.codec.crypto else {
             panic!("expected SS2022 session")
         };
         s
     }
     async fn send(&self, data: &[&[u8]]) -> io::Result<usize> {
-        tokio::time::timeout(
-            STEP,
-            poll_fn(|cx| self.native().poll_send_batch(cx, self.target, None, data)),
-        )
+        within(poll_fn(|cx| {
+            self.native().poll_send_batch(cx, self.target, None, data)
+        }))
         .await
-        .unwrap()
         .map_err(|e| match e {
             BatchSendError::Io(e) => e,
             BatchSendError::Fragmented => panic!("Shadowsocks cannot request QUIC fragmentation"),
@@ -104,10 +100,7 @@ impl Wire {
     }
     async fn frame(&self) -> (Vec<u8>, SocketAddr) {
         let mut b = vec![0; 65536];
-        let (n, addr) = tokio::time::timeout(STEP, self.remote.recv_from(&mut b))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, addr) = within(self.remote.recv_from(&mut b)).await.unwrap();
         b.truncate(n);
         (b, addr)
     }
@@ -117,10 +110,7 @@ impl Wire {
         (peer.open(&p).session_id, addr)
     }
     async fn receive(&self, slots: &mut [DatagramSlot]) -> usize {
-        tokio::time::timeout(STEP, self.transport.recv_packets(slots))
-            .await
-            .unwrap()
-            .unwrap()
+        within(self.transport.recv_packets(slots)).await.unwrap()
     }
 }
 
@@ -308,10 +298,8 @@ async fn multi_eih_matches_peer() {
         .unwrap();
     let mut s = [DatagramSlot::new(256)];
     assert_eq!(w.receive(&mut s).await, 1);
-    assert_eq!(
-        s[0].take_packet().unwrap(),
-        Some((b"last key".as_slice(), w.target))
-    );
+    let actual = s[0].take_packet().unwrap();
+    assert_eq!(actual, Some((b"last key".as_slice(), w.target)));
 }
 
 #[cfg(target_os = "linux")]
@@ -321,11 +309,8 @@ async fn id_exhaustion_never_reuses_zero() {
         let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
         let peer = Peer2022::new(method);
         w.session().set_next_test_id(u64::MAX - 2);
-        assert_eq!(
-            w.send(&[b"a", b"b", b"c"]).await.unwrap(),
-            2,
-            "only the two unspent IDs may reach wire"
-        );
+        let actual = w.send(&[b"a", b"b", b"c"]).await.unwrap();
+        assert_eq!(actual, 2, "only the two unspent IDs may reach wire");
         for (id, data) in [(u64::MAX - 2, b'a'), (u64::MAX - 1, b'b')] {
             let p = peer.open(&w.frame().await.0);
             assert_eq!((p.packet_id, p.rest[7]), (id, data));
@@ -340,10 +325,8 @@ async fn id_exhaustion_never_reuses_zero() {
             assert!(error.to_string().contains("packet ID exhausted"));
         }
         assert!(!admitted.load(Ordering::Acquire));
-        assert_eq!(
-            w.remote.try_recv(&mut [0; 64]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let kind = w.remote.try_recv(&mut [0; 64]).unwrap_err().kind();
+        assert_eq!(kind, io::ErrorKind::WouldBlock);
     }
 }
 
@@ -356,7 +339,7 @@ async fn two_directions_make_progress() {
     let (release, wait) = std::sync::mpsc::channel();
     let exact = Arc::clone(&w.exact);
     let rx = std::thread::spawn(move || {
-        let SsUdpCrypto::V2022(session) = &exact.crypto else {
+        let SsUdpCrypto::V2022(session) = &exact.codec.crypto else {
             unreachable!()
         };
         session.pause_test_rx(|| {
@@ -377,10 +360,8 @@ async fn two_directions_make_progress() {
         .unwrap();
     let mut slots = [DatagramSlot::new(256)];
     assert_eq!(w.receive(&mut slots).await, 1);
-    assert_eq!(
-        slots[0].take_packet().unwrap(),
-        Some((b"resumed".as_slice(), w.target))
-    );
+    let actual = slots[0].take_packet().unwrap();
+    assert_eq!(actual, Some((b"resumed".as_slice(), w.target)));
 }
 
 #[cfg(target_os = "linux")]
@@ -413,10 +394,8 @@ async fn tx_partial_prefix_fresh_ids() {
     let n = w.send(&batch).await.unwrap();
     assert_eq!(n, 2, "native SS TX committed the wrong prefix");
     let error = w.send(&batch[n..]).await.unwrap_err();
-    assert_eq!(
-        io_packet_rejection(&error),
-        Some(PacketRejection::InvalidSize)
-    );
+    let observed = io_packet_rejection(&error);
+    assert_eq!(observed, Some(PacketRejection::InvalidSize));
     assert_eq!(w.send(&batch[n + 1..]).await.unwrap(), 1);
     let mut ids = Vec::new();
     for data in [batch[0], batch[1], batch[3]] {
@@ -429,15 +408,11 @@ async fn tx_partial_prefix_fresh_ids() {
         ids[2] >= 6,
         "unsubmitted ciphertext IDs must stay spent: {ids:?}"
     );
-    assert_eq!(
-        w.remote.try_recv(&mut [0; 128]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let kind = w.remote.try_recv(&mut [0; 128]).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::WouldBlock);
     let error = w.send(&[&[0u8; 65536]]).await.unwrap_err();
-    assert_eq!(
-        io_packet_rejection(&error),
-        Some(PacketRejection::InvalidSize)
-    );
+    let observed = io_packet_rejection(&error);
+    assert_eq!(observed, Some(PacketRejection::InvalidSize));
 }
 
 #[cfg(target_os = "linux")]
@@ -462,9 +437,9 @@ async fn rx_mixed_batch_keeps_tail() {
         w.remote.send_to(&frame, from).await.unwrap();
     }
     let mut slots: Vec<_> = (0..8).map(|_| DatagramSlot::new(128)).collect();
+    let actual = w.receive(&mut slots).await;
     assert_eq!(
-        w.receive(&mut slots).await,
-        6,
+        actual, 6,
         "native SS RX did not consume the ready wire prefix"
     );
     for (slot, data) in slots.iter_mut().zip([
@@ -483,7 +458,7 @@ async fn rx_mixed_batch_keeps_tail() {
 #[tokio::test]
 async fn gso_refusal_is_sticky_only_for_this_transport() {
     let (method, key) = METHODS_2022[0];
-    REFUSE_GSO.set(Some(0));
+    wire::REFUSE_GSO.set(Some(0));
     for attempts in 1..=2 {
         let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
         let peer = Peer2022::new(method);
@@ -495,9 +470,9 @@ async fn gso_refusal_is_sticky_only_for_this_transport() {
                 assert_eq!(packet.rest[7..], [id]);
             }
         }
-        assert_eq!(REFUSE_GSO.get(), Some(attempts));
+        assert_eq!(wire::REFUSE_GSO.get(), Some(attempts));
     }
-    REFUSE_GSO.set(None);
+    wire::REFUSE_GSO.set(None);
 }
 
 #[cfg(target_os = "linux")]
@@ -561,16 +536,13 @@ async fn segmented_batch_preserves_ids_replay_and_unread_tail() {
             assert!(w.transport.receive_backlog(), "turn {turn}");
             if gro && gso {
                 assert!(w.exact.gro.pending(), "tail must be in transport custody");
+                assert!(w.transport.continue_receive_burst());
+                assert!(w.transport.continue_receive_burst());
             }
         }
         let mut last = [0];
-        assert_eq!(
-            tokio::time::timeout(STEP, w.transport.recv_packet(&mut last))
-                .await
-                .unwrap()
-                .unwrap(),
-            (1, w.target)
-        );
+        let observed = within(w.transport.recv_packet(&mut last)).await.unwrap();
+        assert_eq!(observed, (1, w.target));
         assert_eq!(last, [4]);
         assert!(!w.transport.receive_backlog());
     }
@@ -584,10 +556,8 @@ async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
     let (method, key) = METHODS_2022[0];
     let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
     let (_, from) = w.start(&Peer2022::new(method)).await;
-    let credit = Arc::new((
-        honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
-        None,
-    ));
+    let credit =
+        Arc::new(honk_quota::reserve_with_cap(&honk_quota::MemoryBudget::new(1), None, 1).unwrap());
     let sock = socket2::SockRef::from(&w.exact.socket);
     sock.set_recv_buffer_size(16384).unwrap();
     let initial = sock.recv_buffer_size().unwrap();
@@ -629,4 +599,36 @@ async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
     w.remote.send_to(b"bad", from).await.unwrap();
     assert_eq!(w.receive(&mut slots).await, 1);
     assert!(!w.transport.continue_receive_burst());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ss_continue_burst_no_peek() {
+    let (method, key) = METHODS_2022[0];
+    let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
+    let (_, from) = w.start(&Peer2022::new(method)).await;
+    let mut slots = [(); 2].map(|_| DatagramSlot::new(256));
+    w.remote.send_to(b"bad", from).await.unwrap();
+    assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.exact.gro.pending());
+    w.remote.send_to(b"late", from).await.unwrap();
+    let late = w.transport.continue_receive_burst();
+    assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.transport.continue_receive_burst());
+    assert!(!late, "late packet changed a short SS batch");
+    let ready = w
+        .exact
+        .socket
+        .try_io(tokio::io::Interest::READABLE, |_| Ok(()));
+    assert_eq!(ready.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    for _ in 0..2 {
+        w.remote.send_to(b"bad", from).await.unwrap();
+    }
+    assert_eq!(w.receive(&mut slots).await, 2);
+    assert!(w.transport.continue_receive_burst());
+    assert!(!w.transport.continue_receive_burst());
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(STEP, f).await.unwrap()
 }

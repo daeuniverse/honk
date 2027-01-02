@@ -21,6 +21,7 @@ required-features = ["fuzz-checks"]
 
 [dependencies]
 blake3.workspace = true
+honk-quota.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

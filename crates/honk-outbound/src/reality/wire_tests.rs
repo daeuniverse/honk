@@ -191,12 +191,12 @@ async fn serve(listener: &TcpListener, reply: Reply, key: &PKey<Private>) -> Cap
     Captured { peer, hello }
 }
 
-async fn accept_hello(
-    stream: impl AsyncRead + AsyncWrite + Unpin + std::fmt::Debug,
+async fn accept_hello<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug>(
+    stream: S,
     record: Vec<u8>,
     reply: Reply,
     key: &PKey<Private>,
-) -> impl AsyncRead + AsyncWrite + Unpin {
+) -> impl AsyncRead + AsyncWrite + Unpin + use<S> {
     let auth_key = if matches!(reply, Reply::Authenticated | Reply::InvalidHmac) {
         authenticate_hello(&record[5..], key)
     } else {
@@ -240,6 +240,34 @@ async fn serve_stream(
     hello
 }
 
+async fn server_keys() -> (TcpListener, SocketAddr, PKey<Private>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener, addr, PKey::generate(Id::X25519).unwrap())
+}
+
+pub(crate) async fn packet_pair(
+    mut n: Node,
+) -> (
+    Node,
+    crate::proxy::ProxyStream,
+    impl AsyncRead + AsyncWrite + Unpin,
+) {
+    let (listener, addr, key) = server_keys().await;
+    n.host = addr.ip().to_string();
+    n.port = addr.port();
+    n.address = addr.to_string();
+    *n.tls_mut().unwrap() = node(addr, &key, false).tls().unwrap().clone();
+    n.id = n.derive_id();
+    let reg = ProxyRegistry::default_resolver().unwrap();
+    let (client, peer) = tokio::join!(reg.dial(&n, addr, None, CONNECT_TIMEOUT), async {
+        let mut tcp = listener.accept().await.unwrap().0;
+        let record = read_hello(&mut tcp).await;
+        accept_hello(tcp, record, Reply::Authenticated, &key).await
+    });
+    (n, client.unwrap(), peer)
+}
+
 async fn exchange(node: &Node, tcp: Option<TcpStream>) -> anyhow::Result<Vec<u8>> {
     let MaybeTls::Tls(mut tls) = maybe_tls_wrap_concrete(node, tcp, CONNECT_TIMEOUT).await? else {
         panic!("REALITY returned plaintext");
@@ -252,9 +280,7 @@ async fn exchange(node: &Node, tcp: Option<TcpStream>) -> anyhow::Result<Vec<u8>
 
 async fn exercise(replies: &[Reply], supplied: bool) -> Vec<Captured> {
     timeout(Duration::from_secs(10), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let key = PKey::generate(Id::X25519).unwrap();
+        let (listener, addr, key) = server_keys().await;
         let node = node(addr, &key, supplied);
         let (registry, _) =
             crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
@@ -406,9 +432,7 @@ async fn chain_reality_mask_retries_through_socks5_at_dial_limit_one() {
             (true, Reply::Authenticated),
             (true, Reply::Mask),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let key = PKey::generate(Id::X25519).unwrap();
+            let (listener, addr, key) = server_keys().await;
             let mut exit = node(addr, &key, false);
             exit.name = "exit".into();
             exit.trojan_mut().unwrap().password = Some("chain-test-password".into());

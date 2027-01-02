@@ -3,8 +3,8 @@ use super::{RelayCompletion, SniffPrefix};
 use crate::control::netstack::{DirectRelayFence, DirectRelayLease, FlowIo};
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::relay::RelayProgress;
-use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
+use honk_quota::MemoryReservation;
 use parking_lot::Mutex;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,7 +166,7 @@ impl Drop for DirectRelay<'_> {
 mod tests {
     use super::*;
     use futures::FutureExt;
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
     use std::panic::AssertUnwindSafe;
     use std::pin::pin;
     use std::sync::Arc;

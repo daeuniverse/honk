@@ -31,7 +31,7 @@ fn constrained_socket(
         .set_recv_buffer_size(FULL_CREDIT.len())
         .unwrap();
     let pair = attach_to(&listener, budget, false);
-    socket2::SockRef::from(&pair.0.socket)
+    socket2::SockRef::from(&*pair.0.socket)
         .set_send_buffer_size(FULL_CREDIT.len())
         .unwrap();
     pair
@@ -534,7 +534,7 @@ fn shared_mod_failure_finishes_and_releases_the_absent_watch() {
     reactor.bind_worker_epoll(shared, 0).unwrap();
     let (attach, mut observer, _peer, _) = constrained_socket(&budget);
     let handle = attach_flow(&mut reactor, id, attach, now);
-    let socket = &reactor.slots[0].pump.as_ref().unwrap().socket;
+    let socket = reactor.slots[0].pump.as_ref().unwrap().socket();
     reactor.epoll.as_ref().unwrap().fd.delete(socket).unwrap();
     let request = [0x5a; 64 << 10];
     assert_eq!(client.tcp_write(client_id, &request), Ok(request.len()));
@@ -697,7 +697,7 @@ async fn worker_download_quota_keeps_the_unread_suffix_runnable() {
     let (a, _observer, mut peer, counts) = attach(&budget);
     // Preload one byte beyond the turn, with no subsequent edge to rely on.
     let mut bytes = vec![0x51; (256 << 10) + 1];
-    socket2::SockRef::from(&a.socket)
+    socket2::SockRef::from(&*a.socket)
         .set_recv_buffer_size(1 << 20)
         .unwrap();
     peer.write_all(&bytes).unwrap();

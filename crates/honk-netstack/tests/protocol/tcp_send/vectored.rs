@@ -2,7 +2,8 @@ use std::io::{self, IoSliceMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use honk_netstack::{AcceptOpts, ExcludeSet, MemoryBudget, Mode, TcpConsumeError};
+use honk_netstack::{AcceptOpts, ExcludeSet, Mode, TcpConsumeError};
+use honk_quota::MemoryBudget;
 
 use super::*;
 

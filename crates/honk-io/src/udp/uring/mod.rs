@@ -6,9 +6,10 @@ mod send;
 #[cfg(feature = "uring-test-support")]
 mod test_support;
 
-use super::{Buffer, BufferCharge, MAX_SEND, UdpRxMeta, UdpTxMeta};
+use super::{Buffer, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use crate::uring::{CANCEL, Cqe, Kernel, Operation, Sqe, cancel, entry};
 use buffers::Pool;
+use honk_quota::MemoryCharge;
 use linux_raw_sys::io_uring as u;
 use send::SendMsg;
 use std::{
@@ -89,7 +90,7 @@ struct State<S, P> {
     templates: Box<[libc::msghdr; 2]>,
     pool: Pool,
     k: Kernel,
-    _credit: BufferCharge,
+    _credit: MemoryCharge,
 }
 
 /// A single OS thread owns the entire ring. `drive` submits staged operations across all
@@ -146,7 +147,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     }
 
     pub fn new(
-        reserve: impl Fn(usize) -> Option<BufferCharge>,
+        reserve: impl Fn(usize) -> Option<MemoryCharge>,
         slots: usize,
         buffers: usize,
         capacity: usize,

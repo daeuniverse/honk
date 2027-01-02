@@ -418,8 +418,9 @@ race 始終發生在已經選定的同一節點內部，socket mark 和安全設
 
 ## TLS、指紋、ECH 與 pin
 
-出站和 DNS transport 棧裡，正式環境的 TLS 全部使用 BoringSSL。TCP 用 `boring` 和
-`tokio-boring`；QUIC 用以同一 BoringSSL 為基礎的 quiche。信任庫由
+內建代理和 DNS 用戶端的 TCP TLS 與 REALITY 共用專案內的 BoringSSL BIO 橋接層（`src/tls/bridge.rs`）。
+這個橋接層透過 `boring` 支援非同步 I/O 和工作執行緒上的同步呼叫。`tokio-boring` 用於相容外部封裝的串流及測試。
+QUIC 透過 quiche 使用同一套 BoringSSL。信任庫由
 `webpki-root-certs` 建置。顯式 no-verify connector 只用於設定的不安全模式和
 REALITY；REALITY 用自己的握手後檢查替代 PKI。
 
@@ -765,6 +766,14 @@ raw socket。random-mode Direct 每次 write 最多確認並複製 8 KiB。Heade
 0-RTT prewrite，用完即丟棄。flush 完成後釋放寫緩衝；讀取在 frame 邊界等待時釋放
 明文緩衝。所以閒置 stream 只保留 5 位元組 header 緩衝。
 
+## 連線建立後的封包 I/O
+
+Linux 和 Android 上，直連 QUIC 通訊端共用 `honk-io` 的 `honk-quic-io` 反應器。透過 `PacketTransport` 建立的 QUIC 連線仍由非同步工作驅動。TUN 資料報橋接將計入預算的封包排入佇列並喚醒本機處理端，不接管 QUIC 通訊端。
+
+符合條件的 TCP 串流沿用原通訊端。工作執行緒驅動協定編解碼器，TLS 或 REALITY 使用同步 BoringSSL 介面卡。讀取可能要等可寫入，寫入也可能要等可讀取。取用前拒絕接管時，原串流退回非同步轉送，不重播資料。Shadowsocks 的 TCP 記錄分幀與 VMess 的 UoT 分幀維持不變；就地加密省去一次密文複製，並非全程零複製。
+
+Linux 上，非實體 TUN 佇列可直接驅動 Shadowsocks 和 SOCKS5 的原生 UDP 來源，也能將 TUIC 和 Hysteria2 資料報橋接到對應的 QUIC 工作階段。僅 epoll TUN 路徑還會在連線建立後將符合條件的內建 Shadowsocks、Trojan、VLESS（含 Vision）和 VMess 串流交給 `DirectReactor`。實體 XDP 和 `io_uring` 佇列不接管這些 TCP 代理串流。`honk-quota` 計入額外的編解碼器與緩衝區開銷。
+
 ## QUIC 棧
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 與 BoringSSL。`DirectUdp` 透過 `honk-io` 驅動帶有 mark 的 socket；代理 DNS 使用選定的 `PacketTransport`。DoH3 使用內建的 `quiche::h3`。Hysteria2 保留專用的 `hysteria2/h3.rs` 認證交換，省略 `SETTINGS_H3_DATAGRAM`，以相容於官方 quic-go 伺服器。WireGuard 的外層 UDP 收送也使用 `honk-io`。
@@ -1030,14 +1039,14 @@ UDP 健康狀態依准入的實體路徑、健康域和位址族判斷。準備�
 WireGuard（`proxy/wireguard/`）是三層使用者態隧道：boringtun 0.7.1 提供 Noise 傳輸，`honk-netstack` 提供隧道內的 TCP/UDP 堆疊。
 兩者位於每條隧道一把的 `Mutex<Inner { stack, tunn, .. }>` 之後：應用流（TCP 為 `FlowIo`，
 UDP 為 `WgUdpTransport`）直接加鎖呼叫 `tcp_read`/`tcp_write`/`udp_send`，在同一把鎖內登記 waker，並在
-`take_tx_wakeup()` 表示產生了待傳送內容時透過 `Notify` 喚醒 owner 任務。
+`take_tx_wakeup()` 傳回真值時喚醒驅動程式。
 
 ### Driver
 
-每條隧道一個 owner 任務，負責外層 socket、解密、transmit 拉取與計時器：
+Linux 和 Android 由共用的 `honk_io::reactor::Reactor`（`honk-wg-io`）驅動各隧道，共用一組 16 槽的 `ReceiveBatch`。`ReactorWake` 通知就緒，`honk-wg-drop` 在反應器執行緒外釋放租約。其他平台仍為每條隧道分配工作與 `Notify`。驅動程式負責外層 socket、解密、transmit 拉取與計時器：
 
-- 外層 socket 是帶 bypass mark 的 UDP socket（`util::marked_udp_socket`），透過 `honk-io` 使用 `recvmmsg` 批次接收、GRO 接收與 GSO 傳送；
-  連續等長的密文合併為一次 GSO 傳送。
+- 外層 UDP 通訊端帶有旁路標記（`util::marked_udp_socket`）。在 Linux 和 Android 上，`honk-io` 透過 `recvmmsg` 批次接收，並在可用時使用 GRO 和 GSO。
+  GSO 可將連續等長的密文合併為一次傳送。其他平台每次收發一個資料報。
 - 接收佇列按行程記憶體份額申請，最多 64 MiB，也就是一條隧道的視窗最多能佔用的量（`SO_RCVBUFFORCE`，核心實際按兩倍即 128 MiB 執行；無
   `CAP_NET_ADMIN` 時退回普通選項，受 `rmem_max` 限制）。所有流共用這一個 socket，它們的接收視窗合計可遠超帶 mark socket
   初始的 8 MiB：200 個並行 16 MiB 下載曾使其溢位（丟棄 1.4–2.4 % 的資料報，每次都是針對隨機某條流的丟包訊號，丟 SYN 則停頓一秒），
@@ -1069,14 +1078,14 @@ registry 歸 runtime 的所有者：control plane 的第一個 `OutboundRuntimeR
 上一代還在排空的流不應記到該節點上）。設定是除 `network`（只限制 UDP 流）以外的全部內容：端點、金鑰、位址、MTU、keepalive、reserved 位元組、allowed IPs 與 TCP 壅塞控制。
 
 這裡刻意包含重載後繼代與 DNS fork runtime（它們對其他協定擁有全新的協定狀態）：fork 另開工作階段會使業務 runtime 原有隧道的握手失效。
-owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是否啟用 `owned-tasks`）：它在失敗、被取代、該 plane 的 `shutdown_wireguard_tunnels`、
+隧道驅動程式屬於 registry 而不屬於任何節點的 task owner（無論是否啟用 `owned-tasks`）：它在失敗、被取代、該 plane 的 `shutdown_wireguard_tunnels`、
 最後一個使用它的 runtime 關閉且沒有可承載資料的流時（立即），或 120 秒內沒有流且沒有 warm 持有者時結束。
 `NodeRuntime` 持有快取隧道的 slot，並被記為該隧道的使用者。warm 保留會持有隧道（計數持有，因此把同一隧道再次裝入 slot 不會遺失釘選），
 閒置的 warm 隧道不會過期；最後一次保留釋放時丟棄持有與 slot，但不切斷流。關閉 runtime（包括丟棄臨時 runtime guard）只會以 `RuntimeClosed`
 使該 runtime 開啟的流失敗。為已在期間關閉的 runtime 取得的隧道會立即釋放。
 
 一個 plane 的終止流程（`ControlPlane::shutdown_runtime`，在 runtime registry 關閉之後）對其目前 runtime registry 呼叫 `OutboundRuntimeRegistry::shutdown_wireguard_tunnels()`：
-關閉該 plane 的 registry 中所有隧道，其上的流以 `RuntimeClosed` 失敗，並 join 全部 owner 任務（含被取代的）。只在終止路徑呼叫：候選 epoch 的清理不能結束正在執行的那一代的隧道；它也絕不會關閉或等待另一個 plane 的隧道。行程級的 standalone registry 沒有所有者，不會被關閉：其隧道靠閒置逾時結束，生產環境只有不帶 runtime 的撥號會用到它。
+關閉該 plane 的 registry 中所有隧道，其上的流以 `RuntimeClosed` 失敗，並 join 全部隧道驅動程式（含被取代的）。只在終止路徑呼叫：候選 epoch 的清理不能結束正在執行的那一代的隧道；它也絕不會關閉或等待另一個 plane 的隧道。行程級的 standalone registry 沒有所有者，不會被關閉：其隧道靠閒置逾時結束，生產環境只有不帶 runtime 的撥號會用到它。
 
 ### 流與失敗歸因
 
@@ -1088,7 +1097,7 @@ owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是�
   之後對其他不被允許目的地的逐封包傳送是 `Policy` 拒絕。`confirmed` 傳送會等到 owner 把資料報交給 socket 才完成，並在此時設定 `admitted`
   （非 confirmed 傳送在入佇時設定）。speculative preparation 會取得隧道，但只在 `commit` 時才把它發布到 runtime。
 - 等待者自己的預算在握手完成前耗盡時得到節點失敗，但隧道本身不失敗：它繼續為預算更長的等待者重試。同一次握手嘗試上逾時的等待者共享一個
-  `SharedError::fanout` episode（新嘗試開始或工作階段建立時清除）。有流、上次接收後送過資料且此後未收到認證封包時，boringtun 工作階段過期以及 owner 任務意外結束，都會讓隧道對所有等待者失敗。
+  `SharedError::fanout` episode（新嘗試開始或工作階段建立時清除）。有流、上次接收後送過資料且此後未收到認證封包時，boringtun 工作階段過期以及隧道驅動程式意外結束，都會讓隧道對所有等待者失敗。
   認證失敗的資料報被靜默丟棄，與核心一致（來源位址可偽造，大量垃圾封包不能結束隧道）。本機資源耗盡（`FlowLimit`、`Memory`、`AddrInUse`）是
   `Capacity` 拒絕而不是節點失敗。所有者關閉隧道（runtime 關閉、設定被取代、行程關閉）時，其上的流以 `RuntimeClosed`
   （`ConnectionAborted`，絕不是節點失敗）失敗。handler 自己不上報 Score 或健康狀態。
@@ -1104,14 +1113,16 @@ TCP 沿用 `Stack` 預設值：8 MiB 接收與 6 MiB 傳送緩衝區；閒置流
 `MTU + 32` 位元組。槽位或位元組不足都會傳回 `WouldBlock`。
 
 行程預算限制的是堆疊承諾的記憶體，不是 RSS。honk-core 啟動時設定一次份額（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
-記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_netstack::MemoryBudget`，所有隧道的堆疊都使用它
+記憶體的 1/8，限制在 64 MiB..4 GiB，記憶體未知時 256 MiB）。該份額成為一個 `honk_quota::MemoryBudget`，所有隧道的堆疊都使用它
 （`Config::shared_budget`），每個堆疊自己的 `memory_limit` 也等於份額：流無論位於哪條隧道，都無鎖地向預算計費，因此一條繁忙的隧道可以用滿它，
 許多閒置隧道只佔各自的 floor，各堆疊的承諾之和永遠不會超過份額。預算內被接納的流保有自己的 floor，預算耗盡時仍能推進；
 此後的新流會以本機 `Capacity` 拒絕。
 
-每條隧道在預算外重複使用一組 16 個 `recvmmsg` 接收槽位，啟用 GRO 時每個槽位 65,535 位元組，否則為 `clamp(MTU + 64, 2048, 65535)` 位元組。
-解封裝和傳送端的明文暫存區分別為 65,567 位元組和一個內層 MTU。只有密文輸出採用雙緩衝。
-每個 `OutBuf` 有 `min(64 × (MTU + 48), 256 KiB)` 位元組和一張含 258 個 `u32` 的長度表。啟用 GRO 且使用預設 MTU 1420 時，這些緩衝區合計約 1.25 MiB。
+在該預算之外，Linux 和 Android 上由同一個 `honk-io` 反應器驅動的所有隧道共用一組接收緩衝區（16 × 65,535 位元組），大小與是否啟用 GRO 無關。
+其他平台上，每條隧道的工作使用一個 65,535 位元組的接收緩衝區。
+
+每條隧道另有 65,567 位元組的解封裝暫存區和一個內層 MTU 大小的傳送端明文暫存區。只有密文輸出採用雙緩衝。
+每個 `OutBuf` 有 `min(64 × (MTU + 48), 256 KiB)` 位元組和一張含 258 個 `u32` 的長度表。
 
 每個 registry 的活動隧道上限為 `share / 4 MiB`，限制在 1 到 128 之間。4 MiB 是為通訊端、任務和隧道狀態保留餘裕的估計值，不是每條隧道的固定配額。
 即 64 MiB 最小份額下 16 條，256 MiB 下 64 條，512 MiB 起 128 條（設上限是因為每條隧道在控制面描述符分區之外佔用一個描述符）。

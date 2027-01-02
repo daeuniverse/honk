@@ -20,7 +20,10 @@ fn readers(
     timeout: Duration,
 ) -> (impl Future<Output = ()> + use<>, mpsc::Receiver<UdpInbound>) {
     let (tx, rx) = mpsc::channel(256);
-    let sessions = Arc::new(parking_lot::Mutex::new(HashMap::from([(1, tx)])));
+    let sessions = Arc::new(parking_lot::Mutex::new(HashMap::from([(
+        1,
+        crate::quic::defrag::slot(tx),
+    )])));
     (
         TuicConnState::uni_stream_loop_with_timeout(
             conn.clone(),
@@ -187,7 +190,7 @@ fn stalled_payload_reservations_are_bounded() {
         .iter_mut()
         .map(|s| Box::pin(read_uni_packet(s)))
         .collect();
-    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
     for read in &mut reads {
         assert!(read.as_mut().poll(&mut cx).is_pending());

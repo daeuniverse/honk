@@ -5,9 +5,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use honk_datapath::ScopeId;
-use honk_netstack::{
-    AcceptWhen, FlowId, MAX_DEFERRED, MemoryReservation, Refuse, StreamError, SynInfo,
-};
+use honk_netstack::{AcceptWhen, FlowId, MAX_DEFERRED, Refuse, StreamError, SynInfo};
+use honk_quota::MemoryReservation;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
@@ -273,13 +272,13 @@ impl FlowIo {
             .map(|admission| *admission.into_snapshot())
     }
 
-    pub(in crate::control) fn memory_budget(&self) -> &std::sync::Arc<honk_netstack::MemoryBudget> {
+    pub(in crate::control) fn memory_budget(&self) -> &std::sync::Arc<honk_quota::MemoryBudget> {
         &self.scope.0.budget
     }
 
     pub(in crate::control) fn bare_budget(
         &self,
-    ) -> Option<std::sync::Arc<honk_netstack::MemoryBudget>> {
+    ) -> Option<std::sync::Arc<honk_quota::MemoryBudget>> {
         self.bare
             .is_some()
             .then(|| std::sync::Arc::clone(self.memory_budget()))
@@ -980,7 +979,8 @@ impl AsyncWrite for FlowIo {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn direct_relay_runtime_belongs_to_the_original_flow_scope() {
-    use honk_netstack::{MemoryBudget, Rx, wire::tcp};
+    use honk_netstack::{Rx, wire::tcp};
+    use honk_quota::MemoryBudget;
     use std::time::Instant;
     use tokio::runtime::Builder;
 
@@ -1043,7 +1043,7 @@ fn direct_relay_runtime_belongs_to_the_original_flow_scope() {
 #[cfg(test)]
 #[tokio::test]
 async fn direct_relay_close_waits_for_existing_lease_and_bars_new_owners() {
-    let budget = honk_netstack::MemoryBudget::new(4096);
+    let budget = honk_quota::MemoryBudget::new(4096);
     let fence = super::DirectRelayFence::new(&budget).unwrap();
     let (started, active) = tokio::sync::oneshot::channel();
     let (observed, closing) = tokio::sync::oneshot::channel();

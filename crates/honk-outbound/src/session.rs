@@ -748,7 +748,10 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     candidate.map_or(Step::Backoff(wait, pool.dial_failures), |session| {
                         Step::Have(Arc::clone(session))
                     })
-                } else if full || (dial.is_none() && occupied_slots > 0) {
+                } else if full
+                    || (dial.is_none() && occupied_slots > 0)
+                    || (dial.is_some() && crate::runtime::is_physical_dial_fenced())
+                {
                     // An optional PacketUp POST can still win its existing lane.
                     Step::Capacity
                 } else {

@@ -1751,6 +1751,7 @@ dependencies = [
  "honk-netstack",
  "honk-nfqueue",
  "honk-outbound",
+ "honk-quota",
  "honk-xsk",
  "http",
  "hyper",
@@ -1805,7 +1806,7 @@ dependencies = [
 name = "honk-datapath"
 version = "0.1.0"
 dependencies = [
- "honk-netstack",
+ "honk-quota",
 ]
 
 [[package]]
@@ -1842,7 +1843,7 @@ dependencies = [
 name = "honk-io"
 version = "0.1.0"
 dependencies = [
- "honk-netstack",
+ "honk-quota",
  "libc",
  "linux-raw-sys",
  "rustix",
@@ -1866,6 +1867,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "criterion",
+ "honk-quota",
  "smoltcp",
  "thiserror",
 ]
@@ -1909,6 +1911,7 @@ dependencies = [
  "honk-ebpf-common",
  "honk-io",
  "honk-netstack",
+ "honk-quota",
  "http",
  "ipnet",
  "libc",
@@ -1940,6 +1943,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "honk-quota"
+version = "0.1.0"
+
+[[package]]
 name = "honk-tool"
 version = "0.1.0"
 dependencies = [
@@ -1965,6 +1972,7 @@ dependencies = [
  "honk-datapath",
  "honk-ebpf-common",
  "honk-netstack",
+ "honk-quota",
  "libc",
  "tracing",
 ]

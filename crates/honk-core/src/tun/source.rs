@@ -9,7 +9,7 @@ use crate::control::netstack::HostIngress;
 use crate::ebpf::PnameSupport;
 use anyhow::{Context as _, ensure};
 use honk_config::Config;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use honk_xsk::BpfReaderGrace;
 use object::Object;
 use reader::Reader;

@@ -6,7 +6,7 @@ use super::*;
 use crate::topology::{AuxLinkInfo, AuxLinkWatch};
 use aya_obj::generated::{BPF_F_AFTER, BPF_F_BEFORE, BPF_F_LINK, BPF_F_RDONLY_PROG};
 use honk_ebpf_common::xdp_gateway::{GatewayReason, HOST_PRIVATE_DELAY_NS, HOST_SKB_CHARGE_MAX};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 

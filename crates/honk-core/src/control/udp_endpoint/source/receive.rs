@@ -1,8 +1,8 @@
-use super::reply::{ReplyNotifications, SourceReplyPipeline};
+use super::reply::{SourceReplyPipeline, SourceReplyTarget};
 use super::*;
 use honk_outbound::proxy::MAX_NATIVE_DATAGRAMS;
 
-type Burst = ReplyBurst<reply::SourceReplyTarget>;
+type Burst = ReplyBurst<Arc<UdpEndpoint>>;
 
 pub(super) async fn flush(
     pool: &UdpEndpointPool,
@@ -13,15 +13,7 @@ pub(super) async fn flush(
     if burst.retain_current(pool, pipe.owner)
         && let Some((target, peer, n)) = burst.take(&mut run)
     {
-        send(
-            pool,
-            pipe,
-            peer,
-            target,
-            &run[..n],
-            &mut ReplyNotifications::default(),
-        )
-        .await;
+        send(pool, pipe, peer, SourceReplyTarget::Flow(target), &run[..n]).await;
     }
 }
 
@@ -34,61 +26,88 @@ pub(super) async fn deliver(
 ) -> io::Result<()> {
     let owner = pipe.owner;
     let client = owner.scope.client;
-    if burst.retain_current(pool, owner) {
+    use SourceReplyTarget::*;
+    // Pin identities, not I/O lifetimes, across other views' receipts. Index by
+    // remaining suffix length because a burst may consume part of the first run.
+    let decoded = |slot: &DatagramSlot| match &slot.packet {
+        Ok(Some((range, peer))) if slot.wire.get(range.clone()).is_some() => Some(*peer),
+        _ => None,
+    };
+    let mut runs = [const { (0, Drop) }; MAX_NATIVE_DATAGRAMS];
+    let mut rest = &*slots;
+    for (remaining, target) in &mut runs {
+        let Some((slot, tail)) = rest.split_first() else {
+            break;
+        };
+        rest = tail;
+        if let Some(peer) = decoded(slot) {
+            *target = pool.reply_id(owner, peer, u64::MAX, Arc::downgrade);
+            if matches!(target, Flow(_)) {
+                rest = &tail[tail.iter().take_while(|s| decoded(s) == Some(peer)).count()..];
+            }
+        }
+        *remaining = rest.len();
+    }
+    let staged = burst.retain_current(pool, owner);
+    if staged {
         let (used, room) = burst.extend(client, slots);
-        if room && burst_candidate && owner.transport.continue_receive_burst() {
+        if room && burst_candidate && owner.tokio().continue_receive_burst() {
             return Ok(());
         }
         flush(pool, pipe, burst).await;
         slots = &mut slots[used..];
     }
     let n = slots.len();
-    let mut notices = ReplyNotifications::default();
-    while let Some((slot, tail)) = slots.split_first_mut() {
-        slots = tail;
+    for (remaining, target) in runs.into_iter().skip_while(|(left, _)| *left >= n) {
+        let Some((first, tail)) = slots.split_first_mut() else {
+            break;
+        };
+        let switch = pipe.pending_endpoint().is_some_and(
+            |active| !matches!(&target, Flow(next) if next.as_ptr() == Arc::as_ptr(active)),
+        );
+        if switch {
+            pipe.flush_all().await;
+        }
         if !owner.is_ready() {
             break;
         }
-        let Some((payload, peer)) = slot.take_packet()? else {
-            notices.flush();
-            pipe.flush_all().await;
+        let suspended = switch || staged || tail.len() + 1 != n;
+        let (same, rest) = tail.split_at_mut(tail.len() - remaining);
+        slots = rest;
+        let Some((payload, peer)) = first.take_packet()? else {
             continue;
         };
-        let target = pool.classify_source_reply(owner, peer);
         let mut run = [&[][..]; MAX_NATIVE_DATAGRAMS];
+        let run = &mut run[..=same.len()];
         run[0] = payload;
-        let followers = if matches!(target, reply::SourceReplyTarget::Flow { .. }) {
-            slots.iter().take(run.len()-1).take_while(|slot| matches!(&slot.packet, Ok(Some((range, next))) if *next == peer && slot.wire.get(range.clone()).is_some())).count()
-        } else {
-            0
-        };
-        let (same, tail) = slots.split_at_mut(followers);
-        slots = tail;
         for (out, slot) in run[1..].iter_mut().zip(same) {
             *out = slot.take_packet()?.expect("checked same-peer reply").0;
         }
-        if burst_candidate
-            && n > 1
-            && followers + 1 == n
-            && !pipe.has_pending()
-            && let reply::SourceReplyTarget::Flow { endpoint, source } = &target
-            && source.is_ipv4() == client.is_ipv4()
-            && owner.transport.continue_receive_burst()
-            && burst.start(
-                pool,
-                endpoint.source_reply_socket(),
-                client,
-                peer,
-                &run[..=followers],
-                || reply::SourceReplyTarget::Flow {
-                    endpoint: endpoint.clone(),
-                    source: *source,
-                },
-            )
-        {
-            return Ok(());
-        }
-        send(pool, pipe, peer, target, &run[..=followers], &mut notices).await;
+        let target = match target {
+            Flow(view) => {
+                let Some(endpoint) = view.upgrade() else {
+                    continue;
+                };
+                if suspended && !pool.source_reply_current(owner, peer, &endpoint) {
+                    continue;
+                }
+                let socket = endpoint.source_reply_socket();
+                if burst_candidate
+                    && n > 1
+                    && run.len() == n
+                    && pipe.pending_endpoint().is_none()
+                    && owner.scope.reply.source(peer).is_ipv4() == client.is_ipv4()
+                    && owner.tokio().continue_receive_burst()
+                    && burst.start(pool, socket, client, peer, run, || endpoint.clone())
+                {
+                    return Ok(());
+                }
+                Flow(endpoint)
+            }
+            Foreign => Foreign,
+            Drop => continue,
+        };
+        send(pool, pipe, peer, target, run).await;
     }
     Ok(())
 }
@@ -97,32 +116,29 @@ async fn send(
     pool: &UdpEndpointPool,
     pipe: &mut SourceReplyPipeline<'_>,
     peer: SocketAddr,
-    target: reply::SourceReplyTarget,
+    target: SourceReplyTarget,
     run: &[&[u8]],
-    notices: &mut ReplyNotifications,
 ) {
     let owner = pipe.owner;
-    let result = deliver_source_reply_batch(pool, pipe, peer, target, run, notices).await;
-    match result {
-        SourceReplyDisposition::Delivered(now) if owner.is_ready() => {
-            owner.report_available(now);
-            pipe.last_reply = tokio::time::Instant::now();
-        }
-        SourceReplyDisposition::Observed if owner.is_ready() => {
-            notices.flush();
-            owner.note_reply();
-            pipe.last_reply = tokio::time::Instant::now();
-        }
-        _ => notices.flush(),
+    let result = deliver_source_reply_batch(pool, pipe, peer, target, run).await;
+    if !owner.is_ready() {
+        return;
     }
+    match result {
+        SourceReplyDisposition::ForeignDelivered(now) => owner.report_available(now),
+        SourceReplyDisposition::FlowDelivered => (),
+        SourceReplyDisposition::Observed => owner.note_reply(),
+        _ => return,
+    }
+    pipe.last_reply = tokio::time::Instant::now();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use budget::ReceiveSlots;
-    use honk_netstack::MemoryBudget;
     use honk_outbound::proxy::{PacketTransport, ProxyRegistry};
+    use honk_quota::MemoryBudget;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -292,7 +308,7 @@ mod tests {
             assert_eq!(
                 cap.used(),
                 0,
-                "SsUdpTransport GRO must release Arc<BufferCharge> on poll_shrink (leaked {} B)",
+                "SsUdpTransport GRO must release Arc<MemoryCharge> on poll_shrink (leaked {} B)",
                 cap.used()
             );
             assert_eq!(root.used(), 0);

@@ -35,7 +35,7 @@ impl<'a> IngressDatagram<'a> {
     pub(super) fn observe(
         &self,
         handle: &ControlPlaneHandle,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> ConnectionObservation {
         let observation = ConnectionObservation::begin_in(
             handle.native.as_deref(),

@@ -176,7 +176,7 @@
 //! [`Stack::new_accounted`] also reserves conservative metadata/growth/cache capacity and bounds
 //! slab slots before construction. [`Stack::overhead_reserved`] is not resident memory or RSS.
 //! [`Stack::set_accepting`] closes new passive admission without disabling existing delivery.
-//! Completed reassembly returns [`OwnedPacket`], whose [`MemoryReservation`] remains owned
+//! Completed reassembly returns [`OwnedPacket`], whose [`honk_quota::MemoryReservation`] remains owned
 //! through consumer release, even if the Stack has already been dropped.
 //! [`Stack::new_accounted_shard`] enables the concrete accounted capture embedding: split control
 //! capacity, one caller-supplied 512 KiB UDP pending budget, borrowed realm [`IcmpState`],
@@ -203,7 +203,6 @@
 pub mod wire;
 
 mod accept;
-mod budget;
 mod flow;
 mod fragment;
 mod icmp;
@@ -217,7 +216,6 @@ mod udp;
 mod udp_t;
 
 pub use accept::{AcceptOpts, AcceptWhen, Keepalive, MAX_DEFERRED, Refuse, SynInfo};
-pub use budget::{MemoryBudget, MemoryReservation};
 pub use fragment::{
     FragmentError, FragmentIdentity, FragmentInfo, FragmentLimits, OwnedPacket, ReassemblyReport,
 };
@@ -225,13 +223,12 @@ pub use icmp_out::{IcmpLimits, IcmpOut as IcmpState};
 pub use mode::{ExcludeSet, Mode};
 pub use offload::{
     Csum, GsoKind, GsoRx, GsoTx, MAX_USO_TX, RxMeta, SourceContext, Transmit, TxCaps, TxCsum,
-    udp_gso_prefix,
 };
 pub use stack::{
     AccountedTransmit, BindError, BurstStop, Config, CongestionControl, ConnectError,
-    ConstructionError, DropReason, FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready,
-    ReceiveOptions, ReceiveOutcome, ReceiveReport, Rx, Stack, StackStats, StreamError,
-    TcpConsumeError, UdpError, ValidatedSource,
+    ConstructionError, DEFAULT_HALF_OPEN_MAX, DEFAULT_HALF_OPEN_PER_SOURCE, DropReason, FlowId,
+    IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,
+    ReceiveReport, Rx, Stack, StackStats, StreamError, TcpConsumeError, UdpError, ValidatedSource,
 };
 pub use tcp::ring::{MAX_PARTS as TCP_PAYLOAD_PARTS, TcpPayload};
 
@@ -243,7 +240,7 @@ pub enum TcpChunk<'a> {
 }
 
 pub use tcp::{TcpState, TcpStats};
-pub use udp_t::UdpRefuse;
+pub use udp_t::{MAX_PENDING_BYTES as MAX_UDP_PENDING_BYTES, UdpRefuse};
 
 /// Property checks behind the `fuzz/` targets and `tests/fuzz_replay.rs`; not part of the API.
 #[cfg(feature = "fuzz-checks")]

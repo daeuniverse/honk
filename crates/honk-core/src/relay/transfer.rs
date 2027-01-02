@@ -149,7 +149,7 @@ struct Buffer {
     end: usize,
     idle: Option<IdleShrink>,
     // Declared after `bytes`: dropping `Buffer` frees the slice before refunding credit.
-    upgrade: Option<honk_netstack::MemoryReservation>,
+    upgrade: Option<honk_quota::MemoryReservation>,
 }
 
 impl Buffer {
@@ -167,7 +167,7 @@ impl Buffer {
         cx: &mut Context<'_>,
         rd: &mut R,
         wr: &mut W,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> Poll<Result<(), RelayError>> {
         if self.start != self.end {
             return Poll::Ready(Ok(()));
@@ -230,7 +230,7 @@ impl Buffer {
         cx: &mut Context<'_>,
         rd: &mut R,
         wr: &mut W,
-        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        budget: Option<&Arc<honk_quota::MemoryBudget>>,
     ) -> Step {
         ready!(self.fill(way, cx, rd, wr, budget))?;
         if self.start == self.end {
@@ -256,14 +256,14 @@ pub(super) struct TlsBatch<'a> {
     next: usize,
     terminal: Option<io::Result<()>>,
     idle: Option<IdleShrink>,
-    budget: Option<&'a Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&'a Arc<honk_quota::MemoryBudget>>,
     // Declared after `slots`: dropping `TlsBatch` frees slot buffers before refunding credits.
-    upgrades: Vec<honk_netstack::MemoryReservation>,
+    upgrades: Vec<honk_quota::MemoryReservation>,
 }
 
 #[cfg(packet_datapath)]
 impl<'a> TlsBatch<'a> {
-    pub(super) fn new(chunk: usize, budget: Option<&'a Arc<honk_netstack::MemoryBudget>>) -> Self {
+    pub(super) fn new(chunk: usize, budget: Option<&'a Arc<honk_quota::MemoryBudget>>) -> Self {
         let capacity = ((RELAY_BUF_SIZE + 1) / chunk).max(1);
         let base_slots = (RELAY_BUF_MIN / chunk).max(1);
         debug_assert!(
@@ -461,7 +461,7 @@ pub(super) async fn duplex<C, P>(
     proxy: &mut P,
     park: Option<&Park<'_>>,
     live: Option<&RelayProgress>,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
     mut download: impl FnMut(&mut Way<'_>, &mut Context<'_>, &mut P, &mut C) -> Step,
 ) -> Result<(u64, u64), RelayError>
 where
@@ -515,7 +515,7 @@ pub(super) async fn copy_phase<
     proxy: &mut P,
     park: Option<&Park<'_>>,
     live: Option<&RelayProgress>,
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    budget: Option<&Arc<honk_quota::MemoryBudget>>,
 ) -> Result<(u64, u64), RelayError> {
     let mut buf = Buffer::default();
     duplex(client, proxy, park, live, budget, |way, cx, rd, wr| {
@@ -555,7 +555,7 @@ mod tests {
                 cfg.tcp_snd_buf_max = 65536;
             }
             let now = std::time::Instant::now();
-            let budget = honk_netstack::MemoryBudget::new(32 << 20);
+            let budget = honk_quota::MemoryBudget::new(32 << 20);
             let (scope, owner) = PacketScope::new(cfg, budget.clone(), limits(), now).unwrap();
             let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
             let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap(), None);
@@ -613,7 +613,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bare_buffer_and_tls_batch_upgrade_cap_on_oom_and_shrink_before_refund() {
         // Buffer: cap at 8 KiB on OOM, upgrade to RELAY_BUF_SIZE with budget, refund on idle shrink.
-        let budget = Arc::new(honk_netstack::MemoryBudget::new(256 << 10));
+        let budget = Arc::new(honk_quota::MemoryBudget::new(256 << 10));
         let mut buf = Buffer::default();
         let progress = CopyProgress::default();
         let eof = Eof::default();
@@ -666,10 +666,10 @@ mod tests {
         cfg.tcp_chunk = Some(4096);
         cfg.tcp_snd_buf_max = 65536;
         let now = std::time::Instant::now();
-        let stack_budget = honk_netstack::MemoryBudget::new(32 << 20);
+        let stack_budget = honk_quota::MemoryBudget::new(32 << 20);
         let (scope, owner) = PacketScope::new(cfg, stack_budget.clone(), limits(), now).unwrap();
         let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40001".parse().unwrap(), 200);
-        let tls_budget = Arc::new(honk_netstack::MemoryBudget::new(4096));
+        let tls_budget = Arc::new(honk_quota::MemoryBudget::new(4096));
         let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap(), Some(&tls_budget));
         let mut rd = ReadyRecords {
             left: 4,

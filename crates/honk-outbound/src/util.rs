@@ -170,6 +170,7 @@ async fn new_tcp_socket(
     addr: &SocketAddr,
     _mark: Option<u32>,
 ) -> io::Result<(socket2::Socket, SocketAdmission)> {
+    crate::runtime::yield_if_physical_dial_fenced().await;
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -317,6 +318,8 @@ async fn connect_marked_addr_inner(
     peer: TcpPeer,
 ) -> io::Result<TcpStream> {
     let (socket, admission) = new_tcp_socket(&addr, mark).await?;
+    #[cfg(feature = "socket-protect")]
+    crate::runtime::yield_if_physical_dial_fenced().await;
     let connect_error = |error| tcp_connect_error(peer, addr, error);
     #[cfg(target_os = "linux")]
     let prepared = receive_window::prepare(&socket, addr.ip());
@@ -483,6 +486,7 @@ async fn bind_marked_udp_socket(
     _mark: u32,
     dual_stack: bool,
 ) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
+    crate::runtime::yield_if_physical_dial_fenced().await;
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -507,6 +511,8 @@ async fn bind_marked_udp_socket(
         let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);
         let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
     }
+    #[cfg(feature = "socket-protect")]
+    crate::runtime::yield_if_physical_dial_fenced().await;
     bind_udp_socket(&socket, bind_addr, dual_stack)?;
     Ok((socket.into(), admission))
 }

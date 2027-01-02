@@ -9,8 +9,8 @@ use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::group::ScoreOutcome;
 use crate::stats::{OutboundKind, StatsManager};
-use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
+use honk_quota::MemoryReservation;
 use std::future::poll_fn;
 use std::io;
 use tokio::sync::mpsc;
@@ -120,40 +120,65 @@ pub(super) enum ReactorHandoff {
     Closed(TcpFlow),
 }
 
+fn reactor_ingress<'a>(local: Option<&'a LocalFlow>, prefix: &[u8]) -> Option<&'a LocalFlow> {
+    local.filter(|_| prefix.is_empty())
+}
+
 impl TcpFlow {
     pub(super) fn try_handoff_reactor(
         self,
         socket: ProxyStream,
-        selected: bool,
+        (selected, prefix): (Option<honk_config::types::NodeProtocol>, &[u8]),
         progress: &relay::RelayProgress,
         observe_live: bool,
         close: Option<&Arc<CloseSignal>>,
         refused: impl FnOnce(),
     ) -> io::Result<ReactorHandoff> {
-        if !selected || !socket.is_unowned_tcp() {
+        use honk_config::types::NodeProtocol;
+        let Some(local) = reactor_ingress(self.local(), prefix) else {
             return Ok(ReactorHandoff::Relay(self, socket));
-        }
+        };
+        let proxy = match selected {
+            Some(NodeProtocol::Direct | NodeProtocol::Socks5) if socket.is_unowned_tcp() => None,
+            #[cfg(target_os = "linux")]
+            Some(protocol)
+                if local.epoll_tun()
+                    && let Some(bytes) = socket.packet_extra(protocol) =>
+            {
+                Some((protocol, bytes))
+            }
+            _ => return Ok(ReactorHandoff::Relay(self, socket)),
+        };
         let flow = self.packet_stream().expect("reactor-owned packet ingress");
         let fallback = |flow: TcpFlow, socket| {
             refused();
             Ok(ReactorHandoff::Relay(flow, socket))
         };
-        if close.is_some_and(|signal| signal.cancelled().now_or_never().is_some()) {
+        if close.is_some_and(|signal| signal.is_closing()) {
             flow.retirement().abort();
             return Ok(ReactorHandoff::Closed(self));
         }
         let Some(job_credit) = reserve_job(flow, WorkerDirect::finish) else {
             return fallback(self, socket);
         };
-        let Some(socket_credit) = DirectAttach::credit(|n| flow.try_reserve_memory(n)) else {
+        let Some(socket_credit) =
+            flow.try_reserve_memory(DirectAttach::required_bytes(observe_live))
+        else {
             return fallback(self, socket);
         };
-        let socket = match socket.into_tcp_stream() {
-            Ok(socket) => socket.into_std()?,
-            Err(socket) => return fallback(self, socket),
+        let (attach, observer) = if let Some((protocol, bytes)) = proxy {
+            let Some((extra, storage)) =
+                DirectAttach::proxy_credit(flow.memory_budget(), bytes, socket.is_plain_ss())
+            else {
+                return fallback(self, socket);
+            };
+            let mut codec = socket.into_packet_tcp(protocol)?;
+            codec.fund(storage);
+            DirectAttach::proxy(codec, progress, socket_credit, observe_live, extra)
+        } else {
+            let socket = socket.into_tcp_stream().unwrap().into_std()?;
+            DirectAttach::new(socket, progress, socket_credit, observe_live)
         };
-        let local = flow.local().expect("worker packet flow");
-        let (attach, observer) = DirectAttach::new(socket, progress, socket_credit, observe_live);
         if let Err(error) = local.submit_direct(attach) {
             match error.kind() {
                 io::ErrorKind::WouldBlock => (),
@@ -216,7 +241,8 @@ impl WorkerDirect {
         let policy = self.flow.policy_stop();
         let mut cancelled = std::pin::pin!(wait_for_worker_close(close.as_ref(), policy.as_ref()));
         let mut closing = false;
-        let mut observed = DirectSnapshot::default();
+        let mut observed = (0, 0);
+        let mut empty_fin = false;
         let mut tun_eof = false;
         let completion = loop {
             let (update, outcome) = tokio::select! {
@@ -228,16 +254,28 @@ impl WorkerDirect {
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
             };
-            self.observe(&observed, &update);
-            observed = update;
+            if let Some(meter) = &self.meter {
+                update.observe(observed, meter);
+            }
+            observed = (update.upload, update.download);
+            empty_fin |= update.download == 0 && update.last_download.is_some();
             match outcome {
                 Some(DirectOutcome::TunEof(stats)) => {
                     tun_eof = true;
                     break RelayCompletion::Relayed(Ok(stats));
                 }
+                Some(DirectOutcome::Finished(Err(error)))
+                    if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                        e.kind() == io::ErrorKind::OutOfMemory
+                            && honk_outbound::fault::local_refusal(e).is_some()
+                    }) =>
+                {
+                    local.record_budget_abort();
+                    break RelayCompletion::LocalError(error.downcast().unwrap());
+                }
                 Some(DirectOutcome::Finished(result)) => break RelayCompletion::Relayed(result),
                 Some(DirectOutcome::Cancelled) => break RelayCompletion::Closed,
-                Some(DirectOutcome::Fallback(socket)) if !update.attached => {
+                Some(socket) if !update.attached => {
                     if closing {
                         #[cfg(target_os = "linux")]
                         self.stats.record_direct_attach_fallback(false);
@@ -255,7 +293,7 @@ impl WorkerDirect {
                     }
                     break RelayCompletion::LocalError(error);
                 }
-                Some(DirectOutcome::Fallback(_)) => {
+                Some(_) => {
                     break RelayCompletion::LocalError(io::Error::other(
                         "registered Direct socket returned before retirement",
                     ));
@@ -275,6 +313,17 @@ impl WorkerDirect {
         }
         let terminal = completion.terminal();
         let relay_succeeded = !closing && matches!(completion, RelayCompletion::Relayed(Ok(_)));
+        if let Some((alive, id, family)) = &self.bare_health {
+            completion.bare_health(
+                alive,
+                *id,
+                *family,
+                closing
+                    || self.runtime_generation.is_shutdown()
+                    || close.as_deref().is_some_and(CloseSignal::is_closing),
+                self.observer.received_reply(),
+            );
+        }
         let outcome = match completion {
             RelayCompletion::Closed => ScoreOutcome::Cancelled,
             RelayCompletion::LocalError(error) => {
@@ -296,17 +345,8 @@ impl WorkerDirect {
             }
             RelayCompletion::PrefixFailed(_) => unreachable!("local sniff leaves bytes in Stack"),
         };
-        if let Some((alive, node_id, ipver)) = &self.bare_health
-            && self.observer.received_reply()
-        {
-            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
-                *node_id,
-                ProbeDomain::Tcp,
-                *ipver,
-            ));
-        }
         if let Some(score) = self.meter.as_ref() {
-            if observed.download == 0 && observed.last_download.is_some() {
+            if empty_fin {
                 score.upstream_eof();
             }
             score.finish(if self.runtime_generation.is_shutdown() {
@@ -363,7 +403,7 @@ impl WorkerDirect {
     fn fallback<'a>(
         &'a mut self,
         local: &LocalFlow,
-        socket: std::net::TcpStream,
+        socket: DirectOutcome,
         close: Option<&'a Arc<CloseSignal>>,
     ) -> io::Result<impl Future<Output = RelayCompletion> + Send + 'a> {
         #[cfg(target_os = "linux")]
@@ -373,7 +413,16 @@ impl WorkerDirect {
             .ok_or(io::ErrorKind::OutOfMemory)?;
         #[cfg(test)]
         crate::control::packet_endpoint::worker_copy_tests::observe(&copy_credit);
-        let socket = TcpStream::from_std(socket)?;
+        let bytes = match &socket {
+            DirectOutcome::FallbackProxy(p) => p.codec.restored_bytes(),
+            _ => size_of::<TcpStream>(),
+        };
+        let mut credit = local.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        let socket: Box<dyn honk_outbound::proxy::AsyncReadWrite> = match socket {
+            DirectOutcome::Fallback(socket) => Box::new(TcpStream::from_std(socket)?),
+            DirectOutcome::FallbackProxy(payload) => payload.codec.restore_packet()?,
+            _ => unreachable!(),
+        };
         let progress = self.copy_progress();
         let meter = self.meter.as_ref();
         let flow = &mut self.flow;
@@ -388,8 +437,7 @@ impl WorkerDirect {
                 #[cfg(target_os = "linux")]
                 direct_fallback: Some(direct_fallback),
             };
-            let relay =
-                flow.relay_worker_remote(Box::new(socket), endpoints, progress, close, remote);
+            let relay = flow.relay_worker_remote(socket, endpoints, progress, close, remote);
             let relay = input::observe_relay(observer, relay);
             match std::panic::AssertUnwindSafe(relay).catch_unwind().await {
                 Ok(completion) => completion,
@@ -406,9 +454,9 @@ impl WorkerDirect {
             }
         };
         // Only the refused socket pays for the larger copy future and its boxed socket.
-        let credit = local
-            .reserve(size_of_val(&copy) + size_of::<TcpStream>())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        if !credit.try_grow(size_of_val(&copy)) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
         let copy = Box::pin(copy);
         Ok(async move {
             let _credit = credit;
@@ -419,43 +467,38 @@ impl WorkerDirect {
     fn copy_progress(&self) -> relay::RelayProgress {
         let meter = self.meter.as_ref();
         let mut progress = self.observer.copy_progress();
-        progress.first_response = self.observation.first_response(None);
+        progress.first_response = super::first_response(meter, None);
         progress.on_transfer = super::accepted_transfer(meter);
         progress
     }
+}
 
-    fn observe(&self, previous: &DirectSnapshot, update: &DirectSnapshot) {
-        let mut first_send = update.first_upload.filter(|_| previous.upload == 0);
-        let mut first_reply = update.first_response.filter(|_| previous.download == 0);
-        let mut events = [
-            (first_send, 1, 0),
-            (first_reply, 0, 1),
-            (
-                update.last_upload,
-                update.upload - previous.upload - u64::from(first_send.is_some()),
-                0,
-            ),
-            (
-                update.last_download,
-                0,
-                update.download - previous.download - u64::from(first_reply.is_some()),
-            ),
-        ];
-        events.sort_by_key(|e| e.0);
-        for (at, up, down) in events {
-            let Some(at) = at.filter(|_| up + down != 0) else {
-                continue;
-            };
-            if down != 0 && first_reply.take().is_some() {
-                self.observation.tcp_first_response();
-            }
-            if let Some(m) = &self.meter {
-                m.transfer_at(up, down, at);
-                if up != 0 && first_send.take().is_some() {
-                    m.accepted_send();
-                }
-            }
+impl DirectSnapshot {
+    pub(in crate::control) fn observe(
+        &self,
+        (upload, download): (u64, u64),
+        meter: &crate::observe::meter::CoreFlowMeter,
+    ) {
+        let send = upload == 0 && self.upload != 0;
+        let read = download == 0 && self.download != 0;
+        if read && self.first_response != self.first_after_upload {
+            meter.first_response();
         }
+        if send {
+            meter.accepted_send();
+        }
+        if read && self.first_response == self.first_after_upload {
+            meter.first_response();
+        }
+        meter.direct_progress(
+            self.first_upload.filter(|_| send),
+            self.download - download,
+            self.first_after_upload.filter(|_| self.download > download),
+            self.rates
+                .iter()
+                .filter(|&&(end, ..)| end > upload + download)
+                .map(|&(_, at, dir, rate)| (dir, rate, at.unwrap())),
+        );
     }
 }
 
@@ -466,71 +509,652 @@ mod tests {
     use crate::control::packet_endpoint::worker_copy_tests::{
         COPY_BYTES, CopyPressure, accept_local_syn,
     };
-    use honk_netstack::MemoryBudget;
+    use crate::observe::Observation;
+    use crate::relay::RelayProgress;
+    use honk_quota::MemoryBudget;
     use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    fn counters() -> RelayProgress {
+        RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: None,
+            on_transfer: None,
+        }
+    }
+
+    fn hold_close(flow: &mut TcpFlow, close: &Arc<CloseSignal>) {
+        let mut ack = Some(CloseCompletion(close.clone()));
+        flow.hold_packet_completion(&mut ack, &mut None, None, None)
+            .unwrap();
+    }
     fn direct_job(flow: FlowIo, observer: DirectObserver) -> WorkerDirect {
-        let endpoints = (flow.peer_addr(), flow.local_addr());
+        let flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
+        worker_job(flow, observer, None)
+    }
+    fn worker_job(flow: TcpFlow, obs: DirectObserver, rec: Option<&Observation>) -> WorkerDirect {
+        let stream = flow.packet_stream().unwrap();
+        let (src, dst) = (stream.peer_addr(), stream.local_addr());
+        let tcp = crate::observe::vocab::Network::Tcp;
+        use honk_outbound::runtime::OutboundRuntimeRegistry as Registry;
         WorkerDirect {
             stock_direct: true,
-            runtime_generation: Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-            ),
+            runtime_generation: Arc::new(Registry::build(&[]).unwrap()),
             refill: None,
-            flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
-            observer,
+            flow,
+            observer: obs,
             close: None,
             meter: None,
             bare_health: None,
-            observation: ConnectionObservation::begin_in(
-                None,
-                crate::observe::vocab::Network::Tcp,
-                endpoints.0,
-                endpoints.1,
-                None,
-            ),
+            observation: ConnectionObservation::begin_in(rec, tcp, src, dst, None),
             relay_observer: None,
             stats: Arc::new(StatsManager::new()),
             outbound: ("direct".into(), OutboundKind::Builtin),
-            endpoints,
+            endpoints: (src, dst),
         }
     }
 
     fn score_meter() -> crate::observe::meter::CoreFlowMeter {
-        use honk_config::node::{Group, GroupPolicy};
-        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
-
-        let node = honk_config::config::Config::builtin_direct_node();
-        let group = Group {
-            name: "score".into(),
-            policy: GroupPolicy::Score,
-            nodes: vec![node.id],
-            ..Group::default()
-        };
-        let gm = GroupManager::new(&[group], std::slice::from_ref(&node));
-        let ctx = ScoreSelectionContext::aggregate(
-            SelectionNetwork::Tcp,
-            ProbeDomain::Tcp,
-            IpVersion::V4,
-        );
-        crate::observe::meter::CoreFlowMeter::admit(
-            &(gm.score_route_for_node(node.id, ctx)
-                .expect("score feedback")),
-        )
-        .unwrap()
+        use crate::observe::meter::tests::{admitted, score_pair};
+        let (gm, [id, _], ctx) = score_pair();
+        admitted(&gm, id, &ctx)
     }
 
+    #[cfg(target_os = "linux")]
+    use crate::control::netstack::{PacketDriver, PacketOwner, PacketRealm, capture_tun_realm};
+    #[cfg(target_os = "linux")]
+    use honk_netstack::{FlowId, RxMeta, Stack};
+    #[cfg(target_os = "linux")]
+    fn transmit(driver: &mut PacketDriver, client: &mut Stack, now: Instant, ingress: Ingress) {
+        use crate::control::netstack::PhysicalPacket;
+        let mut packet = [0; 128];
+        while let Some(n) = client.poll_transmit(now, &mut packet) {
+            let bytes = &packet[..n];
+            if ingress == Ingress::Physical {
+                let frame = PhysicalPacket::parse(bytes);
+                let peer = crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7);
+                let source = |_, _| Some(peer.clone());
+                driver
+                    .receive_realm_timed(&frame, now, now, &mut None, false, source)
+                    .unwrap();
+            } else {
+                let meta = RxMeta::VERIFY;
+                driver.receive_tun_local(bytes, meta, now, now).unwrap();
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    use honk_io::epoll::Poller;
+    #[cfg(target_os = "linux")]
+    type TunPeer = (Stack, FlowId, FlowIo);
+    #[cfg(target_os = "linux")]
+    type TunFlow = (PacketRealm, PacketOwner, PacketDriver, Poller, TunPeer);
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ingress {
+        #[cfg(feature = "embedded")]
+        Bare,
+        Bound,
+        EpollTun,
+        Unbound,
+        Physical,
+        NonLocal,
+    }
+    #[cfg(target_os = "linux")]
+    type Driven = (PacketRealm, PacketOwner, PacketDriver);
+    #[cfg(target_os = "linux")]
+    fn driver_for(budget: &Arc<MemoryBudget>, ingress: Ingress) -> Driven {
+        use Ingress::*;
+        use honk_netstack::{CongestionControl, TxCaps};
+        let (realm, mut owners) = if ingress == Physical {
+            capture_realm(1280, 1, 2, 1, 1, budget)
+        } else {
+            capture_tun_realm(1500, 1, TxCaps::NONE, CongestionControl::Cubic, budget)
+        }
+        .unwrap();
+        let owner = owners.pop().unwrap();
+        let mut driver = owner.hand_off();
+        match ingress {
+            Physical => driver.make_local(1).unwrap(),
+            NonLocal => (),
+            _ => drop(driver.make_local_tun(1).unwrap()),
+        }
+        driver.owner_scope().open_admission_if(|| true).unwrap();
+        (realm, owner, driver)
+    }
+    #[cfg(target_os = "linux")]
+    fn tun_flow(budget: &Arc<MemoryBudget>, ingress: Ingress) -> TunFlow {
+        let (realm, owner, mut driver) = driver_for(budget, ingress);
+        let poll = Poller::new(budget, 1).unwrap();
+        if ingress != Ingress::Unbound {
+            use crate::control::{netstack::DirectRelayFence, udp_endpoint::direct::UdpRingBudget};
+            // Bound alone follows the ambient backend for the consumer gate.
+            let epoll = matches!(ingress, Ingress::EpollTun | Ingress::Physical);
+            let udp = epoll.then(|| {
+                let ring = UdpRingBudget {
+                    allow_uring: false,
+                    ..Default::default()
+                };
+                (DirectRelayFence::new(budget).unwrap(), ring)
+            });
+            driver.bind_worker_epoll(poll.fd.clone(), 0, udp).unwrap();
+            if epoll {
+                assert_eq!(driver.udp_backend(), Some(honk_io::BackendKind::Epoll));
+            }
+        }
+        let peer = open(&mut driver, 1, ingress);
+        (realm, owner, driver, poll, peer)
+    }
+    #[cfg(target_os = "linux")]
+    fn open(driver: &mut PacketDriver, host: u8, ingress: Ingress) -> TunPeer {
+        let mut config = honk_netstack::Config::new([61; 32]);
+        config.local_v4 = Some([192, 0, 2, host].into());
+        let now = Instant::now();
+        let mut client = Stack::new(config, now);
+        let dst = "203.0.113.9:443".parse().unwrap();
+        let id = client.tcp_connect(now, dst).unwrap();
+        if ingress == Ingress::NonLocal {
+            let scope = driver.owner_scope();
+            let mut syn = [0; 128];
+            let n = client.poll_transmit(now, &mut syn).unwrap();
+            scope.receive(&syn[..n], now);
+            return (client, id, scope.poll_accept().unwrap().1);
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        transmit(driver, &mut client, now, ingress);
+        let (_, flow) = driver.poll_accept_local().unwrap().unwrap();
+        #[cfg(feature = "embedded")]
+        if ingress == Ingress::Bare {
+            return (client, id, flow);
+        }
+        driver.service(&mut cx, now);
+        let syn_ack = driver.take_output(&mut cx).unwrap();
+        client.receive(now, syn_ack.packet());
+        syn_ack.release();
+        if ingress == Ingress::Physical {
+            client.tcp_write(id, b"q").unwrap();
+        }
+        transmit(driver, &mut client, now, ingress);
+        driver.service(&mut cx, now);
+        (client, id, flow)
+    }
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    const SEC: Duration = Duration::from_secs(1);
+    #[cfg(target_os = "linux")]
+    async fn stop(mut driver: PacketDriver, owner: PacketOwner) -> anyhow::Result<()> {
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.owner_scope().shutdown(true);
+        for _ in 0..3 {
+            driver.service_closing(&mut cx, Instant::now() + 65 * SEC);
+        }
+        drop(driver);
+        owner.reclaim().await;
+        owner.run().await;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn t1b_ss_worker() -> anyhow::Result<()> {
+        use crate::control::direct_io::tcp::tests::{ss, wait_for_fd};
+        use honk_outbound::proxy::{NodeFailure, ProxyRegistry};
+        use std::os::fd::AsRawFd;
+        use tokio::{io::AsyncWriteExt, time::timeout};
+        for (reject, valid) in [(true, true), (true, false), (false, false)] {
+            let b = MemoryBudget::new(CAPTURE_MEMORY);
+            let (_realm, owner, mut driver, poll, (_, _, flow)) = tun_flow(&b, Ingress::EpollTun);
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let n = ss::node(l.local_addr()?, valid);
+            let dst = flow.local_addr();
+            let reg = ProxyRegistry::default_resolver()?;
+            let mut p = reg.dial(&n, dst, None, SEC).await?;
+            let mut peer = l.accept().await?.0;
+            peer.write_u8(32).await?;
+            assert!(timeout(SEC / 50, p.io_mut().read_u8()).await.is_err());
+            let c = p.into_packet_tcp(n.protocol())?;
+            let socket = c.socket();
+            let fd = socket.as_raw_fd();
+            if reject {
+                poll.add_fd(fd, libc::EPOLLIN as u32, 13)?;
+            }
+            let mut p = ProxyStream::new(c.restore_packet()?, dst, None);
+            p.io_mut().write_all(b"first").await?;
+            let flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
+            let sel = (Some(n.protocol()), &[][..]);
+            let handoff =
+                flow.try_handoff_reactor(p, sel, &counters(), false, None, || panic!())?;
+            let ReactorHandoff::HandedOff(flow, mut obs, _credit) = handoff else {
+                panic!()
+            };
+            let w = Waker::from(Arc::new(Flag(false.into())));
+            let mut cx = Context::from_waker(&w);
+            if valid {
+                peer.write_all(&[32; 15]).await?;
+                peer.write_all(&ss::wire(&[32; 16], 0, &[b"!"])).await?;
+            } else {
+                peer.write_all(&[0; 58]).await?;
+            }
+            wait_for_fd(fd, libc::POLLIN);
+            for _ in 0..3 {
+                driver.poll_worker(&poll, &mut cx, Instant::now());
+            }
+            let (snap, end) = timeout(SEC, std::future::poll_fn(|cx| obs.poll_update(cx))).await?;
+            assert_ne!(snap.attached, reject);
+            let failed = |e: io::Error| assert!(e.get_ref().unwrap().is::<NodeFailure>());
+            match end.unwrap() {
+                DirectOutcome::FallbackProxy(mut p) => {
+                    assert_eq!(p.codec.socket().as_raw_fd(), fd);
+                    assert!(p.codec.ss().unwrap().1.tail());
+                    let mut io = p.codec.restore_packet()?;
+                    if valid {
+                        assert_eq!(timeout(SEC, io.read_u8()).await??, b'!');
+                        io.write_all(b"second").await?;
+                        io.shutdown().await?;
+                        let mut got = Vec::new();
+                        timeout(SEC, peer.read_to_end(&mut got)).await??;
+                        use aes_gcm::{Nonce, aead::Aead};
+                        let cipher = ss::cipher(&got[..16]);
+                        // Salt + address record: 57 bytes. Body nonces are 2/3 and 4/5.
+                        assert_eq!(&got[57..], ss::wire(&got[..16], 2, &[b"first", b"second"]));
+                        let mut nonce = Nonce::default();
+                        nonce[0] = 5;
+                        assert_eq!(cipher.decrypt(&nonce, &got[114..]).unwrap(), b"second");
+                    } else {
+                        failed(timeout(SEC, io.read_u8()).await?.unwrap_err());
+                    }
+                }
+                DirectOutcome::Finished(Err(e)) => failed(e.downcast()?),
+                _ => panic!(),
+            };
+            drop(flow);
+            stop(driver, owner).await?;
+        }
+        Ok(())
+    }
+    #[cfg(all(feature = "rprx", target_os = "linux"))]
+    mod steady {
+        use super::*;
+        use crate::control::direct_io::tcp::tests::wait_for_fd;
+        use Case::*;
+        use Ingress::*;
+        use honk_io::BackendKind::{Epoll, IoUring};
+        #[cfg(feature = "embedded")]
+        use honk_outbound::alive::AliveDialerSet;
+        use honk_outbound::proxy::ProxyRegistry;
+        use std::{os::fd::AsRawFd, sync::atomic::Ordering::Relaxed, task::Poll::Ready};
+        use tokio::io::AsyncWriteExt;
+        #[derive(PartialEq, Copy, Clone, Debug)]
+        enum Case {
+            Add,
+            Excluded(Ingress),
+            Abort,
+            Clock,
+        }
+
+        #[tokio::test]
+        async fn t2br_vmess_local_refusal() -> anyhow::Result<()> {
+            use crate::control::direct_io::tcp::tests::stock::dial;
+            use honk_config::types::NodeProtocol::VMess;
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (_realm, owner, mut driver, poll, (_, _, flow)) = tun_flow(&budget, EpollTun);
+            let memory = flow.memory_budget().clone();
+            let (p, _, peer) = dial(VMess, false, false).await?;
+            let flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
+            let sel = (Some(VMess), &[][..]);
+            let ReactorHandoff::HandedOff(flow, obs, _credit) =
+                flow.try_handoff_reactor(p, sel, &counters(), false, None, || panic!())?
+            else {
+                panic!()
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            driver.poll_worker(&poll, &mut cx, Instant::now());
+            assert!(driver.attached_flow().is_some());
+            let mut peer = peer.unwrap();
+            peer.write_u8(1).await?;
+            let hold = memory.reserve(memory.available()).unwrap();
+            for _ in 0..3 {
+                driver.poll_worker(&poll, &mut cx, Instant::now());
+            }
+            drop(hold);
+            assert!(driver.attached_flow().is_none());
+            let native = crate::observe::test_support::observation(&Config::default());
+            native.flows.set_recording(true);
+            let mut job = worker_job(flow, obs, Some(&native));
+            job.stock_direct = false;
+            let trace = job.observation.flow().unwrap().key.to_string();
+            let stats = job.stats.clone();
+            let (name, kind) = job.outbound.clone();
+            stats.outbound_tracker(&name, kind);
+            let retirement = job.flow.packet_stream().unwrap().retirement();
+            let mut finish = Box::pin(job.complete(&retirement, || panic!()));
+            tokio::time::timeout(SEC, async {
+                while futures::poll!(&mut finish).is_pending() {
+                    driver.service(&mut cx, Instant::now());
+                    while let Some(out) = driver.take_output(&mut cx) {
+                        out.release();
+                    }
+                    let _ = owner.reclaim().now_or_never();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            drop(finish);
+            retirement.transfer();
+            let errors = stats.snapshot()[&name].errors;
+            assert_eq!(errors, 0, "VMess budget charged to outbound");
+            let detail = native.flows.test_detail(&trace);
+            let steps = detail["trace"]["steps"].as_array().unwrap();
+            assert_eq!(steps.last().unwrap()["data"]["reason"], "connection_failed");
+            stop(driver, owner).await
+        }
+        fn plain(addr: SocketAddr) -> Node {
+            let mut node = Node {
+                name: "plain".into(),
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                address: addr.to_string(),
+                outbound: honk_config::node::OutboundConfig::Vless(Default::default()),
+                ..Default::default()
+            };
+            node.vless_mut().unwrap().uuid = Some(uuid::Uuid::new_v4().to_string());
+            node.id = node.derive_id();
+            node
+        }
+        #[cfg(feature = "embedded")]
+        #[tokio::test]
+        async fn t1a_control_policy_and_selector_handoff() -> anyhow::Result<()> {
+            for (switch, funded) in [(false, false), (true, false), (false, true)] {
+                tokio::time::timeout(5 * SEC, control(switch, funded)).await??;
+            }
+            Ok(())
+        }
+        #[cfg(feature = "embedded")]
+        async fn control(switch: bool, funded: bool) -> anyhow::Result<()> {
+            use crate::control::netstack::PacketScope;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let node = plain(listener.local_addr()?);
+            let mut cfg = Config::default();
+            cfg.ensure_builtin_nodes();
+            cfg.global.dial_mode = "ip".into();
+            cfg.routing.default_outbound = "proxy".into();
+            cfg.groups.push(Group {
+                name: "proxy".into(),
+                nodes: vec![node.id],
+                ..Default::default()
+            });
+            cfg.nodes.push(node.clone());
+            let router = crate::routing::Router::from_config(&cfg.routing)?;
+            let backend = Box::new(crate::ebpf::mock::MockEbpfBackend::new());
+            let registry = Arc::new(ProxyRegistry::default_resolver()?);
+            let plane = ControlPlane::new(cfg, backend, router, registry)?;
+            let mut h = plane.spawn_handle();
+            h.alive_set = Arc::new(AliveDialerSet::new()); // No registration grace.
+            let tracker = &h.connection_tracker;
+            tracker.enable();
+            let budget = MemoryBudget::new(24 << 20);
+            let (scope, owner) = PacketScope::bare_tun(1500, &budget)?;
+            scope.prepare_endpoint(Some(h.stats.clone()))?;
+            let mut driver = owner.hand_off();
+            let poll = driver.bind_bare(&budget);
+            scope.open_admission_if(|| true)?;
+            let (mut client, id, mut flow) = open(&mut driver, 1, Bare);
+            let local = flow.local().unwrap().clone();
+            assert!(local.epoll_tun());
+            let server_id = flow.flow_id();
+            flow.fund_bare(&plane.shutdown_intent()).unwrap();
+            let permit = plane.concurrency_limit.clone().try_acquire_owned()?;
+            let mut guard = Admission::new(permit, &plane);
+            let (copy, _) = flow.prepare_bare(&mut guard).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_cancel, reg) = futures::future::AbortHandle::new_pair();
+            let op = h.serve_worker_packet_connection(flow, (None, copy), reg, tx, guard);
+            let op = Box::pin(op);
+            let mut work = std::pin::pin!(async {
+                op.await?;
+                if funded {
+                    rx.try_recv()?.await;
+                }
+                assert!(rx.is_empty());
+                anyhow::Ok(())
+            });
+            let policy = AppRoutingPolicy {
+                unknown_uid: AppAction::Direct,
+                ..Default::default()
+            };
+            let mut change = Box::pin(tracker.app_routes.replace(Some(policy), None));
+            let mut cx = Context::from_waker(Waker::noop());
+            let (mut sent, mut aborted) = (false, false);
+            let server = async {
+                let mut peer = listener.accept().await.unwrap().0;
+                let mut bytes = [0; 27];
+                peer.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes[26], 42);
+                peer.write_all(&[9, 0]).await.unwrap();
+                peer
+            };
+            let (mut queued, mut attached) = (false, false);
+            let drive = async {
+                loop {
+                    // Deny reserve_job only while polling the task, never the packet driver.
+                    let pressure = (sent && !funded)
+                        .then(|| budget.reserve(budget.available() - 4096).unwrap());
+                    let result = futures::poll!(&mut work);
+                    drop(pressure);
+                    queued |= driver.has_submitted_direct();
+                    if let Ready(result) = result {
+                        break result;
+                    }
+                    if !funded && !aborted && local.aborting() {
+                        assert_eq!(tracker.snapshot().len(), 1);
+                        assert!(!switch || futures::poll!(&mut change).is_pending());
+                        aborted = true;
+                    }
+                    let now = Instant::now();
+                    driver.poll_worker(&poll, &mut cx, now);
+                    // Direct admission requires binding.remote.is_none().
+                    attached |= driver.attached_flow() == Some(server_id);
+                    while let Some(out) = driver.take_output(&mut cx) {
+                        client.receive(now, out.packet());
+                        out.release();
+                        if !sent {
+                            client.tcp_write(id, &[42]).unwrap();
+                            sent = true;
+                        }
+                    }
+                    transmit(&mut driver, &mut client, now, Bare);
+                    let _ = owner.reclaim().now_or_never();
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(drive, server).0?;
+            if switch {
+                change.await?;
+            }
+            assert_eq!((queued, attached, aborted), (funded, funded, !funded));
+            assert!(tracker.snapshot().is_empty());
+            let s = &h.stats.snapshot()["proxy"];
+            assert_eq!((s.tx_bytes, s.rx_bytes), (1, 0));
+            assert_eq!((s.active_conns, s.errors), (0, 1));
+            let store = h.alive_set.store();
+            let counts = store.failure_counts(node.id, ProbeDomain::Tcp, IpVersion::V4);
+            assert_eq!(counts, (0, u32::from(!switch)), "switch={switch}");
+            stop(driver, owner).await
+        }
+        async fn run(case: Case) -> anyhow::Result<()> {
+            tokio::time::timeout(SEC * 8, scenario(case)).await?
+        }
+        async fn scenario(case: Case) -> anyhow::Result<()> {
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let ingress = if let Excluded(i) = case { i } else { EpollTun };
+            let (_realm, owner, mut driver, poll, (mut client, id, flow)) =
+                tun_flow(&budget, ingress);
+            let dst = flow.local_addr();
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            socket2::SockRef::from(&listener).set_tcp_mss(400)?;
+            let node = plain(listener.local_addr()?);
+            let registry = ProxyRegistry::default_resolver()?;
+            let proxy = registry.dial(&node, dst, None, SEC).await?;
+            let mut peer = listener.accept().await?.0;
+            let mut request = [0; 26];
+            peer.read_exact(&mut request).await?;
+            assert_eq!(request[18], 1);
+            let codec = proxy.into_packet_tcp(node.protocol())?;
+            let socket = codec.socket();
+            let fd = socket.as_raw_fd();
+            let mut proxy = ProxyStream::new(codec.restore_packet()?, dst, None);
+            let mut cx = Context::from_waker(Waker::noop());
+            if case == Add {
+                poll.add_fd(fd, libc::EPOLLIN as u32, 13)?;
+                peer.write_all(&[0, 2, 77]).await?;
+                assert!(
+                    tokio::time::timeout(SEC / 40, proxy.io_mut().read_u8())
+                        .await
+                        .is_err()
+                );
+            }
+            let mut flow = TcpFlow::packet(flow, Arc::new(ConnectionTracker::new()));
+            let progress = counters();
+            let protocol = Some(node.protocol());
+            if let Excluded(i) = case {
+                let epoll = i == Bound && driver.udp_backend() == Some(Epoll);
+                eprintln!("{i:?} backend={:?}", driver.udp_backend());
+                peer.write_all(&[0, 1, 7, 42]).await?;
+                wait_for_fd(fd, libc::POLLIN);
+                let inputs = &[(protocol, &b""[..]), (protocol, b"x"), (None, b"")];
+                let cases = if epoll { 1..3 } else { 0..1 };
+                for &sel in &inputs[cases] {
+                    let check =
+                        flow.try_handoff_reactor(proxy, sel, &progress, false, None, || panic!())?;
+                    let ReactorHandoff::Relay(f, s) = check else {
+                        panic!("excluded {i:?} handed off")
+                    };
+                    assert!(!driver.has_submitted_direct() && driver.attached_flow().is_none());
+                    assert!(s.is_plain_vless());
+                    (flow, proxy) = (f, s);
+                }
+                let expected = (i != NonLocal).then_some(epoll);
+                assert_eq!(flow.local().map(LocalFlow::epoll_tun), expected);
+                let codec = proxy.into_packet_tcp(node.protocol())?;
+                let socket = codec.socket();
+                assert_eq!(socket.as_raw_fd(), fd);
+                assert_eq!(codec.restore_packet()?.read_u8().await?, 42);
+                drop(flow);
+                return stop(driver, owner).await;
+            }
+            let local = flow.local().unwrap().clone();
+            assert!(!local.aborting(), "fresh VLESS flow already aborting");
+            let sel = (protocol, &[][..]);
+            let live = case == Clock;
+            let handoff =
+                flow.try_handoff_reactor(proxy, sel, &progress, live, None, || panic!())?;
+            let ReactorHandoff::HandedOff(flow, mut obs, _credit) = handoff else {
+                panic!("not handed off")
+            };
+            let now = Instant::now();
+            driver.poll_worker(&poll, &mut cx, now);
+            let attached = case != Add;
+            assert_eq!(driver.attached_flow().is_some(), attached);
+            assert!(flow.packet_stream().unwrap().remote_progress().is_none());
+            if case == Add {
+                let update = obs.poll_update(&mut cx);
+                let Ready((snap, Some(DirectOutcome::FallbackProxy(p)))) = update else {
+                    panic!()
+                };
+                assert!(!snap.attached);
+                assert_eq!(p.codec.socket().as_raw_fd(), fd);
+                let mut io = p.codec.restore_packet()?;
+                peer.write_all(b"!body").await?;
+                peer.shutdown().await?;
+                let mut body = [0; 4];
+                io.read_exact(&mut body).await?;
+                assert_eq!(&body, b"body");
+                assert_eq!(io.read(&mut request).await?, 0);
+            } else if case == Abort {
+                client.tcp_shutdown(id).unwrap();
+                let mut wire = [0; 128];
+                let n = {
+                    use honk_netstack::wire::{parse_ip, tcp};
+                    let n = client.poll_transmit(now, &mut wire).unwrap();
+                    let ip = parse_ip(&wire[..n]).unwrap();
+                    let (mut fin, _) = tcp::parse(&wire[ip.payload]).unwrap();
+                    assert_ne!(fin.flags & tcp::FIN, 0);
+                    fin.window = 0;
+                    tcp::emit_packet(&mut wire, ip.src, ip.dst, &fin, [b"q", &[]]).unwrap()
+                };
+                driver.receive_tun_local(&wire[..n], RxMeta::VERIFY, now, now)?;
+                driver.poll_worker(&poll, &mut cx, now);
+                let held = driver.take_output(&mut cx).unwrap();
+                assert_eq!(held.flow_id(), driver.attached_flow());
+                assert_eq!(peer.read_u8().await?, b'q');
+                assert_eq!(peer.read(&mut request).await?, 0);
+                peer.write_all(b"\0\0body").await?;
+                wait_for_fd(fd, libc::POLLIN);
+                driver.poll_worker(&poll, &mut cx, now);
+                assert_eq!(progress.download.load(Relaxed), 4);
+                assert!(driver.take_output(&mut cx).is_none());
+                driver.poll_worker(&poll, &mut cx, now + SEC);
+                assert!(driver.attached_flow().is_none());
+                let Ready((snap, Some(DirectOutcome::Cancelled))) = obs.poll_update(&mut cx) else {
+                    panic!("blocked flow survived retirement")
+                };
+                assert_eq!((snap.upload, snap.download), (1, 4));
+                held.release();
+            } else {
+                assert!(matches!(obs.poll_update(&mut cx), Ready((s,None)) if s.attached));
+                client.tcp_write(id, b"q").unwrap();
+                transmit(&mut driver, &mut client, now, ingress);
+                let meter = score_meter();
+                meter.setup_succeeded_tcp(Duration::ZERO, true);
+                tokio::time::sleep(SEC / 10).await;
+                peer.write_all(b"\0\0!").await?;
+                wait_for_fd(fd, libc::POLLIN);
+                driver.poll_worker(&poll, &mut cx, now);
+                let Ready((snap, None)) = obs.poll_update(&mut cx) else {
+                    panic!()
+                };
+                assert_eq!((snap.upload, snap.download), (1, 1));
+                snap.observe((0, 0), &meter);
+                assert!(crate::observe::meter::tests::reply_delay(&meter).unwrap() < SEC / 40);
+                local.cancel_direct();
+            }
+            drop(flow);
+            stop(driver, owner).await
+        }
+        #[tokio::test]
+        async fn t1a_consumer_gate() -> anyhow::Result<()> {
+            use crate::control::netstack::local::tun_status;
+            assert_eq!(tun_status(false, Some(IoUring)), 0);
+            for i in [Unbound, Physical, NonLocal, Bound] {
+                run(Excluded(i)).await?;
+            }
+            Ok(())
+        }
+        #[tokio::test]
+        async fn t1a_worker_matrix() -> anyhow::Result<()> {
+            for case in [Clock, Add, Abort] {
+                run(case)
+                    .await
+                    .unwrap_or_else(|err| panic!("{case:?}: {err:#}"));
+            }
+            Ok(())
+        }
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn tracker_claim_between_close_poll_and_tun_eof_keeps_permit() {
         use crate::control::direct_io::tcp::tests::{
             attach_with_live_observation, attachment_fd, wait_for_fd,
         };
-        use crate::control::netstack::{PacketDriver, capture_tun_realm};
-        use honk_netstack::{CongestionControl, RxMeta, Stack, TxCaps};
+        use honk_netstack::RxMeta;
         use parking_lot::Mutex;
         use std::task::Wake;
 
@@ -563,38 +1187,12 @@ mod tests {
         }
 
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, mut owners) =
-            capture_tun_realm(1500, 1, TxCaps::NONE, CongestionControl::Cubic, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let mut driver = owner.hand_off();
-        drop(driver.make_local_tun(1).unwrap());
-        let poll = honk_io::epoll::Poller::new(&budget, 1).unwrap();
-        driver.bind_worker_epoll(poll.fd.clone(), 0, None).unwrap();
+        let (realm, owner, mut driver, poll, (mut client, id, flow)) =
+            tun_flow(&budget, Ingress::Bound);
         let scope = driver.owner_scope().clone();
-        scope.open_admission_if(|| true).unwrap();
-        let mut config = honk_netstack::Config::new([61; 32]);
-        config.local_v4 = Some([192, 0, 2, 1].into());
-        let now = Instant::now();
-        let mut client = Stack::new(config, now);
-        let id = client
-            .tcp_connect(now, "203.0.113.9:443".parse().unwrap())
-            .unwrap();
-        let mut packet = [0; 128];
         let mut cx = Context::from_waker(Waker::noop());
-        let mut send = |client: &mut Stack, driver: &mut PacketDriver| {
-            let n = client.poll_transmit(now, &mut packet).unwrap();
-            driver
-                .receive_tun_local(&packet[..n], RxMeta::VERIFY, now, now)
-                .unwrap();
-        };
-        send(&mut client, &mut driver);
-        let (_, flow) = driver.poll_accept_local().unwrap().unwrap();
-        driver.service(&mut cx, now);
-        let syn_ack = driver.take_output(&mut cx).unwrap();
-        client.receive(now, syn_ack.packet());
-        syn_ack.release();
-        send(&mut client, &mut driver);
-        driver.service(&mut cx, now);
+        let now = Instant::now();
+        let mut packet = [0; 128];
         let (attach, observer, peer, _) = attach_with_live_observation(&budget, true);
         let fd = attachment_fd(&attach);
         flow.local().unwrap().submit_direct(attach).unwrap();
@@ -617,23 +1215,12 @@ mod tests {
         let credit = reserve_job(&flow, WorkerDirect::finish).unwrap();
         let mut job = direct_job(flow, observer);
         job.close = Some(close.clone());
-        job.flow
-            .hold_packet_completion(
-                &mut Some(CloseCompletion(close.clone())),
-                &mut None,
-                None,
-                None,
-            )
-            .unwrap();
+        hold_close(&mut job.flow, &close);
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let plane = crate::control::tests::support::control_plane(Default::default());
         let admission = Admission::new(permits.clone().try_acquire_owned().unwrap(), &plane);
-        let counts = || {
-            (
-                permits.available_permits(),
-                plane.stats.tcp_snapshot().active_flows,
-            )
-        };
+        let active = || plane.stats.tcp_snapshot().active_flows;
+        let counts = || (permits.available_permits(), active());
         let mut completion = std::pin::pin!(job.finish(admission, credit));
         assert!(completion.as_mut().poll(&mut cx).is_pending());
         assert!(close.cancelled().now_or_never().is_some());
@@ -656,93 +1243,44 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    type Attached = (DirectAttach, DirectObserver, TcpStream, RelayProgress);
+    async fn physical_attach(listener: &TcpListener, flow: &FlowIo, live: bool) -> Attached {
+        let dst = listener.local_addr().unwrap();
+        let tcp = TcpStream::connect(dst).await.unwrap();
+        let peer = listener.accept().await.unwrap().0;
+        let progress = counters();
+        let credit = flow.local().unwrap().reserve_direct().unwrap();
+        let (attach, obs) = DirectAttach::new(tcp.into_std().unwrap(), &progress, credit, live);
+        (attach, obs, peer, progress)
+    }
+    async fn stop_physical(_realm: PacketRealm, owner: PacketOwner, mut driver: PacketDriver) {
+        driver.owner_scope().shutdown(true);
+        driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+        assert!(owner.reclaim().await);
+        owner.run().await;
+    }
     #[tokio::test]
     async fn worker_fallback_close_publishes_last_accepted_reply() {
-        use crate::control::netstack::PhysicalPacket;
         use honk_netstack::wire::{self, tcp};
         use std::sync::atomic::Ordering::Relaxed;
         use tokio::io::AsyncWriteExt;
 
         tokio::time::timeout(Duration::from_secs(3), async {
             let budget = MemoryBudget::new(CAPTURE_MEMORY);
-            let (realm, mut owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
-            let scope = realm.owner(0).unwrap().clone();
-            let owner = owners.pop().unwrap();
-            let mut driver = owner.hand_off();
-            driver.make_local(1).unwrap();
-            scope.open_admission_if(|| true).unwrap();
+            let (realm, owner, mut driver) = driver_for(&budget, Ingress::Physical);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let dst = listener.local_addr().unwrap();
-            let flow = accept_local_syn(&mut driver, dst);
-            let client = flow.peer_addr();
+            let (_, _, flow) = open(&mut driver, 1, Ingress::Physical);
             let mut cx = Context::from_waker(Waker::noop());
-            driver.service(&mut cx, Instant::now());
-            let syn_ack = driver.take_output(&mut cx).unwrap();
-            let packet = syn_ack.packet();
-            let ip = wire::parse_ip(packet).unwrap();
-            let (syn, _) = tcp::parse(&packet[ip.payload]).unwrap();
-            syn_ack.release();
-            let mut packet = [0; 128];
-            let n = tcp::emit_packet(
-                &mut packet,
-                client.ip(),
-                dst.ip(),
-                &tcp::Header {
-                    src_port: client.port(),
-                    dst_port: dst.port(),
-                    seq: 101,
-                    ack: syn.seq.wrapping_add(1),
-                    flags: tcp::ACK,
-                    window: 4096,
-                    urgent: 0,
-                    options: Default::default(),
-                },
-                [b"q", &[]],
-            )
-            .unwrap();
-            let now = Instant::now();
-            driver
-                .receive_realm_timed(
-                    &PhysicalPacket::parse(&packet[..n]),
-                    now,
-                    now,
-                    &mut None,
-                    false,
-                    |_, _| Some(crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7)),
-                )
-                .unwrap();
-            driver.service(&mut cx, now);
             assert!(flow.local().unwrap().is_established());
-            let dialed = TcpStream::connect(dst).await.unwrap();
-            let (mut peer, _) = listener.accept().await.unwrap();
-            let progress = relay::RelayProgress {
-                upload: Arc::default(),
-                download: Arc::default(),
-                outbound: None,
-                first_response: None,
-                on_transfer: None,
-            };
-            let (attach, observer) = DirectAttach::new(
-                dialed.into_std().unwrap(),
-                &progress,
-                flow.local().unwrap().reserve_direct().unwrap(),
-                true,
-            );
+            let (attach, observer, mut peer, progress) =
+                physical_attach(&listener, &flow, true).await;
             attach.reject();
             let meter = score_meter();
-            meter.setup_succeeded();
             let close = CloseSignal::new();
             let mut job = direct_job(flow, observer);
             job.close = Some(close.clone());
             job.meter = Some(meter.clone());
-            job.flow
-                .hold_packet_completion(
-                    &mut Some(CloseCompletion(close.clone())),
-                    &mut None,
-                    None,
-                    None,
-                )
-                .unwrap();
+            hold_close(&mut job.flow, &close);
             let retirement = job.flow.packet_stream().unwrap().retirement();
             {
                 let mut completion = std::pin::pin!(
@@ -783,17 +1321,10 @@ mod tests {
                 }
                 assert!(reset);
                 assert_eq!(progress.download.load(Relaxed), 1);
-                assert!(
-                    meter.confirmed_reply(),
-                    "cancelled before publishing accepted download"
-                );
+                assert!(meter.confirmed_reply());
             }
             retirement.transfer();
-            scope.shutdown(true);
-            driver.service_closing(&mut cx, Instant::now());
-            assert!(owner.reclaim().await);
-            owner.run().await;
-            drop((driver, scope, realm));
+            stop_physical(realm, owner, driver).await;
             assert_eq!(budget.used(), 0);
         })
         .await
@@ -805,32 +1336,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             for headroom in [COPY_BYTES - 1, COPY_BYTES] {
                 let budget = MemoryBudget::new(CAPTURE_MEMORY);
-                let (realm, mut owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
-                let scope = realm.owner(0).unwrap().clone();
-                let owner = owners.pop().unwrap();
-                let mut driver = owner.hand_off();
-                driver.make_local(1).unwrap();
-                scope.open_admission_if(|| true).unwrap();
-
+                let (realm, owner, mut driver) = driver_for(&budget, Ingress::Physical);
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let destination = listener.local_addr().unwrap();
                 let flow = accept_local_syn(&mut driver, destination);
                 let local = flow.local().unwrap().clone();
-                let dialed = TcpStream::connect(destination).await.unwrap();
-                let (mut peer, _) = listener.accept().await.unwrap();
-                let progress = relay::RelayProgress {
-                    upload: Arc::default(),
-                    download: Arc::default(),
-                    outbound: None,
-                    first_response: None,
-                    on_transfer: None,
-                };
-                let (attach, mut observer) = DirectAttach::new(
-                    dialed.into_std().unwrap(),
-                    &progress,
-                    local.reserve_direct().unwrap(),
-                    false,
-                );
+                let (attach, mut observer, mut peer, _) =
+                    physical_attach(&listener, &flow, false).await;
                 attach.reject();
                 let (snapshot, outcome) = poll_fn(|cx| observer.poll_update(cx)).await;
                 assert!(!snapshot.attached);
@@ -842,43 +1354,36 @@ mod tests {
                 // The original socket and observer are already live. The boxed fallback
                 // future and Tokio socket get their separate grant after the copy grant.
                 let baseline = budget.used();
-                let (grant, metadata) = {
+                {
                     let pressure = CopyPressure::new(&budget, headroom);
                     let close = CloseSignal::new();
-                    let fallback = job.fallback(&local, socket, Some(&close));
+                    let fallback =
+                        job.fallback(&local, DirectOutcome::Fallback(socket), Some(&close));
                     let grant = pressure.granted();
                     assert_eq!(grant, (headroom == COPY_BYTES).then_some(COPY_BYTES));
                     drop(pressure);
-                    let metadata = match fallback {
+                    match fallback {
                         Err(error) => {
                             assert_eq!(headroom, COPY_BYTES - 1);
                             assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-                            0
                         }
                         Ok(copy) => {
                             assert_eq!(headroom, COPY_BYTES);
-                            let metadata = budget.used().checked_sub(baseline + COPY_BYTES).unwrap();
+                            let metadata =
+                                budget.used().checked_sub(baseline + COPY_BYTES).unwrap();
                             assert!(metadata > size_of::<TcpStream>());
+                            assert!(close.claim());
                             close.finish(true);
                             assert!(matches!(copy.await, RelayCompletion::Closed));
-                            metadata
                         }
                     };
-                    (grant, metadata)
-                };
+                }
                 assert_eq!(budget.used(), baseline);
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
 
                 drop((job, local));
-                scope.shutdown(true);
-                driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
-                assert!(owner.reclaim().await);
-                owner.run().await;
-                drop((driver, scope, realm));
+                stop_physical(realm, owner, driver).await;
                 assert_eq!(budget.used(), 0);
-                eprintln!(
-                    "worker_fallback_copy_budget headroom={headroom} grant={grant:?} metadata={metadata} final_used=0"
-                );
             }
         })
         .await
@@ -896,54 +1401,23 @@ mod tests {
         assert!(!direct_attach_live);
 
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, mut owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
-        let scope = realm.owner(0).unwrap().clone();
-        let owner = owners.pop().unwrap();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        scope.open_admission_if(|| true).unwrap();
+        let (realm, owner, mut driver) = driver_for(&budget, Ingress::Physical);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let destination = listener.local_addr().unwrap();
         let flow = accept_local_syn(&mut driver, destination);
         let local = flow.local().unwrap().clone();
-        let dialed = TcpStream::connect(destination).await.unwrap();
-        let (_peer, _) = listener.accept().await.unwrap();
-        let progress = relay::RelayProgress {
-            upload: Arc::default(),
-            download: Arc::default(),
-            outbound: None,
-            first_response: None,
-            on_transfer: None,
-        };
+        let (attach, mut observer, _peer, progress) =
+            physical_attach(&listener, &flow, direct_attach_live).await;
         assert!(!RemoteCounters::for_relay(&progress, unrecorded_meter.as_ref()).observe_live);
-        let (attach, mut observer) = DirectAttach::new(
-            dialed.into_std().unwrap(),
-            &progress,
-            local.reserve_direct().unwrap(),
-            direct_attach_live,
-        );
-        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        struct CountWaker(Arc<std::sync::atomic::AtomicUsize>);
-        impl std::task::Wake for CountWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let waker = Waker::from(Arc::new(CountWaker(Arc::clone(&wakes))));
+        let wakes = Arc::new(Flag(false.into()));
+        let waker = Waker::from(wakes.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(observer.poll_update(&mut cx).is_pending());
-        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!wakes.0.load(std::sync::atomic::Ordering::Relaxed));
         attach.reject();
         drop((observer, local, flow));
-        scope.shutdown(true);
-        driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
-        assert!(owner.reclaim().await);
-        owner.run().await;
-        drop((driver, scope, realm));
+        stop_physical(realm, owner, driver).await;
 
         let reporter = score_meter();
         let score_only = CoreFlowMeter::assemble(Some(reporter.clone()), None);

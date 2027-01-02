@@ -5,7 +5,8 @@ use crate::control::netstack::{
 };
 use crate::control::tests::support::{canonical_socks5, dns_query_payload};
 use anyhow::Context as _;
-use honk_netstack::{ExcludeSet, FlowId, MemoryBudget, Mode, Stack, StreamError, TcpState};
+use honk_netstack::{ExcludeSet, FlowId, Mode, Stack, StreamError, TcpState};
+use honk_quota::MemoryBudget;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -194,7 +195,7 @@ impl Wire {
     fn relay_owner(
         &self,
         runtime: &tokio::runtime::Handle,
-    ) -> anyhow::Result<(DirectRelayOwner, honk_netstack::MemoryReservation)> {
+    ) -> anyhow::Result<(DirectRelayOwner, honk_quota::MemoryReservation)> {
         DirectRelayOwner {
             runtime: runtime.clone(),
             fence: DirectRelayFence::new(&self.budget)?,

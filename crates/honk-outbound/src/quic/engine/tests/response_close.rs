@@ -1,8 +1,5 @@
 use super::*;
-use crate::quic::engine::{
-    driver::Shared,
-    testutil::{CLIENT, Pipe, SERVER},
-};
+use crate::quic::engine::testutil::{CLIENT, Pipe, SERVER, shared_core};
 
 #[test]
 fn complete_response_precedes_peer_close_in_the_same_receive_batch() {
@@ -51,38 +48,23 @@ fn complete_response_precedes_peer_close_in_the_same_receive_batch() {
     let mut drain = |conn: &mut quiche::Connection| {
         let mut wire = [0; 1500];
         while let Ok((n, info)) = conn.send(&mut wire) {
-            datagrams.push((
-                wire[..n].to_vec(),
-                quiche::RecvInfo {
-                    from: info.from,
-                    to: info.to,
-                },
-            ));
+            assert_eq!((info.from, info.to), (SERVER, CLIENT));
+            datagrams.push(wire[..n].to_vec());
         }
     };
     drain(&mut p.server);
     p.server.close(true, 0, b"finished").unwrap();
     drain(&mut p.server);
     let count = datagrams.len();
-    let bytes = datagrams.iter().map(|(b, _)| b.len()).sum();
-    let shared = Shared {
-        submit: Default::default(),
-        core: parking_lot::Mutex::new(p.client),
-        tx_wake: Default::default(),
-        timer_changed: Default::default(),
-        protocol_progress: Default::default(),
-        remote: SERVER,
-        local: CLIENT,
-    };
+    let bytes = datagrams.iter().map(Vec::len).sum();
+    let shared = shared_core(p.client);
     shared
-        .receive(
-            datagrams
-                .iter_mut()
-                .map(|(buf, info)| (buf.as_mut_slice(), *info)),
-            bytes,
-            count,
-            1,
-        )
+        .receive(bytes, count, 1, |core, now, info| {
+            core.on_recv_batch(
+                now,
+                datagrams.iter_mut().map(|buf| (buf.as_mut_slice(), info)),
+            )
+        })
         .unwrap();
     let response = requests[0].1.try_recv().unwrap().unwrap();
     assert_eq!(response.status, 200);

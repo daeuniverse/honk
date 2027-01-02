@@ -1,4 +1,3 @@
-use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
 use super::{
     AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, HealthSignal, IpVersion,
     MAX_PROBE_BACKOFF_FAILURES, ProbeDomain, RECOVERY_SUCCESSES_NEEDED, alive_index, probe_backoff,
@@ -507,23 +506,8 @@ impl AliveDialerSet {
         if node_id == DIRECT_NODE_ID || node_id == BLOCK_NODE_ID {
             return false;
         }
-        let coll = self
-            .store
-            .get_or_create_collection(node_id, alive_index(domain, ipver));
-        match coll.record_traffic_latency(elapsed) {
-            TrafficVerdict::Slow => {
-                if coll.bump_slow_streak() >= SLOW_DIAL_STREAK_MAX {
-                    coll.reset_slow_streak();
-                    coll.mark_unavailable();
-                    true
-                } else {
-                    false
-                }
-            }
-            TrafficVerdict::Fast | TrafficVerdict::Warmup => {
-                coll.reset_slow_streak();
-                false
-            }
-        }
+        self.store
+            .get_or_create_collection(node_id, alive_index(domain, ipver))
+            .record_traffic_latency(elapsed)
     }
 }

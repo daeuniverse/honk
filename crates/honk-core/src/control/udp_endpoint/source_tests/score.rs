@@ -167,50 +167,32 @@ async fn replies_before_send_ack_require_each_views_committed_send() {
         let (endpoint, _, driver, mut ack_rx) = fixture.prepare_flow(target).await;
         let mut driver = Box::pin(driver);
         poll_once_pending(driver.as_mut()).await;
-        let frame = tokio::time::timeout(
-            Duration::from_secs(2),
-            next_data_frame(&mut fixture.events, &mut replies),
-        )
-        .await
-        .unwrap();
+        let frame = within(next_data_frame(&mut fixture.events, &mut replies)).await;
         assert_eq!(frame.target, Some(target));
         assert_eq!(frame.payload.as_deref(), Some(b"held".as_slice()));
         replies[&frame.connection]
             .send((target, b"r".to_vec()))
             .unwrap();
-        assert_eq!(
-            receive_reply(&fixture.client).await,
-            (b"r".to_vec(), target)
-        );
+        let actual = receive_reply(&fixture.client).await;
+        assert_eq!(actual, (b"r".to_vec(), target));
         assert_eq!(endpoint.download.load(Ordering::Relaxed), 1);
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
-        assert!(matches!(
-            ack_rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        let observed = ack_rx.try_recv();
+        assert!(matches!(observed, Err(oneshot::error::TryRecvError::Empty)));
         assert!(!endpoint.score_reporter.as_ref().unwrap().confirmed_reply());
 
         // The source receiver runs independently while this driver waits at writer ACK.
         poll_once_pending(driver.as_mut()).await;
-        tokio::time::timeout(Duration::from_secs(2), ack_rx)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        within(ack_rx).await.unwrap().unwrap();
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4);
-        assert!(
-            endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
-            "only successful send completion can reconcile the delivered reply"
-        );
+        assert!(endpoint.score_reporter.as_ref().unwrap().confirmed_reply());
         endpoints.push(endpoint);
         drivers.push(driver);
     }
 
     // No driver has completed, and no reporter has settled or lost its final handle.
-    assert_eq!(
-        verification_state(&fixture.manager),
-        ScoreVerificationState::ObservedUsable
-    );
+    let observed = verification_state(&fixture.manager);
+    assert_eq!(observed, ScoreVerificationState::ObservedUsable);
     for (index, endpoint) in endpoints.iter().enumerate() {
         endpoint.finish_score(if index % 2 == 0 {
             ScoreOutcome::Success
@@ -220,10 +202,8 @@ async fn replies_before_send_ack_require_each_views_committed_send() {
         endpoint.finish_score(ScoreOutcome::Success);
         endpoint.finish_score(ScoreOutcome::Cancelled);
     }
-    assert_eq!(
-        verification_state(&fixture.manager),
-        ScoreVerificationState::ObservedUsable
-    );
+    let observed = verification_state(&fixture.manager);
+    assert_eq!(observed, ScoreVerificationState::ObservedUsable);
     drop(drivers);
     drop(endpoints);
     fixture.shutdown().await;
@@ -247,12 +227,7 @@ async fn reply_while_queued_for_source_gate_cannot_qualify_that_view() {
             poll_once_pending(send.as_mut()).await;
         }
         poll_once_pending(driver.as_mut()).await;
-        let frame = tokio::time::timeout(
-            Duration::from_secs(2),
-            next_data_frame(&mut fixture.events, &mut replies),
-        )
-        .await
-        .unwrap();
+        let frame = within(next_data_frame(&mut fixture.events, &mut replies)).await;
         if index == 3 {
             assert_eq!(frame.target, Some(fixture.targets[0]));
             assert_eq!(frame.payload.as_deref(), Some(b"gate".as_slice()));
@@ -262,31 +237,20 @@ async fn reply_while_queued_for_source_gate_cannot_qualify_that_view() {
         }
         connection = frame.connection;
         replies[&connection].send((target, b"r".to_vec())).unwrap();
-        assert_eq!(
-            receive_reply(&fixture.client).await,
-            (b"r".to_vec(), target)
-        );
+        let observed = receive_reply(&fixture.client).await;
+        assert_eq!(observed, (b"r".to_vec(), target));
         assert_eq!(endpoint.download.load(Ordering::Relaxed), 1);
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
         if let Some(send) = gate_send {
             // Keeping the sibling future unpolled holds the real source send gate.
             send.await.unwrap();
             poll_once_pending(driver.as_mut()).await;
-            let frame = tokio::time::timeout(
-                Duration::from_secs(2),
-                next_data_frame(&mut fixture.events, &mut replies),
-            )
-            .await
-            .unwrap();
+            let frame = within(next_data_frame(&mut fixture.events, &mut replies)).await;
             assert_eq!(frame.target, Some(target));
             assert_eq!(frame.payload.as_deref(), Some(b"held".as_slice()));
         }
         poll_once_pending(driver.as_mut()).await;
-        tokio::time::timeout(Duration::from_secs(2), ack_rx)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        within(ack_rx).await.unwrap().unwrap();
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4);
         assert_eq!(
             endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
@@ -316,10 +280,8 @@ async fn reply_while_queued_for_source_gate_cannot_qualify_that_view() {
     replies[&connection]
         .send((fixture.targets[3], b"fresh".to_vec()))
         .unwrap();
-    assert_eq!(
-        receive_reply(&fixture.client).await,
-        (b"fresh".to_vec(), fixture.targets[3])
-    );
+    let actual = receive_reply(&fixture.client).await;
+    assert_eq!(actual, (b"fresh".to_vec(), fixture.targets[3]));
     assert!(
         endpoints[3]
             .score_reporter
@@ -343,30 +305,19 @@ async fn unaccepted_source_send_cannot_reconcile_delivered_reply() {
             let (endpoint, owner, driver, ack_rx) = fixture.prepare_flow(target).await;
             let mut driver = Box::pin(driver);
             poll_once_pending(driver.as_mut()).await;
-            let frame = tokio::time::timeout(
-                Duration::from_secs(2),
-                next_data_frame(&mut fixture.events, &mut replies),
-            )
-            .await
-            .unwrap();
+            let frame = within(next_data_frame(&mut fixture.events, &mut replies)).await;
             assert_eq!(frame.target, Some(target));
             assert_eq!(frame.payload.as_deref(), Some(b"held".as_slice()));
             replies[&frame.connection]
                 .send((target, b"r".to_vec()))
                 .unwrap();
-            assert_eq!(
-                receive_reply(&fixture.client).await,
-                (b"r".to_vec(), target)
-            );
+            let observed = receive_reply(&fixture.client).await;
+            assert_eq!(observed, (b"r".to_vec(), target));
             assert_eq!(endpoint.download.load(Ordering::Relaxed), 1);
             assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
             if index < 3 || disposition == "accepted" {
                 poll_once_pending(driver.as_mut()).await;
-                tokio::time::timeout(Duration::from_secs(2), ack_rx)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
+                within(ack_rx).await.unwrap().unwrap();
                 assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4);
                 drivers.push(driver);
             } else {
@@ -382,25 +333,19 @@ async fn unaccepted_source_send_cannot_reconcile_delivered_reply() {
                     assert!(ack_rx.await.is_err());
                     endpoint.finish_score(ScoreOutcome::Cancelled);
                 } else {
-                    let result = tokio::time::timeout(Duration::from_secs(2), driver)
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        result.result.unwrap_err().kind(),
-                        io::ErrorKind::ConnectionAborted
-                    );
-                    assert_eq!(
-                        ack_rx.await.unwrap().unwrap_err().kind(),
-                        io::ErrorKind::ConnectionAborted
-                    );
+                    let result = within(driver).await;
+                    let actual = result.result.unwrap_err().kind();
+                    assert_eq!(actual, io::ErrorKind::ConnectionAborted);
+                    let kind = ack_rx.await.unwrap().unwrap_err().kind();
+                    assert_eq!(kind, io::ErrorKind::ConnectionAborted);
                     endpoint.finish_score(result.outcome);
                 }
                 endpoint.finish_score(ScoreOutcome::Success);
                 endpoint.finish_score(ScoreOutcome::Cancelled);
                 assert_eq!(
                     endpoint.upload.load(Ordering::Relaxed),
-                    0,
-                    "{disposition} send must not count accepted TX"
+                    if disposition == "cancelled" { 0 } else { 4 },
+                    "{disposition}: count completed transport acceptance, not Score credit"
                 );
             }
             assert_eq!(
@@ -414,4 +359,69 @@ async fn unaccepted_source_send_cannot_reconcile_delivered_reply() {
         drop(endpoints);
         fixture.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn source_retirement_fences_held_send_before_view_sweep() {
+    let mut f = ScoreSourceFixture::new().await;
+    let target = f.targets[0];
+    let (view, owner, driver, ack) = f.prepare_flow(target).await;
+    let mut driver = Box::pin(driver);
+    poll_once_pending(driver.as_mut()).await;
+    let mut replies = HashMap::new();
+    let frame = within(next_data_frame(&mut f.events, &mut replies)).await;
+    assert_eq!(frame.payload.as_deref(), Some(b"held".as_slice()));
+    assert_eq!(frame.target, Some(target));
+    let observed =
+        f.pool
+            .fast_path_enqueue(ScopeId::HOST, f.client_addr, target, b"tail", &f.stats);
+    assert!(matches!(observed, Some(EndpointReservation::Enqueued)));
+    replies[&frame.connection]
+        .send((target, b"r".to_vec()))
+        .unwrap();
+    assert_eq!(receive_reply(&f.client).await, (b"r".to_vec(), target));
+    let reporter = view.score_reporter.as_ref().unwrap();
+    assert!(view.has_reply() && !reporter.confirmed_reply());
+    assert_eq!(view.upload.load(Ordering::Acquire), 0);
+    view.expire_for_test();
+    let expiry = view.expires_at.load(Ordering::Acquire);
+    let outcome = ScoreOutcome::Io(io::ErrorKind::ConnectionReset);
+    assert!(owner.start_retiring(SourceRetirement::Failure(
+        outcome,
+        honk_outbound::proxy::DialFailureScope::Unattributed,
+    )));
+    // No scheduler turn between publishing the source terminal and the writer ACK.
+    assert!(!view.dead.load(Ordering::Acquire));
+    let Poll::Ready(result) = futures::poll!(&mut driver) else {
+        panic!("retired source driver continued into the queued tail");
+    };
+    assert_eq!(view.upload.load(Ordering::Acquire), 4);
+    assert!(view.has_sent_datagram.load(Ordering::Acquire));
+    assert_eq!(f.stats.udp_snapshot().first_send_latency.count, 1);
+    assert_eq!(f.stats.udp_snapshot().first_send_failures, 0);
+    assert!(!reporter.confirmed_reply());
+    assert_eq!(view.expires_at.load(Ordering::Acquire), expiry);
+    let actual = result.result.unwrap_err().kind();
+    assert_eq!(actual, io::ErrorKind::ConnectionAborted);
+    let kind = ack.await.unwrap().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::ConnectionAborted);
+    assert_eq!(result.outcome, outcome);
+    view.finish_score(result.outcome);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            next_data_frame(&mut f.events, &mut replies)
+        )
+        .await
+        .is_err(),
+        "sent a tail after source retirement"
+    );
+    drop((driver, view, owner));
+    f.shutdown().await;
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), f)
+        .await
+        .unwrap()
 }

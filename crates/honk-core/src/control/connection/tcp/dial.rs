@@ -3,6 +3,7 @@ use crate::control::race::race_staggered;
 use honk_outbound::alive::{RouteHealthRevision, RouteHealthStamp};
 use honk_outbound::proxy::TcpOutbound as _;
 use honk_outbound::util::DirectConnectFailure;
+use std::task::Poll;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouteTraffic {
@@ -76,14 +77,14 @@ impl ControlPlaneHandle {
         if let [row] = candidates {
             native.selected(&row.selection_chain, &row.target);
         }
-        let started_reporters = candidates
-            .iter()
-            .any(|row| row.feedback.is_some())
-            .then(|| Arc::new(parking_lot::Mutex::new(Vec::new())));
+        let dials = crate::control::race::DialRace::new(
+            candidates.iter().any(|row| row.feedback.is_some()),
+        );
+        let mut expired_started = Vec::new();
         let start = |idx: usize| {
             let row = &candidates[idx];
             let candidate = &row.target;
-            let started_reporters = &started_reporters;
+            let dials = &dials;
             Ok(async move {
                 let mut native_attempt =
                     native.attempt(&row.selection_chain, candidate, target_domain);
@@ -108,22 +109,10 @@ impl ControlPlaneHandle {
                 let stamp = candidate
                     .uses_route_evidence()
                     .then(|| route_revision.admit());
-                let started =
-                    started_reporters
-                        .as_ref()
-                        .zip(business.as_ref())
-                        .map(|(list, meter)| {
-                            (
-                                Arc::clone(list),
-                                meter.clone(),
-                                candidate.uses_route_evidence(),
-                            )
-                        });
-                let scope = runtime_generation.dial_scope(move || {
-                    if let Some((list, meter, routed)) = started {
-                        list.lock().push((meter, routed));
-                    }
-                });
+                let entry = business
+                    .clone()
+                    .map(|meter| (meter, candidate.uses_route_evidence()));
+                let scope = dials.scope(runtime_generation, move || entry);
                 let start = std::time::Instant::now();
                 let per_dial_timeout = connect_timeout * 3;
                 let result = {
@@ -146,19 +135,40 @@ impl ControlPlaneHandle {
                         None => futures::future::Either::Right(dial),
                     };
                     let mut dial = std::pin::pin!(dial);
-                    // Poll the dial before the timer, and keep its pending
-                    // acquisitions alive until the timeout is classified.
-                    tokio::time::timeout(per_dial_timeout, dial.as_mut())
-                        .await
-                        .unwrap_or_else(|_| {
-                            if scope.is_waiting_for_admission() {
-                                return Err(honk_outbound::proxy::PacketRejection::Capacity.into());
-                            }
-                            Err(anyhow::Error::new(std::io::Error::new(
+                    let per_deadline = tokio::time::Instant::now() + per_dial_timeout;
+                    let mut timer = std::pin::pin!(tokio::time::sleep_until(per_deadline));
+                    std::future::poll_fn(|cx| {
+                        use tokio::task::coop;
+                        let had_budget = coop::has_budget_remaining();
+                        if let Poll::Ready(result) = dial.as_mut().poll(cx) {
+                            return Poll::Ready(result);
+                        }
+                        // During drain only in-budget admission expiry can veto the frozen race.
+                        let fenced = honk_outbound::runtime::is_physical_dial_fenced();
+                        if fenced
+                            && (per_deadline > dial_deadline || !scope.is_waiting_for_admission())
+                        {
+                            return Poll::Pending;
+                        }
+                        // Match Tokio Timeout when the dial used the last cooperative unit.
+                        if had_budget && !coop::has_budget_remaining() {
+                            std::task::ready!(
+                                std::pin::pin!(coop::unconstrained(timer.as_mut())).poll(cx)
+                            );
+                        } else {
+                            std::task::ready!(timer.as_mut().poll(cx));
+                        }
+                        Poll::Ready(Err(if fenced || scope.is_waiting_for_admission() {
+                            honk_outbound::proxy::PacketRejection::Capacity.into()
+                        } else {
+                            std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 format!("dial timed out after {per_dial_timeout:?}"),
-                            )))
-                        })
+                            )
+                            .into()
+                        }))
+                    })
+                    .await
                 };
                 if let Err(e) = &result {
                     crate::logging::audit_dial_failure("tcp", e);
@@ -173,9 +183,6 @@ impl ControlPlaneHandle {
                                 reporter.setup_succeeded_tcp(elapsed, *fresh);
                             } else {
                                 reporter.setup_succeeded();
-                            }
-                            if *fresh && stamp.is_none() {
-                                reporter.fresh_dial(elapsed);
                             }
                         }
                     }
@@ -216,6 +223,9 @@ impl ControlPlaneHandle {
             |idx, (result, elapsed, reporter, native, stamp), draining| {
                 let target = &candidates[idx].target;
                 if draining {
+                    if let Some(reporter) = reporter.filter(|_| result.is_ok()) {
+                        reporter.discard();
+                    }
                     return match result {
                         Err(e)
                             if honk_outbound::proxy::is_packet_rejection(&e)
@@ -227,26 +237,13 @@ impl ControlPlaneHandle {
                     };
                 }
                 match result {
-                    Ok((stream, fresh)) => {
-                        if stamp.is_none()
-                            && fresh
-                            && self.alive_set.report_dial_latency(
-                                target.node.id,
-                                ProbeDomain::Tcp,
-                                ipver,
-                                elapsed,
-                            )
-                        {
-                            self.alive_set.notify_check_tcp(target.node.id);
-                        }
-                        Ok(Some((
-                            stream,
-                            reporter,
-                            native,
-                            stamp,
-                            fresh.then_some(elapsed),
-                        )))
-                    }
+                    Ok((stream, fresh)) => Ok(Some((
+                        stream,
+                        reporter,
+                        native,
+                        stamp,
+                        fresh.then_some(elapsed),
+                    ))),
                     Err(e) => {
                         let node = &target.node;
                         debug!("Parallel dial to {} failed: {}", node.name, e);
@@ -296,18 +293,11 @@ impl ControlPlaneHandle {
                 }
             },
             |expired| {
+                let snapshot = dials.stop();
                 if expired {
+                    expired_started = snapshot;
                     deadline_exceeded = true;
                     native.tcp_deadline();
-                    if let Some(started) = &started_reporters {
-                        if runtime_generation.is_shutdown() {
-                            for (reporter, _) in started.lock().iter() {
-                                reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                            }
-                        } else {
-                            timeout_started_score_reporters(started);
-                        }
-                    }
                     debug!(
                         outbound = outbound_name,
                         candidates = candidates.len(),
@@ -318,8 +308,26 @@ impl ControlPlaneHandle {
         )
         .await;
 
+        timeout_started_score_reporters(expired_started, runtime_generation.is_shutdown());
         let winner = match winner? {
             Some((index, (stream, reporter, native, stamp, latency))) => {
+                let target = &candidates[index].target;
+                if let Some(elapsed) = latency
+                    && stamp.is_none()
+                    && !runtime_generation.is_shutdown()
+                {
+                    if let Some(reporter) = &reporter {
+                        reporter.fresh_dial(elapsed);
+                    }
+                    if self.alive_set.report_dial_latency(
+                        target.node.id,
+                        ProbeDomain::Tcp,
+                        ipver,
+                        elapsed,
+                    ) {
+                        self.alive_set.notify_check_tcp(target.node.id);
+                    }
+                }
                 for (_, row) in candidates
                     .iter()
                     .enumerate()
@@ -330,12 +338,11 @@ impl ControlPlaneHandle {
                         pool: self.connection_pool.clone(),
                         registry: self.proxy_registry.clone(),
                         generation: runtime_generation.clone(),
-                        target: (target, target_domain.map(str::to_owned)),
+                        target: (destination, target_domain.map(str::to_owned)),
                         connect_timeout,
                     }
                     .deposit(row.target.node.clone(), PoolDemand::RaceLoser);
                 }
-                let target = &candidates[index].target;
                 let route_traffic = stamp.map(|stamp| {
                     let confirmed = latency.is_some()
                         && self

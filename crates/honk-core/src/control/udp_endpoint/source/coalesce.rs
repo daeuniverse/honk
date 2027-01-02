@@ -102,16 +102,13 @@ impl<T> ReplyBurst<T> {
     }
 }
 
-impl ReplyBurst<reply::SourceReplyTarget> {
+impl ReplyBurst<Arc<UdpEndpoint>> {
     // A sibling can keep the owner ready after the staged view loses its tuple.
     pub(super) fn retain_current(&mut self, pool: &UdpEndpointPool, owner: &SourceOwner) -> bool {
-        let Some((target, peer, _)) = &self.staged else {
+        let Some((endpoint, peer, _)) = &self.staged else {
             return false;
         };
-        if let reply::SourceReplyTarget::Flow { endpoint, .. } = target
-            && owner.is_ready()
-            && pool.source_reply_current(owner, *peer, endpoint)
-        {
+        if owner.is_ready() && pool.source_reply_current(owner, *peer, endpoint) {
             return true;
         }
         self.staged = None;

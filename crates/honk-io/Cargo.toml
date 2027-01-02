@@ -14,7 +14,7 @@ uring-test-support = []
 socket2.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-honk-netstack.workspace = true
+honk-quota.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

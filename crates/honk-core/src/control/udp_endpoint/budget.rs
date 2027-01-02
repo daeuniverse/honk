@@ -1,8 +1,8 @@
 use super::admission::{InitializingEndpoint, ReadyEndpoint};
 use super::*;
 use crate::control::task_registry::capacity_error;
-use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
+use honk_quota::{MemoryBudget, MemoryReservation, sizing::churn_table_peak};
 
 pub(super) const fn map_shards(capacity: usize) -> usize {
     if capacity <= 256 { 2 } else { 8 }
@@ -13,6 +13,7 @@ pub(super) const SLOT_BYTES: usize = RECEIVE_BYTES + size_of::<DatagramSlot>();
 const BARE_GROW_STREAK: u8 = 2;
 const BARE_SHRINK_IDLE: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
 pub(super) struct ReceiveSlots {
     slots: Vec<DatagramSlot>,
     // Drop wire storage before refunding either tier's grant.
@@ -62,7 +63,7 @@ impl ReceiveSlots {
             return self.funded_slots();
         };
         // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
-        if count != self.slots.len() || !backlog() {
+        if count != self.funded_slots() || !backlog() {
             self.grow_streak = 0;
             return self.funded_slots();
         }
@@ -72,7 +73,13 @@ impl ReceiveSlots {
                 return self.funded_slots();
             }
         }
-        let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * SLOT_BYTES) else {
+        // Empty storage means the owner already paid for decoded descriptors, not wire slabs.
+        let unit = if self.slots.is_empty() {
+            size_of::<MemoryCharge>() + 16
+        } else {
+            SLOT_BYTES
+        };
+        let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * unit) else {
             return self.funded_slots();
         };
         let credit = Arc::new(credit);
@@ -81,9 +88,11 @@ impl ReceiveSlots {
             t.receive_batch_width(next, &credit)
                 .clamp(self.slots.len(), next)
         });
-        self.slots.reserve_exact(next - self.slots.len());
-        self.slots
-            .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
+        if !self.slots.is_empty() {
+            self.slots.reserve_exact(next - self.slots.len());
+            self.slots
+                .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
+        }
         self.grants[tier] = Some(credit);
         self.grow_streak = 0;
         if bare {
@@ -102,7 +111,7 @@ impl ReceiveSlots {
         if self.grants[0].is_none() && self.grants[1].is_none() {
             return 1;
         }
-        if received == self.slots.len() && backlog() {
+        if received == self.funded_slots() && backlog() {
             self.last_full_backlog = Some(now);
             return self.funded_slots();
         }
@@ -163,35 +172,6 @@ pub(in crate::control) struct PoolMemory {
     pub(super) maps: MemoryReservation,
 }
 
-fn hashbrown_churn_buckets(max_entries: usize) -> Option<usize> {
-    let mut buckets: usize = 4;
-    loop {
-        let full = if buckets < 8 {
-            buckets - 1
-        } else {
-            (buckets / 8).checked_mul(7)?
-        };
-        if max_entries <= full / 2 {
-            return Some(buckets);
-        }
-        buckets = buckets.checked_mul(2)?;
-    }
-}
-
-fn hashbrown_table_bytes(buckets: usize, elem_size: usize, elem_align: usize) -> Option<usize> {
-    buckets
-        .checked_mul(elem_size)?
-        .checked_next_multiple_of(elem_align.max(16))?
-        .checked_add(buckets)?
-        .checked_add(16)
-}
-
-fn table_peak<T>(entries: usize) -> Option<usize> {
-    let table = |b| hashbrown_table_bytes(b, size_of::<T>(), align_of::<T>());
-    let buckets = hashbrown_churn_buckets(entries)?;
-    table(buckets)?.checked_add(table((buckets / 2).max(4))?)
-}
-
 impl PoolMemory {
     fn registries(capacity: usize) -> Option<usize> {
         TaskRegistry::fixed_bytes(capacity, true)?
@@ -203,8 +183,8 @@ impl PoolMemory {
         let map_shards = map_shards(capacity);
         // DashMap entry reserves one insertion even for an occupied key or a discarded vacancy.
         let probe = capacity.checked_add(1)?;
-        let shards = table_peak::<(EndpointKey, EndpointEntry)>(probe)?
-            .checked_add(table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
+        let shards = churn_table_peak::<(EndpointKey, EndpointEntry)>(probe)?
+            .checked_add(churn_table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
             .checked_mul(map_shards)?;
         let replies = capacity.checked_mul(MAX_REPLY_SOCKETS_PER_ENDPOINT - 1)?;
         type Node = (
@@ -219,8 +199,8 @@ impl PoolMemory {
             .checked_add(replies.checked_mul(size_of::<ReplySocket>() + 2 * size_of::<usize>())?)?;
         shards
             .checked_add(cached)?
-            .checked_add(table_peak::<[usize; 2]>(replies)?)?
-            .checked_add(table_peak::<EndpointRemoval>(capacity)?)?
+            .checked_add(churn_table_peak::<[usize; 2]>(replies)?)?
+            .checked_add(churn_table_peak::<EndpointRemoval>(capacity)?)?
             .checked_add(Self::registries(capacity)?)?
             .checked_add(
                 2 * map_shards * 256

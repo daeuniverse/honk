@@ -2,9 +2,9 @@ use super::*;
 use crate::control::netstack::{DirectRelayOwner, FlowIo};
 #[cfg(packet_datapath)]
 use crate::observe::meter::CoreFlowMeter;
-use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::ProxyStream;
 use honk_outbound::runtime::flow_observation::{self, FlowObserver};
+use honk_quota::{MemoryBudget, MemoryReservation};
 
 // Boxing the packet stream would allocate for each packet-backed TCP flow.
 #[allow(clippy::large_enum_variant)]

@@ -271,10 +271,10 @@ async fn kernel_gateway_global_dns_publication() {
             .trim(),
         std::env::var("HONK_CI_EXPECTED_KERNEL").unwrap()
     );
-    let budget = honk_netstack::MemoryBudget::new(16 * 1024 * 1024);
+    let budget = honk_quota::MemoryBudget::new(16 * 1024 * 1024);
     let current = snapshot(1, 1, 2);
     let (projection, _wake, backend) = projection_for_test(Arc::clone(&current));
-    let denied = honk_netstack::MemoryBudget::new(1);
+    let denied = honk_quota::MemoryBudget::new(1);
     assert!(
         matches!(GatewayDnsBank::new(&denied, [42; 32], projection.structure()), Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory)
     );

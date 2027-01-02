@@ -132,18 +132,7 @@ where
         crate::tls::add_chrome_alps(&mut cfg)?;
     }
     setup_reality_ssl(&cfg, config, hybrid)?;
-    let tls = tokio_boring::connect(cfg, &config.server_name, stream)
-        .await
-        .map_err(|e| {
-            let context = format!("REALITY handshake with {} failed", config.server_name);
-            match e
-                .as_io_error()
-                .and_then(crate::proxy::retain_typed_io_error)
-            {
-                Some(cause) => anyhow::Error::new(cause).context(context),
-                None => anyhow::anyhow!("{context}: {e}"),
-            }
-        })?;
+    let tls = crate::tls::bridge::connect(cfg, &config.server_name, stream, "REALITY").await?;
     let state = unsafe {
         boring_sys::SSL_get_ex_data(tls.ssl().as_ptr(), reality_ex_index())
             .cast::<RealityHandshake>()
@@ -572,4 +561,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod wire_tests;
+pub(crate) mod wire_tests;

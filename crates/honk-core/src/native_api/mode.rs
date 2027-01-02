@@ -171,7 +171,7 @@ async fn packet_endpoints_publish_to_a_preexisting_native_state() {
         capability(&state).await,
         json!({"available":false,"writable":false})
     );
-    let budget = honk_netstack::MemoryBudget::new(CAPTURE_MEMORY);
+    let budget = honk_quota::MemoryBudget::new(CAPTURE_MEMORY);
     let scope = capture_scope(1280, 1, 16, &budget).unwrap();
     let (endpoints, owner) = PacketEndpoints::new(plane, vec![scope], 1).await.unwrap();
     assert_eq!(

@@ -161,7 +161,7 @@ pub(crate) enum MaybeTls {
     Plain(Box<ObservedTcp>),
 }
 impl MaybeTls {
-    fn boxed(self) -> Box<dyn AsyncReadWrite> {
+    pub(super) fn boxed(self) -> Box<dyn AsyncReadWrite> {
         match self {
             Self::Tls(stream) => Box::new(crate::tls::BatchRead::relay(stream)),
             Self::Plain(stream) => stream,

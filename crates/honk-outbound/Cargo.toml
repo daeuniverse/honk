@@ -18,8 +18,8 @@ rand.workspace = true
 uuid.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-sha3.workspace = true
-shake.workspace = true
+sha3 = { workspace = true, optional = true }
+shake = { workspace = true, optional = true }
 hmac.workspace = true
 hkdf.workspace = true
 boring.workspace = true
@@ -52,6 +52,7 @@ http.workspace = true
 # WireGuard outbound: userspace Noise transport and the inner TCP/UDP stack
 honk-io.workspace = true
 honk-netstack.workspace = true
+honk-quota.workspace = true
 boringtun = { version = "0.7.1", default-features = false }
 ipnet.workspace = true
 
@@ -74,7 +75,7 @@ smoltcp.workspace = true
 # VLESS (xtls-rprx-vision flow) / VMess proxy handlers. Off by default:
 # descriptor facts stay unconditional; normal feature-off builds have neither
 # handlers nor VLESS runtime pools/carrier semaphores. Unit backend tests remain.
-rprx = []
+rprx = ["dep:sha3", "dep:shake"]
 socket-protect = []
 quic-test-support = []
 

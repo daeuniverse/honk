@@ -192,7 +192,7 @@ pub(in crate::control::udp_endpoint) struct Native {
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
-    _credit: BufferCharge,
+    _credit: MemoryCharge,
 }
 
 impl Native {
@@ -379,7 +379,7 @@ impl Native {
                         } else {
                             cap
                         };
-                        if let Err(cell) = flow.borrow_mut().try_queue_selected(b, limit) {
+                        if let Err(cell) = flow.direct_mut().try_queue_selected(b, limit) {
                             self.io.recycle(cell);
                             continue;
                         }
@@ -422,7 +422,7 @@ impl Native {
             let e = &self.entries[i];
             if !e.carrying_rx && e.received != 0 {
                 let flow = table.slots[i].flow.as_deref_mut().expect("queued RX owner");
-                self.settle_rx(i, flow.borrow_mut(), buffers);
+                self.settle_rx(i, flow.direct_mut(), buffers);
             }
         }
     }
@@ -454,7 +454,7 @@ impl Native {
             if let Some(mut f) = flow {
                 // Drop drains the ring after the driver's last sample.
                 f.as_mut()
-                    .borrow_mut()
+                    .direct_mut()
                     .settle_closing(self, turn, &mut Default::default());
                 q.table.lock().slots[i].flow = Some(f);
             }

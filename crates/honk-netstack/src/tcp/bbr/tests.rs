@@ -6,7 +6,8 @@ use crate::tcp::cc::{Cc, CcEvent};
 use crate::tcp::delivery::RateSample;
 use crate::tcp::sent::{APP_LIMITED, Descriptor, Lost, Newest, Sent};
 use crate::tcp::{Tcb, TcpState, output::Output, ring::Pool};
-use crate::{Config, CongestionControl, MemoryBudget, Stack, Transmit, TxCaps, wire::tcp};
+use crate::{Config, CongestionControl, Stack, Transmit, TxCaps, wire::tcp};
+use honk_quota::MemoryBudget;
 
 const MSS: u32 = 1000;
 const RTT: Duration = Duration::from_millis(100);

@@ -1167,7 +1167,7 @@ fn retained_sent_descriptors_survive_bulk_ack_and_shrink_when_idle() {
 
 #[test]
 fn fin_acked_in_fin_wait2_shrinks_expanded_sent_descriptors_and_returns_pool_credit() {
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
 
     for direct_mode in [false, true] {
         let budget = MemoryBudget::new(8 << 20);
@@ -1285,7 +1285,7 @@ fn fin_acked_in_fin_wait2_shrinks_expanded_sent_descriptors_and_returns_pool_cre
 
 #[test]
 fn zero_window_ack_with_unsent_byte_shrinks_empty_sent_scoreboard() {
-    use honk_netstack::MemoryBudget;
+    use honk_quota::MemoryBudget;
 
     for direct_mode in [false, true] {
         let budget = MemoryBudget::new(8 << 20);

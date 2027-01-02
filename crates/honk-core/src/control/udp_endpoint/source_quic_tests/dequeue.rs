@@ -166,7 +166,7 @@ async fn check_dequeue(mode: QuicUdpMode) {
     f.shutdown().await;
 }
 
-fn decode(mode: QuicUdpMode, target: SocketAddr, raw: &[u8]) -> ((u16, u8, u8), &[u8]) {
+pub(super) fn decode(mode: QuicUdpMode, target: SocketAddr, raw: &[u8]) -> ((u16, u8, u8), &[u8]) {
     let id = u16::from_be_bytes(raw[4..6].try_into().unwrap());
     if mode == QuicUdpMode::Hysteria2 {
         let address = target.to_string();

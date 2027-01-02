@@ -8,7 +8,6 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use tokio::sync::Notify;
 
 use super::{
     buf::BytesBufFactory,
@@ -16,6 +15,16 @@ use super::{
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
     tls::{ConnectionTickets, TicketUpdate},
 };
+use crate::quic::defrag::DatagramPump;
+
+pub(super) enum DatagramReader {
+    Vacant,
+    Raw,
+    Async,
+    // None after the reactor claims the handoff; never vacant again.
+    Direct(Option<Box<dyn DatagramPump>>),
+    Drained,
+}
 
 pub(crate) struct QuicConnCore {
     pub(super) conn: quiche::Connection<BytesBufFactory>,
@@ -32,34 +41,48 @@ pub(crate) struct QuicConnCore {
     pub(super) tickets: ConnectionTickets,
     pub(super) require_ech: bool,
     terminal: Option<ConnectionError>,
+    pub(super) clock: Option<Arc<crate::quic::bridge::BindingClock>>,
+    pub(super) reader: DatagramReader,
     pub udp: UdpIoStats,
     pmtu_drops: u64,
     last_pmtu: Option<(SocketAddr, SocketAddr, usize)>,
 }
 
-pub(super) type WaitSignal = Option<Arc<Notify>>;
+#[derive(Clone, Copy)]
+pub(super) enum WaitSignal {
+    OpenBidi,
+    OpenUni,
+    AcceptBidi,
+    AcceptUni,
+    DgramRead,
+    DgramWrite,
+    Handshake,
+    Close,
+}
 
 #[derive(Default)]
 pub(crate) struct Waiters {
+    pub(super) active: [usize; 8],
+    pub(super) epoch: [u64; 8],
+    #[cfg(test)]
+    pub(super) datagram_tasks: usize,
+    #[cfg(any(test, feature = "quic-test-support"))]
+    pub(super) credit_held: bool,
     pub read: HashMap<u64, Waker>,
     pub write: HashMap<u64, Waker>,
     // Reporting STOP can collect the stream before its owner next writes.
     pub(super) send_errors: HashMap<u64, Option<StreamError>>,
     #[cfg(any(test, feature = "quic-test-support"))]
     pub(super) stop_observers: HashMap<u64, usize>,
-    pub(super) open_bidi: WaitSignal,
-    pub(super) open_uni: WaitSignal,
-    pub(super) accept_bidi: WaitSignal,
-    pub(super) accept_uni: WaitSignal,
-    pub(super) dgram_read: WaitSignal,
-    pub(super) dgram_write: WaitSignal,
     // Core serializes views of one association, not all sessions sharing this connection.
     pub(super) datagram_sessions: HashMap<u32, Waker>,
-    pub(super) handshake: WaitSignal,
-    pub(super) close: WaitSignal,
 }
 
 impl Waiters {
+    pub(super) fn waiting(&self, signal: WaitSignal) -> bool {
+        self.active[signal as usize] != 0
+    }
+
     pub(super) fn writer_error(&self, id: u64) -> Option<&StreamError> {
         self.send_errors.get(&id).and_then(Option::as_ref)
     }
@@ -91,7 +114,7 @@ impl Waiters {
 pub(crate) struct CoreEvents {
     ticket: Option<TicketUpdate>,
     wakes: Vec<Waker>,
-    signals: Vec<Arc<Notify>>,
+    pub(super) signals: u8,
     pub(super) more_writable: bool,
     h3: super::h3::Deliveries,
 }
@@ -102,9 +125,6 @@ impl CoreEvents {
             update.apply();
         }
         self.h3.notify();
-        for signal in self.signals {
-            signal.notify_waiters();
-        }
         for waker in self.wakes {
             waker.wake();
         }
@@ -177,6 +197,8 @@ impl QuicConnCore {
             requests: Default::default(),
             waiters: Default::default(),
             terminal: None,
+            clock: None,
+            reader: DatagramReader::Vacant,
             udp: Default::default(),
             pmtu_drops: 0,
             last_pmtu: None,
@@ -417,12 +439,17 @@ impl QuicConnCore {
     pub(super) fn poll_send_batch(
         &mut self,
         frames: &mut [Bytes],
+        work: &mut (usize, usize),
     ) -> Poll<Result<usize, SendDatagramError>> {
         assert!(!frames.is_empty());
         let n = frames.len().min(crate::proxy::MAX_NATIVE_DATAGRAMS);
         for (i, frame) in frames[..n].iter_mut().enumerate() {
+            let len = frame.len();
             match self.send_datagram(frame) {
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    work.0 += 1;
+                    work.1 += len;
+                }
                 result if i == 0 => return result.map_ok(|()| 1),
                 _ => return Poll::Ready(Ok(i)),
             }
@@ -472,6 +499,15 @@ impl QuicConnCore {
         })
     }
 
+    pub(super) fn claim_raw(&mut self) -> Result<(), ConnectionError> {
+        match self.reader {
+            DatagramReader::Vacant => self.reader = DatagramReader::Raw,
+            DatagramReader::Raw => (),
+            _ => return Err(quiche::Error::InvalidState.into()),
+        }
+        Ok(())
+    }
+
     pub(crate) fn recv_datagram(&mut self) -> Poll<Result<Bytes, ConnectionError>> {
         match self.conn.dgram_recv_buf() {
             Ok(buf) => Poll::Ready(Ok(buf)),
@@ -491,15 +527,34 @@ impl QuicConnCore {
             return Poll::Ready(Ok(0));
         }
         out.push(std::task::ready!(self.recv_datagram())?);
-        let mut count = 1;
-        while count < limit {
+        Poll::Ready(Ok(1 + self.drain_datagrams(out, limit - 1, usize::MAX)))
+    }
+
+    pub(super) fn drain_datagrams(
+        &mut self,
+        out: &mut Vec<Bytes>,
+        limit: usize,
+        mut bytes: usize,
+    ) -> usize {
+        let start = out.len();
+        while out.len() - start < limit {
+            // Always admit the first frame. Only peek when a wire-sized frame could exceed the budget.
+            if bytes < u16::MAX as usize
+                && out.len() > start
+                && self
+                    .conn
+                    .dgram_recv_front_len()
+                    .is_some_and(|len| len > bytes)
+            {
+                break;
+            }
             let Ok(frame) = self.conn.dgram_recv_buf() else {
                 break;
             };
+            bytes = bytes.saturating_sub(frame.len());
             out.push(frame);
-            count += 1;
         }
-        Poll::Ready(Ok(count))
+        out.len() - start
     }
 
     pub(crate) fn on_recv_batch<'a>(
@@ -541,20 +596,13 @@ impl QuicConnCore {
     // Also called after packet construction: dequeuing DATAGRAMs can free a writer without RX.
     pub(crate) fn collect_events(&mut self) -> CoreEvents {
         if self.terminal.is_none() {
-            self.terminal = self
-                .conn
-                .peer_error()
-                .or_else(|| self.conn.local_error())
-                .map(ConnectionError::from)
-                .or_else(|| {
-                    if self.conn.is_timed_out() {
-                        Some(ConnectionError::TimedOut)
-                    } else if self.conn.is_closed() {
-                        Some(ConnectionError::LocallyClosed)
-                    } else {
-                        None
-                    }
-                });
+            let conn = &self.conn;
+            self.terminal = match conn.peer_error().or_else(|| conn.local_error()) {
+                Some(error) => Some(error.into()),
+                None if conn.is_timed_out() => Some(ConnectionError::TimedOut),
+                None if conn.is_closed() => Some(ConnectionError::LocallyClosed),
+                None => None,
+            };
         }
         let established = self.conn.is_established();
         // Check once under the core lock, before waking handshake waiters or publishing tickets.
@@ -580,7 +628,8 @@ impl QuicConnCore {
                 events.ticket = Some(TicketUpdate::Evict(key.clone(), old));
             }
         }
-        if self.waiters.accept_bidi.is_some() || self.waiters.accept_uni.is_some() {
+        use WaitSignal::*;
+        if self.waiters.waiting(AcceptBidi) || self.waiters.waiting(AcceptUni) {
             self.discover_peer_streams();
         }
         if !done {
@@ -609,15 +658,13 @@ impl QuicConnCore {
         let w = &mut self.waiters;
         let datagram_writable = done || established && !self.conn.is_dgram_send_queue_full();
         if datagram_writable {
-            events
-                .wakes
-                .extend(w.datagram_sessions.drain().map(|(_, waker)| waker));
+            let sessions = w.datagram_sessions.drain().map(|(_, waker)| waker);
+            events.wakes.extend(sessions);
         }
-        events.wakes.extend(
-            w.read
-                .extract_if(|id, _| done || self.conn.stream_readable(*id))
-                .map(|(_, w)| w),
-        );
+        let readers = w
+            .read
+            .extract_if(|id, _| done || self.conn.stream_readable(*id));
+        events.wakes.extend(readers.map(|(_, w)| w));
         events.wakes.extend(
             w.write
                 .extract_if(|id, _| {
@@ -639,33 +686,21 @@ impl QuicConnCore {
                 })
                 .map(|(_, w)| w),
         );
-        for (ready, list) in [
-            (established || done, &mut w.handshake),
-            (done, &mut w.close),
-            (
-                done || self.next_peer[0] < self.peer_limit[0],
-                &mut w.accept_bidi,
-            ),
-            (
-                done || self.next_peer[1] < self.peer_limit[1],
-                &mut w.accept_uni,
-            ),
-            (
-                done || self.conn.peer_streams_left_bidi() > 0,
-                &mut w.open_bidi,
-            ),
-            (
-                done || self.conn.peer_streams_left_uni() > 0,
-                &mut w.open_uni,
-            ),
-            (
-                done || self.conn.dgram_recv_front_len().is_some(),
-                &mut w.dgram_read,
-            ),
-            (datagram_writable, &mut w.dgram_write),
+        for (signal, ready) in [
+            (Handshake, established),
+            (Close, false),
+            (AcceptBidi, self.next_peer[0] < self.peer_limit[0]),
+            (AcceptUni, self.next_peer[1] < self.peer_limit[1]),
+            (OpenBidi, self.conn.peer_streams_left_bidi() > 0),
+            (OpenUni, self.conn.peer_streams_left_uni() > 0),
+            (DgramRead, self.conn.dgram_recv_front_len().is_some()),
+            (DgramWrite, datagram_writable),
         ] {
-            if ready && let Some(signal) = list.take() {
-                events.signals.push(signal);
+            if (done || ready) && w.waiting(signal) {
+                let i = signal as usize;
+                w.active[i] = 0;
+                w.epoch[i] = w.epoch[i].wrapping_add(1);
+                events.signals |= 1 << i;
             }
         }
         if let Some(reason) = &self.terminal {

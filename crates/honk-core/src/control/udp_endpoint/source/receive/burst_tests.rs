@@ -50,7 +50,7 @@ impl Tun {
                 None,
                 None,
             ),
-            prepared: PreparedUdpTransport::ready(reads.clone()),
+            prepared: SourceCarrier::Tokio(PreparedUdpTransport::ready(reads.clone())),
             source_permit: pool.source_slots.clone().try_acquire_owned().unwrap(),
             packet_source: None,
             runtime,

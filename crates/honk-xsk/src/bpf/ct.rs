@@ -1,6 +1,6 @@
 use super::encoding::{HostLayout, TCP_CLOSE, TCP_TIME_WAIT};
 use super::{bpf, bpf_fd, invalid_data, object_info};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::io::{self, Read as _};
 use std::mem::size_of;
 use std::os::fd::{AsFd, OwnedFd};

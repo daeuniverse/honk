@@ -24,9 +24,18 @@ impl crate::quic::QuicPathRef<'_> {
             frames: core.conn.dgram_send_queue_len(),
             free_before,
             session_waiters: core.waiters.datagram_sessions.len(),
-            frame_waiter: core.waiters.dgram_write.is_some(),
+            frame_waiter: core.waiters.waiting(super::core::WaitSignal::DgramWrite),
             max_frame: core.conn.dgram_max_writable_len().unwrap(),
         };
+        // The native owner is independent of the fixture's current-thread executor.
+        if free.is_some() && !core.waiters.credit_held {
+            core.waiters.credit_held = true;
+            let conn = self.1.clone();
+            tokio::spawn(async move {
+                conn.shared().core.lock().waiters.credit_held = false;
+                conn.shared().wake_tx();
+            });
+        }
         if let Some(free) = free {
             let used = DGRAM_SEND_QUEUE_LEN - free;
             assert!(snapshot.frames <= used);
@@ -40,8 +49,8 @@ impl crate::quic::QuicPathRef<'_> {
         }
         let events = core.collect_events();
         drop(core);
-        events.notify();
-        shared.tx_wake.notify_one();
+        shared.notify(events);
+        shared.wake_tx();
         snapshot
     }
 }

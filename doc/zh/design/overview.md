@@ -20,7 +20,7 @@
 
 ## Crate 分工
 
-根 workspace 包含十二个 crate。`honk-ebpf` 因面向 `bpfel-unknown-none` 而作为独立 Cargo 项目：它被排除在 workspace 外，并维护自己的 `Cargo.lock`。
+根 workspace 包含十三个 crate。`honk-ebpf` 因面向 `bpfel-unknown-none` 而作为独立 Cargo 项目：它被排除在 workspace 外，并维护自己的 `Cargo.lock`。
 
 | Crate | Workspace | 职责 |
 | --- | --- | --- |
@@ -29,7 +29,8 @@
 | `honk-dns` | 成员 | 与传输无关的 DNS 策略编译器、执行器和应答缓存；socket、持久化与投影所有者留在 `honk-core`。 |
 | `honk-ebpf-common` | 成员 | 内核程序与用户态 map 写入端共享的 `no_std`、`#[repr(C)]` 常量和 ABI 类型。 |
 | `honk-nfqueue` | 成员 | raw `NETLINK_NETFILTER` 队列 `320`、verdict 所有权和自有 nftables 事务。 |
-| `honk-netstack` | 成员 | sans-I/O IPv4/IPv6 TCP/UDP 栈，用于 WireGuard 及 scoped packet Endpoint，包括配置 XDP/TUN；只依赖 `blake3` 与 `thiserror`。见[用户态网络栈](./netstack.md)。 |
+| `honk-quota` | 成员 | 共享字节预算、预留凭证与固定槽位的聚合记账。仅使用 Rust 标准库。 |
+| `honk-netstack` | 成员 | sans-I/O IPv4/IPv6 TCP/UDP 栈，用于 WireGuard 及 scoped packet Endpoint，包括配置 XDP/TUN；只依赖 `blake3`、`thiserror` 与 `honk-quota`。见[用户态网络栈](./netstack.md)。 |
 | `honk-io` | 成员 | 提供受预算约束的 Linux 和 Android epoll、Linux `io_uring` 核心、UDP 批量收发与报文元数据。对于 Direct UDP，Linux 原生 XDP 工作线程为自己持有的每个域分片尝试创建一个 `io_uring`；Linux 普通 TUN（1 到 8 个队列）在未设置或设为 `auto` 时默认使用 epoll，仅在显式设置 `HONK_UDP_IO_BACKEND=io_uring` 时尝试启用 `io_uring`。协调器会先为所有队列预留 TCP 最低内存。如果剩余预算不足以为每个队列建立最小环，全部队列都使用 epoll。启用 HostFacts 的 TUN 和嵌入式裸 TUN 始终使用 epoll。显式设置 `HONK_UDP_IO_BACKEND=io_uring` 后，若启动时无法启用，守护进程会记录警告并改用 epoll。已开始的请求不会迁移到另一后端。设置 `HONK_UDP_IO_BACKEND=epoll` 则完全跳过 ring 创建。 |
 | `honk-datapath` | 成员 | 作用域身份、有限帧和描述符所有权、L2 回包头。 |
 | `honk-xsk` | 成员 | 已配置 daemon 与显式实验消费端共用的 Linux XDP/AF_XDP 原语；不承诺提供延迟 DMA 释放栅栏，也不声称已通过硬件验收。 |
@@ -53,10 +54,17 @@ flowchart LR
   CORE --> DNS
   CORE --> NS[honk-netstack]
   OUT --> NS
-  CORE --> IO[honk-io] --> NS
+  CORE --> IO[honk-io]
   OUT --> IO
-  CORE --> DP[honk-datapath] --> NS
+  CORE --> DP[honk-datapath]
   CORE --> XSK --> DP
+  XSK --> NS
+  NS --> Q[honk-quota]
+  IO --> Q
+  DP --> Q
+  XSK --> Q
+  OUT --> Q
+  CORE --> Q
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG

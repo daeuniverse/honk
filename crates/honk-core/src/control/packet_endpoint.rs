@@ -20,7 +20,8 @@ pub use crate::tun::admission::validate_embedded_tun_config;
 use futures::FutureExt;
 use honk_datapath::ScopeId;
 use honk_ebpf_common::host::HostSourceFacts;
-use honk_netstack::{MemoryBudget, MemoryReservation, Rx, RxMeta, SourceContext, ValidatedSource};
+use honk_netstack::{Rx, RxMeta, SourceContext, ValidatedSource};
+use honk_quota::{MemoryBudget, MemoryReservation};
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -1389,7 +1390,7 @@ impl PacketEndpoints {
         routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
-        mut make: impl FnMut(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
+        make: impl FnOnce(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
     ) -> io::Result<(bool, bool)> {
         if self.shared.is_closing() {
             return Err(io::Error::new(
@@ -1411,84 +1412,76 @@ impl PacketEndpoints {
         let fund = |data: Option<DatagramPayload<'_>>| {
             data.and_then(|data| data.fund(budget)).ok_or_else(capacity)
         };
-        let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
+        let pool = &self.shared.udp_pool;
+        let stats = &self.shared.stats;
+        let lineage = packet_source.as_ref().and_then(PacketSource::lineage);
+        let lookup = || pool.bound_packet(scope.scope(), source, destination, lineage);
+        let ordinary = destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip());
+        let bound = ordinary.then(lookup);
+        #[cfg(not(packet_datapath))]
+        let local = None;
+        #[cfg(packet_datapath)]
+        let (bound, local) = if packet_source.is_none()
+            && scope.is_local()
+            && bound.as_ref().is_none_or(|b| b.needs_initialization())
+        {
+            // Never enter the scope with a shard guard. Recheck after taking the hold.
+            drop(bound);
+            let Some(work) = scope.local_source_work(source)? else {
+                return Ok((false, false));
+            };
+            (ordinary.then(lookup), Some(work))
+        } else {
+            (bound, None)
+        };
         let hold_source = || match packet_source {
             Some(work) => work.hold(scope),
-            None => scope.hold_udp_source(source),
+            None => local.map_or_else(|| scope.hold_udp_source(source), Ok),
         };
-        if destination.port() != 53 && !self.shared.is_virtual_dns_ip(destination.ip()) {
-            let pool = &self.shared.udp_pool;
-            let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
+        if let Some(bound) = bound {
+            let cold = bound.needs_initialization();
             #[cfg(all(feature = "embedded", packet_datapath))]
-            let needs_bare =
-                !self.shared.bare || bound.needs_initialization() || bound.is_bare_direct();
+            let needs_bare = !self.shared.bare || cold || bound.is_bare_direct();
             #[cfg(not(all(feature = "embedded", packet_datapath)))]
             let needs_bare = true;
-            // Only a miss or an Initializing follower can continue to slow admission.
-            let (_cold_work, bytes) = if bound.needs_initialization() {
-                (
-                    Some(reserve_work()?),
-                    DatagramPayload::Funded(fund(make(budget, true))?),
-                )
+            // The shard guard pins Ready through enqueue. Only cold payloads can fall through.
+            let _cold_work = cold.then(reserve_work).transpose()?;
+            let data = make(budget, needs_bare);
+            let bytes = if cold {
+                DatagramPayload::Funded(fund(data)?)
             } else {
-                (None, make(budget, needs_bare).ok_or_else(capacity)?)
+                data.ok_or_else(capacity)?
             };
             let now = super::udp_endpoint::queue_now();
-            let payload = match enqueue_bound_datagram(
-                bound,
-                bytes,
-                None,
-                None,
-                now,
-                &self.shared.stats,
-                auxiliary,
-            ) {
-                Ok((EndpointReservation::CapacityRejected, _)) => return Err(capacity()),
-                Ok((reservation, _)) => {
-                    let enqueued = matches!(reservation, EndpointReservation::Enqueued);
-                    return Ok((enqueued, enqueued));
-                }
-                Err(payload) => {
-                    if needs_bare || !matches!(payload, DatagramPayload::Borrowed(_)) {
-                        payload
-                    } else {
-                        // Ready-to-Retiring race: materialize BarePacket from the still-borrowed
-                        // ingress slice before falling through to cold initialization / refusal.
-                        drop(payload);
-                        DatagramPayload::Funded(fund(make(budget, true))?)
+            let payload =
+                match enqueue_bound_datagram(bound, bytes, None, None, now, stats, auxiliary) {
+                    Ok((EndpointReservation::CapacityRejected, _)) => return Err(capacity()),
+                    Ok((reservation, _)) => {
+                        let enqueued = matches!(reservation, EndpointReservation::Enqueued);
+                        return Ok((enqueued, enqueued));
                     }
-                }
-            };
+                    Err(payload) => payload,
+                };
             let initializer = self.initializers.try_reserve().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "packet initializer queue is full",
                 )
             })?;
-            let Some(slow) = super::udp_ingress::try_admit_udp_slow_path(
-                &self.shared.stats,
-                &self.shared.udp_slots,
-            ) else {
+            let Some(slow) =
+                super::udp_ingress::try_admit_udp_slow_path(stats, &self.shared.udp_slots)
+            else {
                 return Ok((false, false));
             };
             let epoch = pool.initialization_epoch();
-            let payload = match pool
-                .bound_packet(scope.scope(), source, destination, packet_lineage)
-                .enqueue(
-                    payload,
-                    None,
-                    now,
-                    &self.shared.stats,
-                    Some(epoch),
-                    auxiliary,
-                ) {
+            let payload = match lookup().enqueue(payload, None, now, stats, Some(epoch), auxiliary)
+            {
                 Ok((reservation, ready)) => {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((ready && enqueued, enqueued));
                 }
                 Err(payload) => payload,
             };
-            let packet_source = Some(hold_source()?);
             let reservation = pool.reserve_payload_or_enqueue_at(
                 scope.scope(),
                 source,
@@ -1499,8 +1492,8 @@ impl PacketEndpoints {
                 epoch,
                 slow,
                 now,
-                &self.shared.stats,
-                packet_source,
+                stats,
+                Some(hold_source()?),
             );
             return match reservation {
                 EndpointReservation::Initializing(mut lease) => {

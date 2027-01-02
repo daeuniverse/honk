@@ -184,6 +184,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
                 self.config.check_packet_ech()?;
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
+                crate::runtime::yield_if_physical_dial_fenced().await;
                 let packet = prefix
                     .open(
                         remote,
@@ -193,6 +194,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     )
                     .await?;
                 prefix.live()?;
+                crate::runtime::yield_if_physical_dial_fenced().await;
                 let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
                 let conn = QuicConnection::start_packet(
                     packet,
@@ -251,6 +253,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     // Keep retries inside one address job: the shared scheduler
                     // races addresses for this node, never protocol attempts or nodes.
                     for attempt in 1..=3u8 {
+                        // Retries share the socket and bypass physical admission.
+                        crate::runtime::yield_if_physical_dial_fenced().await;
                         let mut observation =
                             crate::runtime::flow_observation::TransportAttempt::start(
                                 Some(server_addr),

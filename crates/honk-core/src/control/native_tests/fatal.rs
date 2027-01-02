@@ -10,7 +10,7 @@ use crate::control::{
     },
 };
 use crate::subscription::{AuthorizedSubscription, SubscriptionSupervisor};
-use honk_netstack::MemoryBudget;
+use honk_quota::MemoryBudget;
 use std::{
     io,
     sync::Arc,

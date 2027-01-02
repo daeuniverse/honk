@@ -426,7 +426,7 @@ fn context(lineage: u64, snapshot: u64) -> SourceContext {
 
 fn contextual_stack(now: Instant) -> Stack {
     let mut cfg = transparent();
-    cfg.shared_budget = Some(honk_netstack::MemoryBudget::new(cfg.memory_limit));
+    cfg.shared_budget = Some(honk_quota::MemoryBudget::new(cfg.memory_limit));
     let mut stack = Stack::new(cfg, now);
     stack.prepare_source_context().unwrap();
     stack
@@ -658,7 +658,7 @@ fn refusal_and_unknown_reset_output_keep_their_original_sources() {
 fn contextual_operations_require_preparation_without_consuming_input_or_output() {
     let now = Instant::now();
     let mut cfg = transparent();
-    let budget = honk_netstack::MemoryBudget::new(cfg.memory_limit);
+    let budget = honk_quota::MemoryBudget::new(cfg.memory_limit);
     cfg.shared_budget = Some(budget.clone());
     let mut stack = Stack::new(cfg, now);
     let original = context(1, 1);
@@ -690,7 +690,7 @@ fn contextual_operations_require_preparation_without_consuming_input_or_output()
     stack.prepare_source_context().unwrap();
 
     let mut cfg = transparent();
-    let budget = honk_netstack::MemoryBudget::new(0);
+    let budget = honk_quota::MemoryBudget::new(0);
     cfg.shared_budget = Some(budget.clone());
     let mut stack = Stack::new(cfg, now);
     assert_eq!(

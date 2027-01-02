@@ -50,7 +50,7 @@ impl crate::quic::QuicConnection {
         }
         core.conn.revalidate_pmtu();
         drop(core);
-        shared.tx_wake.notify_one();
+        shared.wake_tx();
         true
     }
 
@@ -220,23 +220,43 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
     assert!(p.client.send_datagram(&mut waiting).is_pending());
     assert_eq!(waiting.as_ptr(), ptr);
     assert_eq!(&waiting[..], b"last");
+    use super::core::WaitSignal::DgramWrite;
+    let shared = shared_core(p.client);
     let wakes = Arc::new(Count(0.into()));
-    let mut available = Box::pin(
-        p.client
-            .waiters
-            .dgram_write
-            .get_or_insert_with(Default::default)
-            .clone()
-            .notified_owned(),
+    let waker = Waker::from(wakes.clone());
+    let blocked = || {
+        let mut wait = Box::pin(shared.wait_for(DgramWrite, |_| Poll::<()>::Pending));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        wait
+    };
+    let waiting_now = || shared.core.lock().waiters.waiting(DgramWrite);
+    let old = (blocked(), blocked());
+    drop(blocked());
+    assert!(waiting_now());
+    let events = {
+        let mut core = shared.core.lock();
+        core.pack_tx_batch_at(&mut p.batch, p.now, 16).unwrap();
+        core.collect_events()
+    };
+    assert!(!waiting_now());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    shared.notify(events);
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        2,
+        "two live datagram writers must wake"
     );
-    assert!(
-        available
-            .as_mut()
-            .poll(&mut Context::from_waker(&Waker::from(wakes.clone())))
-            .is_pending()
-    );
+    let new = blocked();
+    drop(old);
+    assert!(waiting_now());
+    drop(new);
+    assert!(!waiting_now());
+    p.client = shared.core.into_inner();
     p.deliver_to_server();
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     let mut seen = 0;
     while let Ok(buf) = p.server.dgram_recv_buf() {
         assert_eq!(buf, b"a");

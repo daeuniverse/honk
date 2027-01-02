@@ -26,7 +26,8 @@ mod linux {
         routing::Router,
     };
     use honk_datapath::buffer::{DrainState, TxClass};
-    use honk_netstack::{ExcludeSet, MemoryBudget, MemoryReservation, Mode};
+    use honk_netstack::{ExcludeSet, Mode};
+    use honk_quota::{MemoryBudget, MemoryReservation};
     use honk_xsk::{
         Attachment, BindMode, Capture, CaptureCounters, FRAME_SIZE, Port, PortConfig, Programs,
         Protocol, Reject, SocketStats,

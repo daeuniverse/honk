@@ -1005,3 +1005,24 @@ async fn running_idle_empty_session_pool_janitor_zero_wakeups_over_120s() {
     pool.shutdown();
     assert!(janitor.as_mut().poll(&mut cx).is_ready());
 }
+
+#[tokio::test]
+async fn drain_does_not_register_a_pool_dial_but_allows_reuse() {
+    use crate::runtime::fence_new_physical_dials;
+    let pool = pool(SessionPoolConfig::default());
+    use futures_util::FutureExt;
+    let offer = || {
+        pool.offer(|| -> std::future::Ready<_> { panic!("drain registered a new dial") })
+            .now_or_never()
+    };
+    assert!(fence_new_physical_dials(offer).is_none());
+    assert!(pool.pool.lock().dial_done.is_none());
+    let live = pool
+        .offer(|| async { Ok(TestSession::new()) })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &live,
+        &fence_new_physical_dials(offer).unwrap().unwrap()
+    ));
+}

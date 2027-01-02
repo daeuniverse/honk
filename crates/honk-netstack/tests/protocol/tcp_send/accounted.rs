@@ -1,5 +1,6 @@
 use super::*;
-use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
+use honk_netstack::{ExcludeSet, Mode};
+use honk_quota::MemoryBudget;
 use std::sync::Arc;
 
 const CHUNK: usize = 4096;

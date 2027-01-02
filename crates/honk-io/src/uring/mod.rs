@@ -2,7 +2,7 @@
 
 mod ledger;
 
-use crate::BufferCharge;
+use honk_quota::MemoryCharge;
 pub(crate) use ledger::{CANCEL, Cqe, Operation};
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
@@ -102,7 +102,7 @@ pub(crate) struct Kernel {
     #[cfg(test)]
     pub(crate) enter_errors: std::collections::VecDeque<rustix::io::Errno>,
     pub fd: OwnedFd,
-    _memory: BufferCharge,
+    _memory: MemoryCharge,
 }
 
 impl Kernel {
@@ -111,7 +111,7 @@ impl Kernel {
         page(nbytes * 64) + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1)
     }
 
-    pub fn new(n: u32, reserve: impl Fn(usize) -> Option<BufferCharge>) -> io::Result<Self> {
+    pub fn new(n: u32, reserve: impl Fn(usize) -> Option<MemoryCharge>) -> io::Result<Self> {
         let entries = page(n as usize * 64);
         let upper = Self::upper_bytes(n);
         let mut credit = reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
@@ -132,13 +132,10 @@ impl Kernel {
         let one = p.features.bits() & u::IORING_FEAT_SINGLE_MMAP != 0;
         let actual = entries + if one { s.max(q) } else { s + q };
         let extra = actual.saturating_sub(upper);
-        if !credit.0.try_grow(extra) || credit.1.as_mut().is_some_and(|cap| !cap.try_grow(extra)) {
+        if !credit.try_grow(extra) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        credit.0.shrink_to(actual);
-        if let Some(cap) = &mut credit.1 {
-            cap.shrink_to(actual);
-        }
+        credit.shrink_to(actual);
         let sq = Map::new(
             fd.as_raw_fd(),
             if one { s.max(q) } else { s },

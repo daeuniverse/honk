@@ -55,7 +55,7 @@ async fn exchange_byte_and_fin(
     client: SocketAddr,
     flow_id: FlowId,
     initial_ack: u32,
-    pressure: Option<honk_netstack::MemoryReservation>,
+    pressure: Option<honk_quota::MemoryReservation>,
 ) {
     let mut peer = drive(driver, async {
         loop {

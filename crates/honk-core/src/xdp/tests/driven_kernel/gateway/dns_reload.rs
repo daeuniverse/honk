@@ -813,7 +813,7 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
         let pair = Arc::new(AuxDevicePair::new_host(
             outer,
             inner,
-            &honk_netstack::MemoryBudget::new(16 << 20),
+            &honk_quota::MemoryBudget::new(16 << 20),
         )?);
         publisher.bind_host(
             realm,
@@ -885,7 +885,7 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
             let pair = Arc::new(AuxDevicePair::new_host(
                 outer,
                 inner,
-                &honk_netstack::MemoryBudget::new(16 << 20),
+                &honk_quota::MemoryBudget::new(16 << 20),
             )?);
             if removed {
                 nl.del_link(outer)?;

@@ -8,6 +8,7 @@ use std::ops::{BitOr, BitOrAssign, Range};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::OwnedPacket;
 use crate::accept::Refuse;
 use crate::flow::{self, Flow, FourTuple, Ports, Table, TimeWait};
 use crate::fragment::{FragmentLimits, Push};
@@ -19,7 +20,7 @@ use crate::tcp::ring::{self, Pool};
 use crate::tcp::{Tcb, TcpState, TcpStats};
 use crate::timer::Timers;
 use crate::wire::{self, ParseError};
-use crate::{MemoryBudget, MemoryReservation, OwnedPacket};
+use honk_quota::{MemoryBudget, MemoryReservation};
 
 mod retention;
 mod rx;
@@ -39,6 +40,11 @@ pub enum CongestionControl {
     #[default]
     Bbr,
 }
+
+/// Default maximum number of half-open transparent TCP flows.
+pub const DEFAULT_HALF_OPEN_MAX: usize = 1024;
+/// Default maximum per client address.
+pub const DEFAULT_HALF_OPEN_PER_SOURCE: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -97,8 +103,8 @@ impl Config {
             tcp_chunk: None,
             fin_wait2_timeout: crate::tcp::TIME_WAIT,
             mode: Mode::Endpoint,
-            half_open_max: 1024,
-            half_open_per_source: 128,
+            half_open_max: DEFAULT_HALF_OPEN_MAX as u32,
+            half_open_per_source: DEFAULT_HALF_OPEN_PER_SOURCE as u32,
         }
     }
 
@@ -603,7 +609,7 @@ impl Stack {
         max_slots: usize,
         shard: Option<&ShardResources>,
     ) -> Option<usize> {
-        use crate::budget::collection_peak;
+        use honk_quota::sizing::collection_peak;
         u32::try_from(max_slots).ok()?;
         let tcp = max_slots
             .min(cfg.max_flows as usize)
