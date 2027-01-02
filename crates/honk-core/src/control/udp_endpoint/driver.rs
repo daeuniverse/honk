@@ -1,7 +1,7 @@
 use super::*;
 use super::{UdpTerminal, UplinkStall};
 use honk_outbound::proxy::{PacketRejection, QuicSendAttempt, dial_failure_scope};
-use honk_outbound::{FaultOrigin, FaultPhase};
+use honk_outbound::{AmbiguousKind, FaultOrigin, FaultPhase};
 use std::task::Poll;
 
 #[cfg(test)]
@@ -344,11 +344,11 @@ pub(super) fn score_driver_outcome(
     result: &io::Result<()>,
 ) -> ScoreOutcome {
     if endpoint.retired() {
-        return if endpoint.has_reply() {
+        return endpoint.terminal_score(if endpoint.has_reply() {
             ScoreOutcome::Success
         } else {
             ScoreOutcome::Cancelled
-        };
+        });
     }
     let Err(error) = result else {
         return ScoreOutcome::Success;
@@ -367,14 +367,14 @@ pub(super) fn score_driver_outcome(
         FaultOrigin::Ambiguous { .. } if is_reply_idle_timeout(error) && endpoint.has_reply() => {
             ScoreOutcome::Success
         }
+        FaultOrigin::Ambiguous { .. }
+            if is_reply_idle_timeout(error) && endpoint.has_valid_rx() =>
+        {
+            ScoreOutcome::Cancelled
+        }
         origin => origin.to_score_outcome(),
     };
-    if let Some(evidence) = &endpoint.evidence
-        && evidence.is_route()
-    {
-        return evidence.score_failure(outcome, dial_failure_scope(error));
-    }
-    outcome
+    endpoint.score_failure(outcome, dial_failure_scope(error))
 }
 
 pub(super) fn transport_fault(
@@ -394,7 +394,17 @@ pub(super) fn transport_fault(
             episode: Some(episode),
         };
     }
-    origin
+    // Only receive-idle expiry can mean an unanswered request to the meter.
+    match origin {
+        FaultOrigin::Ambiguous {
+            phase,
+            kind: AmbiguousKind::Timeout,
+        } if !is_reply_idle_timeout(error) => FaultOrigin::Ambiguous {
+            phase,
+            kind: AmbiguousKind::Io(io::ErrorKind::TimedOut),
+        },
+        _ => origin,
+    }
 }
 
 fn report_flow_failure(
@@ -430,15 +440,7 @@ impl UdpEndpoint {
             UdpTerminal::IntentionalRetirement
         } else {
             match result {
-                Err(error) if is_reply_idle_timeout(error) => {
-                    if self.has_reply() {
-                        UdpTerminal::ReplyIdle
-                    } else if self.native.received_reply() {
-                        UdpTerminal::TimeoutAfterReply
-                    } else {
-                        UdpTerminal::TimeoutBeforeReply
-                    }
-                }
+                Err(error) if is_reply_idle_timeout(error) => self.idle_terminal(),
                 Err(error) => match honk_outbound::proxy::packet_error_class(error) {
                     honk_outbound::proxy::PacketErrorClass::Rejected => UdpTerminal::PacketRejected,
                     honk_outbound::proxy::PacketErrorClass::Congestion => UdpTerminal::Congestion,
@@ -666,22 +668,22 @@ pub(super) async fn run_endpoint_driver(
     let UdpDriverStart { first, followers } = initial;
     let send_timeout = tokio::time::sleep(TRANSPORT_SEND_TIMEOUT);
     tokio::pin!(send_timeout);
+    let mut tx = ViewTx {
+        endpoint: &endpoint,
+        stats: &stats,
+        tracker: &outbound_tracker,
+        bare_idle,
+        timer: send_timeout.as_mut(),
+    };
     let drop_oversize = endpoint.packet_transport().is_some_and(|p| {
         p.size_rejection_is_packet_local()
             || (endpoint.atomic_datagrams().is_some() && p.quic_path().is_none())
     });
     for (i, packet) in std::iter::once(first).chain(followers).enumerate() {
-        let Err(failure) = send_one(
-            &endpoint,
-            &stats,
-            &outbound_tracker,
-            send_timeout.as_mut(),
-            packet,
-            i == 0,
-            bare_idle.is_none(),
-        )
-        .await
-        else {
+        if endpoint.retired() {
+            break;
+        }
+        let Err(failure) = tx.send_one(&packet, i == 0).await else {
             continue;
         };
         let terminal = matches!(failure, PacketSendFailure::Transport(_));
@@ -706,17 +708,16 @@ pub(super) async fn run_endpoint_driver(
         first_ack(result.as_mut().map(|_| ()).map_err(duplicate_send_error));
         return UdpDriverResult { result, outcome };
     }
+    if endpoint.retired() {
+        let mut error = retired_send(endpoint.packet_source(), "UDP initial flight retired");
+        let ack = duplicate_send_error(&mut error);
+        let result = finish_driver(&endpoint, &alive_set, health_family, Err(error));
+        first_ack(Err(ack));
+        return result;
+    }
     first_ack(Ok(()));
 
-    let sender = send_followers(
-        &endpoint,
-        drop_oversize,
-        bare_idle,
-        queue_rx,
-        &stats,
-        &outbound_tracker,
-        send_timeout.as_mut(),
-    );
+    let sender = send_followers(tx, drop_oversize, queue_rx);
     let result = if endpoint.is_source() {
         sender.await
     } else {
@@ -748,7 +749,10 @@ fn finish_driver(
     result: io::Result<()>,
 ) -> UdpDriverResult {
     endpoint.finish_native_driver(&result);
-    if endpoint.is_source() && result.as_ref().err().is_some_and(is_reply_idle_timeout) {
+    if endpoint.is_source()
+        && !endpoint.has_valid_rx()
+        && result.as_ref().err().is_some_and(is_reply_idle_timeout)
+    {
         endpoint.source_flow_idle_expired();
     }
     // Capture the score before the error-triggered death callback can retire it.
@@ -762,7 +766,7 @@ fn finish_driver(
             honk_outbound::proxy::PacketErrorClass::Congestion
                 | honk_outbound::proxy::PacketErrorClass::Rejected
         )
-        && !(is_reply_idle_timeout(error) && endpoint.has_reply())
+        && !(is_reply_idle_timeout(error) && (endpoint.has_reply() || endpoint.has_valid_rx()))
     {
         report_flow_failure(endpoint, alive_set, health_family, error);
     }
@@ -786,69 +790,62 @@ pub(super) async fn reply_idle_elapsed(
 }
 
 async fn send_followers(
-    endpoint: &UdpEndpoint,
+    mut tx: ViewTx<'_>,
     drop_oversize: bool,
-    bare_idle: Option<ReplyIdle>,
     mut queue_rx: mpsc::Receiver<QueuedDatagram>,
-    stats: &StatsManager,
-    outbound_tracker: &OutboundTracker,
-    mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
-    let source = endpoint.is_source();
+    use tokio::time::Instant as ReplyTime;
+    let ViewTx {
+        endpoint,
+        bare_idle,
+        ..
+    } = tx;
     let native = endpoint.atomic_datagrams();
     let mut burst = native.and_then(|io| source::SourceBurst::new(endpoint, io));
-    let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let deadline =
-        || tokio::time::Instant::now() + ReplyIdle::window(bare_idle, endpoint.has_reply());
-    let mut due = deadline();
-    let reply_idle_timeout = tokio::time::sleep_until(due);
-    tokio::pin!(reply_idle_timeout);
+    let unreplied = ReplyIdle::window(bare_idle, false);
+    let replied = ReplyIdle::window(bare_idle, true);
+    let shorten = replied < unreplied && endpoint.is_source() && !endpoint.has_reply();
+    let unreplied_due = ReplyTime::now()
+        .checked_add(unreplied)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(unreplied_due));
+    let mut first = std::pin::pin!(endpoint.reply_notify.notified());
+    if shorten {
+        first.as_mut().enable();
+    }
     loop {
-        let packet = if !source {
-            queue_rx.recv().await
-        } else {
-            tokio::select! {
+        let packet = if let EndpointTransport::Source(source) = &endpoint.transport {
+            let check_idle = || loop {
+                let stamp = endpoint.reply_stamp.load(Ordering::Acquire);
+                let due = match stamp {
+                    0 => unreplied_due,
+                    _ => source
+                        .reply_due(stamp, replied)
+                        .ok_or(io::ErrorKind::InvalidInput)?,
+                };
+                if due > ReplyTime::now() {
+                    return Ok((stamp, due));
+                }
+                if endpoint.reply_stamp.load(Ordering::Acquire) == stamp {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+                }
+            };
+            let (stamp, due) = check_idle()?;
+            let packet = tokio::select! {
                 packet = queue_rx.recv() => packet,
-                changed = endpoint.wait_for_reply_after(reply_epoch) => {
-                    reply_epoch = changed;
-                    due = deadline();
-                    continue;
-                }
-                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), due) => {
-                    let current = endpoint.reply_epoch.load(Ordering::Acquire);
-                    if current == reply_epoch {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
-                    }
-                    // A delivered reply may have raced the timer while this view waited on an uplink.
-                    reply_epoch = current;
-                    due = deadline();
-                    continue;
-                }
-            }
+                _ = &mut first, if shorten && stamp == 0 => continue,
+                _ = reply_idle_elapsed(timer.as_mut(), due) => continue,
+            };
+            // A queue wake can win after expiry. Keep the packet if a receipt renewed this view.
+            check_idle()?;
+            packet
+        } else {
+            queue_rx.recv().await
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "UDP endpoint queue closed"))?;
         if let Some(burst) = &mut burst {
-            burst
-                .send(
-                    endpoint,
-                    packet,
-                    &mut queue_rx,
-                    stats,
-                    outbound_tracker,
-                    send_timeout.as_mut(),
-                )
-                .await?;
-        } else if let Err(failure) = send_one(
-            endpoint,
-            stats,
-            outbound_tracker,
-            send_timeout.as_mut(),
-            packet,
-            false,
-            bare_idle.is_none(),
-        )
-        .await
-        {
+            burst.send(&mut tx, packet, &mut queue_rx).await?;
+        } else if let Err(failure) = tx.send_one(&packet, false).await {
             failure.follower(drop_oversize)?;
         }
     }
@@ -991,104 +988,134 @@ impl UdpEndpoint {
     }
 }
 
-async fn send_one(
-    endpoint: &UdpEndpoint,
-    stats: &StatsManager,
-    outbound_tracker: &OutboundTracker,
-    send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
-    packet: QueuedDatagram,
-    first: bool,
-    refresh_on_send: bool,
-) -> Result<(), PacketSendFailure> {
-    let started = first.then(Instant::now);
-    prepare_send(endpoint, stats, &packet, first, queue_now())?;
-    let mut attempt = endpoint.flow_transport().map(QuicSendAttempt::new);
-    let source_admitted = endpoint.is_source().then(|| AtomicBool::new(false));
-    let timeout = endpoint.send_timeout().max(Duration::from_millis(1));
-    let deadline = tokio::time::Instant::now() + timeout;
-    let sent = send_before_deadline(
-        endpoint.send_packet_with_admission(
-            &packet.data,
-            first,
-            source_admitted.as_ref(),
-            &mut attempt,
-        ),
-        send_timeout,
-        deadline,
-    )
-    .await;
-    if matches!(&sent, Ok(Ok(_))) {
-        accepted_send(endpoint);
-    }
-    let result = finish_attempt(endpoint, attempt, source_admitted.as_ref(), sent);
-    #[cfg(all(feature = "embedded", packet_datapath))]
-    if let Err(PacketSendFailure::Transport(error)) = &result {
-        endpoint.refuse_unsubmitted(&packet, error);
-    }
-    if matches!(&result, Err(PacketSendFailure::Transport(e)) if is_auxiliary_retirement(e)) {
-        return result.map(|_| ());
-    }
-    settle_send(
-        endpoint,
-        stats,
-        outbound_tracker,
-        packet.data.len(),
-        first,
-        started,
-        result,
-        monotonic_nanos(),
-        refresh_on_send,
-    )
+pub(super) struct ViewTx<'a> {
+    pub(super) endpoint: &'a UdpEndpoint,
+    pub(super) stats: &'a StatsManager,
+    pub(super) tracker: &'a OutboundTracker,
+    pub(super) bare_idle: Option<ReplyIdle>,
+    pub(super) timer: std::pin::Pin<&'a mut tokio::time::Sleep>,
 }
 
-pub(super) fn finish_attempt<T>(
-    endpoint: &UdpEndpoint,
-    attempt: Option<QuicSendAttempt<'_>>,
-    admitted: Option<&AtomicBool>,
-    sent: io::Result<io::Result<T>>,
-) -> Result<T, PacketSendFailure> {
-    let endpoint_retired = endpoint.dead.load(Ordering::Acquire);
-    let source_admitted = admitted.map(|flag| flag.load(Ordering::Acquire));
-    let gate_only =
-        source_admitted == Some(false) && !attempt.as_ref().is_some_and(QuicSendAttempt::is_active);
-    if let Some(attempt) = attempt {
-        match &sent {
-            _ if endpoint_retired => attempt.failure(),
-            Ok(Ok(_)) => attempt.success(),
-            Ok(Err(e)) | Err(e) if e.kind() == io::ErrorKind::TimedOut => attempt.timeout(),
-            _ => attempt.failure(),
-        }
+pub(super) enum Prefix<'a> {
+    One(&'a QueuedDatagram),
+    Burst(&'a mut std::collections::VecDeque<QueuedDatagram>, bool),
+}
+
+impl ViewTx<'_> {
+    pub(super) fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.endpoint.send_timeout().max(Duration::from_millis(1))
     }
-    let result = if endpoint_retired && packet_binding_active(endpoint.packet_source()) {
-        Err(PacketSendFailure::Transport(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            LocalSendClosed("UDP endpoint retired while sending"),
-        )))
-    } else {
-        match sent {
-            Ok(Ok(started_at)) => Ok(started_at),
-            Ok(Err(error)) if is_auxiliary_retirement(&error) => {
-                return Err(PacketSendFailure::Transport(error));
+
+    async fn send_one(
+        &mut self,
+        packet: &QueuedDatagram,
+        first: bool,
+    ) -> Result<(), PacketSendFailure> {
+        let endpoint = self.endpoint;
+        let started = first.then(Instant::now);
+        prepare_send(endpoint, self.stats, packet, first, queue_now())?;
+        let mut attempt = endpoint.flow_transport().map(QuicSendAttempt::new);
+        let admitted = endpoint.is_source().then(|| AtomicBool::new(false));
+        let deadline = self.deadline();
+        let sent = send_before_deadline(
+            endpoint.send_packet_with_admission(
+                &packet.data,
+                first,
+                admitted.as_ref(),
+                &mut attempt,
+            ),
+            self.timer.as_mut(),
+            deadline,
+        )
+        .await
+        .map(|r| r.map(|start| (1, start)));
+        self.settle(
+            Prefix::One(packet),
+            started,
+            attempt,
+            admitted.as_ref(),
+            sent,
+        )
+    }
+
+    pub(super) fn settle(
+        &self,
+        mut prefix: Prefix<'_>,
+        mut started: Option<Instant>,
+        attempt: Option<QuicSendAttempt<'_>>,
+        admitted: Option<&AtomicBool>,
+        sent: io::Result<io::Result<(usize, Option<Instant>)>>,
+    ) -> Result<(), PacketSendFailure> {
+        use PacketSendFailure::Transport;
+        let endpoint = self.endpoint;
+        let retired = endpoint.retired();
+        let closed = || {
+            Transport(retired_send(
+                endpoint.packet_source(),
+                "UDP endpoint retired while sending",
+            ))
+        };
+        let admitted = admitted.map(|flag| flag.load(Ordering::Acquire));
+        let gate_only =
+            admitted == Some(false) && !attempt.as_ref().is_some_and(QuicSendAttempt::is_active);
+        if let Some(attempt) = attempt {
+            match &sent {
+                Ok(Ok(_)) => attempt.success(),
+                _ if retired => attempt.failure(),
+                Ok(Err(e)) | Err(e) if e.kind() == io::ErrorKind::TimedOut => attempt.timeout(),
+                _ => attempt.failure(),
             }
-            Ok(Err(error)) => Err(classify_send_error(endpoint, error)),
-            Err(error) if gate_only => Err(unadmitted_timeout(endpoint, error)),
-            Err(error) => {
-                if source_admitted == Some(true)
+        }
+        let (n, mut start, failure) = match sent {
+            Ok(Ok((n, start))) => (n, start, None),
+            Ok(Err(e)) if is_auxiliary_retirement(&e) => return Err(Transport(e)),
+            _ if retired => return Err(closed()),
+            Err(e) if gate_only => (1, None, Some(unadmitted_timeout(endpoint, e))),
+            Err(e) | Ok(Err(e)) => {
+                if admitted == Some(true)
                     && let Some(stall) = endpoint.source_uplink_stall()
                 {
                     stall.admitted();
                 }
-                Err(classify_send_error(endpoint, error))
+                (1, None, Some(classify_send_error(endpoint, e)))
+            }
+        };
+        if let Some(Transport(error)) = &failure {
+            if endpoint.is_source() {
+                endpoint.fail_source(error);
+            }
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            if let Prefix::One(packet) = prefix {
+                endpoint.refuse_unsubmitted(packet, error);
             }
         }
-    };
-    if endpoint.is_source()
-        && !endpoint_retired
-        && let Err(PacketSendFailure::Transport(error)) = &result
-    {
-        endpoint.fail_source(error);
+        let mut failure = failure;
+        let now = monotonic_nanos();
+        for _ in 0..n {
+            let (len, refresh) = match &mut prefix {
+                Prefix::One(packet) => (packet.data.len(), self.bare_idle.is_none()),
+                Prefix::Burst(queue, refresh) => (queue.pop_front().unwrap().data.len(), *refresh),
+            };
+            if failure.is_none() {
+                accepted_send(endpoint);
+            }
+            settle_send(
+                endpoint,
+                self.stats,
+                self.tracker,
+                len,
+                started.is_some(),
+                started.take(),
+                failure.take().map_or(Ok(start.take()), Err),
+                now,
+                refresh,
+            )?;
+        }
+        if endpoint.retired() {
+            return Err(closed());
+        }
+        Ok(())
     }
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,15 +1135,15 @@ pub(super) fn settle_send(
     }
     match result {
         Ok(started_at) => {
-            if refresh_on_send {
-                endpoint.refresh_at(now);
-            }
             endpoint.tracker_upload(length as u64);
-            if !endpoint.has_sent_datagram.load(Ordering::Relaxed) {
-                endpoint.has_sent_datagram.store(true, Ordering::Release);
-            }
-            endpoint.with_score(|r| r.datagram_tx(length as u64, started_at));
+            endpoint.has_sent_datagram.store(true, Ordering::Release);
             outbound_tracker.add_bytes(length as u64, 0);
+            if !endpoint.retired() {
+                if refresh_on_send {
+                    endpoint.refresh_at(now);
+                }
+                endpoint.with_score(|r| r.datagram_tx(length as u64, started_at));
+            }
             Ok(())
         }
         Err(failure) => {

@@ -231,7 +231,9 @@ pub struct UdpEndpoint {
     /// When this endpoint expires (monotonic nanos).
     expires_at: AtomicI64,
     /// Whether the endpoint has received at least one reply.
-    has_reply: AtomicBool,
+    reply_stamp: AtomicU64,
+    valid_rx: AtomicBool,
+    local_delivery_dropped: AtomicBool,
     has_sent_datagram: AtomicBool,
     reply_epoch: AtomicU64,
     reply_notify: Notify,
@@ -372,7 +374,9 @@ impl UdpEndpoint {
             target_is_domain,
             node_id,
             expires_at: AtomicI64::new(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT)),
-            has_reply: AtomicBool::new(false),
+            reply_stamp: AtomicU64::new(0),
+            valid_rx: AtomicBool::new(false),
+            local_delivery_dropped: AtomicBool::new(false),
             has_sent_datagram: AtomicBool::new(false),
             reply_epoch: AtomicU64::new(0),
             reply_notify: Notify::new(),
@@ -472,20 +476,28 @@ impl UdpEndpoint {
         self.evidence = evidence;
     }
 
+    fn has_valid_rx(&self) -> bool {
+        self.valid_rx.load(Ordering::Acquire)
+    }
+
+    fn idle_terminal(&self) -> UdpTerminal {
+        if self.has_reply() {
+            UdpTerminal::ReplyIdle
+        } else if self.has_valid_rx() {
+            UdpTerminal::TimeoutAfterReply
+        } else {
+            UdpTerminal::TimeoutBeforeReply
+        }
+    }
+
     fn finish_native_source(&self, retirement: SourceRetirement) {
         let outcome = match retirement {
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) if self.has_reply() => {
-                UdpTerminal::ReplyIdle
-            }
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) if self.native.received_reply() => {
-                UdpTerminal::TimeoutAfterReply
-            }
-            SourceRetirement::Neutral(ScoreOutcome::Timeout) => UdpTerminal::TimeoutBeforeReply,
+            SourceRetirement::Neutral(ScoreOutcome::Timeout)
+            | SourceRetirement::Failure(ScoreOutcome::Timeout, _) => self.idle_terminal(),
             SourceRetirement::Neutral(_) => UdpTerminal::IntentionalRetirement,
-            SourceRetirement::Failure(
-                ScoreOutcome::Timeout | ScoreOutcome::Io(io::ErrorKind::TimedOut),
-                _,
-            ) => UdpTerminal::TransportTimeout,
+            SourceRetirement::Failure(ScoreOutcome::Io(io::ErrorKind::TimedOut), _) => {
+                UdpTerminal::TransportTimeout
+            }
             SourceRetirement::Failure(..) => UdpTerminal::TransportError,
         };
         self.native.finish(outcome);
@@ -522,10 +534,7 @@ impl UdpEndpoint {
         }
     }
 
-    pub(crate) fn finish_score(&self, outcome: ScoreOutcome) {
-        let Some(reporter) = &self.score_reporter else {
-            return;
-        };
+    fn terminal_score(&self, outcome: ScoreOutcome) -> ScoreOutcome {
         let outcome = match &self.transport {
             EndpointTransport::Source(source) if outcome != ScoreOutcome::Shutdown => {
                 match source.score_retirement() {
@@ -539,6 +548,18 @@ impl UdpEndpoint {
             }
             _ => outcome,
         };
+        match outcome {
+            ScoreOutcome::Timeout if self.has_reply() => ScoreOutcome::Success,
+            ScoreOutcome::Timeout if self.has_valid_rx() => ScoreOutcome::Cancelled,
+            _ => outcome,
+        }
+    }
+
+    pub(crate) fn finish_score(&self, outcome: ScoreOutcome) {
+        let Some(reporter) = &self.score_reporter else {
+            return;
+        };
+        let outcome = self.terminal_score(outcome);
         UdpTrafficEvidence::publish_score(self.evidence.as_deref(), reporter, |reporter| {
             reporter.finish(outcome)
         });
@@ -580,16 +601,18 @@ impl UdpEndpoint {
     }
 
     pub fn mark_reply(&self) {
-        self.mark_reply_at(monotonic_nanos(), 1);
+        self.mark_reply_at(monotonic_nanos(), 1, self.delivery_stamp());
     }
 
-    fn mark_reply_at(&self, now: i64, count: usize) {
-        self.advance_reply_at(now, count);
-        self.reply_notify.notify_waiters();
+    fn delivery_stamp(&self) -> u64 {
+        match &self.transport {
+            EndpointTransport::Source(source) => source.reply_stamp(),
+            _ => 1,
+        }
     }
 
-    fn advance_reply_at(&self, now: i64, count: usize) {
-        let first = !self.has_reply.swap(true, Ordering::Relaxed);
+    fn mark_reply_at(&self, now: i64, count: usize, stamp: u64) {
+        let first = self.reply_stamp.fetch_max(stamp, Ordering::AcqRel) == 0;
         if first && let Some(flow) = self.native.flow() {
             flow.transition(
                 crate::observe::vocab::ConnectionState::Active,
@@ -600,6 +623,9 @@ impl UdpEndpoint {
         }
         self.refresh_at(now);
         self.reply_epoch.fetch_add(count as u64, Ordering::Release);
+        if first {
+            self.reply_notify.notify_waiters();
+        }
     }
 
     fn take_first_reply_metric(&self) -> Option<Duration> {
@@ -621,7 +647,7 @@ impl UdpEndpoint {
     }
 
     pub fn has_reply(&self) -> bool {
-        self.has_reply.load(Ordering::Relaxed)
+        self.reply_stamp.load(Ordering::Acquire) != 0
     }
 
     pub fn release(&self) {
@@ -629,7 +655,9 @@ impl UdpEndpoint {
     }
 
     fn retired(&self) -> bool {
-        self.dead.load(Ordering::Acquire) || !packet_binding_active(self.packet_source())
+        self.dead.load(Ordering::Acquire)
+            || matches!(&self.transport, EndpointTransport::Source(view) if view.retired())
+            || !packet_binding_active(self.packet_source())
     }
 
     pub fn kill(&self, fence_peer: bool) {
@@ -869,17 +897,6 @@ impl UdpEndpoint {
             panic!("test endpoint is not source-bound");
         };
         source.mark_send_active_for_test();
-    }
-
-    async fn wait_for_reply_after(&self, observed: u64) -> u64 {
-        loop {
-            let notified = self.reply_notify.notified();
-            let current = self.reply_epoch.load(Ordering::Acquire);
-            if current != observed {
-                return current;
-            }
-            notified.await;
-        }
     }
 
     pub fn ref_count(&self) -> i64 {

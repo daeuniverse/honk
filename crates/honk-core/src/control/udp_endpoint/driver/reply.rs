@@ -194,8 +194,8 @@ pub(super) async fn receive_loop(
         let (used, room) = burst.extend(client_addr, &slots.buffers()[..n]);
         if burst.pending() {
             // Only the fixed relay can join this run, never an unvalidated foreign peer.
-            for _ in 0..used {
-                endpoint.native.reply_received();
+            if used != 0 {
+                endpoint.reply_received();
             }
             if room && burst_candidate && transport.continue_receive_burst() {
                 continue;
@@ -228,18 +228,14 @@ pub(super) async fn receive_loop(
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         debug!("UDP reply socket capacity exhausted for {}", source);
-                        endpoint
-                            .native
-                            .dropped("reply_socket_capacity", Some("capacity"));
+                        endpoint.drop_reply("reply_socket_capacity", "capacity");
                         continue;
                     }
                     Err(error) if is_auxiliary_retirement(&error) => {
                         return Err(local_reply_error(error));
                     }
                     Err(error) => {
-                        endpoint
-                            .native
-                            .dropped("reply_socket_failed", Some("reply_socket_failed"));
+                        endpoint.drop_reply("reply_socket_failed", "reply_socket_failed");
                         endpoint.native.finish(UdpTerminal::ReplySocketFailed);
                         return Err(local_reply_error(error));
                     }
@@ -309,11 +305,10 @@ impl UdpEndpoint {
             self.native.dropped("unexpected_reply_peer", None);
             return Ok(None);
         }
-        self.native.reply_received();
+        self.reply_received();
         let source = if self.target_is_domain { dst } else { source };
         if source.is_ipv4() != client.is_ipv4() {
-            self.native
-                .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
+            self.drop_reply("reply_family_mismatch", "reply_family_mismatch");
             self.native.finish(UdpTerminal::ReplyFamilyMismatch);
             return Err(local_reply_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -327,8 +322,7 @@ impl UdpEndpoint {
 
     pub(in crate::control::udp_endpoint) fn delivery_error(&self, error: io::Error) -> io::Error {
         if !is_auxiliary_retirement(&error) {
-            self.native
-                .dropped("client_delivery_failed", Some("client_send_failed"));
+            self.drop_reply("client_delivery_failed", "client_send_failed");
             self.native.finish(UdpTerminal::ClientDeliveryFailed);
         }
         local_reply_error(error)
@@ -343,7 +337,7 @@ impl UdpEndpoint {
         outbound: &OutboundTracker,
         now: i64,
     ) {
-        self.mark_reply_at(now, count);
+        self.mark_reply_at(now, count, self.delivery_stamp());
         if let Some(elapsed) = self.take_first_reply_metric() {
             stats.record_udp_first_reply_latency(elapsed);
         }
@@ -351,17 +345,12 @@ impl UdpEndpoint {
         self.score_reply(bytes as u64);
         outbound.add_bytes(0, bytes as u64);
         if self.take_alive_report_slot_at(now) {
-            if let Some(evidence) = &self.evidence {
-                evidence.report_reply();
-                if evidence.is_route() {
-                    return;
-                }
-            }
-            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
+            UdpTrafficEvidence::settle_reply(
+                self.evidence.as_deref(),
+                alive,
                 self.node_id,
-                honk_outbound::alive::ProbeDomain::DataUdp,
                 self.health_family,
-            ));
+            )();
         }
     }
 }

@@ -25,6 +25,16 @@ mod realm;
 
 #[cfg(target_os = "linux")]
 impl PacketScope {
+    pub(in crate::control) fn begin_local_shutdown_for_test(&self) {
+        let mut parked = self.0.inner.lock();
+        assert!(parked.active().is_none() && !parked.closing);
+        self.0
+            .local
+            .get()
+            .unwrap()
+            .begin_shutdown(&mut parked, false);
+    }
+
     pub(crate) fn physical_fixture(
         cfg: Config,
         budget: Arc<MemoryBudget>,

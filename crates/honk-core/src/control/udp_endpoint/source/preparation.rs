@@ -68,6 +68,17 @@ impl SourcePreparation {
             } => {
                 let mut prepared = Some(prepared);
                 let mut transport = None;
+                let reuse = |owner: Arc<SourceOwner>| -> io::Result<_> {
+                    if owner.packet_source.as_ref().map(SourceWork::identity)
+                        != packet_source.as_ref().map(SourceWork::identity)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "shared UDP source execution owner mismatch",
+                        ));
+                    }
+                    Ok(owner.attach().inspect(|_| owner.observe_reuse()))
+                };
                 loop {
                     if pool.terminal.load(Ordering::Acquire)
                         || !packet_binding_active(packet_source.as_ref())
@@ -80,17 +91,7 @@ impl SourcePreparation {
                         .get(&scope)
                         .map(|entry| Arc::clone(entry.value()))
                     {
-                        if owner.packet_source.as_ref().map(SourceWork::identity)
-                            != packet_source.as_ref().map(SourceWork::identity)
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "shared UDP source execution owner mismatch",
-                            )
-                            .into());
-                        }
-                        if let Some(attachment) = owner.attach() {
-                            owner.observe_reuse();
+                        if let Some(attachment) = reuse(owner)? {
                             return Ok(attachment);
                         }
                         changed.await;
@@ -120,8 +121,7 @@ impl SourcePreparation {
                                 let owner = Arc::clone(entry.get());
                                 drop(entry);
                                 drop(tasks);
-                                if let Some(attachment) = owner.attach() {
-                                    owner.observe_reuse();
+                                if let Some(attachment) = reuse(owner)? {
                                     return Ok(attachment);
                                 }
                             }

@@ -228,9 +228,13 @@ impl LocalShared {
             .store(if open { 1 } else { 2 }, Ordering::Release);
         self.wake.wake();
     }
-    pub(super) fn shutdown(&self, abort: bool) {
+    // Publish to lock-free readers before releasing custody to cold admissions.
+    pub(super) fn begin_shutdown(&self, custody: &mut Custody, abort: bool) {
         self.shutdown
             .fetch_max(if abort { 2 } else { 1 }, Ordering::AcqRel);
+        custody.closing = true;
+    }
+    pub(super) fn finish_shutdown(&self) {
         #[cfg(feature = "embedded")]
         {
             let mut queue = self.udp_refuses.lock();
@@ -705,7 +709,10 @@ impl PacketScope {
     pub(crate) fn local_failed(&self) -> bool {
         self.0.local.get().is_some_and(|local| local.failed())
     }
-    pub(super) fn local_source_work(&self, client: SocketAddr) -> io::Result<Option<SourceWork>> {
+    pub(in crate::control) fn local_source_work(
+        &self,
+        client: SocketAddr,
+    ) -> io::Result<Option<SourceWork>> {
         let mut parked = self.0.inner.lock();
         (!parked.closing && !parked.finished)
             .then(|| SourceWork::plain(self, &mut parked, client))
@@ -761,12 +768,12 @@ impl PacketDriver {
         }
         {
             let mut parked = self.scope.0.inner.lock();
-            parked.closing = true;
+            shared.begin_shutdown(&mut parked, true);
             parked.rights = Rights::Abandoned;
         }
         shared.pool.close();
         owner.close_direct();
-        shared.shutdown(true);
+        shared.finish_shutdown();
         for binding in owner.bindings.iter_mut().flatten() {
             let state = &binding.handle.0;
             let on_failure = {
@@ -1160,18 +1167,19 @@ impl PacketDriver {
                     true
                 });
         let received = owner.inner.receive_result(report);
-        let completion = match &rx {
+        let src = match &rx {
             Rx::Transparent { src, .. }
             | Rx::TransparentOwned { src, .. }
-            | Rx::TransparentSplit { src, .. } => {
-                let Some(work) = self.scope.local_source_work(*src)? else {
-                    return Ok((Rx::Dropped(DropReason::Stale), received, None));
-                };
-                Some(work)
-            }
-            _ => None,
+            | Rx::TransparentSplit { src, .. } => *src,
+            _ => return Ok((rx, received, None)),
         };
-        Ok((rx, received, completion))
+        match owner.direct.standalone_tun {
+            true if shared.shutdown.load(Ordering::Acquire) == 0 => Ok((rx, received, None)),
+            false if let Some(work) = self.scope.local_source_work(src)? => {
+                Ok((rx, received, Some(work)))
+            }
+            _ => Ok((Rx::Dropped(DropReason::Stale), received, None)),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2380,8 +2388,8 @@ impl LocalOwner {
             if let Some(gate) = &self.inner.custody.capture_admission {
                 gate.store(false, Ordering::SeqCst);
             }
-            self.inner.custody.closing = true;
-            local.shutdown(true);
+            local.begin_shutdown(&mut self.inner.custody, true);
+            local.finish_shutdown();
             if !self.inner.custody.aborted {
                 self.abort(local);
                 #[cfg(target_os = "linux")]

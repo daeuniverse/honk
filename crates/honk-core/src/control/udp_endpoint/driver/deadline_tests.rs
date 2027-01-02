@@ -99,3 +99,36 @@ async fn first_ack_counts_only_transport_failures() {
         assert_eq!(tracker.snapshot().errors, errors, "{error}");
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "embedded"))]
+impl DriverLaunch {
+    // Keep the production cleanup guard, but let the test control the follower's Waker.
+    pub(in crate::control::udp_endpoint) fn run_for_test(
+        mut lease: UdpInitLease,
+        context: UdpDriverContext,
+        first_ack_tx: oneshot::Sender<io::Result<()>>,
+    ) -> impl Future<Output = ()> + Send {
+        let (start, start_rx) = oneshot::channel();
+        let initial = UdpDriverStart {
+            first: lease.take_first().unwrap(),
+            followers: vec![],
+        };
+        assert!(start.send(initial).is_ok());
+        Self {
+            pool: context.pool.clone(),
+            key: EndpointKey::new(
+                lease.scope(),
+                lease.client_addr(),
+                lease.original_dst(),
+                lease.packet_lineage(),
+            ),
+            generation: lease.generation(),
+            decision_token: lease.decision_token(),
+            ready_tx: oneshot::channel().0,
+            start_rx,
+            first_ack_tx,
+            context,
+        }
+        .run()
+    }
+}

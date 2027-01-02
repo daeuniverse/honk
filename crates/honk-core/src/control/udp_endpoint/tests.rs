@@ -1,3 +1,12 @@
+use crate::stats::OutboundKind;
+use honk_outbound::alive::AliveDialerSet;
+use honk_outbound::alive::IpVersion;
+use honk_outbound::alive::ProbeDomain::DataUdp;
+use tokio::time::advance;
+use tokio::time::timeout;
+const HOST: ScopeId = ScopeId::HOST;
+const SECS: fn(u64) -> Duration = Duration::from_secs;
+use super::EndpointReservation as Reservation;
 use super::*;
 use honk_outbound::alive::HealthSignal::TrafficFailure;
 pub(super) mod closure;
@@ -61,7 +70,7 @@ impl UdpReplySocketFactory for BoundReplies {
 pub(super) fn source_reporter(
     manager: &honk_outbound::group::GroupManager,
     node: uuid::Uuid,
-    family: honk_outbound::alive::IpVersion,
+    family: IpVersion,
     original: SocketAddr,
 ) -> CoreFlowMeter {
     use honk_outbound::{
@@ -90,9 +99,15 @@ fn transport(
     Arc::new(honk_outbound::proxy::UdpSocketTransport::new(sock, relay))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "embedded"))]
+#[test]
+fn bare_udp_endpoint_layout_matches_startup_baseline() {
+    assert_eq!(size_of::<UdpEndpoint>(), 840);
+}
+
 #[tokio::test]
 async fn first_reply_metric_and_alive_reporting_are_throttled() {
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = Arc::new(loopback_udp().await);
     let relay = "127.0.0.1:53".parse().unwrap();
     let endpoint = UdpEndpoint::new(transport(socket, relay), relay, uuid::Uuid::new_v4());
 
@@ -107,52 +122,42 @@ async fn first_reply_metric_and_alive_reporting_are_throttled() {
 
 #[tokio::test]
 async fn explicit_retirement_is_neutral_until_a_reply_makes_it_useful() {
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = Arc::new(loopback_udp().await);
     let relay = "127.0.0.1:53".parse().unwrap();
     let endpoint = UdpEndpoint::new(transport(socket, relay), relay, uuid::Uuid::new_v4());
     let result = Err(io::Error::new(io::ErrorKind::BrokenPipe, "retired"));
     endpoint.kill(true);
 
-    assert_eq!(
-        score_driver_outcome(&endpoint, &result),
-        ScoreOutcome::Cancelled
-    );
-    endpoint.has_reply.store(true, Ordering::Relaxed);
-    assert_eq!(
-        score_driver_outcome(&endpoint, &result),
-        ScoreOutcome::Success
-    );
+    let observed = score_driver_outcome(&endpoint, &result);
+    assert_eq!(observed, ScoreOutcome::Cancelled);
+    endpoint.mark_reply();
+    let observed = score_driver_outcome(&endpoint, &result);
+    assert_eq!(observed, ScoreOutcome::Success);
 }
 
 #[tokio::test]
 async fn send_timeout_after_reply_is_not_idle_success() {
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = Arc::new(loopback_udp().await);
     let relay = "127.0.0.1:53".parse().unwrap();
     let endpoint = UdpEndpoint::new(transport(socket, relay), relay, uuid::Uuid::new_v4());
 
     let idle_timeout = Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle_timeout),
-        ScoreOutcome::Timeout
-    );
-    endpoint.has_reply.store(true, Ordering::Relaxed);
+    let observed = score_driver_outcome(&endpoint, &idle_timeout);
+    assert_eq!(observed, ScoreOutcome::Timeout);
+    endpoint.mark_reply();
 
     let send_timeout = Err(io::Error::new(
         io::ErrorKind::TimedOut,
         "UDP PacketTransport send timed out",
     ));
-    assert_eq!(
-        score_driver_outcome(&endpoint, &send_timeout),
-        ScoreOutcome::Timeout
-    );
+    let observed = score_driver_outcome(&endpoint, &send_timeout);
+    assert_eq!(observed, ScoreOutcome::Io(io::ErrorKind::TimedOut));
 
-    assert_eq!(
-        score_driver_outcome(
-            &endpoint,
-            &Err(io::Error::new(io::ErrorKind::WouldBlock, "congested")),
-        ),
-        ScoreOutcome::Cancelled
+    let observed = score_driver_outcome(
+        &endpoint,
+        &Err(io::Error::new(io::ErrorKind::WouldBlock, "congested")),
     );
+    assert_eq!(observed, ScoreOutcome::Cancelled);
     assert_eq!(
         score_driver_outcome(
             &endpoint,
@@ -172,42 +177,30 @@ async fn send_timeout_after_reply_is_not_idle_success() {
         ),
         ScoreOutcome::TargetFailure
     );
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle_timeout),
-        ScoreOutcome::Success
-    );
+    let observed = score_driver_outcome(&endpoint, &idle_timeout);
+    assert_eq!(observed, ScoreOutcome::Success);
 }
 
 #[test]
 fn quic_stall_is_node_failure_without_overriding_neutral_boundaries() {
     let relay = make_addr("127.0.0.1", 443);
     let transport = Arc::new(ScriptedPacketTransport::new(relay, []));
-    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let endpoint = driver_test_endpoint(transport.clone(), relay);
     let congestion = Err(io::Error::new(io::ErrorKind::WouldBlock, "congested"));
     let idle = Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
-    assert_eq!(
-        score_driver_outcome(&endpoint, &congestion),
-        ScoreOutcome::Cancelled
-    );
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::Timeout
-    );
+    let observed = score_driver_outcome(&endpoint, &congestion);
+    assert_eq!(observed, ScoreOutcome::Cancelled);
+    let observed = score_driver_outcome(&endpoint, &idle);
+    assert_eq!(observed, ScoreOutcome::Timeout);
 
     transport.stall_episode.set(42).unwrap();
-    assert_eq!(
-        score_driver_outcome(&endpoint, &congestion),
-        ScoreOutcome::SharedNodeFailure(42)
-    );
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::SharedNodeFailure(42)
-    );
-    endpoint.has_reply.store(true, Ordering::Relaxed);
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::SharedNodeFailure(42)
-    );
+    let observed = score_driver_outcome(&endpoint, &congestion);
+    assert_eq!(observed, ScoreOutcome::SharedNodeFailure(42));
+    let observed = score_driver_outcome(&endpoint, &idle);
+    assert_eq!(observed, ScoreOutcome::SharedNodeFailure(42));
+    endpoint.mark_reply();
+    let observed = score_driver_outcome(&endpoint, &idle);
+    assert_eq!(observed, ScoreOutcome::SharedNodeFailure(42));
     assert_eq!(
         score_driver_outcome(
             &endpoint,
@@ -218,30 +211,38 @@ fn quic_stall_is_node_failure_without_overriding_neutral_boundaries() {
         ScoreOutcome::Rejected,
     );
     endpoint.kill(true);
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::Success
-    );
-    endpoint.has_reply.store(false, Ordering::Relaxed);
-    assert_eq!(
-        score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::Cancelled
-    );
+    let observed = score_driver_outcome(&endpoint, &idle);
+    assert_eq!(observed, ScoreOutcome::Success);
+    endpoint.reply_stamp.store(0, Ordering::Relaxed);
+    let observed = score_driver_outcome(&endpoint, &idle);
+    assert_eq!(observed, ScoreOutcome::Cancelled);
 }
 
+fn assert_refunded(pool: &UdpEndpointPool) {
+    let free = pool.global_payload_bytes.available_permits();
+    assert_eq!(free, GLOBAL_PAYLOAD_CAPACITY);
+}
+fn removals(pool: &UdpEndpointPool) -> mpsc::Receiver<EndpointRemoval> {
+    let (tx, rx) = mpsc::channel(16);
+    pool.set_remove_sink(tx);
+    rx
+}
+fn acknowledge(pool: &UdpEndpointPool, r: &EndpointRemoval) -> bool {
+    pool.complete_removal(
+        r.scope,
+        r.client,
+        r.dst,
+        r.owner,
+        r.generation,
+        r.packet_lineage,
+    )
+}
 async fn recv_and_ack(
     pool: &UdpEndpointPool,
     rx: &mut mpsc::Receiver<EndpointRemoval>,
 ) -> Option<EndpointRemoval> {
     let removal = rx.recv().await?;
-    assert!(pool.complete_removal(
-        removal.scope,
-        removal.client,
-        removal.dst,
-        removal.owner,
-        removal.generation,
-        removal.packet_lineage,
-    ));
+    assert!(acknowledge(pool, &removal));
     Some(removal)
 }
 
@@ -250,34 +251,21 @@ fn try_recv_and_ack(
     rx: &mut mpsc::Receiver<EndpointRemoval>,
 ) -> Result<EndpointRemoval, mpsc::error::TryRecvError> {
     let removal = rx.try_recv()?;
-    assert!(pool.complete_removal(
-        removal.scope,
-        removal.client,
-        removal.dst,
-        removal.owner,
-        removal.generation,
-        removal.packet_lineage,
-    ));
+    assert!(acknowledge(pool, &removal));
     Ok(removal)
 }
 #[test]
 fn pool_constructors_use_max_or_explicit_capacity() {
-    assert_eq!(
-        UdpEndpointPool::new().endpoint_slots.available_permits(),
-        MAX_ENDPOINTS
-    );
-    assert_eq!(
-        UdpEndpointPool::with_capacity_limit(3)
-            .endpoint_slots
-            .available_permits(),
-        3
-    );
-    assert_eq!(
-        UdpEndpointPool::with_capacity_limit(usize::MAX)
-            .endpoint_slots
-            .available_permits(),
-        MAX_ENDPOINTS
-    );
+    let actual = UdpEndpointPool::new().endpoint_slots.available_permits();
+    assert_eq!(actual, MAX_ENDPOINTS);
+    let permits = UdpEndpointPool::with_capacity_limit(3)
+        .endpoint_slots
+        .available_permits();
+    assert_eq!(permits, 3);
+    let observed = UdpEndpointPool::with_capacity_limit(usize::MAX)
+        .endpoint_slots
+        .available_permits();
+    assert_eq!(observed, MAX_ENDPOINTS);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,26 +275,26 @@ async fn run_endpoint_driver(
     reply_socket: Arc<UdpSocket>,
     client_addr: SocketAddr,
     client_dst: SocketAddr,
-    alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
+    alive_set: Arc<AliveDialerSet>,
     stats: Arc<StatsManager>,
     outbound_name: String,
     start: UdpDriverStart,
     first_ack: oneshot::Sender<io::Result<()>>,
 ) -> io::Result<()> {
-    let outbound_tracker = stats.outbound_tracker(&outbound_name, crate::stats::OutboundKind::Node);
+    let outbound_tracker = stats.outbound_tracker(&outbound_name, OutboundKind::Node);
     super::run_endpoint_driver(
         UdpDriverContext {
             bare_idle: None,
             endpoint,
             queue_rx,
-            reply_socket: Arc::new(ReplySocket::untracked(ScopeId::HOST, reply_socket)),
+            reply_socket: Arc::new(ReplySocket::untracked(HOST, reply_socket)),
             pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr,
             client_dst,
             alive_set,
             stats,
             outbound_tracker,
-            health_family: honk_outbound::alive::IpVersion::V4,
+            health_family: IpVersion::V4,
         },
         start,
         |result| drop(first_ack.send(result)),
@@ -355,6 +343,7 @@ struct ScriptedPacketTransport {
     recv_actions: Mutex<std::collections::VecDeque<DriverReceiveAction>>,
     sent: Mutex<Vec<Vec<u8>>>,
     confirmed_sends: std::sync::atomic::AtomicUsize,
+    quic_completions: Mutex<(usize, usize)>,
     send_progress: tokio::sync::Notify,
     allows_full_cone_replies: bool,
     packet_local_size: bool,
@@ -377,6 +366,7 @@ impl ScriptedPacketTransport {
             recv_actions: Mutex::new(recv_actions.into_iter().collect()),
             sent: Mutex::new(Vec::new()),
             confirmed_sends: std::sync::atomic::AtomicUsize::new(0),
+            quic_completions: Mutex::default(),
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
             packet_local_size: false,
@@ -411,6 +401,14 @@ impl ScriptedPacketTransport {
 impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
+    }
+
+    fn record_quic_send_success(&self, _: honk_outbound::proxy::QuicSendToken) {
+        self.quic_completions.lock().0 += 1;
+    }
+
+    fn record_quic_send_failure(&self, _: honk_outbound::proxy::QuicSendToken) {
+        self.quic_completions.lock().1 += 1;
     }
 
     fn quic_stall_episode(&self) -> Option<u64> {
@@ -524,7 +522,7 @@ fn expected_retirement(
     tracker: Option<u128>,
 ) -> EndpointRemoval {
     EndpointRemoval {
-        scope: ScopeId::HOST,
+        scope: HOST,
         packet_lineage: None,
         client,
         dst,
@@ -535,6 +533,74 @@ fn expected_retirement(
     }
 }
 
+fn offer(
+    pool: &Arc<UdpEndpointPool>,
+    stats: &StatsManager,
+    client: SocketAddr,
+    dst: SocketAddr,
+    data: &[u8],
+) -> EndpointReservation {
+    pool.reserve_or_enqueue(HOST, client, dst, data, single_permit(), stats)
+}
+fn kernel(
+    pool: &Arc<UdpEndpointPool>,
+    stats: &StatsManager,
+    client: SocketAddr,
+    dst: SocketAddr,
+    data: &[u8],
+    incarnation: Option<u64>,
+) -> EndpointReservation {
+    pool.reserve_or_enqueue_at(
+        HOST,
+        client,
+        dst,
+        data,
+        None,
+        UdpFlowOwner::new(0, incarnation).unwrap(),
+        pool.initialization_epoch(),
+        single_permit(),
+        queue_now(),
+        stats,
+    )
+}
+fn staged(
+    pool: &Arc<UdpEndpointPool>,
+    stats: &StatsManager,
+    client: SocketAddr,
+    dst: SocketAddr,
+    data: &'static [u8],
+    token: u32,
+    generation: Option<u64>,
+) -> EndpointReservation {
+    pool.reserve_owned_or_enqueue(
+        HOST,
+        client,
+        dst,
+        Bytes::from_static(data),
+        token,
+        generation,
+        single_permit(),
+        stats,
+    )
+}
+fn single_permit() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()
+}
+
+fn host_flow() -> (
+    Arc<UdpEndpointPool>,
+    Arc<StatsManager>,
+    SocketAddr,
+    SocketAddr,
+) {
+    (
+        Arc::new(UdpEndpointPool::new()),
+        Arc::new(StatsManager::new()),
+        make_addr("10.0.0.1", 12345),
+        make_addr("8.8.8.8", 53),
+    )
+}
+
 pub(super) fn reserve_lease(
     pool: &Arc<UdpEndpointPool>,
     stats: &StatsManager,
@@ -543,8 +609,8 @@ pub(super) fn reserve_lease(
     dst: SocketAddr,
     data: &[u8],
 ) -> UdpInitLease {
-    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let EndpointReservation::Initializing(lease) =
+    let permit = single_permit();
+    let Reservation::Initializing(lease) =
         pool.reserve_or_enqueue(scope, client, dst, data, permit, stats)
     else {
         panic!("expected a vacant endpoint")
@@ -552,12 +618,47 @@ pub(super) fn reserve_lease(
     lease
 }
 
+async fn waiting_driver(
+    pool: &Arc<UdpEndpointPool>,
+    lease: &UdpInitLease,
+    ep: &Arc<UdpEndpoint>,
+    queue: mpsc::Receiver<QueuedDatagram>,
+    stats: &Arc<StatsManager>,
+) -> super::driver::UdpDriverHandle {
+    let reply = ReplySocket::loopback(HOST).await;
+    let tracker = stats.outbound_tracker("dead-node", OutboundKind::Node);
+    let mut d = pool.spawn_driver(
+        HOST,
+        lease.client_addr(),
+        lease.original_dst(),
+        lease.generation(),
+        lease.decision_token(),
+        ep.clone(),
+        queue,
+        reply,
+        Default::default(),
+        stats.clone(),
+        tracker,
+    );
+    d.wait_ready().await.unwrap();
+    d
+}
+async fn start_host(
+    env: (&Arc<UdpEndpointPool>, &Arc<StatsManager>),
+    lease: &mut UdpInitLease,
+    ep: Arc<UdpEndpoint>,
+    alive: Arc<AliveDialerSet>,
+    name: &str,
+) -> super::driver::UdpDriverHandle {
+    let reply = ReplySocket::loopback(HOST).await;
+    start_driver(env.0, lease, ep, reply, alive, env.1, name).await
+}
 pub(super) async fn start_driver(
     pool: &Arc<UdpEndpointPool>,
     lease: &mut UdpInitLease,
     endpoint: Arc<UdpEndpoint>,
     reply: Arc<ReplySocket>,
-    alive: Arc<honk_outbound::alive::AliveDialerSet>,
+    alive: Arc<AliveDialerSet>,
     stats: &Arc<StatsManager>,
     outbound: &str,
 ) -> super::driver::UdpDriverHandle {
@@ -573,7 +674,7 @@ pub(super) async fn start_driver(
         reply,
         alive,
         stats.clone(),
-        stats.outbound_tracker(outbound, crate::stats::OutboundKind::Node),
+        stats.outbound_tracker(outbound, OutboundKind::Node),
     );
     driver.wait_ready().await.unwrap();
     assert!(lease.commit_ready(endpoint));
@@ -589,20 +690,10 @@ fn reserve_driver_packets(
     first_data: &[u8],
     followers: &[&[u8]],
 ) -> (QueuedDatagram, mpsc::Receiver<QueuedDatagram>) {
-    let mut lease = reserve_lease(pool, stats, ScopeId::HOST, client, dst, first_data);
+    let mut lease = reserve_lease(pool, stats, HOST, client, dst, first_data);
     for follower in followers {
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert!(matches!(
-            pool.reserve_or_enqueue(
-                honk_datapath::ScopeId::HOST,
-                client,
-                dst,
-                follower,
-                slow_permit,
-                stats
-            ),
-            EndpointReservation::Enqueued
-        ));
+        let observed = pool.reserve_or_enqueue(HOST, client, dst, follower, single_permit(), stats);
+        assert!(matches!(observed, Reservation::Enqueued));
     }
     let queue_rx = lease.take_queue_receiver().unwrap();
     let first = lease.take_first().unwrap();
@@ -639,7 +730,7 @@ fn fixed_peer_validation_survives_establishment() {
 }
 
 async fn test_reply_socket() -> Arc<UdpSocket> {
-    Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+    Arc::new(loopback_udp().await)
 }
 
 #[derive(Debug)]
@@ -709,7 +800,7 @@ async fn local_reply_socket_failure_is_not_outbound() -> anyhow::Result<()> {
         Arc::new(InjectedReplySocketFactory::new(scope, [])),
     ));
     let pool = &handle.udp_pool;
-    let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
+    let Reservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
         scope,
         make_addr("127.0.0.1", 40001),
         target,
@@ -725,10 +816,8 @@ async fn local_reply_socket_failure_is_not_outbound() -> anyhow::Result<()> {
     };
     lease.packet_dscp = Some(0);
     let error = handle.serve_udp_connection(lease).await.unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::AddrNotAvailable
-    );
+    let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+    assert_eq!(kind, io::ErrorKind::AddrNotAvailable);
     assert_eq!(handle.stats.udp_snapshot().reply_ready_latency.count, 1);
     assert_eq!(handle.stats.snapshot()["direct"].errors, 0);
     Ok(())
@@ -772,20 +861,18 @@ async fn foreign_reply_transports_isolate_scopes_under_one_global_cap() {
     ));
     assert!(!Arc::ptr_eq(&first, &second));
     assert_eq!((first.scope(), second.scope()), (scopes[1], scopes[2]));
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = loopback_udp().await;
     let mut buf = [0; 16];
     for (reply, payload) in [
         (&first, b"first".as_slice()),
         (&second, b"second".as_slice()),
     ] {
-        assert_eq!(
-            reply
-                .send_to(payload, client.local_addr().unwrap())
-                .await
-                .unwrap(),
-            payload.len()
-        );
-        let (n, peer) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+        let actual = reply
+            .send_to(payload, client.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(actual, payload.len());
+        let (n, peer) = timeout(SECS(1), client.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
@@ -821,24 +908,20 @@ async fn reply_socket_credits_cover_retained_teardown_sockets() {
         .iter()
         .map(|socket| socket.local_addr().unwrap())
         .collect();
-    let factory = Arc::new(InjectedReplySocketFactory::new(ScopeId::HOST, sockets));
+    let factory = Arc::new(InjectedReplySocketFactory::new(HOST, sockets));
     let pool = UdpEndpointPool::with_reply_socket_factory(1, factory.clone());
     let mut retained: Vec<_> = sources[..MAX_REPLY_SOCKETS_PER_ENDPOINT]
         .iter()
-        .map(|source| {
-            pool.create_reply_socket(ScopeId::HOST, *source, None)
-                .unwrap()
-        })
+        .map(|source| pool.create_reply_socket(HOST, *source, None).unwrap())
         .collect();
-    let Err(error) =
-        pool.create_reply_socket(ScopeId::HOST, sources[MAX_REPLY_SOCKETS_PER_ENDPOINT], None)
+    let Err(error) = pool.create_reply_socket(HOST, sources[MAX_REPLY_SOCKETS_PER_ENDPOINT], None)
     else {
         panic!("reply socket budget admitted a ninth retained descriptor");
     };
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(factory.created().len(), MAX_REPLY_SOCKETS_PER_ENDPOINT);
     retained.pop();
-    pool.create_reply_socket(ScopeId::HOST, sources[MAX_REPLY_SOCKETS_PER_ENDPOINT], None)
+    pool.create_reply_socket(HOST, sources[MAX_REPLY_SOCKETS_PER_ENDPOINT], None)
         .unwrap();
 }
 
@@ -853,40 +936,38 @@ async fn foreign_reply_sockets_share_reuse_and_yield_to_primaries() {
     // the wrong order fails the lookup instead of quietly passing.
     let pool = UdpEndpointPool::with_reply_socket_factory(
         1,
-        Arc::new(InjectedReplySocketFactory::new(ScopeId::HOST, sockets)),
+        Arc::new(InjectedReplySocketFactory::new(HOST, sockets)),
     );
-    let primary = pool
-        .create_reply_socket(ScopeId::HOST, sources[0], None)
-        .unwrap();
+    let primary = pool.create_reply_socket(HOST, sources[0], None).unwrap();
     let foreign = &pool.foreign_replies;
     assert_eq!(foreign.available_slots(), full - 1);
 
-    let first = foreign.get(ScopeId::HOST, sources[1], None).unwrap();
+    let first = foreign.get(HOST, sources[1], None).unwrap();
     assert!(Arc::ptr_eq(
         &first,
-        &foreign.get(ScopeId::HOST, sources[1], None).unwrap()
+        &foreign.get(HOST, sources[1], None).unwrap()
     ));
     for source in &sources[2..full] {
-        foreign.get(ScopeId::HOST, *source, None).unwrap();
+        foreign.get(HOST, *source, None).unwrap();
     }
-    foreign.get(ScopeId::HOST, sources[1], None).unwrap();
+    foreign.get(HOST, sources[1], None).unwrap();
     let mut expected: Vec<_> = sources[1..full]
         .iter()
-        .map(|source| (ScopeId::HOST, *source))
+        .map(|source| (HOST, *source))
         .collect();
     expected.rotate_left(1);
     assert_eq!(foreign.cached(), expected);
 
     // Primary + full cache use every permit: the new peer closes the oldest.
-    foreign.get(ScopeId::HOST, sources[full], None).unwrap();
+    foreign.get(HOST, sources[full], None).unwrap();
     expected.remove(0);
-    expected.push((ScopeId::HOST, sources[full]));
+    expected.push((HOST, sources[full]));
     assert_eq!(foreign.cached(), expected);
     assert_eq!(foreign.available_slots(), 0);
 
     // A primary that finds no permit takes one from the least recent foreign socket.
     let second_primary = pool
-        .create_reply_socket(ScopeId::HOST, sources[full + 1], None)
+        .create_reply_socket(HOST, sources[full + 1], None)
         .unwrap();
     expected.remove(0);
     assert_eq!(foreign.cached(), expected);
@@ -906,27 +987,23 @@ async fn foreign_reply_sockets_reclaim_past_a_pinned_victim() {
     let sources: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let pool = UdpEndpointPool::with_reply_socket_factory(
         1,
-        Arc::new(InjectedReplySocketFactory::new(ScopeId::HOST, sockets)),
+        Arc::new(InjectedReplySocketFactory::new(HOST, sockets)),
     );
-    let primary = pool
-        .create_reply_socket(ScopeId::HOST, sources[0], None)
-        .unwrap();
+    let primary = pool.create_reply_socket(HOST, sources[0], None).unwrap();
     let foreign = &pool.foreign_replies;
     // Holding this Arc keeps the least recently used socket's permit occupied
     // even after the cache evicts it, so one eviction cannot admit a primary.
-    let pinned = foreign.get(ScopeId::HOST, sources[1], None).unwrap();
+    let pinned = foreign.get(HOST, sources[1], None).unwrap();
     for source in &sources[2..full] {
-        foreign.get(ScopeId::HOST, *source, None).unwrap();
+        foreign.get(HOST, *source, None).unwrap();
     }
     assert_eq!(foreign.available_slots(), 0);
-    let second_primary = pool
-        .create_reply_socket(ScopeId::HOST, sources[full], None)
-        .unwrap();
+    let second_primary = pool.create_reply_socket(HOST, sources[full], None).unwrap();
     assert_eq!(
         foreign.cached(),
         sources[3..full]
             .iter()
-            .map(|source| (ScopeId::HOST, *source))
+            .map(|source| (HOST, *source))
             .collect::<Vec<_>>()
     );
     drop((primary, second_primary, pinned));
@@ -942,22 +1019,20 @@ async fn foreign_reply_sockets_expire_when_a_peer_stops_replying() {
     let sources: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let pool = UdpEndpointPool::with_reply_socket_factory(
         2,
-        Arc::new(InjectedReplySocketFactory::new(ScopeId::HOST, sockets)),
+        Arc::new(InjectedReplySocketFactory::new(HOST, sockets)),
     );
     let foreign = &pool.foreign_replies;
-    foreign.get(ScopeId::HOST, sources[0], None).unwrap();
-    foreign.get(ScopeId::HOST, sources[1], None).unwrap();
-    tokio::time::advance(DEFAULT_NAT_TIMEOUT).await;
-    foreign.get(ScopeId::HOST, sources[1], None).unwrap();
+    foreign.get(HOST, sources[0], None).unwrap();
+    foreign.get(HOST, sources[1], None).unwrap();
+    advance(DEFAULT_NAT_TIMEOUT).await;
+    foreign.get(HOST, sources[1], None).unwrap();
     assert_eq!(pool.janitor_cycle(), 0);
-    assert_eq!(foreign.cached(), vec![(ScopeId::HOST, sources[1])]);
-    tokio::time::advance(DEFAULT_NAT_TIMEOUT).await;
+    assert_eq!(foreign.cached(), vec![(HOST, sources[1])]);
+    advance(DEFAULT_NAT_TIMEOUT).await;
     assert_eq!(pool.janitor_cycle(), 0);
     assert!(foreign.cached().is_empty());
-    assert_eq!(
-        foreign.available_slots(),
-        MAX_REPLY_SOCKETS_PER_ENDPOINT * 2
-    );
+    let observed = foreign.available_slots();
+    assert_eq!(observed, MAX_REPLY_SOCKETS_PER_ENDPOINT * 2);
 }
 
 fn commit_ready(
@@ -969,9 +1044,9 @@ fn commit_ready(
     node_id: uuid::Uuid,
 ) -> Arc<UdpEndpoint> {
     let stats = StatsManager::new();
-    let mut lease = reserve_lease(pool, &stats, ScopeId::HOST, client, dst, b"test");
+    let mut lease = reserve_lease(pool, &stats, HOST, client, dst, b"test");
     let endpoint = Arc::new(UdpEndpoint::new(proxy_socket, relay, node_id));
-    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    assert!(lease.commit_ready(endpoint.clone()));
     endpoint
 }
 
@@ -979,19 +1054,19 @@ fn commit_ready(
 fn test_endpoint_key() {
     // Key is (client, dst) not (client, relay)
     let a = EndpointKey::new(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         make_addr("1.2.3.4", 80),
         make_addr("5.6.7.8", 443),
         None,
     );
     let b = EndpointKey::new(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         make_addr("1.2.3.4", 80),
         make_addr("5.6.7.8", 443),
         None,
     );
     let c = EndpointKey::new(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         make_addr("1.2.3.5", 80),
         make_addr("5.6.7.8", 443),
         None,
@@ -1003,13 +1078,13 @@ fn test_endpoint_key() {
 #[test]
 fn test_endpoint_key_ipv6() {
     let a = EndpointKey::new(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         make_addr("[2001:db8::1]", 8080),
         make_addr("[2001:db8::2]", 9090),
         None,
     );
     let b = EndpointKey::new(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         make_addr("[2001:db8::1]", 8080),
         make_addr("[2001:db8::2]", 9090),
         None,
@@ -1030,10 +1105,7 @@ fn test_pool_get() {
     let pool = UdpEndpointPool::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    assert!(
-        pool.get(honk_datapath::ScopeId::HOST, client, dst)
-            .is_none()
-    );
+    assert!(pool.get(HOST, client, dst).is_none());
 }
 
 #[test]
@@ -1042,29 +1114,11 @@ fn udp_init_lease_reserves_one_initializing_incarnation_per_key() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let first = pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        first_permit,
-        &stats,
-    );
-    assert!(matches!(first, EndpointReservation::Initializing(_)));
+    let first = offer(&pool, &stats, client, dst, b"first");
+    assert!(matches!(first, Reservation::Initializing(_)));
 
-    let follower_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"follower",
-            follower_permit,
-            &stats
-        ),
-        EndpointReservation::Enqueued
-    ));
+    let observed = offer(&pool, &stats, client, dst, b"follower");
+    assert!(matches!(observed, Reservation::Enqueued));
     assert_eq!(pool.len(), 1);
 }
 
@@ -1075,85 +1129,35 @@ fn initializing_raw_dns_owner_and_epoch_must_match_before_enqueue() {
     let client = make_addr("10.0.0.20", 53000);
     let dst = make_addr("203.0.113.53", 53);
     let expected_epoch = pool.initialization_epoch();
-    let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let lease = match pool.reserve_or_enqueue_at(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"first",
-        Some(RawDnsRoute::Group("alpha")),
-        UdpFlowOwner::new(0, None).unwrap(),
-        expected_epoch,
-        permit(),
-        queue_now(),
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
+    let enqueue = |data: &[u8], route| {
+        pool.reserve_or_enqueue_at(
+            HOST,
+            client,
+            dst,
+            data,
+            route,
+            UdpFlowOwner::new(0, None).unwrap(),
+            expected_epoch,
+            single_permit(),
+            queue_now(),
+            &stats,
+        )
+    };
+    let lease = match enqueue(b"first", Some(RawDnsRoute::Group("alpha"))) {
+        Reservation::Initializing(lease) => lease,
         _ => panic!("raw DNS packet must reserve a cold initializer"),
     };
 
-    assert!(matches!(
-        pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"wrong group",
-            Some(RawDnsRoute::Group("beta")),
-            UdpFlowOwner::new(0, None).unwrap(),
-            expected_epoch,
-            permit(),
-            queue_now(),
-            &stats,
-        ),
-        EndpointReservation::IdentityMismatch
-    ));
-    assert!(matches!(
-        pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"ordinary",
-            None,
-            UdpFlowOwner::new(0, None).unwrap(),
-            expected_epoch,
-            permit(),
-            queue_now(),
-            &stats,
-        ),
-        EndpointReservation::IdentityMismatch
-    ));
-    assert!(matches!(
-        pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"same group",
-            Some(RawDnsRoute::Group("alpha")),
-            UdpFlowOwner::new(0, None).unwrap(),
-            expected_epoch,
-            permit(),
-            queue_now(),
-            &stats,
-        ),
-        EndpointReservation::Enqueued
-    ));
+    let observed = enqueue(b"wrong group", Some(RawDnsRoute::Group("beta")));
+    assert!(matches!(observed, Reservation::IdentityMismatch));
+    let observed = enqueue(b"ordinary", None);
+    assert!(matches!(observed, Reservation::IdentityMismatch));
+    let observed = enqueue(b"same group", Some(RawDnsRoute::Group("alpha")));
+    assert!(matches!(observed, Reservation::Enqueued));
 
     pool.advance_initialization_epoch(false);
-    assert!(matches!(
-        pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"crossed reload",
-            Some(RawDnsRoute::Group("alpha")),
-            UdpFlowOwner::new(0, None).unwrap(),
-            expected_epoch,
-            permit(),
-            queue_now(),
-            &stats,
-        ),
-        EndpointReservation::QueueClosed
-    ));
+    let observed = enqueue(b"crossed reload", Some(RawDnsRoute::Group("alpha")));
+    assert!(matches!(observed, Reservation::QueueClosed));
     drop(lease);
 }
 
@@ -1164,9 +1168,9 @@ fn ready_raw_dns_owner_survives_epoch_but_rejects_other_owners() {
     let client = make_addr("10.0.0.21", 53000);
     let dst = make_addr("203.0.113.53", 53);
     let expected_epoch = pool.initialization_epoch();
-    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let permit = single_permit();
     let mut lease = match pool.reserve_or_enqueue_at(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         dst,
         b"first",
@@ -1177,7 +1181,7 @@ fn ready_raw_dns_owner_survives_epoch_but_rejects_other_owners() {
         queue_now(),
         &stats,
     ) {
-        EndpointReservation::Initializing(lease) => lease,
+        Reservation::Initializing(lease) => lease,
         _ => panic!("raw DNS packet must reserve a cold initializer"),
     };
     let relay = make_addr("127.0.0.1", 9);
@@ -1187,7 +1191,7 @@ fn ready_raw_dns_owner_survives_epoch_but_rejects_other_owners() {
 
     assert!(matches!(
         pool.fast_path_enqueue_at(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             b"same group",
@@ -1195,12 +1199,12 @@ fn ready_raw_dns_owner_survives_epoch_but_rejects_other_owners() {
             queue_now(),
             &stats,
         ),
-        Some(EndpointReservation::Enqueued)
+        Some(Reservation::Enqueued)
     ));
     for owner in [None, Some(RawDnsRoute::Group("beta"))] {
         assert!(matches!(
             pool.fast_path_enqueue_at(
-                honk_datapath::ScopeId::HOST,
+                HOST,
                 client,
                 dst,
                 b"wrong owner",
@@ -1208,7 +1212,7 @@ fn ready_raw_dns_owner_survives_epoch_but_rejects_other_owners() {
                 queue_now(),
                 &stats,
             ),
-            Some(EndpointReservation::IdentityMismatch)
+            Some(Reservation::IdentityMismatch)
         ));
     }
     drop(lease);
@@ -1220,9 +1224,9 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.22", 53000);
     let dst = make_addr("203.0.113.53", 53);
-    let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let permit = single_permit;
     let mut lease = match pool.reserve_or_enqueue_at(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         dst,
         b"first",
@@ -1233,13 +1237,13 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
         queue_now(),
         &stats,
     ) {
-        EndpointReservation::Initializing(lease) => lease,
+        Reservation::Initializing(lease) => lease,
         _ => panic!("first marked DNS packet must reserve its owner"),
     };
     for owner in [RawDnsRoute::Direct(0x300), RawDnsRoute::Group("direct")] {
         assert!(matches!(
             pool.reserve_or_enqueue_at(
-                honk_datapath::ScopeId::HOST,
+                HOST,
                 client,
                 dst,
                 b"wrong mark",
@@ -1250,7 +1254,7 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
                 queue_now(),
                 &stats,
             ),
-            EndpointReservation::IdentityMismatch
+            Reservation::IdentityMismatch
         ));
     }
     assert_eq!(lease.raw_dns_route(), Some(RawDnsRoute::Direct(0x200)));
@@ -1259,7 +1263,7 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
     assert!(lease.commit_ready(endpoint));
     assert!(matches!(
         pool.fast_path_enqueue_at(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             b"wrong mark",
@@ -1267,11 +1271,11 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
             queue_now(),
             &stats,
         ),
-        Some(EndpointReservation::IdentityMismatch)
+        Some(Reservation::IdentityMismatch)
     ));
     assert!(matches!(
         pool.fast_path_enqueue_at(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             b"same mark",
@@ -1279,7 +1283,7 @@ fn raw_direct_dns_mark_is_part_of_initializing_and_ready_identity() {
             queue_now(),
             &stats,
         ),
-        Some(EndpointReservation::Enqueued)
+        Some(Reservation::Enqueued)
     ));
 }
 
@@ -1289,13 +1293,13 @@ fn udp_init_lease_old_generation_cannot_remove_replacement() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let first = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"old");
+    let first = reserve_lease(&pool, &stats, HOST, client, dst, b"old");
     let key = first.key;
     let old_generation = first.generation();
     let old_token = first.decision_token();
     drop(first);
 
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"replacement");
     pool.retire_if_same(key, old_token, old_generation);
     assert_eq!(pool.len(), 1, "old cleanup must not remove replacement");
     drop(replacement);
@@ -1313,7 +1317,7 @@ fn udp_owned_admission_transfers_allocations_and_preserves_identity() {
     let payload_ptr = payload.as_ptr();
     let slow_permit = slow_slots.clone().try_acquire_owned().unwrap();
     let mut lease = match pool.reserve_owned_or_enqueue(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         dst,
         payload,
@@ -1322,24 +1326,22 @@ fn udp_owned_admission_transfers_allocations_and_preserves_identity() {
         slow_permit,
         &stats,
     ) {
-        EndpointReservation::Initializing(lease) => lease,
+        Reservation::Initializing(lease) => lease,
         _ => panic!("owned first payload must initialize"),
     };
     assert_eq!(lease.first_payload().as_ptr(), payload_ptr);
     assert_eq!(lease.decision_token(), 41);
     assert_eq!(slow_slots.available_permits(), 0);
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY - 37
-    );
+    let actual = pool.global_payload_bytes.available_permits();
+    assert_eq!(actual, GLOBAL_PAYLOAD_CAPACITY - 37);
 
     let mut receiver = lease.take_queue_receiver().unwrap();
     let follower = Bytes::from(vec![0x42; 19]);
     let follower_ptr = follower.as_ptr();
-    let follower_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let follower_permit = single_permit();
     assert!(matches!(
         pool.reserve_owned_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             follower,
@@ -1348,7 +1350,7 @@ fn udp_owned_admission_transfers_allocations_and_preserves_identity() {
             follower_permit,
             &stats,
         ),
-        EndpointReservation::Enqueued
+        Reservation::Enqueued
     ));
     let queued = receiver.try_recv().unwrap();
     assert_eq!(queued.data.as_ptr(), follower_ptr);
@@ -1356,10 +1358,7 @@ fn udp_owned_admission_transfers_allocations_and_preserves_identity() {
     drop(lease.take_first());
     drop(lease);
     assert_eq!(slow_slots.available_permits(), 1);
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
+    assert_refunded(&pool);
 }
 
 #[test]
@@ -1370,10 +1369,10 @@ fn udp_retiring_tombstone_requires_exact_ack_before_tuple_reuse() {
     let dst = make_addr("8.8.8.8", 443);
     let (removed_tx, mut removed_rx) = mpsc::channel(4);
     pool.set_remove_sink(removed_tx);
-    assert!(!pool.contains(honk_datapath::ScopeId::HOST, client, dst, None));
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    assert!(!pool.contains(HOST, client, dst, None));
+    let slow_permit = single_permit();
     let lease = match pool.reserve_owned_or_enqueue(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         dst,
         Bytes::from_static(b"held"),
@@ -1382,81 +1381,41 @@ fn udp_retiring_tombstone_requires_exact_ack_before_tuple_reuse() {
         slow_permit,
         &stats,
     ) {
-        EndpointReservation::Initializing(lease) => lease,
+        Reservation::Initializing(lease) => lease,
         _ => panic!("staged payload must initialize"),
     };
     let generation = lease.generation();
-    assert!(
-        pool.contains(honk_datapath::ScopeId::HOST, client, dst, None),
-        "Initializing already owns Endpoint execution"
-    );
-    assert!(pool.retire_staged_identity(honk_datapath::ScopeId::HOST, client, dst, 77, generation));
+    assert!(pool.contains(HOST, client, dst, None));
+    assert!(pool.retire_staged_identity(HOST, client, dst, 77, generation));
     assert!(!lease.still_initializing());
-    assert!(
-        pool.contains(honk_datapath::ScopeId::HOST, client, dst, None),
-        "Retiring must not migrate to Core"
-    );
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+    assert!(pool.contains(HOST, client, dst, None));
+    let observed = offer(&pool, &stats, client, dst, b"too-early");
+    assert!(matches!(observed, Reservation::QueueClosed));
+    let ack = |id, generation| {
+        pool.complete_removal(
+            HOST,
             client,
             dst,
-            b"too-early",
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            &stats,
-        ),
-        EndpointReservation::QueueClosed
-    ));
-    assert!(!pool.complete_removal(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        UdpFlowOwner::new(78, None).unwrap(),
-        generation,
-        None,
-    ));
-    assert!(!pool.complete_removal(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        UdpFlowOwner::new(77, None).unwrap(),
-        generation + 1,
-        None,
-    ));
+            UdpFlowOwner::new(id, None).unwrap(),
+            generation,
+            None,
+        )
+    };
+    assert!(!ack(78, generation));
+    assert!(!ack(77, generation + 1));
     let removal = removed_rx.try_recv().unwrap();
     assert_eq!(removal.owner.token, 77);
     assert_eq!(removal.generation, generation);
-    assert!(pool.complete_removal(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        UdpFlowOwner::new(77, None).unwrap(),
-        generation,
-        None,
-    ));
-    assert!(!pool.contains(honk_datapath::ScopeId::HOST, client, dst, None));
+    assert!(ack(77, generation));
+    assert!(!pool.contains(HOST, client, dst, None));
 
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"replacement");
     assert_ne!(replacement.generation(), generation);
-    assert!(!pool.complete_removal(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        UdpFlowOwner::new(77, None).unwrap(),
-        generation,
-        None,
-    ));
+    assert!(!ack(77, generation));
     assert!(replacement.still_initializing());
     drop(replacement);
     let replacement_removal = removed_rx.try_recv().unwrap();
-    assert!(pool.complete_removal(
-        replacement_removal.scope,
-        replacement_removal.client,
-        replacement_removal.dst,
-        replacement_removal.owner,
-        replacement_removal.generation,
-        replacement_removal.packet_lineage,
-    ));
+    assert!(acknowledge(&pool, &replacement_removal));
 }
 
 #[test]
@@ -1469,19 +1428,8 @@ fn udp_kernel_incarnation_survives_ready_and_dirty_retirement() {
     let (tx, mut rx) = mpsc::channel(1);
     pool.set_remove_sink(tx);
     for (dst, incarnation, ready) in [(first_dst, 41, true), (second_dst, 42, false)] {
-        let mut lease = match pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"first",
-            None,
-            UdpFlowOwner::new(0, Some(incarnation)).unwrap(),
-            pool.initialization_epoch(),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            queue_now(),
-            &stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
+        let mut lease = match kernel(&pool, &stats, client, dst, b"first", Some(incarnation)) {
+            Reservation::Initializing(lease) => lease,
             _ => panic!("fresh ordinary incarnation must reserve"),
         };
         assert_eq!(lease.owner().incarnation(), Some(incarnation));
@@ -1489,15 +1437,14 @@ fn udp_kernel_incarnation_survives_ready_and_dirty_retirement() {
             let endpoint =
                 driver_test_endpoint(Arc::new(ScriptedPacketTransport::new(dst, [])), dst);
             assert!(lease.commit_ready(endpoint));
-            assert_eq!(
-                pool.endpoints
-                    .get(&lease.key)
-                    .unwrap()
-                    .owner()
-                    .incarnation(),
-                Some(incarnation)
-            );
-            pool.remove(honk_datapath::ScopeId::HOST, client, dst);
+            let actual = pool
+                .endpoints
+                .get(&lease.key)
+                .unwrap()
+                .owner()
+                .incarnation();
+            assert_eq!(actual, Some(incarnation));
+            pool.remove(HOST, client, dst);
         }
         drop(lease);
     }
@@ -1505,7 +1452,7 @@ fn udp_kernel_incarnation_survives_ready_and_dirty_retirement() {
     assert_eq!(first.owner.incarnation(), Some(41));
     assert_eq!(first.owner.token, 0);
     assert!(!pool.complete_removal(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         first_dst,
         UdpFlowOwner::new(0, Some(42)).unwrap(),
@@ -1530,34 +1477,10 @@ fn stateless_udp_retirement_has_no_kernel_flow_identity() {
         let dst = make_addr("8.8.8.8", dst_port);
         let (tx, mut rx) = mpsc::channel(1);
         pool.set_remove_sink(tx);
-        assert!(matches!(
-            pool.reserve_or_enqueue_at(
-                honk_datapath::ScopeId::HOST,
-                client,
-                dst,
-                b"malformed DNS",
-                None,
-                UdpFlowOwner::new(0, Some(41)).unwrap(),
-                pool.initialization_epoch(),
-                Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-                queue_now(),
-                &stats,
-            ),
-            EndpointReservation::IdentityMismatch
-        ));
-        let lease = match pool.reserve_or_enqueue_at(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"malformed DNS",
-            None,
-            UdpFlowOwner::new(0, None).unwrap(),
-            pool.initialization_epoch(),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            queue_now(),
-            &stats,
-        ) {
-            EndpointReservation::Initializing(lease) => lease,
+        let observed = kernel(&pool, &stats, client, dst, b"malformed DNS", Some(41));
+        assert!(matches!(observed, Reservation::IdentityMismatch));
+        let lease = match kernel(&pool, &stats, client, dst, b"malformed DNS", None) {
+            Reservation::Initializing(lease) => lease,
             _ => panic!("stateless UDP must reserve without conn-state authority"),
         };
         assert_eq!(lease.owner().incarnation(), None);
@@ -1577,9 +1500,9 @@ fn source53_staged_udp_keeps_token_and_incarnation_proof() {
     let dst = make_addr("8.8.8.8", 443);
     let (tx, mut rx) = mpsc::channel(1);
     pool.set_remove_sink(tx);
-    let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let permit = single_permit;
     let lease = match pool.reserve_owned_or_enqueue_at(
-        honk_datapath::ScopeId::HOST,
+        HOST,
         client,
         dst,
         Bytes::from_static(b"first"),
@@ -1589,13 +1512,13 @@ fn source53_staged_udp_keeps_token_and_incarnation_proof() {
         std::time::Instant::now(),
         &stats,
     ) {
-        EndpointReservation::Initializing(lease) => lease,
+        Reservation::Initializing(lease) => lease,
         _ => panic!("staged source53 must retain its proven ownership"),
     };
     for (token, incarnation) in [(48, Some(41)), (47, Some(42)), (47, None)] {
         assert!(matches!(
             pool.reserve_owned_or_enqueue_at(
-                honk_datapath::ScopeId::HOST,
+                HOST,
                 client,
                 dst,
                 Bytes::from_static(b"foreign"),
@@ -1605,7 +1528,7 @@ fn source53_staged_udp_keeps_token_and_incarnation_proof() {
                 std::time::Instant::now(),
                 &stats,
             ),
-            EndpointReservation::IdentityMismatch
+            Reservation::IdentityMismatch
         ));
     }
     drop(lease);
@@ -1624,17 +1547,8 @@ fn udp_kernel_handoff_preserves_terminal_identity_until_ack() {
     let dst = make_addr("8.8.8.8", 443);
     let (removed_tx, mut removed_rx) = mpsc::channel(1);
     pool.set_remove_sink(removed_tx);
-    let mut lease = match pool.reserve_owned_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        Bytes::from_static(b"held"),
-        91,
-        None,
-        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
+    let mut lease = match staged(&pool, &stats, client, dst, b"held", 91, None) {
+        Reservation::Initializing(lease) => lease,
         _ => panic!("staged payload must initialize"),
     };
     let generation = lease.generation();
@@ -1643,19 +1557,8 @@ fn udp_kernel_handoff_preserves_terminal_identity_until_ack() {
     assert_eq!(removal.reason, RemovalReason::KernelHandoff);
     assert_eq!(removal.owner.token, 91);
     assert_eq!(removal.generation, generation);
-    assert!(matches!(
-        pool.reserve_owned_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            Bytes::from_static(b"late"),
-            91,
-            Some(generation),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            &stats,
-        ),
-        EndpointReservation::QueueClosed
-    ));
+    let observed = staged(&pool, &stats, client, dst, b"late", 91, Some(generation));
+    assert!(matches!(observed, Reservation::QueueClosed));
     assert!(pool.complete_removal(
         removal.scope,
         client,
@@ -1674,35 +1577,19 @@ async fn udp_exact_retirement_cancels_matching_initializer() {
     let dst = make_addr("8.8.8.8", 443);
     let (removed_tx, mut removed_rx) = mpsc::channel(1);
     pool.set_remove_sink(removed_tx);
-    let lease = match pool.reserve_owned_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        Bytes::from_static(b"held"),
-        97,
-        None,
-        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
+    let lease = match staged(&pool, &stats, client, dst, b"held", 97, None) {
+        Reservation::Initializing(lease) => lease,
         _ => panic!("staged payload must initialize"),
     };
     let generation = lease.generation();
     let cancellation = lease.wait_cancellation();
 
-    assert!(pool.retire_staged_identity(honk_datapath::ScopeId::HOST, client, dst, 97, generation));
-    tokio::time::timeout(Duration::from_millis(100), cancellation)
+    assert!(pool.retire_staged_identity(HOST, client, dst, 97, generation));
+    timeout(Duration::from_millis(100), cancellation)
         .await
         .expect("exact retirement must wake the initializer");
     let removal = removed_rx.try_recv().unwrap();
-    assert!(pool.complete_removal(
-        removal.scope,
-        removal.client,
-        removal.dst,
-        removal.owner,
-        removal.generation,
-        removal.packet_lineage,
-    ));
+    assert!(acknowledge(&pool, &removal));
     drop(lease);
 }
 
@@ -1713,17 +1600,8 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 443);
     let relay = make_addr("192.168.1.1", 1080);
-    let mut lease = match pool.reserve_owned_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        Bytes::from_static(b"first"),
-        101,
-        None,
-        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        &stats,
-    ) {
-        EndpointReservation::Initializing(lease) => lease,
+    let mut lease = match staged(&pool, &stats, client, dst, b"first", 101, None) {
+        Reservation::Initializing(lease) => lease,
         _ => panic!("staged payload must initialize"),
     };
     let generation = lease.generation();
@@ -1731,7 +1609,7 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
     let initializing_payload = Bytes::from(vec![0x44; 19]);
     let initializing_ptr = initializing_payload.as_ptr();
     assert!(matches!(
-        pool.enqueue_owned_by_token(honk_datapath::ScopeId::HOST, client, dst, initializing_payload, 101, &stats),
+        pool.enqueue_owned_by_token(HOST, client, dst, initializing_payload, 101, &stats),
         Ok(found) if found == generation
     ));
     let queued = receiver.try_recv().unwrap();
@@ -1743,26 +1621,25 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
     let payload = Bytes::from(vec![0x55; 23]);
     let payload_ptr = payload.as_ptr();
     assert!(matches!(
-        pool.enqueue_owned_by_token(honk_datapath::ScopeId::HOST, client, dst, payload, 101, &stats),
+        pool.enqueue_owned_by_token(HOST, client, dst, payload, 101, &stats),
         Ok(found) if found == generation
     ));
     let queued = receiver.try_recv().unwrap();
     assert_eq!(queued.data.as_ptr(), payload_ptr);
     drop(queued);
     assert!(matches!(
-        pool.reserve_owned_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+        staged(
+            &pool,
+            &stats,
             client,
             dst,
-            Bytes::from_static(b"stale"),
+            b"stale",
             101,
-            Some(generation + 1),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            &stats,
+            Some(generation + 1)
         ),
-        EndpointReservation::IdentityMismatch
+        Reservation::IdentityMismatch
     ));
-    pool.remove(honk_datapath::ScopeId::HOST, client, dst);
+    pool.remove(HOST, client, dst);
 }
 
 #[cfg(target_os = "linux")]
@@ -1798,13 +1675,13 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
     let stats = StatsManager::new();
     let client = make_addr("192.0.2.10", 41000);
     let dst = make_addr("198.51.100.1", 443);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let mut queue = lease.take_queue_receiver().unwrap();
     let transport = Arc::new(ScriptedPacketTransport::new(dst, []));
     assert!(lease.commit_ready(driver_test_endpoint(transport, dst)));
     drop(lease);
     let send = |data| {
-        pool.bound_packet(ScopeId::HOST, client, dst, None).enqueue(
+        pool.bound_packet(HOST, client, dst, None).enqueue(
             data,
             None,
             queue_now(),
@@ -1815,9 +1692,10 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
     };
     let other = honk_quota::MemoryBudget::new(budget.limit());
     let foreign = FundedDatagram::copy_from(b"wrong root", &other).unwrap();
+    let observed = send(DatagramPayload::Funded(foreign));
     assert!(matches!(
-        send(DatagramPayload::Funded(foreign)),
-        Ok((EndpointReservation::CapacityRejected, true))
+        observed,
+        Ok((Reservation::CapacityRejected, true))
     ));
     assert!(queue.is_empty());
     assert_eq!(other.used(), 0);
@@ -1825,17 +1703,13 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
     let funded = FundedDatagram::copy_from(b"paid", &budget).unwrap();
     let original = funded.as_ptr();
     let tight = budget.reserve(budget.limit() - budget.used()).unwrap();
-    assert!(matches!(
-        send(DatagramPayload::Funded(funded)),
-        Ok((EndpointReservation::Enqueued, true))
-    ));
+    let observed = send(DatagramPayload::Funded(funded));
+    assert!(matches!(observed, Ok((Reservation::Enqueued, true))));
     let paid = queue.try_recv().unwrap();
     assert_eq!(paid.payload().as_ptr(), original);
     drop((paid, tight));
-    assert!(matches!(
-        send(DatagramPayload::Borrowed(b"copied")),
-        Ok((EndpointReservation::Enqueued, true))
-    ));
+    let observed = send(DatagramPayload::Borrowed(b"copied"));
+    assert!(matches!(observed, Ok((Reservation::Enqueued, true))));
     let ready = queue.try_recv().unwrap();
     let retained = ready.data.clone();
     assert_eq!(FundedDatagram::clone_count(), before);
@@ -1853,33 +1727,33 @@ fn occupied_queue_moves_funded_payload_through_retry() {
     let budget = honk_quota::MemoryBudget::new(4096);
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let owner = lease.owner();
     let mut queue = lease.take_queue_receiver().unwrap();
     let send = |bytes: &[u8]| {
         pool.reserve_payload_or_enqueue_at(
-            ScopeId::HOST,
+            HOST,
             client,
             dst,
             DatagramPayload::Funded(FundedDatagram::copy_from(bytes, &budget).unwrap()),
             None,
             owner,
             pool.initialization_epoch(),
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            single_permit(),
             queue_now(),
             &stats,
             None,
         )
     };
     let before = FundedDatagram::clone_count();
-    assert!(matches!(send(b"queued"), EndpointReservation::Enqueued));
+    assert!(matches!(send(b"queued"), Reservation::Enqueued));
     assert_eq!(&queue.try_recv().unwrap().data[..], b"queued");
     let transport = Arc::new(ScriptedPacketTransport::new(dst, []));
     assert!(lease.commit_ready(driver_test_endpoint(transport, dst)));
-    assert!(matches!(send(b"ready"), EndpointReservation::Enqueued));
+    assert!(matches!(send(b"ready"), Reservation::Enqueued));
     assert_eq!(&queue.try_recv().unwrap().data[..], b"ready");
     drop(queue);
-    let EndpointReservation::Initializing(mut replacement) = send(b"retry") else {
+    let Reservation::Initializing(mut replacement) = send(b"retry") else {
         panic!("closed queue must be replaced")
     };
     assert_ne!(replacement.generation(), lease.generation());
@@ -1893,7 +1767,7 @@ fn reserved_channel_slots_preserve_payload_rejection_priority() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let sender = match pool.endpoints.get(&lease.key).unwrap().value() {
         EndpointEntry::Initializing(entry) => entry.queue_tx.clone(),
         _ => unreachable!(),
@@ -1903,19 +1777,10 @@ fn reserved_channel_slots_preserve_payload_rejection_priority() {
         .global_payload_bytes
         .try_acquire_many(pool.global_payload_bytes.available_permits() as u32)
         .unwrap();
-    let enqueue = || {
-        pool.reserve_or_enqueue(
-            ScopeId::HOST,
-            client,
-            dst,
-            b"x",
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            &stats,
-        )
-    };
-    assert!(matches!(enqueue(), EndpointReservation::QueueFull));
+    let enqueue = || offer(&pool, &stats, client, dst, b"x");
+    assert!(matches!(enqueue(), Reservation::QueueFull));
     drop(payload);
-    assert!(matches!(enqueue(), EndpointReservation::QueueFull));
+    assert!(matches!(enqueue(), Reservation::QueueFull));
     let snapshot = stats.udp_snapshot();
     assert_eq!(
         (snapshot.global_payload_full, snapshot.flow_queue_full),
@@ -1929,33 +1794,13 @@ fn udp_fast_path_queue_has_exact_flow_bound_and_drops_newest() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     for _ in 0..FLOW_QUEUE_CAPACITY - 1 {
-        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert!(matches!(
-            pool.reserve_or_enqueue(
-                honk_datapath::ScopeId::HOST,
-                client,
-                dst,
-                b"follower",
-                permit,
-                &stats
-            ),
-            EndpointReservation::Enqueued
-        ));
+        let observed = offer(&pool, &stats, client, dst, b"follower");
+        assert!(matches!(observed, Reservation::Enqueued));
     }
-    let overflow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"newest",
-            overflow_permit,
-            &stats
-        ),
-        EndpointReservation::QueueFull
-    ));
+    let observed = offer(&pool, &stats, client, dst, b"newest");
+    assert!(matches!(observed, Reservation::QueueFull));
     let snapshot = stats.udp_snapshot();
     assert_eq!(snapshot.queue_accepted, (FLOW_QUEUE_CAPACITY - 1) as u64);
     assert_eq!(snapshot.flow_queue_full, 1);
@@ -1969,19 +1814,9 @@ fn udp_fast_path_queue_has_exact_global_payload_bound() {
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let payload = vec![0x42; GLOBAL_PAYLOAD_CAPACITY];
-    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, &payload);
-    let follower_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"x",
-            follower_permit,
-            &stats
-        ),
-        EndpointReservation::QueueFull
-    ));
+    let lease = reserve_lease(&pool, &stats, HOST, client, dst, &payload);
+    let observed = offer(&pool, &stats, client, dst, b"x");
+    assert!(matches!(observed, Reservation::QueueFull));
     assert_eq!(stats.udp_snapshot().global_payload_full, 1);
     drop(lease);
 }
@@ -1992,23 +1827,17 @@ fn udp_fast_path_queue_closed_entry_retires_and_allows_recreation() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     drop(lease.take_queue_receiver().unwrap());
 
     // Initializing is a fast-path miss; closed-queue retirement happens on
     // the slow reserve_or_enqueue path, which then creates a replacement.
     assert!(
-        pool.fast_path_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"after-close",
-            &stats
-        )
-        .is_none(),
+        pool.fast_path_enqueue(HOST, client, dst, b"after-close", &stats)
+            .is_none(),
         "Initializing (even closed) is never a direct fast-path hit"
     );
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"replacement");
     // The closed Initializing generation was retired; only the replacement remains.
     // The old lease identity cannot retire the newer generation.
     drop(lease);
@@ -2020,27 +1849,23 @@ fn udp_fast_path_queue_closed_entry_retires_and_allows_recreation() {
 
 #[tokio::test]
 async fn udp_init_started_before_cancellation_cannot_publish_after_fence() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let hook = Arc::new(ReservationGateHook {
         entered: Arc::new(std::sync::Barrier::new(2)),
         resume: Arc::new(std::sync::Barrier::new(2)),
     });
-    pool.set_reservation_gate_hook(Some(Arc::clone(&hook)));
+    pool.set_reservation_gate_hook(Some(hook.clone()));
 
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
-    let reserving_pool = Arc::clone(&pool);
-    let reserving_stats = Arc::clone(&stats);
+    let reserving_pool = pool.clone();
+    let reserving_stats = stats.clone();
     let reserver = std::thread::spawn(move || {
-        let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         let result = reserving_pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             b"first",
-            slow_permit,
+            single_permit(),
             &reserving_stats,
         );
         result_tx.send(result).unwrap();
@@ -2048,7 +1873,7 @@ async fn udp_init_started_before_cancellation_cannot_publish_after_fence() {
 
     hook.entered.wait();
     let mut cancellation_sent = pool.cancel_epoch.subscribe();
-    let cancelling_pool = Arc::clone(&pool);
+    let cancelling_pool = pool.clone();
     let cancelling =
         tokio::spawn(async move { cancelling_pool.cancel_initializers_and_wait().await });
     cancellation_sent
@@ -2060,7 +1885,7 @@ async fn udp_init_started_before_cancellation_cannot_publish_after_fence() {
     let result = tokio::task::spawn_blocking(move || result_rx.recv().unwrap())
         .await
         .unwrap();
-    assert!(matches!(result, EndpointReservation::QueueClosed));
+    assert!(matches!(result, Reservation::QueueClosed));
     assert!(cancelling.await.unwrap());
     reserver.join().unwrap();
     pool.set_reservation_gate_hook(None);
@@ -2069,24 +1894,21 @@ async fn udp_init_started_before_cancellation_cannot_publish_after_fence() {
 
 #[tokio::test]
 async fn udp_init_lease_registers_cancellation_before_publishing() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let hook = Arc::new(ReservationPublicationHook {
         published: Arc::new(std::sync::Barrier::new(2)),
         resume: Arc::new(std::sync::Barrier::new(2)),
     });
-    pool.set_reservation_publication_hook(Some(Arc::clone(&hook)));
+    pool.set_reservation_publication_hook(Some(hook.clone()));
 
     let (lease_tx, lease_rx) = std::sync::mpsc::sync_channel(1);
-    let reserving_pool = Arc::clone(&pool);
-    let reserving_stats = Arc::clone(&stats);
+    let reserving_pool = pool.clone();
+    let reserving_stats = stats.clone();
     let reserver = std::thread::spawn(move || {
         let lease = reserve_lease(
             &reserving_pool,
             &reserving_stats,
-            ScopeId::HOST,
+            HOST,
             client,
             dst,
             b"first",
@@ -2096,7 +1918,7 @@ async fn udp_init_lease_registers_cancellation_before_publishing() {
 
     hook.published.wait();
     let mut cancellation_sent = pool.cancel_epoch.subscribe();
-    let cancelling_pool = Arc::clone(&pool);
+    let cancelling_pool = pool.clone();
     let cancelling =
         tokio::spawn(async move { cancelling_pool.cancel_initializers_and_wait().await });
     cancellation_sent
@@ -2116,14 +1938,8 @@ async fn udp_init_lease_registers_cancellation_before_publishing() {
     reserver.join().unwrap();
     pool.set_reservation_publication_hook(None);
 
-    assert_eq!(
-        active_at_publication, 1,
-        "a published initializer must already keep cancellation waiters active"
-    );
-    assert!(
-        cancellation_was_observed,
-        "the lease must observe cancellation sent while publication was paused"
-    );
+    assert_eq!(active_at_publication, 1);
+    assert!(cancellation_was_observed);
     assert!(pool.is_empty());
 }
 
@@ -2133,12 +1949,12 @@ async fn udp_init_lease_reload_cancellation_drops_slot_before_returning() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let mut cancellation = lease.cancellation();
-    let cancelling_pool = Arc::clone(&pool);
+    let cancelling_pool = pool.clone();
     let cancelled =
         tokio::spawn(async move { cancelling_pool.cancel_initializers_and_wait().await });
-    tokio::time::timeout(Duration::from_secs(1), cancellation.changed())
+    timeout(SECS(1), cancellation.changed())
         .await
         .expect("reload cancellation was not broadcast")
         .expect("reload cancellation sender closed");
@@ -2146,32 +1962,19 @@ async fn udp_init_lease_reload_cancellation_drops_slot_before_returning() {
     assert!(cancelled.await.unwrap());
     assert!(pool.is_empty());
 
-    let next_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"next",
-            next_permit,
-            &stats
-        ),
-        EndpointReservation::Initializing(_)
-    ));
+    let observed = offer(&pool, &stats, client, dst, b"next");
+    assert!(matches!(observed, Reservation::Initializing(_)));
 }
 
 #[tokio::test]
 async fn udp_init_lease_cancellation_before_commit_fences_ready_publication() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let (pool, stats, client, dst) = host_flow();
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let mut cancellation = lease.cancellation();
-    let cancelling_pool = Arc::clone(&pool);
+    let cancelling_pool = pool.clone();
     let cancelling =
         tokio::spawn(async move { cancelling_pool.cancel_initializers_and_wait().await });
-    tokio::time::timeout(Duration::from_secs(1), cancellation.changed())
+    timeout(SECS(1), cancellation.changed())
         .await
         .expect("test barrier must observe cancellation")
         .expect("cancellation sender must remain live");
@@ -2183,10 +1986,7 @@ async fn udp_init_lease_cancellation_before_commit_fences_ready_publication() {
         relay,
         TEST_NODE_ID,
     ));
-    assert!(
-        !lease.commit_ready(endpoint),
-        "cancellation that linearizes first must fence the old commit"
-    );
+    assert!(!lease.commit_ready(endpoint));
     drop(lease);
     assert!(cancelling.await.unwrap());
     assert!(pool.is_empty());
@@ -2198,7 +1998,7 @@ async fn udp_init_lease_commit_before_cancellation_keeps_ready_endpoint() {
     let stats = StatsManager::new();
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let relay = make_addr("192.168.1.1", 1080);
     let endpoint = Arc::new(UdpEndpoint::new(
         Arc::new(ScriptedPacketTransport::new(relay, []))
@@ -2206,39 +2006,26 @@ async fn udp_init_lease_commit_before_cancellation_keeps_ready_endpoint() {
         relay,
         TEST_NODE_ID,
     ));
-    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    assert!(lease.commit_ready(endpoint.clone()));
     drop(lease);
 
     assert!(pool.cancel_initializers_and_wait().await);
-    assert!(
-        Arc::ptr_eq(
-            &pool.get(honk_datapath::ScopeId::HOST, client, dst).unwrap(),
-            &endpoint
-        ),
-        "an ordinary reload only cancels Initializing work"
-    );
-    pool.remove(honk_datapath::ScopeId::HOST, client, dst);
+    assert!(Arc::ptr_eq(
+        &pool.get(HOST, client, dst).unwrap(),
+        &endpoint
+    ));
+    pool.remove(HOST, client, dst);
 }
 
 #[tokio::test]
 async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
 
     let (reserved_tx, reserved_rx) = oneshot::channel();
-    let abort_pool = Arc::clone(&pool);
-    let abort_stats = Arc::clone(&stats);
+    let abort_pool = pool.clone();
+    let abort_stats = stats.clone();
     let aborted = tokio::spawn(async move {
-        let lease = reserve_lease(
-            &abort_pool,
-            &abort_stats,
-            ScopeId::HOST,
-            client,
-            dst,
-            b"abort",
-        );
+        let lease = reserve_lease(&abort_pool, &abort_stats, HOST, client, dst, b"abort");
         let _lease = lease;
         reserved_tx.send(()).unwrap();
         std::future::pending::<()>().await;
@@ -2248,32 +2035,17 @@ async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
     assert!(aborted.await.unwrap_err().is_cancelled());
     assert!(pool.is_empty(), "aborted initializer must drop its lease");
 
-    let panic_pool = Arc::clone(&pool);
-    let panic_stats = Arc::clone(&stats);
+    let panic_pool = pool.clone();
+    let panic_stats = stats.clone();
     let panicked = tokio::spawn(async move {
-        let _lease = reserve_lease(
-            &panic_pool,
-            &panic_stats,
-            ScopeId::HOST,
-            client,
-            dst,
-            b"panic",
-        );
+        let _lease = reserve_lease(&panic_pool, &panic_stats, HOST, client, dst, b"panic");
         panic!("intentional initializer panic");
     });
     assert!(panicked.await.unwrap_err().is_panic());
     assert!(pool.is_empty(), "panicked initializer must drop its lease");
 
-    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let next = pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"next",
-        slow_permit,
-        &stats,
-    );
-    assert!(matches!(next, EndpointReservation::Initializing(_)));
+    let next = offer(&pool, &stats, client, dst, b"next");
+    assert!(matches!(next, Reservation::Initializing(_)));
 }
 
 #[tokio::test]
@@ -2281,71 +2053,44 @@ async fn udp_ready_endpoint_survives_ordinary_reload_cancellation() {
     // Real driver: ready → commit → first/ack, leave receive pending,
     // production reload cancellation, then prove the mapping still
     // accepts and delivers traffic before deterministic cleanup.
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
     let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
         relay,
         [DriverSendAction::Ok, DriverSendAction::Ok],
         [DriverReceiveAction::Pending],
     ));
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let endpoint = Arc::new(UdpEndpoint::new(
         transport.clone() as Arc<dyn honk_outbound::proxy::PacketTransport>,
         relay,
         TEST_NODE_ID,
     ));
-    let queue_rx = lease.take_queue_receiver().unwrap();
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
-        ReplySocket::loopback(ScopeId::HOST).await,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        Arc::clone(&stats),
-        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(Arc::clone(&endpoint)));
-    driver.start(lease.take_first().unwrap()).unwrap();
+    let mut driver = start_host(
+        (&pool, &stats),
+        &mut lease,
+        endpoint.clone(),
+        Arc::new(AliveDialerSet::new()),
+        "test-node",
+    )
+    .await;
     driver.wait_first_ack().await.unwrap();
     drop(lease);
 
     assert!(pool.cancel_initializers_and_wait().await);
-    assert!(
-        Arc::ptr_eq(
-            &pool.get(honk_datapath::ScopeId::HOST, client, dst).unwrap(),
-            &endpoint
-        ),
-        "ordinary reload cancels Initializing work only"
-    );
+    assert!(Arc::ptr_eq(
+        &pool.get(HOST, client, dst).unwrap(),
+        &endpoint
+    ));
 
     // Post-reload: steady packet must still enqueue and reach transport.
-    let follower_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    assert!(matches!(
-        pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"after-reload",
-            follower_permit,
-            &stats
-        ),
-        EndpointReservation::Enqueued
-    ));
+    let observed = offer(&pool, &stats, client, dst, b"after-reload");
+    assert!(matches!(observed, Reservation::Enqueued));
     transport.wait_for_send_count(2).await;
-    assert_eq!(
-        transport.sent_packets(),
-        vec![b"first".to_vec(), b"after-reload".to_vec()]
-    );
+    let observed = transport.sent_packets();
+    assert_eq!(observed, vec![b"first".to_vec(), b"after-reload".to_vec()]);
 
-    pool.remove(honk_datapath::ScopeId::HOST, client, dst);
+    pool.remove(HOST, client, dst);
     tokio::task::yield_now().await;
     assert!(pool.is_empty());
 }
@@ -2354,14 +2099,14 @@ async fn udp_ready_endpoint_survives_ordinary_reload_cancellation() {
 async fn local_reply_failures_do_not_become_upstream_failures() {
     for client in ["[::1]:12345", "127.0.0.1:0"] {
         let client: SocketAddr = client.parse().unwrap();
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = loopback_udp().await;
         let relay = peer.local_addr().unwrap();
         let echo = tokio::spawn(async move {
             let mut packet = [0; 8];
             let (len, source) = peer.recv_from(&mut packet).await.unwrap();
             peer.send_to(&packet[..len], source).await.unwrap();
         });
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let socket = Arc::new(loopback_udp().await);
         let endpoint = Arc::new(UdpEndpoint::new(
             transport(socket, relay),
             relay,
@@ -2369,25 +2114,24 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
         ));
         let pool = Arc::new(UdpEndpointPool::new());
         let stats = Arc::new(StatsManager::new());
-        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, relay, b"request");
-        let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+        let mut lease = reserve_lease(&pool, &stats, HOST, client, relay, b"request");
+        let alive = Arc::new(AliveDialerSet::new());
         let (first_ack, ack) = oneshot::channel();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
+        let result = timeout(
+            SECS(2),
             super::run_endpoint_driver(
                 UdpDriverContext {
                     bare_idle: None,
-                    endpoint: Arc::clone(&endpoint),
+                    endpoint: endpoint.clone(),
                     queue_rx: lease.take_queue_receiver().unwrap(),
-                    reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
+                    reply_socket: ReplySocket::loopback(HOST).await,
                     pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
                     client_addr: client,
                     client_dst: relay,
-                    alive_set: Arc::clone(&alive),
-                    stats: Arc::clone(&stats),
-                    outbound_tracker: stats
-                        .outbound_tracker("test-node", crate::stats::OutboundKind::Node),
-                    health_family: honk_outbound::alive::IpVersion::V4,
+                    alive_set: alive.clone(),
+                    stats: stats.clone(),
+                    outbound_tracker: stats.outbound_tracker("test-node", OutboundKind::Node),
+                    health_family: IpVersion::V4,
                 },
                 UdpDriverStart {
                     first: lease.take_first().unwrap(),
@@ -2401,17 +2145,15 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
         ack.await.unwrap().unwrap();
         echo.await.unwrap();
         assert_eq!(result.outcome, ScoreOutcome::Cancelled);
-        assert_eq!(
-            result.result.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        let kind = result.result.unwrap_err().kind();
+        assert_eq!(kind, io::ErrorKind::InvalidInput);
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 7);
         assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
-        assert!(!alive.store().has_probe_sample(
-            TEST_NODE_ID,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
-        ));
+        assert!(
+            !alive
+                .store()
+                .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,)
+        );
     }
 }
 
@@ -2427,7 +2169,7 @@ async fn udp_endpoint_reply_sources_follow_target_policy() {
         .unwrap();
         let source_b = source_socket_b.local_addr().unwrap();
         let factory = Arc::new(InjectedReplySocketFactory::new(
-            ScopeId::HOST,
+            HOST,
             [source_socket_a, source_socket_b],
         ));
         let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
@@ -2435,7 +2177,7 @@ async fn udp_endpoint_reply_sources_follow_target_policy() {
             factory.clone(),
         ));
         let stats = Arc::new(StatsManager::new());
-        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_socket = loopback_udp().await;
         if target_is_domain {
             client_socket.connect(source_a).await.unwrap();
         }
@@ -2476,47 +2218,39 @@ async fn udp_endpoint_reply_sources_follow_target_policy() {
                 source_a,
                 true,
                 TEST_NODE_ID,
-                honk_outbound::alive::IpVersion::V4,
+                IpVersion::V4,
                 None,
             ))
         } else {
             driver_test_endpoint(transport, source_a)
         };
         endpoint.record_pending_reply_peer(source_a);
-        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, source_a, b"request");
-        let queue_rx = lease.take_queue_receiver().unwrap();
+        let mut lease = reserve_lease(&pool, &stats, HOST, client, source_a, b"request");
         let reply_socket = Arc::new(
             pool.create_reply_socket(lease.scope(), source_a, None)
                 .unwrap(),
         );
-        let mut driver = pool.spawn_driver(
-            honk_datapath::ScopeId::HOST,
-            client,
-            source_a,
-            lease.generation(),
-            lease.decision_token(),
-            Arc::clone(&endpoint),
-            queue_rx,
+        let mut driver = start_driver(
+            &pool,
+            &mut lease,
+            endpoint,
             reply_socket,
-            Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-            Arc::clone(&stats),
-            stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
-        );
-        driver.wait_ready().await.unwrap();
-        assert!(lease.commit_ready(endpoint));
-        driver.start(lease.take_first().unwrap()).unwrap();
+            Arc::new(AliveDialerSet::new()),
+            &stats,
+            "test-node",
+        )
+        .await;
         drop(lease);
         driver.wait_first_ack().await.unwrap();
 
         let mut buf = [0u8; 32];
         for &(expected_payload, _, expected_source) in replies {
-            let (n, source) =
-                tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!("UDP reply timed out (domain target: {target_is_domain})")
-                    })
-                    .unwrap();
+            let (n, source) = timeout(SECS(1), client_socket.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("UDP reply timed out (domain target: {target_is_domain})")
+                })
+                .unwrap();
             assert_eq!(&buf[..n], expected_payload);
             assert_eq!(source, expected_source);
         }
@@ -2542,7 +2276,7 @@ async fn udp_endpoint_serves_more_foreign_peers_than_it_caches_sockets_for() {
         .map(|socket| socket.local_addr().unwrap())
         .collect();
     let factory = Arc::new(InjectedReplySocketFactory::new(
-        ScopeId::HOST,
+        HOST,
         std::iter::once(primary_socket).chain(foreign_sockets),
     ));
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
@@ -2550,7 +2284,7 @@ async fn udp_endpoint_serves_more_foreign_peers_than_it_caches_sockets_for() {
         factory.clone(),
     ));
     let stats = Arc::new(StatsManager::new());
-    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_socket = loopback_udp().await;
     let client = client_socket.local_addr().unwrap();
     let replies: Vec<_> = foreign
         .iter()
@@ -2562,11 +2296,10 @@ async fn udp_endpoint_serves_more_foreign_peers_than_it_caches_sockets_for() {
 
     let mut buf = [0u8; 32];
     for (expected, expected_source) in &replies {
-        let (n, source) =
-            tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
-                .await
-                .unwrap_or_else(|_| panic!("reply from {expected_source} timed out"))
-                .unwrap();
+        let (n, source) = timeout(SECS(1), client_socket.recv_from(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("reply from {expected_source} timed out"))
+            .unwrap();
         assert_eq!((&buf[..n], source), (expected.as_slice(), *expected_source));
     }
     let mut created = vec![primary];
@@ -2600,28 +2333,21 @@ async fn start_ordinary_flow(
     );
     let endpoint = driver_test_endpoint(transport, primary);
     endpoint.record_pending_reply_peer(primary);
-    let mut lease = reserve_lease(pool, stats, ScopeId::HOST, client, primary, b"request");
-    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut lease = reserve_lease(pool, stats, HOST, client, primary, b"request");
     let reply_socket = Arc::new(
         pool.create_reply_socket(lease.scope(), primary, None)
             .unwrap(),
     );
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        primary,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
+    let mut driver = start_driver(
+        pool,
+        &mut lease,
+        endpoint,
         reply_socket,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        Arc::clone(stats),
-        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(endpoint));
-    driver.start(lease.take_first().unwrap()).unwrap();
+        Arc::new(AliveDialerSet::new()),
+        stats,
+        "test-node",
+    )
+    .await;
     drop(lease);
     driver.wait_first_ack().await.unwrap();
     driver
@@ -2640,7 +2366,7 @@ async fn udp_endpoints_share_one_reply_socket_per_foreign_peer() {
     let foreign_socket = std::net::UdpSocket::bind("127.0.0.4:0").unwrap();
     let foreign = foreign_socket.local_addr().unwrap();
     let factory = Arc::new(InjectedReplySocketFactory::new(
-        ScopeId::HOST,
+        HOST,
         primary_sockets.into_iter().chain([foreign_socket]),
     ));
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
@@ -2648,7 +2374,7 @@ async fn udp_endpoints_share_one_reply_socket_per_foreign_peer() {
         factory.clone(),
     ));
     let stats = Arc::new(StatsManager::new());
-    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_socket = loopback_udp().await;
     let client = client_socket.local_addr().unwrap();
     let replies = [(b"foreign".to_vec(), foreign)];
     // Both endpoints receive from the same peer; the injected factory can only
@@ -2659,11 +2385,10 @@ async fn udp_endpoints_share_one_reply_socket_per_foreign_peer() {
     }
     let mut buf = [0u8; 32];
     for _ in &drivers {
-        let (n, source) =
-            tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
-                .await
-                .expect("foreign reply timed out")
-                .unwrap();
+        let (n, source) = timeout(SECS(1), client_socket.recv_from(&mut buf))
+            .await
+            .expect("foreign reply timed out")
+            .unwrap();
         assert_eq!((&buf[..n], source), (b"foreign".as_slice(), foreign));
     }
     let mut expected = primaries;
@@ -2682,7 +2407,7 @@ struct WorkerRun {
     transport: Arc<ScriptedPacketTransport>,
     endpoint: Arc<UdpEndpoint>,
     stats: Arc<StatsManager>,
-    alive: Arc<honk_outbound::alive::AliveDialerSet>,
+    alive: Arc<AliveDialerSet>,
     ack: oneshot::Receiver<io::Result<()>>,
     worker: tokio::task::JoinHandle<io::Result<()>>,
 }
@@ -2704,7 +2429,7 @@ async fn scripted_worker_with_size_policy(
 ) -> WorkerRun {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
-    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let alive = Arc::new(AliveDialerSet::new());
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let relay = make_addr("192.168.1.1", 1080);
@@ -2753,8 +2478,9 @@ async fn udp_endpoint_worker_sends_first_then_fifo_followers() {
 
     first_ack_rx.await.unwrap().unwrap();
     transport.wait_for_send_count(3).await;
+    let observed = transport.sent_packets();
     assert_eq!(
-        transport.sent_packets(),
+        observed,
         vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
     );
     assert_eq!(transport.confirmed_send_count(), 1);
@@ -2771,7 +2497,7 @@ async fn udp_endpoint_worker_rejects_stale_first_packet() {
         ack: first_ack_rx,
         worker,
         ..
-    } = scripted_worker([], &[], Duration::from_secs(6)).await;
+    } = scripted_worker([], &[], SECS(6)).await;
 
     assert!(first_ack_rx.await.unwrap().is_err());
     assert!(transport.sent_packets().is_empty());
@@ -2792,15 +2518,11 @@ async fn udp_endpoint_worker_treats_stream_send_timeout_as_connection_dead() {
     } = scripted_worker([DriverSendAction::Pending], &[], Duration::ZERO).await;
 
     tokio::task::yield_now().await;
-    tokio::time::advance(TRANSPORT_SEND_TIMEOUT).await;
-    assert_eq!(
-        first_ack_rx.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
-    assert_eq!(
-        worker.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
+    advance(TRANSPORT_SEND_TIMEOUT).await;
+    let actual = first_ack_rx.await.unwrap().unwrap_err().kind();
+    assert_eq!(actual, io::ErrorKind::TimedOut);
+    let kind = worker.await.unwrap().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::TimedOut);
 
     assert_eq!(stats.udp_snapshot().first_send_failures, 1);
 }
@@ -2823,21 +2545,15 @@ async fn udp_endpoint_worker_keeps_flow_alive_on_congested_steady_send() {
 
     assert!(first_ack_rx.await.unwrap().is_ok());
     transport.wait_for_send_count(2).await;
-    assert_eq!(
-        worker.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::Interrupted
-    );
+    let kind = worker.await.unwrap().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::Interrupted);
     assert_eq!(stats.udp_snapshot().first_send_failures, 0);
-    assert_eq!(
-        endpoint.upload.load(Ordering::Relaxed),
-        b"first".len() as u64
-    );
+    let actual = endpoint.upload.load(Ordering::Relaxed);
+    assert_eq!(actual, b"first".len() as u64);
     assert!(
-        !alive.store().has_probe_sample(
-            TEST_NODE_ID,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
-        ),
+        !alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,),
         "send congestion must not report the node unavailable"
     );
 }
@@ -2851,20 +2567,17 @@ async fn udp_endpoint_worker_keeps_first_packet_rejection_health_neutral() {
         ..
     } = scripted_worker([DriverSendAction::Rejected], &[], Duration::ZERO).await;
 
-    assert_eq!(
-        honk_outbound::proxy::packet_error_class(&first_ack_rx.await.unwrap().unwrap_err()),
-        honk_outbound::proxy::PacketErrorClass::Rejected
-    );
+    let observed =
+        honk_outbound::proxy::packet_error_class(&first_ack_rx.await.unwrap().unwrap_err());
+    assert_eq!(observed, honk_outbound::proxy::PacketErrorClass::Rejected);
     let error = worker.await.unwrap().unwrap_err();
-    assert_eq!(
-        honk_outbound::proxy::packet_error_class(&error),
-        honk_outbound::proxy::PacketErrorClass::Rejected
+    let observed = honk_outbound::proxy::packet_error_class(&error);
+    assert_eq!(observed, honk_outbound::proxy::PacketErrorClass::Rejected);
+    assert!(
+        !alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,)
     );
-    assert!(!alive.store().has_probe_sample(
-        TEST_NODE_ID,
-        honk_outbound::alive::ProbeDomain::DataUdp,
-        honk_outbound::alive::IpVersion::V4,
-    ));
 }
 
 #[tokio::test]
@@ -2905,15 +2618,13 @@ async fn udp_endpoint_worker_keeps_steady_packet_rejection_health_neutral() {
     first_ack_rx.await.unwrap().unwrap();
     transport.wait_for_send_count(2).await;
     let error = worker.await.unwrap().unwrap_err();
-    assert_eq!(
-        honk_outbound::proxy::packet_error_class(&error),
-        honk_outbound::proxy::PacketErrorClass::Rejected
+    let observed = honk_outbound::proxy::packet_error_class(&error);
+    assert_eq!(observed, honk_outbound::proxy::PacketErrorClass::Rejected);
+    assert!(
+        !alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,)
     );
-    assert!(!alive.store().has_probe_sample(
-        TEST_NODE_ID,
-        honk_outbound::alive::ProbeDomain::DataUdp,
-        honk_outbound::alive::IpVersion::V4,
-    ));
 }
 
 #[tokio::test]
@@ -2933,13 +2644,13 @@ async fn udp_endpoint_worker_blocked_flow_does_not_block_another() {
     ));
     let (blocked_ack_tx, _blocked_ack_rx) = oneshot::channel();
     let blocked_worker = tokio::spawn(run_endpoint_driver(
-        driver_test_endpoint(Arc::clone(&blocked_transport), relay),
+        driver_test_endpoint(blocked_transport.clone(), relay),
         blocked_rx,
         test_reply_socket().await,
         blocked_client,
         dst,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        Arc::clone(&stats),
+        Arc::new(AliveDialerSet::new()),
+        stats.clone(),
         "test-node".to_owned(),
         UdpDriverStart {
             first: blocked_first,
@@ -2954,12 +2665,12 @@ async fn udp_endpoint_worker_blocked_flow_does_not_block_another() {
     let ready_transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let (ready_ack_tx, ready_ack_rx) = oneshot::channel();
     let ready_worker = tokio::spawn(run_endpoint_driver(
-        driver_test_endpoint(Arc::clone(&ready_transport), relay),
+        driver_test_endpoint(ready_transport.clone(), relay),
         ready_rx,
         test_reply_socket().await,
         ready_client,
         dst,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::new(AliveDialerSet::new()),
         stats,
         "test-node".to_owned(),
         UdpDriverStart {
@@ -2969,7 +2680,7 @@ async fn udp_endpoint_worker_blocked_flow_does_not_block_another() {
         ready_ack_tx,
     ));
 
-    tokio::time::timeout(Duration::from_secs(1), ready_ack_rx)
+    timeout(SECS(1), ready_ack_rx)
         .await
         .expect("blocked flow must not delay another endpoint driver")
         .unwrap()
@@ -2985,6 +2696,7 @@ async fn udp_endpoint_node_death_stops_after_blocked_first_send() {
     let WorkerRun {
         transport,
         endpoint,
+        stats,
         ack: first_ack_rx,
         worker,
         ..
@@ -3000,16 +2712,16 @@ async fn udp_endpoint_node_death_stops_after_blocked_first_send() {
     transport.wait_for_send_count(1).await;
     endpoint.kill(true);
     release.notify_waiters();
-    assert_eq!(
-        first_ack_rx.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert_eq!(
-        worker.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
+    let actual = first_ack_rx.await.unwrap().unwrap_err().kind();
+    assert_eq!(actual, io::ErrorKind::ConnectionAborted);
+    let kind = worker.await.unwrap().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::ConnectionAborted);
     assert_eq!(transport.sent_packets(), vec![b"first".to_vec()]);
-    assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
+    assert_eq!(*transport.quic_completions.lock(), (1, 0));
+    assert_eq!(endpoint.upload.load(Ordering::Relaxed), 5);
+    assert!(endpoint.has_sent_datagram.load(Ordering::Acquire));
+    assert_eq!(stats.udp_snapshot().first_send_latency.count, 1);
+    assert_eq!(stats.udp_snapshot().first_send_failures, 0);
     assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
 }
 
@@ -3036,27 +2748,23 @@ async fn udp_endpoint_node_death_stops_after_blocked_steady_send() {
     transport.wait_for_send_count(2).await;
     endpoint.kill(true);
     release.notify_waiters();
-    assert_eq!(
-        worker.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert_eq!(
-        transport.sent_packets(),
-        vec![b"first".to_vec(), b"steady".to_vec()]
-    );
+    let kind = worker.await.unwrap().unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::ConnectionAborted);
+    let observed = transport.sent_packets();
+    assert_eq!(observed, vec![b"first".to_vec(), b"steady".to_vec()]);
+    assert_eq!(endpoint.upload.load(Ordering::Relaxed), 11);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
-    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let alive = Arc::new(AliveDialerSet::new());
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let (release, source) = oneshot::channel();
     let (received, seen) = oneshot::channel();
     let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
@@ -3066,83 +2774,60 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     ));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(1));
-    let queue_rx = lease.take_queue_receiver().unwrap();
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
-        ReplySocket::loopback(ScopeId::HOST).await,
-        Arc::clone(&alive),
-        Arc::clone(&stats),
-        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(endpoint));
-    driver.start(lease.take_first().unwrap()).unwrap();
+    let mut driver = start_host(
+        (&pool, &stats),
+        &mut lease,
+        endpoint,
+        alive.clone(),
+        "test-node",
+    )
+    .await;
     drop(lease);
     driver.wait_first_ack().await.unwrap();
     tokio::task::yield_now().await;
-    tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    advance(REPLY_IDLE_TIMEOUT - SECS(1)).await;
     release.send(make_addr("192.0.2.9", 9876)).unwrap();
     seen.await.unwrap();
-    tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_millis(10)).await;
+    advance(REPLY_IDLE_TIMEOUT - Duration::from_millis(10)).await;
     tokio::task::yield_now().await;
-    assert!(
-        matches!(removed_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-        "stale timer retired a private flow after a filtered reply"
-    );
-    tokio::time::advance(Duration::from_millis(12)).await;
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_millis(10),
-            recv_and_ack(&pool, &mut removed_rx)
-        )
-        .await
-        .unwrap(),
-        Some(expected_retirement(client, dst, 1, Some(1)))
-    );
-    assert!(pool.is_empty());
-    assert!(alive.store().has_probe_sample(
-        TEST_NODE_ID,
-        honk_outbound::alive::ProbeDomain::DataUdp,
-        honk_outbound::alive::IpVersion::V4,
-    ));
-    assert_eq!(
-        alive.store().failure_counts(
-            TEST_NODE_ID,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
-        ),
-        (0, 1)
-    );
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
     assert!(matches!(
         removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        Err(mpsc::error::TryRecvError::Empty)
     ));
+    advance(Duration::from_millis(12)).await;
+    let observed = timeout(
+        Duration::from_millis(10),
+        recv_and_ack(&pool, &mut removed_rx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed, Some(expected_retirement(client, dst, 1, Some(1))));
+    assert!(pool.is_empty());
+    assert!(
+        alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,)
+    );
+    let observed = alive
+        .store()
+        .failure_counts(TEST_NODE_ID, DataUdp, IpVersion::V4);
+    assert_eq!(observed, (0, 1));
+    assert_refunded(&pool);
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[tokio::test]
 async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
-    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let alive = Arc::new(AliveDialerSet::new());
     let client = make_addr("10.0.0.9", 43000);
     let dst = make_addr("8.8.4.4", 53);
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
-    lease.set_connection_guard(
-        stats.track_connection("shutdown-node", crate::stats::OutboundKind::Node),
-    );
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
+    lease.set_connection_guard(stats.track_connection("shutdown-node", OutboundKind::Node));
     let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
         relay,
         [DriverSendAction::Ok],
@@ -3150,29 +2835,20 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     ));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(2));
-    let queue_rx = lease.take_queue_receiver().unwrap();
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
-        ReplySocket::loopback(ScopeId::HOST).await,
-        Arc::clone(&alive),
-        Arc::clone(&stats),
-        stats.outbound_tracker("shutdown-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(Arc::clone(&endpoint)));
-    driver.start(lease.take_first().unwrap()).unwrap();
+    let mut driver = start_host(
+        (&pool, &stats),
+        &mut lease,
+        endpoint.clone(),
+        alive.clone(),
+        "shutdown-node",
+    )
+    .await;
     drop(lease);
     driver.wait_first_ack().await.unwrap();
     assert_eq!(pool.driver_count(), 1);
     assert_eq!(stats.snapshot()["shutdown-node"].active_conns, 1);
 
-    let ack_pool = Arc::clone(&pool);
+    let ack_pool = pool.clone();
     let removal_ack = tokio::spawn(async move {
         let removal = recv_and_ack(&ack_pool, &mut removed_rx).await;
         let closed = removed_rx.recv().await;
@@ -3188,36 +2864,18 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     assert_eq!(pool.driver_count(), 0);
     assert!(endpoint.dead.load(Ordering::Acquire));
     assert_eq!(stats.snapshot()["shutdown-node"].active_conns, 0);
-    assert!(!alive.store().has_probe_sample(
-        TEST_NODE_ID,
-        honk_outbound::alive::ProbeDomain::DataUdp,
-        honk_outbound::alive::IpVersion::V4,
-    ));
+    assert!(
+        !alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4,)
+    );
     assert_eq!(removal, Some(expected_retirement(client, dst, 1, Some(2))));
     assert_eq!(removal_channel_closed, None);
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
-    assert!(matches!(
-        pool.fast_path_enqueue(
-            honk_datapath::ScopeId::HOST,
-            client,
-            dst,
-            b"late-fast",
-            &stats
-        ),
-        Some(EndpointReservation::QueueClosed)
-    ));
-    let rejected = pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"late",
-        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        &stats,
-    );
-    assert!(matches!(rejected, EndpointReservation::QueueClosed));
+    assert_refunded(&pool);
+    let observed = pool.fast_path_enqueue(HOST, client, dst, b"late-fast", &stats);
+    assert!(matches!(observed, Some(Reservation::QueueClosed)));
+    let rejected = offer(&pool, &stats, client, dst, b"late");
+    assert!(matches!(rejected, Reservation::QueueClosed));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3227,12 +2885,9 @@ async fn udp_endpoint_pool_shutdown_aborts_stuck_initializer_task() {
     let stats = Arc::new(StatsManager::new());
     let client = make_addr("10.0.0.10", 43001);
     let dst = make_addr("1.1.1.1", 53);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"held");
-    lease.set_connection_guard(
-        stats.track_connection("stuck-initializer", crate::stats::OutboundKind::Node),
-    );
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"held");
+    lease.set_connection_guard(stats.track_connection("stuck-initializer", OutboundKind::Node));
     assert!(pool.spawn_slow_path(async move {
         std::future::pending::<()>().await;
         drop(lease);
@@ -3241,7 +2896,7 @@ async fn udp_endpoint_pool_shutdown_aborts_stuck_initializer_task() {
     assert_eq!(pool.slow_task_count(), 1);
     assert_eq!(stats.snapshot()["stuck-initializer"].active_conns, 1);
 
-    let ack_pool = Arc::clone(&pool);
+    let ack_pool = pool.clone();
     let removal_ack = tokio::spawn(async move {
         let removal = recv_and_ack(&ack_pool, &mut removed_rx).await;
         let closed = removed_rx.recv().await;
@@ -3258,10 +2913,7 @@ async fn udp_endpoint_pool_shutdown_aborts_stuck_initializer_task() {
     assert_eq!(stats.snapshot()["stuck-initializer"].active_conns, 0);
     assert_eq!(removal, Some(expected_retirement(client, dst, 1, None)));
     assert_eq!(removal_channel_closed, None);
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
+    assert_refunded(&pool);
     assert_eq!(pool.endpoint_slots.available_permits(), endpoint_capacity);
 }
 
@@ -3288,82 +2940,54 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
         ));
         let pool = Arc::new(UdpEndpointPool::new());
         let stats = Arc::new(StatsManager::new());
-        let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+        let alive = Arc::new(AliveDialerSet::new());
         let dst = make_addr("8.8.8.8", 53);
-        let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-        pool.set_remove_sink(removed_tx);
-        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+        let mut removed_rx = removals(&pool);
+        let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
         let endpoint = driver_test_endpoint(transport, relay);
         endpoint.record_pending_reply_peer(relay);
         endpoint.set_tracker(uuid::Uuid::from_u128(3));
-        let mut driver = start_driver(
-            &pool,
+        let mut driver = start_host(
+            (&pool, &stats),
             &mut lease,
             endpoint,
-            ReplySocket::loopback(ScopeId::HOST).await,
             alive.clone(),
-            &stats,
             "test-node",
         )
         .await;
         drop(lease);
         driver.wait_first_ack().await.unwrap();
-        assert_eq!(
-            recv_and_ack(&pool, &mut removed_rx).await,
-            Some(expected_retirement(client, dst, 1, Some(3)))
-        );
+        let actual = recv_and_ack(&pool, &mut removed_rx).await;
+        assert_eq!(actual, Some(expected_retirement(client, dst, 1, Some(3))));
         assert!(pool.is_empty());
-        let sampled = alive.store().has_probe_sample(
-            TEST_NODE_ID,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
-        );
-        let failures = alive.store().failure_counts(
-            TEST_NODE_ID,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
-        );
+        let sampled = alive
+            .store()
+            .has_probe_sample(TEST_NODE_ID, DataUdp, IpVersion::V4);
+        let failures = alive
+            .store()
+            .failure_counts(TEST_NODE_ID, DataUdp, IpVersion::V4);
         if upstream_failure {
             assert!(sampled);
             assert_eq!(failures, (0, 1));
         } else {
-            assert!(
-                !sampled,
-                "local or unclassified I/O is not bare-node evidence"
-            );
+            assert!(!sampled);
             assert_eq!(failures, (0, 0));
         }
-        assert!(matches!(
-            removed_rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        let observed = removed_rx.try_recv();
+        assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
     }
 }
 
 #[tokio::test]
 async fn udp_endpoint_receive_failure_cancels_blocked_steady_send_and_releases_permits() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
+    let mut removed_rx = removals(&pool);
     let receive_failure = Arc::new(tokio::sync::Notify::new());
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     for data in [b"steady".as_slice(), b"queued".as_slice()] {
-        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert!(matches!(
-            pool.reserve_or_enqueue(
-                honk_datapath::ScopeId::HOST,
-                client,
-                dst,
-                data,
-                permit,
-                &stats
-            ),
-            EndpointReservation::Enqueued
-        ));
+        let observed = offer(&pool, &stats, client, dst, data);
+        assert!(matches!(observed, Reservation::Enqueued));
     }
     let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
         relay,
@@ -3372,15 +2996,13 @@ async fn udp_endpoint_receive_failure_cancels_blocked_steady_send_and_releases_p
             &receive_failure,
         ))],
     ));
-    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let endpoint = driver_test_endpoint(transport.clone(), relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(4));
-    let mut driver = start_driver(
-        &pool,
+    let mut driver = start_host(
+        (&pool, &stats),
         &mut lease,
         endpoint,
-        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
-        &stats,
         "test-node",
     )
     .await;
@@ -3388,19 +3010,12 @@ async fn udp_endpoint_receive_failure_cancels_blocked_steady_send_and_releases_p
     driver.wait_first_ack().await.unwrap();
     transport.wait_for_send_count(2).await;
     receive_failure.notify_waiters();
-    assert_eq!(
-        recv_and_ack(&pool, &mut removed_rx).await,
-        Some(expected_retirement(client, dst, 1, Some(4)))
-    );
+    let actual = recv_and_ack(&pool, &mut removed_rx).await;
+    assert_eq!(actual, Some(expected_retirement(client, dst, 1, Some(4))));
     assert!(pool.is_empty());
-    assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    assert_refunded(&pool);
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[tokio::test]
@@ -3408,7 +3023,7 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
     for failure_at in ["first", "retained", "steady"] {
         let pool = Arc::new(UdpEndpointPool::new());
         let stats = Arc::new(StatsManager::new());
-        let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+        let alive = Arc::new(AliveDialerSet::new());
         let client = make_addr("10.0.0.1", 12345);
         let dst = make_addr("8.8.8.8", 53);
         let relay = make_addr("192.168.1.1", 1080);
@@ -3433,8 +3048,8 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         let manager = honk_outbound::group::GroupManager::new(&[group], &nodes);
         let score_context = honk_outbound::group::ScoreSelectionContext::aggregate(
             honk_outbound::group::SelectionNetwork::Udp,
-            honk_outbound::alive::ProbeDomain::DataUdp,
-            honk_outbound::alive::IpVersion::V4,
+            DataUdp,
+            IpVersion::V4,
         );
         assert_eq!(
             manager
@@ -3474,38 +3089,24 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             relay,
             false,
             TEST_NODE_ID,
-            honk_outbound::alive::IpVersion::V4,
+            IpVersion::V4,
             Some(reporter),
         ));
         let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
         pool.set_remove_sink(removed_tx);
-        let callback_pool = Arc::clone(&pool);
+        let callback_pool = pool.clone();
         alive.set_death_callback(Some(Box::new(move |node_id, _name| {
             callback_pool.remove_by_node(node_id);
         })));
         // DataUdp retires on the 50th traffic failure; the driver supplies the last one.
         for _ in 0..49 {
-            alive.apply_signal(TrafficFailure(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            ));
+            alive.apply_signal(TrafficFailure(TEST_NODE_ID, DataUdp, IpVersion::V4));
         }
 
-        let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+        let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
         if failure_at != "first" {
-            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-            assert!(matches!(
-                pool.reserve_or_enqueue(
-                    honk_datapath::ScopeId::HOST,
-                    client,
-                    dst,
-                    b"follower",
-                    permit,
-                    &stats
-                ),
-                EndpointReservation::Enqueued
-            ));
+            let observed = offer(&pool, &stats, client, dst, b"follower");
+            assert!(matches!(observed, Reservation::Enqueued));
         }
         let mut queue_rx = lease.take_queue_receiver().unwrap();
         let followers = if failure_at == "retained" {
@@ -3514,36 +3115,32 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             Vec::new()
         };
         let mut driver = pool.spawn_driver(
-            honk_datapath::ScopeId::HOST,
+            HOST,
             client,
             dst,
             lease.generation(),
             lease.decision_token(),
-            Arc::clone(&endpoint),
+            endpoint.clone(),
             queue_rx,
-            ReplySocket::loopback(ScopeId::HOST).await,
-            Arc::clone(&alive),
-            Arc::clone(&stats),
-            stats.outbound_tracker("failed", crate::stats::OutboundKind::Node),
+            ReplySocket::loopback(HOST).await,
+            alive.clone(),
+            stats.clone(),
+            stats.outbound_tracker("failed", OutboundKind::Node),
         );
         driver.wait_ready().await.unwrap();
-        assert!(lease.commit_ready(Arc::clone(&endpoint)));
+        assert!(lease.commit_ready(endpoint.clone()));
         driver
             .start_with_followers(lease.take_first().unwrap(), followers)
             .unwrap();
         drop(lease);
 
-        assert_eq!(
-            driver.wait_first_ack().await.is_ok(),
-            failure_at == "steady"
-        );
-        assert_eq!(
-            recv_and_ack(&pool, &mut removed_rx).await.unwrap().client,
-            client
-        );
+        let actual = driver.wait_first_ack().await.is_ok();
+        assert_eq!(actual, failure_at == "steady");
+        let observed = recv_and_ack(&pool, &mut removed_rx).await.unwrap().client;
+        assert_eq!(observed, client);
         assert!(endpoint.dead.load(Ordering::Acquire));
         assert!(pool.is_empty());
-        let selected = tokio::time::timeout(Duration::from_secs(1), async {
+        let selected = timeout(SECS(1), async {
             loop {
                 let selected = manager.selection_plan_for_target("score", &score_context);
                 if selected.entries[0].node.id == OTHER_NODE_ID {
@@ -3560,43 +3157,33 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
 
 #[tokio::test]
 async fn udp_endpoint_worker_failure_removes_tracker_once() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let transport = Arc::new(ScriptedPacketTransport::new(
         relay,
         [DriverSendAction::Error],
     ));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(5));
-    let mut driver = start_driver(
-        &pool,
+    let mut driver = start_host(
+        (&pool, &stats),
         &mut lease,
         endpoint,
-        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
-        &stats,
         "test-node",
     )
     .await;
     assert!(driver.wait_first_ack().await.is_err());
 
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
-            .await
-            .unwrap(),
-        Some(expected_retirement(client, dst, 1, Some(5)))
-    );
+    let actual = timeout(SECS(1), recv_and_ack(&pool, &mut removed_rx))
+        .await
+        .unwrap();
+    assert_eq!(actual, Some(expected_retirement(client, dst, 1, Some(5))));
     tokio::task::yield_now().await;
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
     assert!(pool.is_empty());
 }
 
@@ -3607,53 +3194,41 @@ async fn udp_endpoint_driver_panic_releases_all_resources_exactly_once() {
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"panic");
-    lease.set_connection_guard(
-        stats.track_connection("driver-node", crate::stats::OutboundKind::Node),
-    );
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"panic");
+    lease.set_connection_guard(stats.track_connection("driver-node", OutboundKind::Node));
     let transport = Arc::new(ScriptedPacketTransport::new(
         relay,
         [DriverSendAction::Panic],
     ));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(6));
-    let mut driver = start_driver(
-        &pool,
+    let mut driver = start_host(
+        (&pool, &stats),
         &mut lease,
         endpoint.clone(),
-        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
-        &stats,
         "driver-node",
     )
     .await;
     drop(lease);
 
     assert!(driver.wait_first_ack().await.is_err());
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
-            .await
-            .expect("panic cleanup must notify the removal sink"),
-        Some(expected_retirement(client, dst, 1, Some(6)))
-    );
+    let observed = timeout(SECS(1), recv_and_ack(&pool, &mut removed_rx))
+        .await
+        .expect("panic cleanup must notify the removal sink");
+    assert_eq!(observed, Some(expected_retirement(client, dst, 1, Some(6))));
     assert!(pool.is_empty());
     assert_eq!(endpoint.ref_count(), 0, "endpoint.release must run once");
     assert_eq!(pool.endpoint_slots.available_permits(), 1);
+    assert_refunded(&pool);
+    let observed = stats.snapshot().get("driver-node").unwrap().active_conns;
     assert_eq!(
-        pool.global_payload_bytes.available_permits(),
-        GLOBAL_PAYLOAD_CAPACITY
-    );
-    assert_eq!(
-        stats.snapshot().get("driver-node").unwrap().active_conns,
-        0,
+        observed, 0,
         "the Ready guard must be dropped by panic cleanup"
     );
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[tokio::test]
@@ -3663,22 +3238,17 @@ async fn udp_endpoint_driver_abort_releases_ready_mapping_and_allows_reuse() {
     let client = make_addr("10.0.0.1", 12345);
     let dst = make_addr("8.8.8.8", 53);
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"abort");
-    lease.set_connection_guard(
-        stats.track_connection("driver-node", crate::stats::OutboundKind::Node),
-    );
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"abort");
+    lease.set_connection_guard(stats.track_connection("driver-node", OutboundKind::Node));
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(7));
-    let mut driver = start_driver(
-        &pool,
+    let mut driver = start_host(
+        (&pool, &stats),
         &mut lease,
         endpoint.clone(),
-        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
-        &stats,
         "driver-node",
     )
     .await;
@@ -3686,104 +3256,77 @@ async fn udp_endpoint_driver_abort_releases_ready_mapping_and_allows_reuse() {
     drop(lease);
 
     driver.abort();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), recv_and_ack(&pool, &mut removed_rx))
-            .await
-            .expect("aborted driver must notify the removal sink"),
-        Some(expected_retirement(client, dst, 1, Some(7)))
-    );
+    let observed = timeout(SECS(1), recv_and_ack(&pool, &mut removed_rx))
+        .await
+        .expect("aborted driver must notify the removal sink");
+    assert_eq!(observed, Some(expected_retirement(client, dst, 1, Some(7))));
     assert!(pool.is_empty());
     assert_eq!(endpoint.ref_count(), 0, "endpoint.release must run once");
     assert_eq!(pool.endpoint_slots.available_permits(), 1);
+    let observed = stats.snapshot().get("driver-node").unwrap().active_conns;
     assert_eq!(
-        stats.snapshot().get("driver-node").unwrap().active_conns,
-        0,
+        observed, 0,
         "the Ready guard must be dropped by abort cleanup"
     );
 
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"replacement");
     assert!(replacement.still_initializing());
-    assert_eq!(
-        pool.len(),
-        1,
-        "old abort cleanup must not touch replacement"
-    );
+    let count = pool.len();
+    assert_eq!(count, 1, "old abort cleanup must not touch replacement");
     drop(replacement);
 }
 
 #[tokio::test]
 async fn udp_endpoint_worker_old_generation_cannot_remove_replacement() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
+    let mut removed_rx = removals(&pool);
     let release = Arc::new(tokio::sync::Notify::new());
-    let mut old_lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"old");
+    let mut old_lease = reserve_lease(&pool, &stats, HOST, client, dst, b"old");
     let old_transport = Arc::new(ScriptedPacketTransport::new(
         relay,
-        [DriverSendAction::WaitThenError(Arc::clone(&release))],
+        [DriverSendAction::WaitThenError(release.clone())],
     ));
     let old_endpoint = driver_test_endpoint(old_transport.clone(), relay);
     old_endpoint.set_tracker(uuid::Uuid::from_u128(8));
-    let mut old_driver = start_driver(
-        &pool,
+    let mut old_driver = start_host(
+        (&pool, &stats),
         &mut old_lease,
         old_endpoint,
-        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
-        &stats,
         "test-node",
     )
     .await;
     old_transport.wait_for_send_count(1).await;
 
-    pool.remove(honk_datapath::ScopeId::HOST, client, dst);
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(client, dst, 1, Some(8))
-    );
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"replacement");
+    pool.remove(HOST, client, dst);
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(actual, expected_retirement(client, dst, 1, Some(8)));
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"replacement");
 
     release.notify_waiters();
     assert!(old_driver.wait_first_ack().await.is_err());
     tokio::task::yield_now().await;
-    assert_eq!(
-        pool.len(),
-        1,
-        "old worker cleanup must not remove replacement"
-    );
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let count = pool.len();
+    assert_eq!(count, 1, "old worker cleanup must not remove replacement");
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
     drop(replacement);
 }
 
 #[tokio::test]
 async fn udp_endpoint_node_death_before_dial_sends_nothing() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let (pool, stats, client, dst) = host_flow();
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let generation = lease.generation();
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     // Simulate death winning immediately after bind, before dial await.
     pool.remove_by_node(DEAD_NODE_ID);
-    assert!(
-        !lease.still_initializing(),
-        "bound Initializing entry must be generation-safely removed"
-    );
+    assert!(!lease.still_initializing());
     // No tracker was attached yet, so sink sees None conn_id.
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(client, dst, 1, None)
-    );
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(actual, expected_retirement(client, dst, 1, None));
     assert!(pool.is_empty());
 
     let relay = make_addr("192.168.1.1", 1080);
@@ -3793,15 +3336,12 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
         relay,
         DEAD_NODE_ID,
     ));
-    assert!(
-        !lease.commit_ready(endpoint),
-        "commit after death-before-dial must fail"
-    );
+    assert!(!lease.commit_ready(endpoint));
     drop(lease);
     assert!(transport.sent_packets().is_empty());
 
     // A newer generation must not be deleted by the old lease Drop.
-    let replacement = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"next");
+    let replacement = reserve_lease(&pool, &stats, HOST, client, dst, b"next");
     assert_ne!(replacement.generation(), generation);
     assert!(replacement.still_initializing());
     drop(replacement);
@@ -3809,21 +3349,15 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
 
 #[tokio::test]
 async fn udp_endpoint_node_death_during_dial_sends_nothing() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let (pool, stats, client, dst) = host_flow();
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     // Death arrives while dial would be in flight.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(!lease.still_initializing());
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(client, dst, 1, None)
-    );
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(actual, expected_retirement(client, dst, 1, None));
 
     let relay = make_addr("192.168.1.1", 1080);
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
@@ -3838,22 +3372,16 @@ async fn udp_endpoint_node_death_during_dial_sends_nothing() {
     assert!(lease.take_first().is_some());
     drop(lease);
     assert!(transport.sent_packets().is_empty());
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[tokio::test]
 async fn udp_endpoint_node_death_before_commit_sends_nothing() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     assert!(lease.bind_selected(DEAD_NODE_ID, None));
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let endpoint = Arc::new(UdpEndpoint::new(
@@ -3862,110 +3390,55 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
         DEAD_NODE_ID,
     ));
     let queue_rx = lease.take_queue_receiver().unwrap();
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
-        ReplySocket::loopback(ScopeId::HOST).await,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        Arc::clone(&stats),
-        stats.outbound_tracker("dead-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
+    let driver = waiting_driver(&pool, &lease, &endpoint, queue_rx, &stats).await;
 
     // Death wins after driver-ready, before commit_ready.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(!lease.still_initializing());
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(client, dst, 1, None)
-    );
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(actual, expected_retirement(client, dst, 1, None));
     assert!(pool.is_empty());
-    assert!(
-        !lease.commit_ready(endpoint),
-        "commit after death-before-commit must fail"
-    );
+    assert!(!lease.commit_ready(endpoint));
     // Dropping the driver handle closes `start` without delivering the
     // first packet; the task exits with send_count=0.
     drop(driver);
     drop(lease);
     assert!(transport.sent_packets().is_empty());
     tokio::task::yield_now().await;
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[tokio::test]
 async fn udp_endpoint_node_death_before_driver_start_sends_nothing() {
-    let pool = Arc::new(UdpEndpointPool::new());
-    let stats = Arc::new(StatsManager::new());
-    let client = make_addr("10.0.0.1", 12345);
-    let dst = make_addr("8.8.8.8", 53);
+    let (pool, stats, client, dst) = host_flow();
     let relay = make_addr("192.168.1.1", 1080);
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut removed_rx = removals(&pool);
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let proxy_socket: Arc<dyn honk_outbound::proxy::PacketTransport> = transport.clone();
     let endpoint = Arc::new(UdpEndpoint::new(proxy_socket, relay, DEAD_NODE_ID));
     endpoint.set_tracker(uuid::Uuid::from_u128(9));
     let queue_rx = lease.take_queue_receiver().unwrap();
-    let mut driver = pool.spawn_driver(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        lease.generation(),
-        lease.decision_token(),
-        Arc::clone(&endpoint),
-        queue_rx,
-        ReplySocket::loopback(ScopeId::HOST).await,
-        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        Arc::clone(&stats),
-        stats.outbound_tracker("dead-node", crate::stats::OutboundKind::Node),
-    );
-    driver.wait_ready().await.unwrap();
+    let mut driver = waiting_driver(&pool, &lease, &endpoint, queue_rx, &stats).await;
     assert!(lease.commit_ready(endpoint));
 
     pool.remove_by_node(DEAD_NODE_ID);
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(client, dst, 1, Some(9))
-    );
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(actual, expected_retirement(client, dst, 1, Some(9)));
     assert!(pool.is_empty(), "acknowledged node death must remove Ready");
-    let replacement_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let replacement = pool.reserve_or_enqueue(
-        honk_datapath::ScopeId::HOST,
-        client,
-        dst,
-        b"replacement",
-        replacement_permit,
-        &stats,
-    );
-    assert!(matches!(replacement, EndpointReservation::Initializing(_)));
+    let replacement = offer(&pool, &stats, client, dst, b"replacement");
+    assert!(matches!(replacement, Reservation::Initializing(_)));
 
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
-    assert!(
-        driver.wait_first_ack().await.is_err(),
-        "a start after node death must not reach PacketTransport"
-    );
+    assert!(driver.wait_first_ack().await.is_err());
     assert!(transport.sent_packets().is_empty());
     tokio::task::yield_now().await;
-    assert_eq!(
-        pool.len(),
-        1,
-        "old driver cleanup must preserve replacement"
-    );
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
+    let count = pool.len();
+    assert_eq!(count, 1, "old driver cleanup must preserve replacement");
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
     drop(replacement);
 }
 
@@ -3999,7 +3472,7 @@ fn test_remove_by_node() {
     let initializing = reserve_lease(
         &pool,
         &stats,
-        ScopeId::HOST,
+        HOST,
         make_addr("10.0.0.3", 12345),
         dst,
         b"init",
@@ -4008,30 +3481,13 @@ fn test_remove_by_node() {
     assert_eq!(pool.len(), 3);
     pool.remove_by_node(DEAD_NODE_ID);
     assert_eq!(pool.len(), 2);
-    assert!(
-        pool.get(
-            honk_datapath::ScopeId::HOST,
-            make_addr("10.0.0.1", 12345),
-            dst
-        )
-        .is_none()
-    );
-    assert!(
-        pool.get(
-            honk_datapath::ScopeId::HOST,
-            make_addr("10.0.0.2", 12345),
-            dst
-        )
-        .is_some()
-    );
+    assert!(pool.get(HOST, make_addr("10.0.0.1", 12345), dst).is_none());
+    assert!(pool.get(HOST, make_addr("10.0.0.2", 12345), dst).is_some());
     assert!(initializing.still_initializing());
 
     assert!(initializing.bind_selected(DEAD_NODE_ID, None));
     pool.remove_by_node(DEAD_NODE_ID);
-    assert!(
-        !initializing.still_initializing(),
-        "bound Initializing must be removed generation-safely"
-    );
+    assert!(!initializing.still_initializing());
     assert_eq!(pool.len(), 1);
     drop(initializing);
 }
@@ -4039,9 +3495,8 @@ fn test_remove_by_node() {
 #[tokio::test]
 async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
     let pool = Arc::new(UdpEndpointPool::new());
-    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
-    pool.set_remove_sink(removed_tx);
-    let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let mut removed_rx = removals(&pool);
+    let proxy = Arc::new(loopback_udp().await);
     let relay = make_addr("192.168.1.1", 1080);
     let dst = make_addr("8.8.8.8", 53);
     let node_client = make_addr("10.0.0.1", 12345);
@@ -4056,10 +3511,8 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
     node_endpoint.set_tracker(uuid::Uuid::from_u128(10));
 
     pool.remove_by_node(DEAD_NODE_ID);
-    assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
-        expected_retirement(node_client, dst, 1, Some(10))
-    );
+    let observed = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
+    assert_eq!(observed, expected_retirement(node_client, dst, 1, Some(10)));
 
     let janitor_client = make_addr("10.0.0.2", 12345);
     let janitor_endpoint = commit_ready(
@@ -4077,12 +3530,71 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
         .store(monotonic_nanos() - 1, Ordering::Relaxed);
 
     assert_eq!(pool.janitor_cycle(), 1);
+    let actual = try_recv_and_ack(&pool, &mut removed_rx).unwrap();
     assert_eq!(
-        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        actual,
         expected_retirement(janitor_client, dst, 2, Some(11))
     );
-    assert!(matches!(
-        removed_rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    let observed = removed_rx.try_recv();
+    assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn r1_cold_ack_waits_for_sniff_tail() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let client = make_addr("127.0.0.1", 31000);
+    let dst = make_addr("127.0.0.2", 443);
+    let credits = pool.global_payload_bytes.available_permits();
+    let mut lease = reserve_lease(&pool, &stats, HOST, client, dst, b"first");
+    let mut queue = lease.take_queue_receiver().unwrap();
+    for data in [b"sniff", b"probe"] {
+        let observed = offer(&pool, &stats, client, dst, data);
+        assert!(matches!(observed, Reservation::Enqueued));
+    }
+    let tail = queue.try_recv().unwrap();
+    let release = Arc::new(Notify::new());
+    let transport = Arc::new(ScriptedPacketTransport::new(
+        dst,
+        [
+            DriverSendAction::Ok,
+            DriverSendAction::WaitThenError(release.clone()),
+        ],
     ));
+    let endpoint = driver_test_endpoint(transport.clone(), dst);
+    let mut driver = pool.spawn_driver(
+        HOST,
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        endpoint.clone(),
+        queue,
+        Arc::new(ReplySocket::untracked(HOST, test_reply_socket().await)),
+        Arc::new(AliveDialerSet::new()),
+        stats.clone(),
+        Arc::new(OutboundTracker::new()),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(endpoint.clone()));
+    driver
+        .start_with_followers(lease.take_first().unwrap(), vec![tail])
+        .unwrap();
+    timeout(SECS(2), transport.wait_for_send_count(2))
+        .await
+        .unwrap();
+    let mut ack = std::pin::pin!(driver.wait_first_ack());
+    assert!(futures::poll!(&mut ack).is_pending());
+    release.notify_one();
+    assert_eq!(ack.await.unwrap_err().kind(), io::ErrorKind::Other);
+    assert_eq!(transport.confirmed_send_count(), 1);
+    assert_eq!(transport.sent_packets(), [b"first", b"sniff"]);
+    assert_eq!(endpoint.upload.load(Ordering::Acquire), 5);
+    drop(lease);
+    assert!(pool.shutdown().await.joined);
+    assert_eq!(pool.global_payload_bytes.available_permits(), credits);
+}
+
+async fn loopback_udp() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").await.unwrap()
 }

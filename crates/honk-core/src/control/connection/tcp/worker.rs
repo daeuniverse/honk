@@ -452,9 +452,10 @@ impl DirectSnapshot {
             self.first_upload.filter(|_| send),
             self.download - download,
             self.first_after_upload.filter(|_| self.download > download),
-            self.rates.iter().filter_map(|&(end, at, dir, rate)| {
-                (end > upload + download).then(|| (dir, rate, at.unwrap()))
-            }),
+            self.rates
+                .iter()
+                .filter(|&&(end, ..)| end > upload + download)
+                .map(|&(_, at, dir, rate)| (dir, rate, at.unwrap())),
         );
     }
 }
