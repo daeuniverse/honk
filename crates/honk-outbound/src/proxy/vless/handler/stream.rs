@@ -103,15 +103,7 @@ impl DirectIo for crate::tls::TlsStream<ObservedTcp> {
     // both instead of writing a TLS record into the raw uplink. It sends no
     // close_notify and leaves the read half working.
     fn seal_outer_write(&mut self) {
-        use foreign_types::ForeignTypeRef as _;
-
-        let ssl = self.ssl_mut().as_ptr();
-        unsafe {
-            boring_sys::SSL_set_shutdown(
-                ssl,
-                boring_sys::SSL_get_shutdown(ssl) | boring_sys::SSL_SENT_SHUTDOWN,
-            );
-        }
+        self.mark_sent();
     }
 
     fn has_buffered_input(&self) -> bool {
@@ -852,10 +844,11 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn raw_parts_wait_for_unread_lower_bytes() {
+    async fn tls_pair() -> (
+        crate::tls::TlsStream<ObservedTcp>,
+        tokio_boring::SslStream<TcpStream>,
+    ) {
         use boring::ssl::{SslAcceptor, SslMethod, SslVersion};
-        use tokio::io::AsyncBufReadExt;
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
@@ -884,8 +877,33 @@ mod tests {
             connector.connect("localhost", ObservedTcp::new(tcp)),
             tokio_boring::accept(&acceptor, peer)
         );
-        let mut server = server.unwrap();
-        let mut tls = client.unwrap();
+        (client.unwrap(), server.unwrap())
+    }
+
+    #[tokio::test]
+    async fn vision_seal_suppresses_outer_alert_and_close_notify() {
+        for malformed in [false, true] {
+            let (mut tls, mut server) = tls_pair().await;
+            tls.seal_outer_write();
+            if malformed {
+                server.get_mut().write_all(b"invalid record").await.unwrap();
+                assert!(tls.read_u8().await.is_err());
+            } else {
+                server.write_all(b"x").await.unwrap();
+                assert_eq!(tls.read_u8().await.unwrap(), b'x');
+            }
+            tls.get_mut().write_all(b"raw").await.unwrap();
+            tls.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            server.get_mut().read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"raw", "outer TLS leaked into Direct");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_parts_wait_for_unread_lower_bytes() {
+        use tokio::io::AsyncBufReadExt;
+        let (mut tls, mut server) = tls_pair().await;
         // Emulate lower-layer lookahead at the Direct boundary, without SSL plaintext.
         server.get_mut().write_all(b"x").await.unwrap();
         assert_eq!(tls.get_mut().fill_buf().await.unwrap(), b"x");

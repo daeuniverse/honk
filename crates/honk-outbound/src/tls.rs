@@ -29,11 +29,10 @@ use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, has_selectable_ech_v13,
 };
 
+pub(crate) mod bridge;
 mod record;
+pub use bridge::TlsStream;
 pub use record::RecordReader;
-
-/// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
 
 // BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
 // record header and ciphertext below SSL_read. Vision may lend the raw fd
@@ -326,44 +325,18 @@ impl TlsConnector {
         if discovered.required {
             cfg.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         }
-        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
-            Ok(stream) => {
-                if discovered.required && !stream.ssl().ech_accepted() {
-                    anyhow::bail!("TLS peer did not accept required ECH");
-                }
-                if ech.is_some() {
-                    tracing::debug!(
-                        ech_accepted = stream.ssl().ech_accepted(),
-                        sni = domain,
-                        "TLS handshake completed"
-                    );
-                }
-                Ok(stream)
-            }
-            Err(e) => {
-                // ECH rejection: the server may hand us fresh retry configs.
-                // NB: SSL_get0_ech_retry_configs asserts unless the failure
-                // reason really is ECH_REJECTED — gate on the error text.
-                let rejected = e.to_string().contains("ECH_REJECTED");
-                if rejected
-                    && let Some(ssl) = e.ssl()
-                    && ssl.get_ech_retry_configs().is_some()
-                {
-                    tracing::debug!(
-                        sni = domain,
-                        "ECH rejected; server offered retry ECH configs (not persisted)"
-                    );
-                }
-                if let Some(cause) = e
-                    .as_io_error()
-                    .and_then(crate::proxy::retain_typed_io_error)
-                {
-                    return Err(anyhow::Error::new(cause)
-                        .context(format!("TLS handshake with {domain} failed")));
-                }
-                Err(anyhow::anyhow!("TLS handshake with {domain} failed: {e}"))
-            }
+        let stream = bridge::connect(cfg, domain, self.reads.wrap(stream), "TLS").await?;
+        if discovered.required && !stream.ssl().ech_accepted() {
+            anyhow::bail!("TLS peer did not accept required ECH");
         }
+        if ech.is_some() {
+            tracing::debug!(
+                ech_accepted = stream.ssl().ech_accepted(),
+                sni = domain,
+                "TLS handshake completed"
+            );
+        }
+        Ok(stream)
     }
 }
 
