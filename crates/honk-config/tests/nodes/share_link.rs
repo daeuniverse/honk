@@ -2605,6 +2605,57 @@ fn c15_hopping_sets_reject_duplicates_and_keep_valid_spelling() {
 }
 
 #[test]
+fn explicit_port_zero_names_the_port_without_echoing_the_link() {
+    let vmess_num = vmess_link(
+        &serde_json::json!({
+            "ps": "name-sentinel",
+            "add": "host-sentinel.example",
+            "port": 0,
+            "id": UUID_A,
+        })
+        .to_string(),
+    );
+    let vmess_str = vmess_link(
+        &serde_json::json!({
+            "ps": "name-sentinel",
+            "add": "host-sentinel.example",
+            "port": "0",
+            "id": UUID_A,
+        })
+        .to_string(),
+    );
+    let cases = [
+        "trojan://credential-sentinel@host-sentinel.example:0#name-sentinel".to_string(),
+        format!(
+            "vless://{}#name-sentinel",
+            b64(&format!("auto:{UUID_A}@host-sentinel.example:0"))
+        ),
+        format!(
+            "vmess://{}#name-sentinel",
+            b64(&format!("auto:{UUID_A}@host-sentinel.example:0"))
+        ),
+        vmess_num,
+        vmess_str,
+    ];
+    for link in cases {
+        let mut diagnostics = Vec::new();
+        let error =
+            Node::from_share_link_with_detailed_diagnostics(&link, &mut diagnostics).unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-config-value", "{link}");
+        assert_eq!(error.diagnostic.setting.to_string(), "nodes.port", "{link}");
+        let text = error.to_string();
+        assert!(
+            text.contains("nodes.port: node port must not be zero"),
+            "{link}: {text}"
+        );
+        assert!(
+            !text.contains("sentinel") && !text.contains(UUID_A),
+            "{link}: {text}"
+        );
+    }
+}
+
+#[test]
 fn c16_all_share_link_completions_reject_intrinsic_errors() {
     for link in [
         "tuic://invalid:password@example.com:443",

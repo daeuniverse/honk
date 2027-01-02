@@ -211,7 +211,14 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
         .ok_or_else(|| invalid_link(source))?
         .to_string();
     let port = match url.port() {
-        Some(0) => return Err(invalid_link(source)),
+        Some(0) => {
+            return Err(options::query_error(
+                source,
+                &["port"],
+                "invalid-config-value",
+                "node port must not be zero",
+            ));
+        }
         Some(port) => port,
         None => 443,
     };
@@ -613,9 +620,9 @@ fn decode_full_base64_authority(
     uuid::Uuid::parse_str(credential).map_err(|_| invalid())?;
     if endpoint.contains(['/', '?', '#', '@', '\\'])
         || endpoint.chars().any(char::is_whitespace)
-        || !endpoint.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
-        })
+        || !endpoint
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
     {
         return Err(invalid());
     }
