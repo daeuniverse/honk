@@ -63,6 +63,12 @@ fn retain_carrier_error(failure: Option<&OnceLock<SharedError>>, error: io::Erro
         return error;
     };
     let kind = error.kind();
+    // TLS can retry these without retiring a reusable DNS connection.
+    if error.get_ref().is_none()
+        && matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
+    {
+        return error;
+    }
     let cause = failure.get_or_init(|| SharedError::fanout(error.into()));
     io::Error::new(kind, cause.clone())
 }
@@ -351,6 +357,54 @@ impl DialContext {
 mod tests {
     use super::*;
     use parking_lot::Mutex;
+
+    #[tokio::test]
+    async fn routed_tls_latches_only_terminal_carrier_errors() {
+        use honk_outbound::proxy::{NodeFailure, PacketRejection, node_failure, packet_rejection};
+        use io::ErrorKind::{ConnectionReset, Interrupted, WouldBlock};
+        struct Prefix(std::vec::IntoIter<io::Error>);
+        impl AsyncRead for Prefix {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(self.0.next().map_or(Ok(()), Err))
+            }
+        }
+        use tokio::io::AsyncReadExt;
+        let (cfg, _) = super::super::tests_proto::self_signed_server_config();
+        let server = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let tls = honk_outbound::tls::build_dns_connector(true, b"\x03dot").unwrap();
+        let reset = io::Error::new(ConnectionReset, NodeFailure(anyhow::anyhow!("reset")));
+        for terminal in [Some(reset), None, Some(PacketRejection::Capacity.into())] {
+            let kind = terminal.as_ref().map(io::Error::kind);
+            let mut errors = vec![Interrupted.into(), WouldBlock.into()];
+            errors.extend(terminal);
+            let (io, peer) = tokio::io::duplex(65536);
+            let (r, w) = tokio::io::split(io);
+            let io = tokio::io::join(Prefix(errors.into_iter()).chain(r), w);
+            let (io, failure) = CarrierIo::capture(io, true);
+            let (result, peer) = tokio::join!(tls.connect("localhost", io), server.accept(peer));
+            let failure = failure.unwrap();
+            if let Some(kind) = kind {
+                let error = result.err().expect("terminal failure");
+                let observed = error.downcast_ref::<io::Error>().unwrap().kind();
+                assert_eq!(observed, kind, "transient replaced terminal cause");
+                let saved = anyhow::Error::new(failure.get().unwrap().clone());
+                for cause in [error, saved] {
+                    if kind == ConnectionReset {
+                        assert!(node_failure(&cause));
+                    } else {
+                        assert_eq!(packet_rejection(&cause), Some(PacketRejection::Capacity));
+                    }
+                }
+            } else {
+                assert!(result.is_ok() && peer.is_ok());
+                assert!(failure.get().is_none());
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn silent_first_candidate_leaves_budget_for_fallback() {

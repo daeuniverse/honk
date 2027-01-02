@@ -1,4 +1,5 @@
 use super::RecordReads;
+use super::bridge::{bare_transient, poll_io};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -170,8 +171,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
                             return Poll::Ready(Ok(buf.len()));
                         }
                     }
-                    // Raw WouldBlock has no registered waiter. Drain both slices.
-                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    // Neither error armed a waiter. Drain both slices as one owned write.
+                    Poll::Ready(Err(e)) if bare_transient(&e) => {}
                     Poll::Ready(Err(e)) => {
                         f.clear_bytes();
                         return Poll::Ready(Err(e));
@@ -183,25 +184,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordReader<S> {
             return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.drain(cx))?;
-        match Pin::new(&mut this.inner).poll_write(cx, buf) {
-            // A raw WouldBlock need not have registered a waiter.
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            poll => poll,
-        }
+        poll_io(cx, |cx| Pin::new(&mut this.inner).poll_write(cx, buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.drain(cx))?;
-        self.flight.finish()?;
+        ready!(self.finish_flight(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.drain(cx))?;
-        self.flight.finish()?;
+        ready!(self.finish_flight(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
@@ -258,6 +250,11 @@ impl Flight {
 }
 
 impl<S: AsyncWrite + Unpin> RecordReader<S> {
+    pub(super) fn finish_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain(cx))?;
+        Poll::Ready(self.flight.finish())
+    }
+
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let f = &mut self.flight;
         // Repolling the carrier supersedes a previous vectored registration.
@@ -266,13 +263,9 @@ impl<S: AsyncWrite + Unpin> RecordReader<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         while f.sent < f.bytes.len() {
-            match ready!(Pin::new(&mut self.inner).poll_write(cx, &f.bytes[f.sent..])) {
+            let suffix = &f.bytes[f.sent..];
+            match ready!(poll_io(cx, |cx| Pin::new(&mut self.inner).poll_write(cx, suffix))) {
                 Ok(n) if n > 0 => f.sent += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // Unlike Pending, the adapter may not have armed a waker.
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
                 result => {
                     f.failed = true;
                     return Poll::Ready(Err(result

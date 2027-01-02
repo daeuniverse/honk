@@ -1425,8 +1425,14 @@ mod relay_writes {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
+    #[derive(Debug)]
     struct Carrier {
         io: DuplexStream,
+        read_errors: std::collections::VecDeque<io::Error>,
+        reads: usize,
+        vector_error: Option<io::Error>,
+        panic_read: bool,
+        pause_shutdown: bool,
         calls: usize,
         polls: usize,
         vectors: usize,
@@ -1445,6 +1451,11 @@ mod relay_writes {
             cx: &mut Context<'_>,
             dst: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            self.reads += 1;
+            assert!(!self.panic_read, "injected BIO panic");
+            if let Some(error) = self.read_errors.pop_front() {
+                return Poll::Ready(Err(error));
+            }
             Pin::new(&mut self.io).poll_read(cx, dst)
         }
     }
@@ -1485,6 +1496,9 @@ mod relay_writes {
             bufs: &[io::IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
             self.vectors += 1;
+            if let Some(error) = self.vector_error.take() {
+                return Poll::Ready(Err(error));
+            }
             assert_eq!(bufs.len(), 2);
             self.poll_write(cx, &[&bufs[0][..], &bufs[1][..]].concat())
         }
@@ -1492,7 +1506,20 @@ mod relay_writes {
             Pin::new(&mut self.io).poll_flush(cx)
         }
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.pause_shutdown) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1505,13 +1532,13 @@ mod relay_writes {
         assert_eq!(got, expected);
     }
 
-    async fn pair(reads: RecordReads) -> (Client, Peer) {
-        let (cert, key) = server_cert();
-        let acceptor = server_acceptor(&cert, &key);
-        let mut connector = build_connector(&test_node()).unwrap();
-        connector.reads = reads;
-        let (io, peer) = tokio::io::duplex(2 << 20);
-        let io = Carrier {
+    fn carrier(io: DuplexStream) -> Carrier {
+        Carrier {
+            read_errors: Default::default(),
+            reads: 0,
+            vector_error: None,
+            panic_read: false,
+            pause_shutdown: false,
             io,
             calls: 0,
             polls: 0,
@@ -1523,7 +1550,16 @@ mod relay_writes {
             vectored: false,
             would_block: 0,
             fail: false,
-        };
+        }
+    }
+
+    async fn pair(reads: RecordReads) -> (Client, Peer) {
+        let (cert, key) = server_cert();
+        let acceptor = server_acceptor(&cert, &key);
+        let mut connector = build_connector(&test_node()).unwrap();
+        connector.reads = reads;
+        let (io, peer) = tokio::io::duplex(2 << 20);
+        let io = carrier(io);
         let (client, server) = tokio::join!(
             connector.connect("localhost", io),
             tokio_boring::accept(&acceptor, peer)
@@ -1534,6 +1570,209 @@ mod relay_writes {
         carrier.polls = 0;
         carrier.vectors = 0;
         (BatchRead::relay(client), server.unwrap())
+    }
+
+    #[tokio::test]
+    async fn bio_wake_eintr_on_borrowed_stream() {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        let (cert, key) = server_cert();
+        let acceptor = server_acceptor(&cert, &key);
+        let (io, peer) = tokio::io::duplex(65536);
+        let mut raw = carrier(io);
+        raw.pause_once = Some(1);
+        raw.would_block = 1;
+        raw.read_errors = [Interrupted.into(), WouldBlock.into()].into();
+        let mut cfg = build_connector(&test_node())
+            .unwrap()
+            .configuration(None)
+            .unwrap();
+        let verified = Arc::new(AtomicBool::new(false));
+        let done = verified.clone();
+        cfg.set_async_custom_verify_callback(SslVerifyMode::PEER, move |_| {
+            let done = done.clone();
+            Ok(Box::pin(async move {
+                tokio::task::yield_now().await;
+                done.store(true, Ordering::Relaxed);
+                Ok(Box::new(|_: &mut boring::ssl::SslRef| Ok(()))
+                    as boring::ssl::BoxCustomVerifyFinish)
+            }))
+        });
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut handshake = std::pin::pin!(bridge::connect(
+            cfg,
+            "localhost",
+            RecordReads::Exact.wrap(&mut raw),
+            "TLS"
+        ));
+        assert!(handshake.as_mut().poll(&mut cx).is_pending());
+        assert!(!flag.0.load(Ordering::Relaxed));
+        assert_eq!(Arc::strong_count(&flag), 3, "only carrier retains waiter");
+        for _ in 0..2 {
+            assert!(handshake.as_mut().poll(&mut cx).is_pending());
+            assert!(
+                flag.0.swap(false, Ordering::Relaxed),
+                "explicit WouldBlock must self-wake"
+            );
+            assert_eq!(Arc::strong_count(&flag), 2);
+        }
+        let (client, peer) = tokio::join!(handshake, tokio_boring::accept(&acceptor, peer));
+        let (mut tls, mut peer) = (client.unwrap(), peer.unwrap());
+        assert!(verified.load(Ordering::Relaxed));
+        let raw = tls.get_mut().get_mut();
+        raw.pause_once = Some(raw.polls + 1);
+        assert!(Pin::new(&mut tls).poll_write(&mut cx, b"!").is_pending());
+        assert!(!flag.0.load(Ordering::Relaxed));
+        tls.get_mut().get_mut().waiter.take().unwrap().wake();
+        assert!(flag.0.swap(false, Ordering::Relaxed));
+        tls.write_all(b"!").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'!');
+        let mut data = [0];
+        let mut dst = ReadBuf::new(&mut data);
+        tls.get_mut()
+            .get_mut()
+            .read_errors
+            .extend((0..16).map(|_| io::Error::from(Interrupted)));
+        assert!(Pin::new(&mut tls).poll_read(&mut cx, &mut dst).is_pending());
+        assert!(flag.0.swap(false, Ordering::Relaxed), "bounded EINTR retry");
+        tls.get_mut().get_mut().read_errors.clear();
+        peer.write_all(b"?").await.unwrap();
+        assert!(matches!(
+            Pin::new(&mut tls).poll_read(&mut cx, &mut dst),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(dst.filled(), b"?");
+        assert_eq!(Arc::strong_count(&flag), 2);
+        tls.get_mut().get_mut().panic_read = true;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut tls).poll_read(&mut cx, &mut ReadBuf::new(&mut data));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(Arc::strong_count(&flag), 2, "both wakers cleared on unwind");
+    }
+
+    #[tokio::test]
+    async fn handshake_distinguishes_raw_eof_and_typed_carrier_failure() {
+        use crate::fault::{LocalRefusal::SocketProtection, local_refusal};
+        use crate::proxy::{
+            PacketRejection::Capacity, TargetFailure, packet_rejection, target_failure,
+        };
+        use io::ErrorKind::{ConnectionReset, Interrupted, WouldBlock};
+        let connector = build_connector(&test_node()).unwrap();
+        let target = io::Error::other(TargetFailure(anyhow::anyhow!("refused")));
+        for (error, reads, wakes) in [
+            (io::Error::new(Interrupted, SocketProtection), 1, 0),
+            (Capacity.into(), 1, 0),
+            (Interrupted.into(), 2, 0),
+            (WouldBlock.into(), 1, 1),
+            (io::Error::new(ConnectionReset, "peer reset"), 1, 0),
+            (target, 1, 0),
+        ] {
+            let (io, mut peer) = tokio::io::duplex(65536);
+            peer.shutdown().await.unwrap();
+            let mut raw = carrier(io);
+            let kind = error.kind();
+            raw.read_errors.push_back(error);
+            let (count, waker) = crate::test_support::counting_waker();
+            let result = std::pin::pin!(connector.connect("localhost", &mut raw))
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .map(Result::unwrap_err);
+            assert_eq!(raw.reads, reads, "unexpected read after {kind:?}");
+            assert_eq!(count.load(Ordering::Relaxed), wakes);
+            assert_eq!(result.is_pending(), wakes == 1);
+            let Poll::Ready(err) = result else { continue };
+            if reads == 2 {
+                assert!(format!("{err:#}").contains("unexpected EOF"));
+                continue;
+            }
+            assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), kind);
+            match kind {
+                Interrupted => assert_eq!(local_refusal(err.as_ref()), Some(SocketProtection)),
+                WouldBlock => assert_eq!(packet_rejection(&err), Some(Capacity)),
+                ConnectionReset => assert!(format!("{err}").contains("peer reset")),
+                _ => assert!(target_failure(&err)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_refusal_does_not_retry_as_scalar() {
+        use crate::proxy::{PacketRejection::Capacity, io_packet_rejection};
+        let (mut client, _peer) = pair(RecordReads::Buffered).await;
+        let raw = client.inner.get_mut().get_mut();
+        raw.vectored = true;
+        raw.vector_error = Some(Capacity.into());
+        let err = client.write(&vec![1; 32768]).await.unwrap_err();
+        assert_eq!(io_packet_rejection(&err), Some(Capacity));
+        assert_eq!(client.inner.get_ref().get_ref().polls, 0);
+    }
+
+    #[tokio::test]
+    async fn eof_fatal_shutdown_keeps_typed_errors_and_reverse_data() {
+        use io::ErrorKind::{ConnectionReset, NotConnected, WriteZero};
+        for kind in [ConnectionReset, NotConnected, WriteZero] {
+            let (mut client, mut peer) = pair(RecordReads::Exact).await;
+            let raw = client.inner.get_mut().get_mut();
+            if kind == WriteZero {
+                raw.limit = 0;
+                assert_eq!(client.write(b"!").await.unwrap_err().kind(), kind);
+            } else {
+                raw.read_errors.push_back(io::Error::new(
+                    kind,
+                    crate::proxy::NodeFailure(anyhow::anyhow!("reset")),
+                ));
+                let error = client.read(&mut [0]).await.unwrap_err();
+                assert_eq!(error.kind(), kind);
+                assert!(crate::proxy::io_node_failure(&error));
+            }
+            let calls = client.inner.get_ref().get_ref().polls;
+            client.shutdown().await.unwrap();
+            assert_eq!(
+                client.inner.get_ref().get_ref().polls,
+                calls,
+                "fatal must skip SSL_shutdown"
+            );
+            assert_eq!(peer.get_mut().read(&mut [0]).await.unwrap(), 0);
+        }
+        for notify in [false, true] {
+            let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+            if notify {
+                peer.shutdown().await.unwrap();
+            } else {
+                peer.get_mut().shutdown().await.unwrap();
+            }
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+        let (mut client, mut peer) = pair(RecordReads::Buffered).await;
+        let raw = client.inner.get_mut().get_mut();
+        raw.pause_once = Some(1);
+        raw.pause_shutdown = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.shutdown())).is_pending());
+        client
+            .inner
+            .get_mut()
+            .get_mut()
+            .waiter
+            .take()
+            .unwrap()
+            .wake();
+        assert!(futures_util::poll!(std::pin::pin!(client.shutdown())).is_pending());
+        assert_eq!(
+            client.inner.get_ref().get_ref().calls,
+            1,
+            "retry blocked close_notify"
+        );
+        peer.write_all(b"response").await.unwrap();
+        assert!(matches!(
+            futures_util::poll!(std::pin::pin!(client.shutdown())),
+            Poll::Ready(Ok(()))
+        ));
+        let mut response = [0; 8];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"response");
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1775,7 +2014,9 @@ mod relay_writes {
             .take()
             .expect("blocked write needs a waiter")
             .wake();
-        let n = client.write(&data).await.unwrap();
+        let moved = data.clone();
+        assert_ne!(data.as_ptr(), moved.as_ptr());
+        let n = client.write(&moved).await.unwrap();
         assert_eq!(n, data.len());
         if flush {
             client.flush().await.unwrap();
@@ -1802,14 +2043,6 @@ mod relay_writes {
 
     #[tokio::test]
     async fn raw_would_block_wakes_the_write_task() {
-        use std::task::{Wake, Waker};
-        #[derive(Default)]
-        struct Flag(AtomicBool);
-        impl Wake for Flag {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
         let (mut client, mut peer) = overflowing(2, false).await;
         let data = vec![0x76; 32768];
         assert!(futures_util::poll!(std::pin::pin!(client.write(&data))).is_pending());
@@ -1968,4 +2201,55 @@ async fn explicit_ech_tcp_query_is_not_the_verification_name() {
         server.join().unwrap();
     }
     assert_eq!(*calls.lock(), ["owner.test", "owner.test"]);
+}
+
+#[tokio::test]
+async fn fd_projection_excludes_opaque_and_legacy_from_record_reads() {
+    use crate::proxy::{AsyncReadWrite, ProxyStream};
+    use crate::transport_quality::tcp::ObservedTcp;
+    use std::os::fd::AsRawFd;
+    let (cert, key) = server_cert();
+    let connector = build_connector(&test_node()).unwrap();
+    for shape in ["new", "batch", "old-batch", "old-record", "opaque"] {
+        let (port, peer) = spawn_server(&cert, &key);
+        let addr = ([127, 0, 0, 1], port).into();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let fd = tcp.as_raw_fd();
+        let tcp = ObservedTcp::new(tcp);
+        let stream: Box<dyn AsyncReadWrite> = match shape {
+            "old-batch" => Box::new(BatchRead::new(
+                tokio_boring::connect(connector.configuration(None).unwrap(), "localhost", tcp)
+                    .await
+                    .unwrap(),
+            )),
+            "old-record" => Box::new(BatchRead::new(
+                tokio_boring::connect(
+                    connector.configuration(None).unwrap(),
+                    "localhost",
+                    RecordReads::Buffered.wrap(tcp),
+                )
+                .await
+                .unwrap(),
+            )),
+            "opaque" => {
+                let carrier: Box<dyn AsyncReadWrite> = Box::new(tcp);
+                Box::new(BatchRead::new(
+                    connector.connect("localhost", carrier).await.unwrap(),
+                ))
+            }
+            "batch" => Box::new(BatchRead::new(
+                connector.connect("localhost", tcp).await.unwrap(),
+            )),
+            _ => Box::new(connector.connect("localhost", tcp).await.unwrap()),
+        };
+        let proxy = ProxyStream::new(stream, addr, None);
+        assert_eq!(
+            proxy.borrowed_fd().map(|s| s.as_raw_fd()),
+            (shape != "opaque").then_some(fd),
+            "{shape}"
+        );
+        assert_eq!(proxy.reads_tls_records(), shape == "batch", "{shape}");
+        drop(proxy);
+        peer.join().unwrap();
+    }
 }
