@@ -36,6 +36,43 @@ fn connected(now: Instant) -> ((Stack, FlowId), (Stack, FlowId)) {
     ((server, id), (client, client_id))
 }
 
+impl RemoteProgress {
+    pub(in crate::control) fn live_writer() -> (Self, impl FnMut(usize, Instant)) {
+        let ((_, id), _) = connected(Instant::now());
+        let budget = MemoryBudget::new(64 << 10);
+        let (mut owner, _app) = pair(
+            id,
+            &budget,
+            &RemoteChunkPool::with_cap(&budget, 0).unwrap(),
+            Waker::noop().clone(),
+            Arc::default(),
+            Some(RemoteCounters {
+                download: Arc::default(),
+                outbound: None,
+                observe_live: true,
+            }),
+        )
+        .unwrap();
+        (owner.progress.clone(), move |n, at| {
+            owner.progress.accept(n, at, owner.live.as_deref_mut())
+        })
+    }
+
+    pub(in crate::control) fn live_download()
+    -> impl FnMut(usize, Instant, bool, &crate::observe::meter::CoreFlowMeter) {
+        let (progress, mut accept) = Self::live_writer();
+        let mut seen = 0;
+        move |n, at, publish, meter| {
+            accept(n, at);
+            if publish {
+                let (end, first, last, history) = progress.snapshot();
+                meter.remote_download(seen, end, first.unwrap(), last.unwrap(), history.unwrap());
+                seen = end;
+            }
+        }
+    }
+}
+
 fn handshake(client: &mut Stack, server: &mut Stack, now: Instant) -> (FlowId, FlowId) {
     let client_id = client
         .tcp_connect(now, "198.51.100.9:443".parse().unwrap())
@@ -80,7 +117,7 @@ async fn check_partial_stack_commit(split: bool) {
     };
     assert_eq!(tx.write(b"abcdef").await.unwrap(), 6);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(progress.snapshot(), (0, None, None));
+    assert!(matches!(progress.snapshot(), (0, None, None, None)));
     assert!(futures::poll!(std::pin::pin!(tx.flush())).is_pending());
     assert_eq!(owner.pump_tx(&mut server, 2, now).unwrap(), 2);
     assert_eq!(progress.snapshot().0, 2);
@@ -94,7 +131,7 @@ async fn check_partial_stack_commit(split: bool) {
     owner.finish_shutdown(server.tcp_shutdown(id));
     tx.shutdown().await.unwrap();
     assert!(progress.finished());
-    let (total, first, last) = progress.snapshot();
+    let (total, first, last, _) = progress.snapshot();
     assert_eq!(total, 6);
     assert!(last.unwrap() >= first.unwrap());
     transfer(&mut server, &mut client, now);
@@ -251,6 +288,63 @@ async fn reader_and_owner_wake_across_multiple_ring_wraps() {
     assert_eq!(received, expected);
     drop(app);
     assert_eq!(budget.used(), 0);
+}
+
+thread_local! {
+    static WRITER_CREDIT: std::cell::Cell<Option<std::sync::Weak<ProgressState>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for LiveDownload {
+    fn drop(&mut self) {
+        if let Some(credit) = WRITER_CREDIT.take() {
+            assert!(
+                credit.strong_count() > 0,
+                "progress refunded before writer drop"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_writer_drops_before_its_progress_credit() {
+    assert!(size_of::<RemoteOwner>() <= 72);
+    let ((_, id), _) = connected(Instant::now());
+    let budget = MemoryBudget::new(64 << 10);
+    let pool = RemoteChunkPool::with_cap(&budget, 0).unwrap();
+    let baseline = budget.used();
+    for observe_live in [false, true] {
+        let (owner, app) = pair(
+            id,
+            &budget,
+            &pool,
+            Waker::noop().clone(),
+            Arc::default(),
+            Some(RemoteCounters {
+                download: Arc::default(),
+                outbound: None,
+                observe_live,
+            }),
+        )
+        .unwrap();
+        let extra = if observe_live {
+            size_of::<DownloadRates>() + size_of::<LiveDownload>()
+        } else {
+            0
+        };
+        assert_eq!(owner.live.is_some(), observe_live);
+        assert_eq!(owner.progress.0.rates.is_some(), observe_live);
+        assert_eq!(
+            owner.progress.0._memory.bytes(),
+            ARC_HEADER + size_of::<ProgressState>() + extra
+        );
+        drop(app);
+        if observe_live {
+            WRITER_CREDIT.set(Some(Arc::downgrade(&owner.progress.0)));
+        }
+        drop(owner);
+        assert!(WRITER_CREDIT.take().is_none());
+        assert_eq!(budget.used(), baseline);
+    }
 }
 
 #[tokio::test]

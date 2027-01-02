@@ -53,6 +53,59 @@ impl<W: AsyncWrite + Unpin + Send> DownloadSink for TestDownload<W> {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn consume_lock_skew_and_layout() {
+    use crate::observe::meter::tests::{admitted, score_pair};
+    struct Recycle<'a>(&'a [u8]);
+    impl AsyncRead for Recycle<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, dst)
+        }
+    }
+    impl AsyncBufRead for Recycle<'_> {
+        fn poll_fill_buf(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+            Poll::Ready(Ok(self.get_mut().0))
+        }
+        fn consume(mut self: Pin<&mut Self>, n: usize) {
+            self.0 = &self.0[n..];
+            // Advance the paused clock synchronously up to advance()'s yield.
+            let _ = tokio::time::advance(Duration::from_millis(2)).now_or_never();
+        }
+    }
+    let (gm, [a, _], ctx) = score_pair();
+    let meter = admitted(&gm, a, &ctx);
+    let start = Instant::now();
+    for i in 0..10 {
+        meter.transfer_at(8192, 0, (start + Duration::from_millis(100 * i)).into_std());
+    }
+    tokio::time::advance(Duration::from_millis(999)).await;
+    let mut rd = Recycle(&[0; 8192]);
+    copy_buf_way(
+        &mut rd,
+        &mut tokio::io::sink(),
+        &CopyProgress::default(),
+        &Eof::default(),
+        |bytes, at| {
+            assert_eq!(start.elapsed(), Duration::from_millis(1001));
+            meter.uploaded_at(bytes, at);
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        gm.score_runtime_telemetry("test", Instant::now().into_std())
+            .member(a)
+            .1
+            .unwrap()
+            .sustained_bps,
+        [None; 2]
+    );
+}
+
 #[tokio::test]
 async fn download_zero_write_is_not_eof_or_accepted_progress() {
     let (output, _peer) = tokio::io::duplex(8);
@@ -73,10 +126,8 @@ async fn download_zero_write_is_not_eof_or_accepted_progress() {
     )
     .await
     .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        ErrorKind::WriteZero
-    );
+    let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+    assert_eq!(kind, ErrorKind::WriteZero);
     assert_eq!(progress.download.load(Ordering::Relaxed), 0);
 }
 
@@ -96,10 +147,8 @@ async fn pending_upload_flushes_buffered_writer_before_client_eof() {
     ));
 
     assert!(futures::poll!(relay.as_mut()).is_pending());
-    assert_eq!(
-        progress.upload.load(Ordering::Relaxed),
-        REQUEST.len() as u64
-    );
+    let actual = progress.upload.load(Ordering::Relaxed);
+    assert_eq!(actual, REQUEST.len() as u64);
     // The underlying pipe was full on the first attempted flush.
     assert_eq!(peer.read_u8().now_or_never().unwrap().unwrap(), b'!');
     let mut received = [0; REQUEST.len()];
@@ -144,10 +193,7 @@ async fn retained_upload_peeks_renew_drain_only_on_first_observation() {
     assert_eq!(progress.upload.load(Ordering::Relaxed), 0);
 
     sleep_until(start + DRAIN_DEADLINE + TIMER_MARGIN).await;
-    assert!(
-        futures::poll!(relay.as_mut()).is_pending(),
-        "the first peek of new data did not extend the deadline"
-    );
+    assert!(futures::poll!(relay.as_mut()).is_pending());
     let renewed = peek_at + DRAIN_DEADLINE;
     sleep_until(renewed - TIMER_MARGIN).await;
     assert!(futures::poll!(relay.as_mut()).is_pending());
@@ -178,10 +224,8 @@ async fn remote_upload_eof_bounds_a_pending_final_flush() {
 
     let start = Instant::now();
     assert!(futures::poll!(relay.as_mut()).is_pending());
-    assert_eq!(
-        progress.upload.load(Ordering::Relaxed),
-        REQUEST.len() as u64
-    );
+    let actual = progress.upload.load(Ordering::Relaxed);
+    assert_eq!(actual, REQUEST.len() as u64);
     sleep_until(start + DRAIN_DEADLINE - TIMER_MARGIN).await;
     assert!(futures::poll!(relay.as_mut()).is_pending());
     sleep_until(start + DRAIN_DEADLINE + TIMER_MARGIN).await;
@@ -202,7 +246,7 @@ async fn upload_retries_short_writes_without_consuming_pending_bytes() {
     let mut writes = Vec::new();
     let mut received = [0; REQUEST.len()];
     {
-        let mut copy = std::pin::pin!(copy_buf_way(&mut rd, &mut wr, &progress, &eof, |n| {
+        let mut copy = std::pin::pin!(copy_buf_way(&mut rd, &mut wr, &progress, &eof, |n, _| {
             writes.push(n);
         }));
         for (index, chunk) in received.chunks_mut(2).enumerate() {
@@ -235,14 +279,12 @@ async fn ready_upload_yields_before_exhausting_the_source() {
         let mut wr = Vec::with_capacity(bytes.len());
         let progress = CopyProgress::default();
         let eof = Eof::default();
-        let mut copy = std::pin::pin!(copy_buf_way(&mut rd, &mut wr, &progress, &eof, |_| {}));
+        let mut copy = std::pin::pin!(copy_buf_way(&mut rd, &mut wr, &progress, &eof, |_, _| {}));
         assert!(futures::poll!(copy.as_mut()).is_pending());
         assert!((1..bytes.len() as u64).contains(&progress.snapshot().1));
         copy.await.unwrap();
-        assert_eq!(
-            progress.snapshot(),
-            (bytes.len() as u64, bytes.len() as u64)
-        );
+        let actual = progress.snapshot();
+        assert_eq!(actual, (bytes.len() as u64, bytes.len() as u64));
     })
     .await
     .unwrap();

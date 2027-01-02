@@ -35,23 +35,22 @@ impl Drop for DirectFallback<'_> {
 
 pub(super) struct RemoteAccounting {
     progress: crate::control::netstack::RemoteProgress,
-    score: Option<crate::observe::meter::CoreFlowMeter>,
+    score: Option<CoreFlowMeter>,
     accepted: u64,
 }
 
 impl RemoteAccounting {
     pub(super) fn publish(&mut self) {
         let Some(score) = &self.score else { return };
-        let (accepted, first, last_at) = self.progress.snapshot();
-        let bytes = accepted - self.accepted;
-        if bytes != 0 {
-            if self.accepted == 0 {
-                score.transfer_at(0, 1, first.unwrap());
-            }
-            let tail = bytes - u64::from(self.accepted == 0);
-            if tail != 0 {
-                score.transfer_at(0, tail, last_at.unwrap());
-            }
+        let (accepted, first, last, rates) = self.progress.snapshot();
+        if accepted > self.accepted {
+            score.remote_download(
+                self.accepted,
+                accepted,
+                first.unwrap(),
+                last.unwrap(),
+                rates.expect("scored attachment"),
+            );
             self.accepted = accepted;
         }
     }
@@ -142,9 +141,9 @@ impl TcpFlow {
             };
             let (client_rd, client_wr) = client;
             let client = (client_rd, client_wr.funded_download(remote.copy_credit));
-            let accepted_download = accounting.progress.clone();
+            let download = accounting.progress.clone();
             let operation = relay::relay_remote_tcp(client, proxy, endpoints, &progress, || {
-                accepted_download.accepted()
+                download.accepted()
             });
             tokio::pin!(operation);
             loop {

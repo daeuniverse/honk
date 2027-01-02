@@ -1,8 +1,10 @@
 //! Only admitted recording or Score feedback needs live transfer accounting.
 
 use std::sync::Arc;
+#[cfg(packet_datapath)]
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use honk_outbound::group::{ScoreFlow, ScoreOutcome, ScoreRoute};
+use honk_outbound::group::{ScoreFlow, ScoreOutcome, ScoreRoute, SelectionNetwork};
 use honk_outbound::proxy::PacketRejection;
 use honk_outbound::{AmbiguousKind, FaultOrigin, LocalRefusal};
 use parking_lot::Mutex;
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::flows::FlowGuard;
 use super::flows::record::FlowError;
+use super::vocab::{ConnectionMilestone, ConnectionState};
 
 pub(crate) const fn flow_error_from_origin(origin: FaultOrigin) -> Option<FlowError> {
     match origin {
@@ -31,6 +34,8 @@ pub(crate) const fn flow_error_from_origin(origin: FaultOrigin) -> Option<FlowEr
     }
 }
 
+// Bound unsolicited greetings while the first send is pending to one shared RX batch.
+const EARLY_RX_LIMIT: usize = 16;
 const MIN_THROUGHPUT_BYTES: u64 = 65_536;
 const MIN_WINDOW: Duration = Duration::from_secs(1);
 const HALF_WINDOW: Duration = Duration::from_millis(500);
@@ -40,18 +45,17 @@ const MAX_IDLE_GAP: Duration = Duration::from_secs(2);
 const MAX_WINDOW: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy)]
-struct DirWindow {
+pub(crate) struct DirWindow {
     start: Instant,
     last_bulk: Instant,
     max_gap: Duration,
     since_bulk: u64,
     head: u64,
     tail: u64,
-    pending: Option<(u64, Instant)>,
 }
 
 impl DirWindow {
-    fn seed(bytes: u64, now: Instant, pending: Option<(u64, Instant)>) -> Self {
+    pub(crate) fn seed(bytes: u64, now: Instant) -> Self {
         Self {
             start: now,
             last_bulk: now,
@@ -59,7 +63,6 @@ impl DirWindow {
             since_bulk: if bytes < MIN_PROGRESS_BYTES { bytes } else { 0 },
             head: bytes,
             tail: 0,
-            pending,
         }
     }
 
@@ -67,15 +70,7 @@ impl DirWindow {
         self.head.saturating_add(self.tail)
     }
 
-    fn is_bulk_active(&self, now: Instant) -> bool {
-        let total = self.total();
-        now.saturating_duration_since(self.last_bulk) <= MAX_IDLE_GAP
-            && (total >= MIN_THROUGHPUT_BYTES
-                || total >= MIN_HALF_BYTES
-                    && now.saturating_duration_since(self.start) < MIN_WINDOW)
-    }
-
-    fn record(&mut self, bytes: u64, now: Instant) -> Option<u64> {
+    pub(crate) fn record(&mut self, bytes: u64, now: Instant) -> Option<u64> {
         if bytes == 0 {
             return None;
         }
@@ -87,7 +82,7 @@ impl DirWindow {
                     || age > MAX_WINDOW
                     || age >= HALF_WINDOW && self.head < MIN_HALF_BYTES)
         {
-            *self = Self::seed(bytes, now, self.pending);
+            *self = Self::seed(bytes, now);
             return None;
         }
         self.since_bulk = self.since_bulk.saturating_add(bytes);
@@ -109,7 +104,7 @@ impl DirWindow {
         }
         if total < MIN_THROUGHPUT_BYTES {
             if elapsed >= MAX_WINDOW {
-                *self = Self::seed(bytes, now, self.pending);
+                *self = Self::seed(bytes, now);
             }
             return None;
         }
@@ -118,53 +113,66 @@ impl DirWindow {
             return None;
         }
         if self.tail < total / 8 {
-            *self = Self::seed(bytes, now, self.pending);
+            *self = Self::seed(bytes, now);
             return None;
         }
-        let rate = u128::from(total) * 1_000_000_000 / elapsed.as_nanos();
-        *self = Self::seed(0, self.last_bulk, self.pending);
-        Some(u64::try_from(rate).unwrap_or(u64::MAX))
+        *self = Self::seed(0, self.last_bulk);
+        Some(Self::rate(total, elapsed))
+    }
+
+    fn rate(total: u64, elapsed: Duration) -> u64 {
+        u64::try_from(u128::from(total) * 1_000_000_000 / elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
-struct ByteWindow([DirWindow; 2]);
+// Each single writer appends under its enclosing progress sequence. Zero byte
+// watermarks are unused slots; replay oldest first, independent of wake cadence.
+#[cfg(packet_datapath)]
+pub(crate) const RATE_HISTORY: usize = (MAX_WINDOW.as_secs() / MIN_WINDOW.as_secs()) as usize;
 
-impl ByteWindow {
-    fn new(now: Instant) -> Self {
-        Self([DirWindow::seed(0, now, None); 2])
+#[cfg(packet_datapath)]
+pub(crate) struct RateHistory<const N: usize> {
+    next: AtomicU64,
+    slots: [[AtomicU64; N]; RATE_HISTORY],
+}
+
+#[cfg(packet_datapath)]
+impl<const N: usize> Default for RateHistory<N> {
+    fn default() -> Self {
+        Self {
+            next: 0.into(),
+            slots: std::array::from_fn(|_| std::array::from_fn(|_| 0.into())),
+        }
+    }
+}
+
+#[cfg(packet_datapath)]
+impl<const N: usize> RateHistory<N> {
+    pub(crate) fn push(&self, sample: [u64; N]) {
+        let next = self.next.load(Relaxed) as usize;
+        for (field, value) in self.slots[next].iter().zip(sample) {
+            field.store(value, Relaxed);
+        }
+        self.next.store(((next + 1) % RATE_HISTORY) as u64, Relaxed);
     }
 
-    fn record(&mut self, tx: u64, rx: u64, now: Instant) -> Option<[Option<u64>; 2]> {
-        if tx == 0 && rx == 0 {
-            return None;
-        }
-        let [up, down] = &mut self.0;
-        let rates = [up.record(tx, now), down.record(rx, now)];
-        if rates == [None; 2] && up.pending.is_none() && down.pending.is_none() {
-            return None;
-        }
-        self.pair(rates, now)
+    pub(crate) fn snapshot(&self) -> [[u64; N]; RATE_HISTORY] {
+        let next = self.next.load(Relaxed) as usize;
+        std::array::from_fn(|i| {
+            self.slots[(next + i) % RATE_HISTORY]
+                .each_ref()
+                .map(|v| v.load(Relaxed))
+        })
     }
+}
 
-    fn pair(&mut self, mut rates: [Option<u64>; 2], now: Instant) -> Option<[Option<u64>; 2]> {
-        for i in 0..2 {
-            let peer = &self.0[1 - i];
-            let wait = rates[1 - i].is_none() && peer.pending.is_none() && peer.is_bulk_active(now);
-            let pending = &mut self.0[i].pending;
-            if let Some(rate) = rates[i] {
-                // A second completed window must not wait again for a silent peer.
-                if pending.take().is_none() && wait {
-                    *pending = Some((rate, now));
-                    return None;
-                }
-            } else if let Some((rate, _)) =
-                pending.take_if(|(_, at)| !wait || now.saturating_duration_since(*at) >= MIN_WINDOW)
-            {
-                rates[i] = Some(rate);
-            }
-        }
-        (rates != [None; 2]).then_some(rates)
-    }
+#[cfg(packet_datapath)]
+pub(crate) type DownloadRates = RateHistory<3>;
+#[cfg(packet_datapath)]
+pub(crate) type DownloadSnapshot = [[u64; 3]; RATE_HISTORY];
+
+fn record([up, down]: &mut [DirWindow; 2], tx: u64, rx: u64, now: Instant) -> [Option<u64>; 2] {
+    [up.record(tx, now), down.record(rx, now)]
 }
 
 struct Progress {
@@ -173,32 +181,56 @@ struct Progress {
     dial_open: Option<Duration>,
     empty_fin: Option<bool>,
     first_tx: Option<Instant>,
-    last_rx: Option<Instant>,
-    had_reply: bool,
-    window: ByteWindow,
-    sampled: bool,
+    greeting_left: u64,
+    upstream_rx_at: Option<Instant>,
+    received: bool,
+    reply_at: Option<Instant>,
+    early_rx: Vec<Instant>,
+    window: [DirWindow; 2],
 }
 #[derive(Clone)]
 pub struct CoreFlowMeter {
     score: Option<Arc<Mutex<Progress>>>,
     flow: Option<Arc<FlowGuard>>,
 }
+impl crate::relay::TransferObserver for CoreFlowMeter {
+    fn upstream_read(&self, bytes: u64, at: Instant) -> bool {
+        let Some(score) = &self.score else {
+            return false;
+        };
+        let mut p = score.lock();
+        if p.flow.is_none() || p.reply_at.is_some() || p.upstream_rx_at.is_some() {
+            return false;
+        }
+        if p.first_tx.is_some_and(|tx| tx <= at) && p.setup.is_some_and(|setup| setup <= at) {
+            p.upstream_rx_at = Some(at);
+            false
+        } else {
+            // In-order delivery only needs the size of the outstanding greeting prefix.
+            p.greeting_left = p.greeting_left.saturating_add(bytes);
+            true
+        }
+    }
+
+    fn uploaded_at(&self, bytes: u64, at: Instant) {
+        self.transfer_at(bytes, 0, at);
+        self.accepted_send();
+    }
+
+    fn transferred(&self, upload: u64, download: u64) {
+        if upload == 0 && download == 0 {
+            self.upstream_eof();
+        } else {
+            self.transfer(upload, download);
+        }
+    }
+}
 impl CoreFlowMeter {
     pub(crate) fn admit(route: &ScoreRoute) -> Result<Self, PacketRejection> {
         let now = Instant::now();
         let flow = route.admit(now)?;
         Ok(Self {
-            score: Some(Arc::new(Mutex::new(Progress {
-                flow: Some(flow),
-                setup: None,
-                dial_open: None,
-                empty_fin: None,
-                first_tx: None,
-                last_rx: None,
-                had_reply: false,
-                window: ByteWindow::new(now),
-                sampled: false,
-            }))),
+            score: Some(Arc::new(Mutex::new(Progress::new(flow, now)))),
             flow: None,
         })
     }
@@ -215,20 +247,19 @@ impl CoreFlowMeter {
     }
     #[cfg(test)]
     pub(crate) fn confirmed_reply(&self) -> bool {
-        self.score.as_ref().is_some_and(|p| p.lock().had_reply)
+        self.score
+            .as_ref()
+            .is_some_and(|p| p.lock().reply_at.is_some())
+    }
+    pub(crate) fn records_flow(&self) -> bool {
+        self.flow.is_some()
     }
     pub(crate) fn has_score(&self) -> bool {
         self.score.is_some()
     }
     pub(crate) fn origin(&self) -> ScoreRoute {
-        self.score
-            .as_ref()
-            .unwrap()
-            .lock()
-            .flow
-            .as_ref()
-            .unwrap()
-            .origin()
+        let progress = self.score.as_ref().unwrap().lock();
+        progress.flow.as_ref().unwrap().origin()
     }
     pub(crate) fn accepted_send(&self) {
         if let Some(f) = &self.flow {
@@ -248,12 +279,22 @@ impl CoreFlowMeter {
             p.empty_fin = Some(false);
         }
     }
+    pub(crate) fn first_response(&self) {
+        if let Some(flow) = &self.flow
+            && flow.first_reply()
+        {
+            flow.transition(
+                ConnectionState::Active,
+                "response_received",
+                ConnectionMilestone::FirstReply,
+                Some(true),
+            );
+        }
+    }
     pub(crate) fn upstream_eof(&self) {
         if let Some(p) = &self.score {
             let mut p = p.lock();
-            p.empty_fin = p
-                .empty_fin
-                .map(|_| p.first_tx.is_some() && p.last_rx.is_none());
+            p.empty_fin = p.empty_fin.map(|_| p.first_tx.is_some() && !p.received);
         }
     }
     pub(crate) fn fresh_dial(&self, rtt: Duration) {
@@ -282,16 +323,64 @@ impl CoreFlowMeter {
             p.lock().transfer(tx, rx, (tx != 0, rx != 0), None, now);
         }
     }
-    pub(crate) fn datagram_rx(&self, rx: u64) {
-        if let Some(p) = &self.score {
-            let now = Instant::now();
-            p.lock().transfer(0, rx, (false, true), None, now);
+    #[cfg(packet_datapath)]
+    pub(crate) fn direct_progress(
+        &self,
+        first_tx: Option<Instant>,
+        rx: u64,
+        reply: Option<Instant>,
+        rates: impl Iterator<Item = (usize, u64, Instant)>,
+    ) {
+        let Some(score) = &self.score else { return };
+        let mut p = score.lock();
+        if let Some(at) = first_tx {
+            p.progress(0, (true, false), None, at);
+        }
+        p.received |= rx != 0;
+        if let Some(at) = reply {
+            p.progress(rx, (false, true), None, at);
+        }
+        for (dir, rate, at) in rates {
+            p.emit(dir, rate, at);
         }
     }
+
+    #[cfg(packet_datapath)]
+    pub(crate) fn remote_download(
+        &self,
+        previous: u64,
+        accepted: u64,
+        first: Instant,
+        last: Instant,
+        snapshot: DownloadSnapshot,
+    ) {
+        let Some(score) = &self.score else { return };
+        let mut p = score.lock();
+        if p.flow.is_none() || p.setup.is_none() || accepted <= previous {
+            return;
+        }
+        p.progress(
+            accepted - previous,
+            (false, true),
+            (previous == 0).then_some(first),
+            last,
+        );
+        for [end, nanos, rate] in snapshot {
+            if end > previous {
+                p.emit(1, rate, first + Duration::from_nanos(nanos));
+            }
+        }
+    }
+    pub(crate) fn datagram_rx(&self, rx: u64) {
+        self.datagram(0, rx, false, None);
+    }
     pub(crate) fn datagram_tx(&self, tx: u64, start: Option<Instant>) {
+        self.datagram(tx, 0, true, start);
+    }
+    fn datagram(&self, tx: u64, rx: u64, sent: bool, start: Option<Instant>) {
         if let Some(p) = &self.score {
-            p.lock()
-                .transfer(tx, 0, (true, false), start, Instant::now());
+            let now = Instant::now();
+            p.lock().transfer(tx, rx, (sent, !sent), start, now);
         }
     }
     pub(crate) fn finish(&self, outcome: ScoreOutcome) {
@@ -300,12 +389,11 @@ impl CoreFlowMeter {
         let now = Instant::now();
         if let Some(f) = p.flow.take() {
             let fin = outcome == ScoreOutcome::Success && p.empty_fin == Some(true);
-            let idle = outcome == ScoreOutcome::Timeout
-                && f.network() == honk_outbound::group::SelectionNetwork::Udp;
-            if (fin || idle) && p.setup.is_some() && p.first_tx.is_some() && p.last_rx.is_none() {
+            let idle = outcome == ScoreOutcome::Timeout && f.network() == SelectionNetwork::Udp;
+            if (fin || idle) && p.setup.is_some() && p.first_tx.is_some() && !p.received {
                 f.unanswered(now);
             } else {
-                f.finish(outcome, p.setup.is_some(), p.had_reply, now);
+                f.finish(outcome, p.setup.is_some(), p.reply_at.is_some(), now);
             }
         }
     }
@@ -314,6 +402,21 @@ impl CoreFlowMeter {
     }
 }
 impl Progress {
+    fn new(flow: ScoreFlow, now: Instant) -> Self {
+        Self {
+            flow: Some(flow),
+            setup: None,
+            dial_open: None,
+            empty_fin: None,
+            first_tx: None,
+            greeting_left: 0,
+            upstream_rx_at: None,
+            received: false,
+            reply_at: None,
+            early_rx: Vec::new(),
+            window: [DirWindow::seed(0, now); 2],
+        }
+    }
     fn transfer(
         &mut self,
         tx: u64,
@@ -322,43 +425,77 @@ impl Progress {
         start: Option<Instant>,
         now: Instant,
     ) {
+        self.progress(rx, (sent, received), start, now);
+        if self.flow.is_some() && self.setup.is_some() {
+            let rates = record(&mut self.window, tx, rx, now);
+            for (dir, rate) in rates.into_iter().enumerate() {
+                if let Some(rate) = rate {
+                    self.emit(dir, rate, now);
+                }
+            }
+        }
+    }
+
+    fn progress(
+        &mut self,
+        rx: u64,
+        (sent, received): (bool, bool),
+        start: Option<Instant>,
+        now: Instant,
+    ) {
         let Some(f) = &self.flow else { return };
-        if received {
-            self.last_rx = Some(now);
-        }
+        self.received |= received;
         let first = sent && self.first_tx.is_none();
-        let valid_start = start.filter(|s| *s <= now);
+        let start = start.filter(|s| *s <= now);
         if first {
-            self.first_tx = Some(valid_start.unwrap_or(now));
+            self.first_tx = Some(start.unwrap_or(now));
         }
-        let reply = if received && self.first_tx.is_some_and(|at| at <= now) {
-            Some(now)
-        } else if first {
-            valid_start.and_then(|s| self.last_rx.filter(|at| s <= *at && *at <= now))
-        } else {
-            None
-        };
-        if !self.had_reply
-            && let Some(at) = reply
-            && let Some(setup) = self.setup.filter(|s| *s <= at)
-        {
-            self.had_reply = true;
-            let post = at.saturating_duration_since(self.first_tx.unwrap_or(at).max(setup));
-            f.replied_timed(at, self.dial_open.map(|d| d.saturating_add(post)));
+        let Some(setup) = self.setup else { return };
+        if self.reply_at.is_none() {
+            let greeting = rx.min(self.greeting_left);
+            self.greeting_left -= greeting;
+            let reply = if received && (rx == 0 || rx > greeting) {
+                // A read is evidence only once delivered. Throughput still uses write time.
+                let at = self.upstream_rx_at.take().or(start).unwrap_or(now);
+                if self.first_tx.is_none() && f.network() == SelectionNetwork::Udp && at >= setup {
+                    if self.early_rx.len() == EARLY_RX_LIMIT {
+                        self.early_rx.remove(0);
+                    }
+                    self.early_rx.push(at);
+                }
+                Some(at)
+            } else if first {
+                let pending = std::mem::take(&mut self.early_rx);
+                // An RX stamped after commit can acquire this lock before TX.
+                let anchor = self.first_tx.unwrap().max(setup);
+                pending.into_iter().filter(|&at| at >= anchor).min()
+            } else {
+                None
+            };
+            if let (Some(at), Some(tx)) = (reply, self.first_tx)
+                && at >= tx.max(setup)
+            {
+                self.reply_at = Some(at);
+                let post = at - tx.max(setup);
+                f.replied_timed(at, self.dial_open.map(|d| d.saturating_add(post)));
+            }
         }
-        if self.setup.is_some()
-            && let Some(sample) = self.window.record(tx, rx, now)
+    }
+
+    fn emit(&self, dir: usize, rate: u64, at: Instant) {
+        if let Some(f) = &self.flow
+            && self.setup.is_some()
             && (self.dial_open.is_some() || !f.is_calibration())
         {
-            f.rate(sample, !self.sampled, now);
-            self.sampled = true;
+            f.rate_dir(dir, rate, at);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::relay::TransferObserver;
     use honk_config::group::{Group, GroupPolicy};
     use honk_config::node::Node;
     use honk_outbound::alive::{IpVersion, ProbeDomain};
@@ -373,26 +510,27 @@ mod tests {
 
     #[test]
     fn byte_window_size_and_directional_thresholds() {
-        assert_eq!(size_of::<ByteWindow>(), 2 * size_of::<DirWindow>());
-        assert!(size_of::<ByteWindow>() <= 256);
-        let start = Instant::now();
-        let mut w = ByteWindow::new(start);
-        for ms in [0, 500, 1000] {
-            assert_eq!(
-                w.record(16 * K, 16 * K, start + Duration::from_millis(ms)),
-                None
-            );
+        assert_eq!(size_of::<[DirWindow; 2]>(), 2 * size_of::<DirWindow>());
+        assert!(size_of::<[DirWindow; 2]>() <= 256);
+        let t = Instant::now();
+        for (tx, rx, delay, expected) in [
+            ([16, 16, 16], 16, 0, None),
+            ([100, 16, 16], 0, 60, Some(132 * K)),
+        ] {
+            let mut w = [DirWindow::seed(0, t); 2];
+            let start = t + Duration::from_secs(delay);
+            for (n, dt, rate) in [
+                (tx[0], Duration::ZERO, None),
+                (tx[1], HALF_WINDOW, None),
+                (tx[2], MIN_WINDOW, expected),
+            ] {
+                assert_eq!(record(&mut w, n * K, rx * K, start + dt), [rate, None]);
+            }
+            if expected.is_some() {
+                assert_eq!(record(&mut w, 0, 0, start + MAX_WINDOW), [None; 2]);
+                assert_eq!(w[0].total(), 0);
+            }
         }
-        let mut w = ByteWindow::new(start);
-        let t = start + Duration::from_secs(60);
-        assert_eq!(w.record(100 * K, 0, t), None);
-        assert_eq!(w.record(16 * K, 0, t + HALF_WINDOW), None);
-        assert_eq!(
-            w.record(16 * K, 0, t + MIN_WINDOW),
-            Some([Some(132 * K), None])
-        );
-        assert_eq!(w.record(0, 0, t + MAX_WINDOW), None);
-        assert_eq!(w.0[0].total(), 0);
     }
 
     #[test]
@@ -404,12 +542,12 @@ mod tests {
             (64 * K, 312_500, 5, 262_144),
         ] {
             let t = Instant::now();
-            let mut w = ByteWindow::new(t);
+            let mut w = [DirWindow::seed(0, t); 2];
             for i in 0..blocks {
-                let rate = w.record(0, bytes, t + Duration::from_micros(i * micros));
+                let rate = record(&mut w, 0, bytes, t + Duration::from_micros(i * micros));
                 assert_eq!(
                     rate,
-                    (i + 1 == blocks).then_some([None, Some(expected)]),
+                    [None, (i + 1 == blocks).then_some(expected)],
                     "step {i}, gap {micros}"
                 );
             }
@@ -424,95 +562,60 @@ mod tests {
             &[(0, 400 * K), (1800, 60 * K)],
             &[(0, 100 * K), (600, 4 * K), (1200, 4 * K)],
         ] {
-            let mut w = ByteWindow::new(t);
+            let mut w = [DirWindow::seed(0, t); 2];
             for &(ms, n) in events {
-                assert_eq!(
-                    w.record(n, 0, t + Duration::from_millis(ms)),
-                    None,
-                    "{events:?}"
-                );
+                let observed = record(&mut w, n, 0, t + Duration::from_millis(ms));
+                assert_eq!(observed, [None; 2], "{events:?}");
             }
         }
-        let mut w = ByteWindow::new(t);
-        w.record(32 * K, 100 * K, t);
-        w.record(0, 100 * K, t + Duration::from_millis(50));
+        let mut w = [DirWindow::seed(0, t); 2];
+        record(&mut w, 32 * K, 100 * K, t);
+        record(&mut w, 0, 100 * K, t + Duration::from_millis(50));
         for i in 1..9 {
-            assert_eq!(w.record(1, 0, t + Duration::from_millis(i * 400)), None);
+            let observed = record(&mut w, 1, 0, t + Duration::from_millis(i * 400));
+            assert_eq!(observed, [None; 2]);
         }
-        assert_eq!(w.record(33 * K, 0, t + Duration::from_millis(3600)), None);
-        assert_eq!(w.0[0].total(), 33 * K + 1);
-        let mut w = ByteWindow::new(t);
+        let observed = record(&mut w, 33 * K, 0, t + Duration::from_millis(3600));
+        assert_eq!(observed, [None; 2]);
+        assert_eq!(w[0].total(), 33 * K + 1);
+        let mut w = [DirWindow::seed(0, t); 2];
         for i in 0..=600 {
-            assert_eq!(w.record(K, 0, t + Duration::from_millis(i * 200)), None);
+            let observed = record(&mut w, K, 0, t + Duration::from_millis(i * 200));
+            assert_eq!(observed, [None; 2]);
         }
     }
 
     #[test]
     fn bulk_clock_never_rewinds_and_expiry_keeps_the_boundary_block() {
         let t = Instant::now();
-        let mut w = ByteWindow::new(t);
+        let mut w = [DirWindow::seed(0, t); 2];
         for ms in [0, 2000, 1600, 4000, 6000, 8000] {
-            assert_eq!(w.record(4 * K, 0, t + Duration::from_millis(ms)), None);
+            let observed = record(&mut w, 4 * K, 0, t + Duration::from_millis(ms));
+            assert_eq!(observed, [None; 2]);
             if ms == 1600 {
-                assert_eq!(w.0[0].last_bulk, t + Duration::from_secs(2));
+                assert_eq!(w[0].last_bulk, t + Duration::from_secs(2));
             }
         }
-        assert_eq!(w.0[0].start, t + MAX_WINDOW);
-        assert_eq!(w.0[0].total(), 4 * K);
-        let mut w = ByteWindow::new(t);
+        assert_eq!(w[0].start, t + MAX_WINDOW);
+        assert_eq!(w[0].total(), 4 * K);
+        let mut w = [DirWindow::seed(0, t); 2];
         for ms in [0, 1700, 3400, 5100, 6800, 8500] {
-            assert_eq!(w.record(8 * K, 0, t + Duration::from_millis(ms)), None);
+            let observed = record(&mut w, 8 * K, 0, t + Duration::from_millis(ms));
+            assert_eq!(observed, [None; 2]);
         }
-        assert_eq!(w.0[0].total(), 8 * K);
+        assert_eq!(w[0].total(), 8 * K);
     }
 
-    #[test]
-    fn pending_expires_on_real_progress_only() {
-        let t = Instant::now();
-        for (peer, waits) in [(4095, false), (4096, true), (64 * K, true)] {
-            let mut w = ByteWindow::new(t);
-            w.record(32 * K, 0, t);
-            w.record(16 * K, 0, t + HALF_WINDOW);
-            w.record(0, peer, t + Duration::from_millis(900));
-            let tx = Some([Some(64 * K), None]);
-            assert_eq!(
-                w.record(16 * K, 0, t + MIN_WINDOW),
-                if waits { None } else { tx }
-            );
-            if waits {
-                assert_eq!(w.record(0, 0, t + MIN_WINDOW * 2), None);
-                assert_eq!(w.record(1, 0, t + MIN_WINDOW * 2), tx);
-                assert_eq!(w.record(1, 0, t + MIN_WINDOW * 2), None);
-            }
-        }
+    pub(crate) fn winner(gm: &GroupManager, ctx: &ScoreSelectionContext) -> Uuid {
+        gm.selection_plan_for_target("test", ctx).entries[0].node.id
     }
 
-    #[test]
-    fn second_ready_window_cannot_starve_behind_a_silent_peer() {
-        let t = Instant::now();
-        for reverse in [false, true] {
-            let mut w = ByteWindow::new(t);
-            let mut send = |ms, n, m| {
-                let (tx, rx) = if reverse { (m, n) } else { (n, m) };
-                w.record(tx, rx, t + Duration::from_millis(ms))
-            };
-            for (ms, n, m) in [
-                (0, 32 * K, 0),
-                (500, 16 * K, 0),
-                (750, 0, 64 * K),
-                (1000, 16 * K, 0),
-                (1001, 64 * K, 0),
-                (1501, 64 * K, 0),
-            ] {
-                assert_eq!(send(ms, n, m), None);
-            }
-            let sample = send(2001, 64 * K, 0).unwrap();
-            assert_eq!(sample[usize::from(reverse)], Some(192 * K));
-            assert_eq!(sample[usize::from(!reverse)], None);
-        }
+    pub(crate) fn reply_delay(meter: &CoreFlowMeter) -> Option<Duration> {
+        let p = meter.score.as_ref()?.lock();
+        Some(p.reply_at? - p.first_tx?)
     }
 
-    fn score_pair() -> (GroupManager, [Uuid; 2], ScoreSelectionContext) {
+    pub(crate) fn score_pair() -> (GroupManager, [Uuid; 2], ScoreSelectionContext) {
         let ids = [1, 2].map(Uuid::from_u128);
         let nodes = ids.map(|id| Node {
             id,
@@ -532,12 +635,7 @@ mod tests {
             ProbeDomain::Tcp,
             IpVersion::V4,
         );
-        assert_eq!(
-            gm.selection_plan_for_target("test", &ctx).entries[0]
-                .node
-                .id,
-            ids[0]
-        );
+        assert_eq!(winner(&gm, &ctx), ids[0]);
         for (id, ms) in ids.into_iter().zip([10, 40]) {
             let meter = admitted(&gm, id, &ctx);
             meter.fresh_dial(Duration::from_millis(ms));
@@ -546,7 +644,11 @@ mod tests {
         (gm, ids, ctx)
     }
 
-    fn admitted(gm: &GroupManager, id: Uuid, ctx: &ScoreSelectionContext) -> CoreFlowMeter {
+    pub(crate) fn admitted(
+        gm: &GroupManager,
+        id: Uuid,
+        ctx: &ScoreSelectionContext,
+    ) -> CoreFlowMeter {
         let route = gm.score_route_for_group("test", id, ctx.clone()).unwrap();
         let meter = CoreFlowMeter::admit(&route).unwrap();
         meter.setup_succeeded();
@@ -594,52 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn paired_single_direction_callbacks_never_start_a_slow_trial() {
-        for offsets in [[(0, 0), (0, 0)], [(0, 50), (10, 60)]] {
-            let (gm, [a, _], ctx) = score_pair();
-            let flows = offsets.map(|_| admitted(&gm, a, &ctx));
-            let start = Instant::now();
-            for (flow, (tx_start, offset)) in flows.iter().zip(offsets) {
-                let mut block = 0;
-                for i in 0..479 {
-                    let ms = offset + (999 - offset) * i / 478;
-                    while block <= 5 && tx_start + block * 160 <= ms {
-                        flow.transfer_at(
-                            16 * K,
-                            0,
-                            start + Duration::from_millis(tx_start + block * 160),
-                        );
-                        block += 1;
-                    }
-                    flow.transfer_at(0, 64 * K, start + Duration::from_millis(ms));
-                }
-                flow.transfer_at(16 * K, 0, start + Duration::from_millis(tx_start + 1001));
-            }
-            assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, 0);
-            for (flow, (_, offset)) in flows.iter().zip(offsets) {
-                let progress = flow.score.as_ref().unwrap();
-                assert!(!progress.lock().sampled);
-                assert_eq!(
-                    progress.lock().window.0[0].pending.unwrap().0,
-                    112 * K * 1000 / 1001
-                );
-                flow.transfer_at(0, 64 * K, start + Duration::from_millis(1005 + offset));
-                assert!(progress.lock().sampled);
-                assert!(progress.lock().window.0[0].pending.is_none());
-            }
-            let view = gm.score_runtime_telemetry("test", start + Duration::from_secs(2));
-            assert_eq!(
-                view.member(a).1.unwrap().sustained_bps,
-                [
-                    Some((112 * K * 1000 / 1001) * 8),
-                    Some((480 * 64 * K * 1000 / 1005) * 8)
-                ]
-            );
-            assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, 0);
-        }
-    }
-
-    #[test]
     fn two_unpaired_slow_flows_still_escape() {
         for (bytes, gap, blocks) in [
             (16 * K, 1_600_000, 4),
@@ -654,6 +710,7 @@ mod tests {
                 for j in 0..blocks {
                     flow.transfer_at(bytes, 0, start + Duration::from_micros(j * gap));
                 }
+                flow.finish(ScoreOutcome::Success);
                 assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, i);
             }
             assert_eq!(
@@ -663,53 +720,159 @@ mod tests {
                     .reason,
                 ScoreSwitchReason::SlowEscape
             );
+            assert_eq!(winner(&gm, &ctx), b);
+        }
+    }
+
+    #[test]
+    fn upstream_rx_excludes_client_write_stall_from_ttfb() {
+        let (gm, [id, _], ctx) = score_pair();
+        let meter = admitted(&gm, id, &ctx);
+        meter.setup_succeeded_tcp(Duration::ZERO, true);
+        let tx = Instant::now();
+        let read = tx + Duration::from_millis(20);
+        let delivered = read + Duration::from_millis(800);
+        meter.transfer_at(1, 0, tx);
+        assert!(!meter.upstream_read(32, read));
+        let state = meter.score.as_ref().unwrap();
+        assert!(!meter.confirmed_reply());
+        assert_eq!(state.lock().window[1].total(), 0);
+        meter.transfer_at(0, 20, delivered);
+        meter.transfer_at(0, 12, delivered + Duration::from_millis(1));
+        let p = state.lock();
+        assert_eq!(p.reply_at, Some(read));
+        assert_eq!(p.window[1].start, delivered);
+        assert_eq!(p.window[1].total(), 32);
+    }
+
+    #[test]
+    fn server_first_greeting_tail_never_confirms_a_reply() {
+        let (gm, [id, _], ctx) = score_pair();
+        for split in [false, true] {
+            let meter = admitted(&gm, id, &ctx);
+            meter.setup_succeeded_tcp(Duration::ZERO, true);
+            let base = Instant::now();
+            let at = |ms| base + Duration::from_millis(ms);
+            assert!(meter.upstream_read(2, at(0)));
+            meter.transfer_at(0, if split { 1 } else { 2 }, at(1));
+            meter.transfer_at(1, 0, at(10));
+            if split {
+                meter.transfer_at(0, 1, at(11));
+                assert!(!meter.confirmed_reply(), "greeting tail is not a response");
+            }
+            assert!(!meter.upstream_read(1, at(30)));
+            assert!(!meter.confirmed_reply());
+            meter.transfer_at(0, 1, at(830));
+            let p = meter.score.as_ref().unwrap().lock();
+            assert_eq!(p.reply_at, Some(at(30)));
+            let observed = p.window[1].total();
+            assert_eq!(observed, 1, "weak greeting head resets after half a second");
+        }
+    }
+
+    #[cfg(packet_datapath)]
+    #[test]
+    fn delayed_remote_download_rejects_isolated_bursts_and_keeps_sustained_rates() {
+        for (count, bytes, gap, publish_at, expected) in [
+            (2, 32 * K, 1200, 2, None),
+            (11, 8 * K, 100, 10, Some(88 * K * 8)),
+            (11, 8 * K, 100, 11, Some(88 * K * 8)),
+            (11, 8 * K, 100, 1, Some(88 * K * 8)),
+            (4, 32 * K, 400, 4, Some(109_226 * 8)),
+        ] {
+            let (gm, [id, _], ctx) = score_pair();
+            let meter = admitted(&gm, id, &ctx);
+            let tx = Instant::now();
+            meter.transfer_at(1, 0, tx);
+            let first = tx + Duration::from_millis(20);
+            let mut window = DirWindow::seed(0, first);
+            let rates = DownloadRates::default();
+            let mut previous = 0;
+            for i in 1..=count {
+                let now = first + Duration::from_millis((i - 1) * gap);
+                let accepted = i * bytes;
+                if let Some(rate) = window.record(bytes, now) {
+                    rates.push([accepted, (now - first).as_nanos() as u64, rate]);
+                }
+                if i % publish_at == 0 || i == count {
+                    meter.remote_download(previous, accepted, first, now, rates.snapshot());
+                    previous = accepted;
+                    assert_eq!(meter.score.as_ref().unwrap().lock().reply_at, Some(first));
+                }
+            }
+            let last = first + Duration::from_millis((count - 1) * gap);
+            assert_eq!(previous, count * bytes);
             assert_eq!(
-                gm.selection_plan_for_target("test", &ctx).entries[0]
-                    .node
-                    .id,
-                b
+                gm.score_runtime_telemetry("test", last)
+                    .member(id)
+                    .1
+                    .unwrap()
+                    .sustained_bps,
+                [None, expected],
+                "{count} x {bytes} B, gap={gap}, cadence={publish_at}"
+            );
+            meter.remote_download(previous, previous, first, last, rates.snapshot());
+            assert_eq!(
+                gm.score_runtime_telemetry("test", last)
+                    .member(id)
+                    .1
+                    .unwrap()
+                    .sustained_bps,
+                [None, expected]
             );
         }
     }
 
     #[test]
-    fn empty_udp_and_finish_never_release_pending() {
-        for empty_udp in [false, true] {
-            let (gm, [a, _], mut ctx) = score_pair();
-            if empty_udp {
-                ctx.network = SelectionNetwork::Udp;
-                ctx.probe_domain = ProbeDomain::DataUdp;
+    fn delayed_datagram_commit_uses_earliest_qualified_rx() {
+        let (gm, [id, _], mut ctx) = score_pair();
+        ctx.network = SelectionNetwork::Udp;
+        ctx.probe_domain = ProbeDomain::DataUdp;
+        for (start, arrivals, expected) in [
+            (Some(10), &[9, 12, 18][..], Some(12)),
+            (Some(10), &[21], Some(21)),
+            (None, &[21], Some(21)),
+            (Some(22), &[12], None),
+            (None, &[19], None),
+            (Some(10), &[9], None),
+        ] {
+            let meter = admitted(&gm, id, &ctx);
+            let mut p = meter.score.as_ref().unwrap().lock();
+            let base = p.setup.unwrap();
+            let at = |ms| base + Duration::from_millis(ms);
+            for &rx in arrivals {
+                p.transfer(0, 0, (false, true), None, at(rx));
+                assert_eq!(p.reply_at, None);
             }
-            let meter = admitted(&gm, a, &ctx);
-            let start = Instant::now() - Duration::from_secs(4);
-            meter.score.as_ref().unwrap().lock().setup = Some(start);
-            for (ms, tx, rx) in [
-                (0, 32 * K, 0),
-                (500, 16 * K, 0),
-                (750, 0, 64 * K),
-                (1000, 16 * K, 0),
-            ] {
-                meter.transfer_at(tx, rx, start + Duration::from_millis(ms));
-            }
-            let progress = meter.score.as_ref().unwrap();
-            assert!(progress.lock().window.0[0].pending.is_some());
-            if empty_udp {
-                meter.datagram_tx(0, Some(start));
-                meter.datagram_rx(0);
-                assert!(progress.lock().window.0[0].pending.is_some());
-                assert!(meter.confirmed_reply());
-            }
-            meter.finish(ScoreOutcome::Cancelled);
-            assert!(!progress.lock().sampled);
+            p.transfer(0, 0, (true, false), start.map(at), at(20));
             assert_eq!(
-                gm.score_runtime_telemetry("test", Instant::now())
-                    .member(a)
-                    .1
-                    .unwrap()
-                    .sustained_bps,
-                [None, None]
+                p.reply_at,
+                expected.map(at),
+                "start={start:?}, rx={arrivals:?}"
             );
+            if let Some(first) = expected {
+                p.transfer(0, 1, (false, true), None, at(21));
+                assert_eq!(p.reply_at, Some(at(first)));
+            }
         }
+    }
+
+    #[test]
+    fn early_rx_overflow_keeps_the_first_post_greeting_candidate() {
+        let (gm, [id, _], mut ctx) = score_pair();
+        ctx.network = SelectionNetwork::Udp;
+        ctx.probe_domain = ProbeDomain::DataUdp;
+        let meter = admitted(&gm, id, &ctx);
+        let mut p = meter.score.as_ref().unwrap().lock();
+        let base = p.setup.unwrap();
+        let at = |ms| base + Duration::from_millis(ms);
+        for ms in 1..=17 {
+            p.transfer(0, 1, (false, true), None, at(ms));
+        }
+        assert_eq!(p.early_rx.len(), EARLY_RX_LIMIT);
+        p.transfer(1, 0, (true, false), Some(at(16)), at(20));
+        assert_eq!(p.reply_at, Some(at(16)));
+        assert!(p.early_rx.is_empty());
     }
 
     #[test]
@@ -727,18 +890,12 @@ mod tests {
             FaultOrigin::Clean { had_reply: true }.bare_health_effect(),
             HealthEffect::TrafficSuccess
         );
-        assert_eq!(
-            flow_error_from_origin(FaultOrigin::TargetFault),
-            Some(FlowError::TargetFault)
-        );
-        assert_eq!(
-            FaultOrigin::TargetFault.to_score_outcome(),
-            ScoreOutcome::TargetFailure
-        );
-        assert_eq!(
-            FaultOrigin::TargetFault.bare_health_effect(),
-            HealthEffect::None
-        );
+        let observed = flow_error_from_origin(FaultOrigin::TargetFault);
+        assert_eq!(observed, Some(FlowError::TargetFault));
+        let observed = FaultOrigin::TargetFault.to_score_outcome();
+        assert_eq!(observed, ScoreOutcome::TargetFailure);
+        let observed = FaultOrigin::TargetFault.bare_health_effect();
+        assert_eq!(observed, HealthEffect::None);
         let hol = FaultOrigin::LocalRefusal {
             kind: LocalRefusal::SlowConsumerHol,
         };
@@ -747,14 +904,10 @@ mod tests {
         assert_eq!(flow_error_from_origin(hol), Some(FlowError::LocalRefusal));
 
         let shared = FaultOrigin::NodeFault { episode: Some(42) };
-        assert_eq!(
-            shared.to_score_outcome(),
-            ScoreOutcome::SharedNodeFailure(42)
-        );
-        assert_eq!(
-            shared.bare_health_effect(),
-            HealthEffect::TrafficFailure { episode: Some(42) }
-        );
+        let observed = shared.to_score_outcome();
+        assert_eq!(observed, ScoreOutcome::SharedNodeFailure(42));
+        let observed = shared.bare_health_effect();
+        assert_eq!(observed, HealthEffect::TrafficFailure { episode: Some(42) });
         assert_eq!(flow_error_from_origin(shared), Some(FlowError::DialFailed));
 
         let route = FaultOrigin::RouteFault {
@@ -769,27 +922,17 @@ mod tests {
             kind: AmbiguousKind::Timeout,
         };
         assert_eq!(timeout.to_score_outcome(), ScoreOutcome::Timeout);
-        assert_eq!(
-            flow_error_from_origin(timeout),
-            Some(FlowError::DialTimeout)
-        );
-        assert_eq!(
-            timeout.bare_health_effect(),
-            HealthEffect::TrafficFailure { episode: None }
-        );
+        let observed = flow_error_from_origin(timeout);
+        assert_eq!(observed, Some(FlowError::DialTimeout));
+        let observed = timeout.bare_health_effect();
+        assert_eq!(observed, HealthEffect::TrafficFailure { episode: None });
 
-        assert_eq!(
-            FaultOrigin::ClientDisconnect.to_score_outcome(),
-            ScoreOutcome::Cancelled
-        );
-        assert_eq!(
-            FaultOrigin::Shutdown.to_score_outcome(),
-            ScoreOutcome::Shutdown
-        );
-        assert_eq!(
-            flow_error_from_origin(FaultOrigin::PolicyBlock),
-            Some(FlowError::PolicyBlock)
-        );
+        let observed = FaultOrigin::ClientDisconnect.to_score_outcome();
+        assert_eq!(observed, ScoreOutcome::Cancelled);
+        let observed = FaultOrigin::Shutdown.to_score_outcome();
+        assert_eq!(observed, ScoreOutcome::Shutdown);
+        let observed = flow_error_from_origin(FaultOrigin::PolicyBlock);
+        assert_eq!(observed, Some(FlowError::PolicyBlock));
     }
     #[test]
     fn live_relay_dial_open_includes_handshake_not_idle_or_ready() {
@@ -824,9 +967,7 @@ mod tests {
                     meter.finish(ScoreOutcome::Success);
                 }
             }
-            let pick = gm.selection_plan_for_target("test", &ctx).entries[0]
-                .node
-                .id;
+            let pick = winner(&gm, &ctx);
             assert_eq!(
                 pick,
                 if mode == "cold" { b } else { a },
@@ -873,9 +1014,7 @@ mod tests {
                 });
             }
             ctx.target = Some(honk_outbound::group::ScoreTarget::domain("new", 443));
-            let pick = gm.selection_plan_for_target("test", &ctx).entries[0]
-                .node
-                .id;
+            let pick = winner(&gm, &ctx);
             assert_eq!(
                 pick,
                 if case == "upstream" { b } else { a },
@@ -891,12 +1030,7 @@ mod tests {
             ctx.network = SelectionNetwork::Udp;
             ctx.probe_domain = ProbeDomain::DataUdp;
             ctx.target_family = Some(IpVersion::V6);
-            assert_eq!(
-                gm.selection_plan_for_target("test", &ctx).entries[0]
-                    .node
-                    .id,
-                a
-            );
+            assert_eq!(winner(&gm, &ctx), a);
             for i in 0..3 {
                 ctx.target = Some(honk_outbound::group::ScoreTarget::domain(
                     &format!("host-{i}"),
@@ -918,12 +1052,58 @@ mod tests {
             }
             ctx.target = Some(honk_outbound::group::ScoreTarget::domain("other", 443));
             assert_eq!(
-                gm.selection_plan_for_target("test", &ctx).entries[0]
-                    .node
-                    .id,
+                winner(&gm, &ctx),
                 if reply { a } else { b },
                 "unanswered UDP tx={tx} reply={reply}"
             );
+        }
+    }
+    #[test]
+    fn empty_udp_and_finish_never_create_a_window() {
+        for empty_udp in [false, true] {
+            let (gm, [a, _], mut ctx) = score_pair();
+            if empty_udp {
+                ctx.network = SelectionNetwork::Udp;
+                ctx.probe_domain = ProbeDomain::DataUdp;
+            }
+            let meter = admitted(&gm, a, &ctx);
+            let start = Instant::now() - Duration::from_secs(4);
+            meter.score.as_ref().unwrap().lock().setup = Some(start);
+            for (ms, tx, rx) in [
+                (0, 32 * K, 0),
+                (500, 16 * K, 0),
+                (750, 0, 64 * K),
+                (1000, 16 * K, 0),
+            ] {
+                meter.transfer_at(tx, rx, start + Duration::from_millis(ms));
+            }
+            let totals = || {
+                meter
+                    .score
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .window
+                    .map(|w| w.total())
+            };
+            assert_eq!(totals(), [0, 64 * K]);
+            if empty_udp {
+                meter.datagram_tx(0, Some(start));
+                meter.datagram_rx(0);
+                assert!(meter.confirmed_reply());
+            }
+            meter.finish(ScoreOutcome::Cancelled);
+            assert_eq!(totals(), [0, 64 * K]);
+            if !empty_udp {
+                assert_eq!(
+                    gm.score_runtime_telemetry("test", Instant::now())
+                        .member(a)
+                        .1
+                        .unwrap()
+                        .sustained_bps,
+                    [Some(64 * K * 8), None]
+                );
+            }
         }
     }
 }

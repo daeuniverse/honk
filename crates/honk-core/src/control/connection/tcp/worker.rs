@@ -145,7 +145,9 @@ impl TcpFlow {
         let Some(job_credit) = reserve_job(flow, WorkerDirect::finish) else {
             return fallback(self, socket);
         };
-        let Some(socket_credit) = DirectAttach::credit(|n| flow.try_reserve_memory(n)) else {
+        let Some(socket_credit) =
+            flow.try_reserve_memory(DirectAttach::required_bytes(observe_live))
+        else {
             return fallback(self, socket);
         };
         let socket = match socket.into_tcp_stream() {
@@ -216,7 +218,8 @@ impl WorkerDirect {
         let policy = self.flow.policy_stop();
         let mut cancelled = std::pin::pin!(wait_for_worker_close(close.as_ref(), policy.as_ref()));
         let mut closing = false;
-        let mut observed = DirectSnapshot::default();
+        let mut observed = (0, 0);
+        let mut empty_fin = false;
         let mut tun_eof = false;
         let completion = loop {
             let (update, outcome) = tokio::select! {
@@ -228,8 +231,11 @@ impl WorkerDirect {
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
             };
-            self.observe(&observed, &update);
-            observed = update;
+            if let Some(meter) = &self.meter {
+                update.observe(observed, meter);
+            }
+            observed = (update.upload, update.download);
+            empty_fin |= update.download == 0 && update.last_download.is_some();
             match outcome {
                 Some(DirectOutcome::TunEof(stats)) => {
                     tun_eof = true;
@@ -306,7 +312,7 @@ impl WorkerDirect {
             ));
         }
         if let Some(score) = self.meter.as_ref() {
-            if observed.download == 0 && observed.last_download.is_some() {
+            if empty_fin {
                 score.upstream_eof();
             }
             score.finish(if self.runtime_generation.is_shutdown() {
@@ -419,43 +425,37 @@ impl WorkerDirect {
     fn copy_progress(&self) -> relay::RelayProgress {
         let meter = self.meter.as_ref();
         let mut progress = self.observer.copy_progress();
-        progress.first_response = self.observation.first_response(None);
+        progress.first_response = super::first_response(meter, None);
         progress.on_transfer = super::accepted_transfer(meter);
         progress
     }
+}
 
-    fn observe(&self, previous: &DirectSnapshot, update: &DirectSnapshot) {
-        let mut first_send = update.first_upload.filter(|_| previous.upload == 0);
-        let mut first_reply = update.first_response.filter(|_| previous.download == 0);
-        let mut events = [
-            (first_send, 1, 0),
-            (first_reply, 0, 1),
-            (
-                update.last_upload,
-                update.upload - previous.upload - u64::from(first_send.is_some()),
-                0,
-            ),
-            (
-                update.last_download,
-                0,
-                update.download - previous.download - u64::from(first_reply.is_some()),
-            ),
-        ];
-        events.sort_by_key(|e| e.0);
-        for (at, up, down) in events {
-            let Some(at) = at.filter(|_| up + down != 0) else {
-                continue;
-            };
-            if down != 0 && first_reply.take().is_some() {
-                self.observation.tcp_first_response();
-            }
-            if let Some(m) = &self.meter {
-                m.transfer_at(up, down, at);
-                if up != 0 && first_send.take().is_some() {
-                    m.accepted_send();
-                }
-            }
+impl DirectSnapshot {
+    pub(in crate::control) fn observe(
+        &self,
+        (upload, download): (u64, u64),
+        meter: &crate::observe::meter::CoreFlowMeter,
+    ) {
+        let send = upload == 0 && self.upload != 0;
+        let read = download == 0 && self.download != 0;
+        if read && self.first_response != self.first_after_upload {
+            meter.first_response();
         }
+        if send {
+            meter.accepted_send();
+        }
+        if read && self.first_response == self.first_after_upload {
+            meter.first_response();
+        }
+        meter.direct_progress(
+            self.first_upload.filter(|_| send),
+            self.download - download,
+            self.first_after_upload.filter(|_| self.download > download),
+            self.rates.iter().filter_map(|&(end, at, dir, rate)| {
+                (end > upload + download).then(|| (dir, rate, at.unwrap()))
+            }),
+        );
     }
 }
 

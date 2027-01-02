@@ -4,6 +4,7 @@ use crate::group::{PoolPreferred, ScorePin, ScoreView};
 use crate::shared_error::{EpisodeFence, next_episode};
 pub(super) use live::Calibration;
 use live::*;
+use std::sync::{OnceLock, Weak, atomic::AtomicU8};
 
 const TRIP: u32 = 3;
 const BACKOFF: Duration = Duration::from_secs(300);
@@ -31,6 +32,113 @@ pub(in crate::group) fn capacity(n: usize) -> usize {
     n.min((floor + usize::from(floor * floor < n) + 1).clamp(4, HOT_MAX))
 }
 
+const SLOW_GRACE: Duration = Duration::from_secs(2);
+
+type SlowVotes = [[Option<SlowVote>; 4]; 2];
+
+struct SlowVote {
+    flow: u64,
+    host: Option<u64>,
+    // A late cut can expose any one of the producer's last eight windows.
+    windows: [Option<(Instant, bool)>; 8],
+    consumed: Weak<AtomicU8>,
+    closed: bool,
+}
+
+impl SlowVote {
+    fn new(flow: u64, host: Option<u64>, at: Instant, elevated: bool) -> Self {
+        let mut windows = [None; 8];
+        windows[0] = Some((at, elevated));
+        Self {
+            flow,
+            host,
+            windows,
+            consumed: Weak::new(),
+            closed: false,
+        }
+    }
+
+    fn at(&self) -> Instant {
+        self.windows[0].unwrap().0
+    }
+
+    fn is_elevated(&self) -> bool {
+        self.windows.iter().flatten().all(|&(_, elevated)| elevated)
+    }
+
+    fn same_elevated_host(&self, other: &Self) -> bool {
+        self.host.is_some() && self.host == other.host && self.is_elevated() && other.is_elevated()
+    }
+
+    fn record(
+        votes: &mut [Option<Self>; 4],
+        flow: u64,
+        host: Option<u64>,
+        now: Instant,
+        elevated: bool,
+        consumed: &OnceLock<Arc<AtomicU8>>,
+    ) {
+        if let Some(existing) = votes.iter_mut().flatten().find(|v| v.flow == flow) {
+            existing.merge(now, elevated);
+            return;
+        }
+        let mut vote = Self::new(flow, host, now, elevated);
+        let peers = || votes.iter().flatten();
+        let has_elevated_peer =
+            |v: &Self| peers().any(|p| p.flow != v.flow && v.same_elevated_host(p));
+        if votes.iter().all(Option::is_some) && has_elevated_peer(&vote) {
+            return;
+        }
+        let priority = |v: &Self| (!has_elevated_peer(v), v.closed, std::cmp::Reverse(v.at()));
+        let slot = (0..votes.len())
+            .min_by_key(|&i| votes[i].as_ref().map(priority))
+            .unwrap();
+        vote.consumed = Arc::downgrade(consumed.get_or_init(Arc::default));
+        votes[slot] = Some(vote);
+    }
+
+    fn merge(&mut self, at: Instant, elevated: bool) {
+        let mut end = self.windows.partition_point(Option::is_some);
+        if end == self.windows.len() {
+            if at < self.at() {
+                return;
+            }
+            self.windows.rotate_left(1);
+            end -= 1;
+        }
+        let i = self.windows[..end].partition_point(|w| w.unwrap().0 <= at);
+        self.windows.copy_within(i..end, i + 1);
+        self.windows[i] = Some((at, elevated));
+    }
+
+    fn retain(slot: &mut Option<Self>, keep: impl Fn(Instant, bool) -> bool) {
+        let Some(v) = slot else { return };
+        let mut kept = 0;
+        for i in 0..v.windows.len() {
+            let Some((at, elevated)) = v.windows[i].take() else {
+                break;
+            };
+            if keep(at, elevated) {
+                v.windows[kept] = Some((at, elevated));
+                kept += 1;
+            }
+        }
+        if kept == 0 {
+            *slot = None;
+        }
+    }
+
+    fn consume(&self, dir: usize) {
+        if let Some(mask) = self.consumed.upgrade() {
+            mask.fetch_or(1 << dir, Ordering::Relaxed);
+        }
+    }
+}
+
+fn survives_fast(now: Instant, elevated: bool, at: Instant) -> bool {
+    now > at && (!elevated || now >= at + CANARY)
+}
+
 #[derive(Default)]
 pub(in crate::group) struct Member {
     cluster: Option<u64>,
@@ -49,8 +157,7 @@ pub(in crate::group) struct Member {
     pub(in crate::group) rtt: Option<Duration>,
     dial_rtt: Option<Duration>,
     rates: [Option<(f64, Instant)>; 2],
-    slow_flows: [u8; 2],
-    slow_host: [Option<u64>; 2],
+    slow_votes: Option<Box<SlowVotes>>,
     last_fast: [Option<Instant>; 2],
     rel: ReliabilityWindow,
     v6_until: Option<Instant>,
@@ -68,12 +175,28 @@ pub(in crate::group) struct Member {
 }
 
 impl Member {
-    fn clear_slow_pair(&mut self) {
-        self.slow_flows = [0; 2];
-        self.slow_host = [None; 2];
+    fn prune_votes(&mut self, prune: impl Fn(usize, &mut Option<SlowVote>)) {
+        let Some(votes) = self.slow_votes.as_deref_mut() else {
+            return;
+        };
+        let mut any = false;
+        for (dir, row) in votes.iter_mut().enumerate() {
+            for slot in row {
+                prune(dir, slot);
+                any |= slot.is_some();
+            }
+        }
+        if !any {
+            self.slow_votes = None;
+        }
+    }
+    pub(super) fn remove_vote(&mut self, flow: u64) {
+        self.prune_votes(|_, slot| {
+            slot.take_if(|v| v.flow == flow);
+        });
     }
     fn reset_slow_evidence(&mut self) {
-        self.clear_slow_pair();
+        self.slow_votes = None;
         self.last_fast = [None; 2];
     }
     pub(in crate::group) fn closed(&self) -> bool {
@@ -718,6 +841,9 @@ impl Score {
     }
 
     fn renew(&mut self) {
+        if let Some(m) = self.winner.and_then(|id| self.members.get_mut(&id)) {
+            m.slow_votes = None;
+        }
         self.tenure = self.next();
         self.faults.clear();
         self.live.live_verified_winner = None;
@@ -924,7 +1050,8 @@ impl Score {
         if scope.lease.is_some_and(|lease| !self.release(id, lease)) || outcome == Shutdown {
             return;
         }
-        self.settle_expired_canary(now);
+        // Grace expiry, like explicit vote confirmation, follows business settlement.
+        self.expire_canary(now);
         let current = scope.tenure == self.tenure;
         if scope.calibration.is_some() {
             let failed = current
@@ -1357,86 +1484,137 @@ impl Score {
         }
     }
     #[cfg(test)]
-    pub(in crate::group) fn transfer(
-        &mut self,
-        id: Uuid,
-        rate: [Option<u64>; 2],
-        distinct: bool,
-        now: Instant,
-    ) {
-        self.transfer_with_host(id, rate, distinct, None, now);
+    pub(super) fn assert_calibration_rates_untrained(&self, id: Uuid) {
+        assert_eq!(
+            self.live.peak.map(|v| v.map(|(rate, _)| rate)),
+            [None, Some(2. * 1024. * 1024.)]
+        );
+        assert_eq!(self.members[&id].rates, [None; 2]);
+        assert_eq!(self.members[&id].last_fast, [None; 2]);
     }
-    pub(super) fn transfer_with_host(
+
+    #[cfg(test)]
+    fn closed_rate(&mut self, id: Uuid, dir: usize, rate: u64, at: Instant) {
+        let flow = self.next();
+        self.transfer_flow(
+            id,
+            dir,
+            rate,
+            (flow, Some(7), at),
+            &AtomicBool::new(false),
+            &OnceLock::new(),
+        );
+        self.close_votes(id, flow, at);
+    }
+
+    pub(super) fn transfer_flow(
         &mut self,
         id: Uuid,
-        rate: [Option<u64>; 2],
-        distinct: bool,
-        host_key: Option<u64>,
-        now: Instant,
+        dir: usize,
+        rate: u64,
+        (flow, host, now): (u64, Option<u64>, Instant),
+        fast_seen: &AtomicBool,
+        consumed: &OnceLock<Arc<AtomicU8>>,
     ) {
-        self.settle_expired_canary(now);
-        let peak = [0, 1].map(|i| self.peak(i, now));
+        let peak = self.peak(dir, now);
+        let v = rate as f64;
         let Some(m) = self.members.get_mut(&id) else {
             return;
         };
-        let mut quick = false;
-        for (i, v) in rate.into_iter().enumerate() {
-            let Some(v) = v.map(|v| v as f64) else {
-                continue;
-            };
-            self.live.peak[i] = Some((peak[i].max(v), now));
-            let avg = m.rates[i]
-                .filter(|(_, at)| now.saturating_duration_since(*at) < RECENT)
-                .map_or(v, |(avg, _)| avg.midpoint(v));
-            m.rates[i] = Some((avg, now));
-            if fast(v, peak[i]) {
-                quick = true;
-                m.last_fast[i] = Some(now);
-                m.slow_flows[i] = 0;
-                m.slow_host[i] = None;
+        // Compare both peaks at the later observation, even for delayed replay.
+        let at = self.live.peak[dir].map_or(now, |(_, t)| t.max(now));
+        self.live.peak[dir] = Some((peak.max(decay(v, now, at)), at));
+        m.rates[dir] = match m.rates[dir] {
+            Some((_, t)) if t.saturating_duration_since(now) >= RECENT => m.rates[dir],
+            Some((avg, t)) if now.saturating_duration_since(t) < RECENT => {
+                Some((avg.midpoint(v), t.max(now)))
             }
-        }
-        if self.winner != Some(id) {
-            return;
-        }
-        if quick {
-            if self.slow_trial.take().is_some() {
+            _ => Some((v, now)),
+        };
+        if fast(v, peak) {
+            fast_seen.store(true, Ordering::Relaxed);
+            m.last_fast[dir] = Some(m.last_fast[dir].map_or(now, |t| t.max(now)));
+            m.prune_votes(|i, slot| {
+                slot.take_if(|v| v.flow == flow);
+                if i == dir {
+                    SlowVote::retain(slot, |t, elevated| survives_fast(t, elevated, now));
+                }
+            });
+            if self.winner == Some(id) && self.slow_trial.take().is_some() {
                 self.live.live_verified_winner = Some(id);
             }
-            return;
-        }
-        if !distinct || rate == [None, None] {
-            return;
-        }
-        if self.slow_trial == Some(id) || self.origin_hold_until.is_some_and(|t| now < t) {
-            m.clear_slow_pair();
-            if self.slow_trial.take().is_some() {
-                self.hold(now);
-            }
-            return;
-        }
-        let mut dirs = 0;
-        for (i, value) in rate.into_iter().enumerate() {
-            let Some(v) = value else { continue };
-            // A raised threshold can mistake a single origin's rate limit for a slow exit.
-            if v >= 512 * 1024
-                && (m.last_fast[i].is_some_and(|at| now < at + CANARY)
-                    || m.slow_flows[i] != 0 && host_key.is_some() && m.slow_host[i] == host_key)
+        } else if self.winner == Some(id) && !fast_seen.load(Ordering::Relaxed) {
+            let elevated = rate >= 512 * 1024;
+            if let Some(hold) = self.origin_hold_until.filter(|&t| now < t) {
+                m.prune_votes(|_, slot| SlowVote::retain(slot, |t, _| t >= hold));
+            } else if m.last_fast[dir].is_none_or(|at| survives_fast(now, elevated, at))
+                && consumed
+                    .get()
+                    .is_none_or(|mask| mask.load(Ordering::Relaxed) & (1 << dir) == 0)
             {
+                let votes = &mut m.slow_votes.get_or_insert_default()[dir];
+                SlowVote::record(votes, flow, host, now, elevated, consumed);
+            }
+        }
+        // Refutation must precede expiry at the same decision point.
+        self.settle_expired_canary(now);
+    }
+
+    pub(super) fn close_votes(&mut self, id: Uuid, flow: u64, mut now: Instant) {
+        let m = self.members.get_mut(&id).unwrap();
+        if let Some(votes) = m.slow_votes.as_deref_mut() {
+            for v in votes
+                .iter_mut()
+                .flatten()
+                .flatten()
+                .filter(|v| v.flow == flow)
+            {
+                v.closed = true;
+                now = now.max(v.at());
+            }
+        }
+        self.try_slow_escape(now);
+    }
+
+    pub(super) fn try_slow_escape(&mut self, now: Instant) {
+        let Some(id) = self.winner else { return };
+        let Some(m) = self.members.get_mut(&id).filter(|m| m.closed()) else {
+            return;
+        };
+        let Some(table) = m.slow_votes.as_deref() else {
+            return;
+        };
+        let mut dirs = 0;
+        for (i, votes) in table.iter().enumerate() {
+            let mut confirmed = votes
+                .iter()
+                .flatten()
+                .filter(|v| v.closed || now.saturating_duration_since(v.at()) >= SLOW_GRACE);
+            let Some(first) = confirmed.next() else {
                 continue;
+            };
+            if self.slow_trial == Some(id) {
+                first.consume(i);
+                m.slow_votes = None;
+                self.slow_trial = None;
+                self.hold(now);
+                return;
             }
-            if m.slow_flows[i] == 0 {
-                m.slow_host[i] = host_key;
-            }
-            m.slow_flows[i] += 1;
-            if m.slow_flows[i] >= 2 {
+            if let Some(partner) = confirmed.find(|v| !first.same_elevated_host(v)) {
+                if self.origin_hold_until.is_some_and(|t| now < t) {
+                    m.slow_votes = None;
+                    return;
+                }
+                // Clearing the table spends only the pair, even without an alternative.
+                first.consume(i);
+                partner.consume(i);
                 dirs |= 1 << i;
             }
         }
         if dirs == 0 {
             return;
         }
-        m.clear_slow_pair();
+        m.slow_votes = None;
         if let Some(c) = &self.canary {
             if matches!(c.kind, CanaryKind::Probe) && m.demoted.is_some() {
                 let c = self.canary.take().unwrap();
@@ -1520,8 +1698,14 @@ mod telemetry_tests {
         report
     }
 
-    const SLOW: [Option<u64>; 2] = [Some(100 * 1024), None];
+    const SLOW: u64 = 100 * 1024;
 
+    fn upload_votes(s: &Score, id: Uuid) -> usize {
+        s.members[&id].slow_votes.as_ref().unwrap()[0]
+            .iter()
+            .flatten()
+            .count()
+    }
     fn measured_pair() -> (Score, Uuid, Uuid, Instant) {
         let [a, b] = [1, 2].map(Uuid::from_u128);
         let mut s = Score::new(SelectionNetwork::Tcp, [a, b]);
@@ -1609,10 +1793,7 @@ mod telemetry_tests {
             let epoch = s.epoch;
             s.observe_cold([e, f].into_iter(), &readings, now, None);
             assert!(s.contains(e), "equal RTT should diversify the hot pool");
-            assert!(
-                !s.contains(f),
-                "the second cold leaf must see the first replacement"
-            );
+            assert!(!s.contains(f));
             assert!(s.contains(a));
             assert_eq!(s.epoch, epoch + 1);
         }
@@ -1625,11 +1806,7 @@ mod telemetry_tests {
             let later = now + SLOW_HOLD;
             assert!(s.members[&e].promotable(later));
             s.observe_cold([e].into_iter(), &readings, later, None);
-            assert_eq!(
-                s.contains(b),
-                demoted,
-                "only a clean peer may replace a demoted slot at parity"
-            );
+            assert_eq!(s.contains(b), demoted);
             assert_eq!(s.contains(e), !demoted);
         }
         let mut s = pool([1, 1, 1, 3, 2, 2]);
@@ -1766,20 +1943,88 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn elevated_host_exclusion_needs_two_elevated_votes() {
+        for rates in [[524_287, 524_288], [524_288, 524_287], [524_288, 524_288]] {
+            let (mut s, a, b, t) = measured_pair();
+            s.closed_rate(b, 0, 8 << 20, t);
+            for rate in rates {
+                s.closed_rate(a, 0, rate, t);
+            }
+            assert_eq!(s.winner, Some(if rates == [524_288; 2] { a } else { b }));
+        }
+    }
+
+    #[test]
+    fn slow_windows_keep_the_newest_eight_in_time_order() {
+        let t = Instant::now();
+        let at = |sec| t + Duration::from_secs(sec);
+        let mut vote = SlowVote::new(1, None, at(1), true);
+        for sec in [5, 3, 7, 2, 6, 4, 9, 8, 0] {
+            vote.merge(at(sec), sec != 4);
+        }
+        assert_eq!(
+            vote.windows.map(|w| w.unwrap().0),
+            [2, 3, 4, 5, 6, 7, 8, 9].map(at)
+        );
+        assert!(at(9).duration_since(vote.at()) >= SLOW_GRACE);
+        assert!(!vote.is_elevated());
+        let mut slot = Some(vote);
+        SlowVote::retain(&mut slot, |t, _| t >= at(5));
+        let vote = slot.unwrap();
+        assert_eq!(vote.at(), at(5));
+        assert!(vote.is_elevated());
+    }
+
+    #[test]
+    fn churn_keeps_confirmed_votes_and_oldest_open_candidates() {
+        let (mut s, a, _, t) = measured_pair();
+        for flow in 1..=5 {
+            let at = t + Duration::from_millis(flow);
+            s.transfer_flow(
+                a,
+                0,
+                SLOW,
+                (flow, None, at),
+                &AtomicBool::new(false),
+                &OnceLock::new(),
+            );
+            if flow == 4 {
+                s.close_votes(a, flow, at);
+            }
+        }
+        let mut kept = s.members[&a].slow_votes.as_ref().unwrap()[0]
+            .each_ref()
+            .map(|v| v.as_ref().unwrap().flow);
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 2, 4, 5]);
+    }
+
+    #[test]
     fn slow_hold_consumes_even_a_legacy_partial_count() {
         for legacy in [0, 1] {
             let (mut s, a, b, t) = measured_pair();
             s.origin_hold_until = Some(t + SLOW_HOLD);
             // Old in-hold counters cannot be produced by a new trial.
-            s.members.get_mut(&a).unwrap().slow_flows = [legacy, 0];
+            if legacy != 0 {
+                let votes = s
+                    .members
+                    .get_mut(&a)
+                    .unwrap()
+                    .slow_votes
+                    .get_or_insert_default();
+                votes[0][0] = Some(SlowVote {
+                    closed: true,
+                    ..SlowVote::new(0, None, t, false)
+                });
+            }
             for _ in 0..2 {
-                s.transfer(a, SLOW, true, t);
-                assert_eq!(s.members[&a].slow_flows, [0, 0]);
+                s.closed_rate(a, 0, SLOW, t);
+                assert!(s.members[&a].slow_votes.is_none());
                 assert_eq!(s.winner, Some(a));
             }
-            s.transfer(a, SLOW, true, t + SLOW_HOLD);
+            s.closed_rate(a, 0, SLOW, t + SLOW_HOLD);
             assert_eq!(s.winner, Some(a));
-            s.transfer(a, SLOW, true, t + SLOW_HOLD);
+            s.closed_rate(a, 0, SLOW, t + SLOW_HOLD);
             assert_eq!(s.winner, Some(b));
         }
     }
@@ -1789,12 +2034,12 @@ mod telemetry_tests {
         let (mut s, a, b, t) = measured_pair();
         s.members.get_mut(&b).unwrap().cooldown = Some(t + BACKOFF);
         for _ in 0..2 {
-            s.transfer(a, SLOW, true, t);
+            s.closed_rate(a, 0, SLOW, t);
         }
         assert_eq!(s.winner, Some(a));
-        s.transfer(a, SLOW, true, t + BACKOFF);
+        s.closed_rate(a, 0, SLOW, t + BACKOFF);
         assert_eq!(s.winner, Some(a));
-        s.transfer(a, SLOW, true, t + BACKOFF);
+        s.closed_rate(a, 0, SLOW, t + BACKOFF);
         assert_eq!(s.slow_trial, Some(b));
     }
 
@@ -1803,10 +2048,16 @@ mod telemetry_tests {
         for change in 0..4 {
             let (mut s, a, b, t) = measured_pair();
             for id in [a, b] {
-                s.transfer(id, [None, Some(30 << 20)], true, t);
+                s.closed_rate(id, 1, 30 << 20, t);
             }
-            s.transfer_with_host(a, SLOW, true, Some(7), t);
-            assert_eq!(s.members[&a].slow_host, [Some(7), None]);
+            s.closed_rate(a, 0, SLOW, t);
+            assert_eq!(
+                s.members[&a].slow_votes.as_ref().unwrap()[0][0]
+                    .as_ref()
+                    .unwrap()
+                    .host,
+                Some(7)
+            );
             assert_eq!(s.members[&a].last_fast, [None, Some(t)]);
             match change {
                 0 => s.align_winner(b, t),
@@ -1815,84 +2066,32 @@ mod telemetry_tests {
                 _ => s.network_changed(t),
             }
             for id in [a, b] {
-                assert_eq!(s.members[&id].slow_host, [None; 2]);
+                assert!(s.members[&id].slow_votes.is_none());
                 assert_eq!(s.members[&id].last_fast, [None; 2]);
             }
         }
     }
 
     #[test]
-    fn reload_and_reset_independently_discard_partial_counts() {
-        for reload in [true, false] {
-            let (mut s, a, b, t) = measured_pair();
-            s.transfer(a, SLOW, true, t);
-            assert_eq!(s.members[&a].slow_flows, [1, 0]);
-            assert!(s.pressure(a, None, t));
-            if reload {
-                s.reload([(a, true, None), (b, true, None)].into_iter(), t);
-            } else {
-                s.reset_epoch();
-            }
-            assert_eq!(s.pressure_at, None);
-            s.transfer(a, SLOW, true, t);
-            assert_eq!(s.winner, Some(a), "reload={reload}");
-            s.transfer(a, SLOW, true, t);
-            assert_eq!(s.winner, Some(b));
-        }
-    }
-
-    #[test]
     fn repeated_fast_window_clears_partial_count_and_trial_but_silence_does_not() {
         let (mut s, a, b, t) = measured_pair();
-        let fast = [Some(30 * 1024 * 1024), None];
-        s.transfer(a, SLOW, true, t);
-        s.transfer(a, [None, None], true, t);
-        assert_eq!(s.members[&a].slow_flows, [1, 0]);
-        s.transfer(a, fast, false, t);
-        assert_eq!(s.members[&a].slow_flows, [0, 0]);
-        s.transfer(a, SLOW, true, t);
-        s.transfer(a, SLOW, true, t);
+        let fast = 30 * 1024 * 1024;
+        s.closed_rate(a, 0, SLOW, t);
+        s.settle_expired_canary(t);
+        assert_eq!(upload_votes(&s, a), 1);
+        s.closed_rate(a, 0, fast, t);
+        assert!(s.members[&a].slow_votes.is_none());
+        s.closed_rate(a, 0, SLOW, t);
+        assert!(s.members[&a].slow_votes.is_none());
+        let t = t + Duration::from_millis(1);
+        s.closed_rate(a, 0, SLOW, t);
+        s.closed_rate(a, 0, SLOW, t);
         assert_eq!(s.slow_trial, Some(b));
-        s.transfer(b, [None, None], true, t);
+        s.settle_expired_canary(t);
         assert_eq!(s.slow_trial, Some(b));
-        s.transfer(b, fast, false, t);
+        s.closed_rate(b, 0, fast, t);
         assert_eq!(s.slow_trial, None);
         assert_eq!(s.origin_hold_until, None);
-    }
-
-    #[test]
-    fn legacy_slow_pair_cannot_lock_a_cold_challenger() {
-        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
-        let mut s = Score::new(SelectionNetwork::Tcp, [a, b, c, d, e]);
-        let t = Instant::now();
-        s.install(
-            [a, b, c, d].map(|node| Slot { node, via: None }).into(),
-            None,
-            t,
-        );
-        // Seed pre-fix state: new transfers consume the pair even without a backup.
-        s.members.get_mut(&e).unwrap().slow_flows = [2; 2];
-        let readings = HashMap::from([
-            (b, Some(Duration::from_millis(90))),
-            (e, Some(Duration::from_millis(20))),
-        ]);
-        s.observe_cold([e].into_iter(), &readings, t, None);
-        assert!(s.contains(e) && !s.contains(b));
-    }
-
-    #[test]
-    fn legacy_slow_pair_cannot_lock_a_hot_challenger() {
-        let (mut s, a, b, t) = measured_pair();
-        s.members.get_mut(&b).unwrap().slow_flows = [2; 2];
-        let samples = [
-            (a, Duration::from_millis(90)),
-            (b, Duration::from_millis(20)),
-        ];
-        for step in 1..=2 {
-            let now = t + Duration::from_secs(step);
-            assert!(s.wave(&samples, now, now, TcpWaveTarget::None));
-        }
-        assert_eq!(s.winner, Some(b));
     }
 
     #[test]
@@ -1966,26 +2165,17 @@ mod telemetry_tests {
         let now = Instant::now();
         s.dial_only = true;
         s.dial(id, Duration::from_millis(2), now);
-        s.transfer(id, [Some(3), None], true, now);
+        s.closed_rate(id, 0, 3, now);
         let metrics = |s: &Score, at| report(s, id, at).member(id).1.unwrap();
         assert_eq!(metrics(&s, now).probe_rtt, None);
         assert_eq!(metrics(&s, now).sustained_bps, [Some(24), None]);
-        s.transfer(
-            id,
-            [Some(4), Some(u64::MAX)],
-            false,
-            now + Duration::from_secs(1),
-        );
+        s.closed_rate(id, 0, 4, now + Duration::from_secs(1));
+        s.closed_rate(id, 1, u64::MAX, now + Duration::from_secs(1));
         assert_eq!(
             metrics(&s, now + Duration::from_secs(1)).sustained_bps,
             [Some(28), Some(u64::MAX)]
         );
-        s.transfer(
-            id,
-            [None, Some(1024)],
-            false,
-            now + RECENT + Duration::from_secs(2),
-        );
+        s.closed_rate(id, 1, 1024, now + RECENT + Duration::from_secs(2));
         let m = metrics(&s, now + RECENT + Duration::from_secs(2));
         assert_eq!(m.sustained_bps, [None, Some(8192)]);
         assert_eq!(
@@ -2063,13 +2253,13 @@ mod telemetry_tests {
                 start,
                 Default::default(),
             );
-            let slow = [Some(1024), None];
+            let slow = 1024;
             for _ in 0..2 {
-                s.transfer(a, slow, true, start);
+                s.closed_rate(a, 0, slow, start);
             }
             assert_eq!(s.slow_trial, Some(b));
             if finish_trial {
-                s.transfer(b, slow, true, start + Duration::from_secs(10));
+                s.closed_rate(b, 0, slow, start + Duration::from_secs(10));
                 assert_eq!(
                     s.origin_hold_until,
                     Some(start + Duration::from_secs(10) + SLOW_HOLD)

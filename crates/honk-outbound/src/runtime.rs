@@ -52,8 +52,15 @@ pub(crate) use admission::pinned_server_address;
 pub(crate) use admission::{
     CapturedDialAdmission, admit_physical_dial, admit_replacement_dial, capture_dial_admission,
     capture_dial_scope, start_scoped_dial, try_capture_dial_admission,
+    yield_if_physical_dial_fenced,
 };
-pub use admission::{DialPermit, DialScope};
+pub use admission::{DialPermit, DialScope, fence_new_physical_dials};
+
+/// Whether this poll is draining ready results rather than starting new dials.
+pub fn is_physical_dial_fenced() -> bool {
+    admission::is_physical_dial_fenced()
+}
+
 #[cfg(feature = "rprx")]
 pub use vless::VlessRuntime;
 

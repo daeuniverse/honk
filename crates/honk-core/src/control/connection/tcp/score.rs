@@ -53,10 +53,13 @@ pub(super) fn retain_tcp_candidates(
 }
 
 pub(super) fn timeout_started_score_reporters(
-    reporters: &parking_lot::Mutex<Vec<(crate::observe::meter::CoreFlowMeter, bool)>>,
+    reporters: Vec<(crate::observe::meter::CoreFlowMeter, bool)>,
+    shutdown: bool,
 ) {
-    for (reporter, routed) in reporters.lock().iter() {
-        reporter.finish(if *routed {
+    for (reporter, routed) in reporters {
+        reporter.finish(if shutdown {
+            crate::group::ScoreOutcome::Shutdown
+        } else if routed {
             crate::group::ScoreOutcome::RouteFailure
         } else {
             crate::group::ScoreOutcome::Timeout

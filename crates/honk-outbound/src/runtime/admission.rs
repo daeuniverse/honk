@@ -164,6 +164,10 @@ impl DialScope {
             pending: false,
         };
         std::future::poll_fn(|cx| {
+            // Leave queued waiters visible to the outer capacity timeout.
+            if is_physical_dial_fenced() {
+                return Poll::Pending;
+            }
             // Poll and publish under the same lock so a timeout cannot see
             // a gap between leaving admission and starting the attempt.
             let mut state = self.progress.lock();
@@ -209,6 +213,23 @@ impl Drop for DialWaiter<'_> {
 
 tokio::task_local! {
     static DIAL_SCOPE: Arc<DialScope>;
+    static DRAINING: ();
+}
+
+/// Settle ready results without starting physical work in this last synchronous poll.
+/// Independently running pool tasks do not inherit the fence.
+pub fn fence_new_physical_dials<R>(poll: impl FnOnce() -> R) -> R {
+    DRAINING.sync_scope((), poll)
+}
+
+pub(crate) fn is_physical_dial_fenced() -> bool {
+    DRAINING.try_with(|_| ()).is_ok()
+}
+
+pub(crate) async fn yield_if_physical_dial_fenced() {
+    if is_physical_dial_fenced() {
+        std::future::pending().await
+    }
 }
 
 /// One physical proxy dial admitted by both its generation and the shared
@@ -357,6 +378,7 @@ pub(crate) async fn admit_replacement_dial<T, E, F>(future: F, reuse_existing: b
 where
     F: Future<Output = Result<T, E>>,
 {
+    yield_if_physical_dial_fenced().await;
     let scope = DIAL_SCOPE.try_with(Arc::clone).ok();
     let retained = scope.as_ref().filter(|_| reuse_existing).and_then(|scope| {
         let mut held = scope.permits.lock();

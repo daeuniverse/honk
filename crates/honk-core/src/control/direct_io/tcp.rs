@@ -635,7 +635,7 @@ impl DirectReactor {
                 now,
                 turn.service,
             );
-            let pump = slot.pump.as_ref().expect("active Direct socket");
+            let pump = slot.pump.as_mut().expect("active Direct socket");
             let outcome = match result {
                 Err(error) => {
                     let _ = stack.tcp_shutdown(pump.id);
@@ -663,7 +663,10 @@ impl DirectReactor {
                         pump.draining() && (progressed || slot.timers[DRAIN].deadline.is_none());
                     let mut wake = None;
                     if pump.progress.observe_live && progressed {
-                        if (before.0 == 0 && after.0 != 0) || (before.1 == 0 && after.1 != 0) {
+                        if std::mem::take(&mut pump.progress.rate_ready)
+                            || (before.0 == 0 && after.0 != 0)
+                            || (before.1 == 0 && after.1 != 0)
+                        {
                             wake = pump.progress.publish();
                             self.remove_deadline(index, REPORT);
                         } else if slot.timers[REPORT].deadline.is_none() {

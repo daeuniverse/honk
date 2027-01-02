@@ -539,6 +539,67 @@ async fn reset_retains_original_error_and_socket_side() {
 }
 
 #[test]
+fn rate_completion_wakes_immediately() {
+    use crate::control::netstack::RemoteProgress;
+    use futures::task::{ArcWake, waker};
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl ArcWake for Count {
+        fn wake_by_ref(w: &Arc<Self>) {
+            w.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (mut client, client_id, mut server, id, now) = connected();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut reactor = bound_reactor(1, &budget);
+    let (attach, mut observer, _peer, _) = attach_with_live_observation(&budget, true);
+    let start = now.max(Instant::now());
+    let handle = attach_flow(&mut reactor, id, attach, start);
+    let writer = &mut reactor.slots[handle.index].pump.as_mut().unwrap().progress;
+    let (remote, mut accept) = RemoteProgress::live_writer();
+    let at = |ms| start + Duration::from_millis(ms);
+    // Last ordinary report at 950 ms; both windows finish only 50 ms later.
+    for ms in (0..=8).map(|i| i * 100).chain([950]) {
+        writer.add(true, 65536, at(ms));
+        accept(65536, at(ms));
+    }
+    writer.publish();
+    assert_eq!(expect_update(&mut observer).0.upload, 10 * 65536);
+    let direct_wakes = Arc::new(Count::default());
+    let remote_wakes = Arc::new(Count::default());
+    assert!(
+        observer
+            .poll_update(&mut Context::from_waker(&waker(direct_wakes.clone())))
+            .is_pending()
+    );
+    assert!(
+        remote
+            .poll_changed(
+                &mut Context::from_waker(&waker(remote_wakes.clone())),
+                remote.accepted()
+            )
+            .is_pending()
+    );
+    accept(4096, at(1000));
+    assert_eq!(remote_wakes.0.load(Ordering::Relaxed), 1, "Remote rate");
+    assert_eq!(client.tcp_write(client_id, &[1; 1024]), Ok(1024));
+    deliver_client_turn(
+        &mut client,
+        &mut server,
+        &mut reactor,
+        (id, handle),
+        at(1000),
+    );
+    assert_eq!(direct_wakes.0.load(Ordering::Relaxed), 1, "Direct rate");
+    assert_eq!(
+        expect_update(&mut observer).0.rates.last().unwrap().3,
+        10 * 65536 + 1024
+    );
+    assert!(reactor.deadline().is_none());
+}
+
+#[test]
 fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
     for observe_live in [false, true] {
         let (mut client, client_id, mut server, id, stack_now) = connected();
@@ -596,7 +657,6 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
             let (updated, outcome) = expect_update(&mut observer);
             assert_eq!(updated.upload, 2);
             assert_eq!(updated.first_upload, Some(first_at));
-            assert_eq!(updated.last_upload, Some(second_at));
             assert!(outcome.is_none());
         } else {
             assert!(observer.poll_update(&mut cx).is_pending());
@@ -625,7 +685,6 @@ fn quiet_flow_reports_accepted_bytes_and_an_idle_half_close_expires() {
         assert_eq!(stats.duration_ms, (drain_at - started).as_millis() as u64);
         assert_eq!(snapshot.upload, 3);
         assert_eq!(snapshot.first_upload, Some(first_at));
-        assert_eq!(snapshot.last_upload, Some(fin_at));
         assert_eq!(counters.upload.load(Ordering::Relaxed), 3);
         assert_eq!(outbound.load(Ordering::Relaxed), 3);
         assert!(observer.poll_update(&mut cx).is_pending());

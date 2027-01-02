@@ -397,16 +397,15 @@ fn timeout_helper_finishes_started_reporter_before_abort_drop() {
             .score_route_for_node(nodes[0].id, context.clone())
             .unwrap()
     };
-    let reporters = parking_lot::Mutex::new(vec![(
-        crate::observe::meter::CoreFlowMeter::admit(&(feedback)).unwrap(),
+    let reporters = vec![(
+        crate::observe::meter::CoreFlowMeter::admit(&feedback).unwrap(),
         false,
-    )]);
+    )];
     for _ in 0..2 {
         let f = crate::observe::meter::CoreFlowMeter::admit(&fresh()).unwrap();
         f.finish(crate::group::ScoreOutcome::Timeout);
     }
-    timeout_started_score_reporters(&reporters);
-    drop(reporters);
+    timeout_started_score_reporters(reporters, false);
 
     assert_eq!(
         manager.selection_plan_for_target("score", &context).entries[0]
@@ -414,4 +413,442 @@ fn timeout_helper_finishes_started_reporter_before_abort_drop() {
             .id,
         nodes[1].id
     );
+}
+
+async fn scored_deadline_attempt(
+    node: &Node,
+    registry: ProxyRegistry,
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: vec![node.clone()],
+        groups: vec![Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut handle = control.spawn_handle();
+    handle.proxy_registry = Arc::new(registry);
+    let manager = handle.published.load().group_manager.clone();
+    let target = "192.0.2.1:443".parse().unwrap();
+    let context = tcp_score_context(target, None, IpVersion::V4);
+    let mut row = ResolvedCandidate::unscored(OwnedTarget::node(node.clone()));
+    row.feedback = Some(
+        manager
+            .score_route_for_group("score", node.id, context)
+            .unwrap(),
+    );
+    let result = handle
+        .race_candidates(
+            &[row],
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_secs(3),
+            deadline,
+            generation,
+            &manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await;
+    let report = manager.score_runtime_telemetry("score", std::time::Instant::now());
+    assert_eq!(report.member(node.id).1.unwrap().fail_streak, 0);
+    assert!(matches!(result?, (None, Some(dial::DialFailure::Deadline))));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_dns_ready_fence() {
+    use honk_outbound::bootstrap::{self, NodeHostLookup, NodeHostResolver};
+    use honk_outbound::proxy::{PacketRejection, packet_rejection};
+    use tokio::time::{Instant, advance};
+    if crate::test_support::run_exact_in_child(
+        "HONK_DRAIN_DNS_CHILD",
+        "control::connection::tcp::score_tests::tcp_dns_ready_fence",
+    ) {
+        return;
+    }
+    struct Resolver(parking_lot::Mutex<Option<NodeHostLookup>>);
+    impl NodeHostResolver for Resolver {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            assert_eq!(host, "ready.invalid");
+            self.0.lock().take()
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node =
+        Node::from_share_link(&format!("socks5://ready.invalid:{}#dns", addr.port())).unwrap();
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+            .unwrap(),
+    );
+    for (budget, lag, refuse) in [
+        (4000, 3, true),
+        (4000, 3, false),
+        (8998, 7, true),
+        (8998, 7, false),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let resolver = Arc::new(Resolver(parking_lot::Mutex::new(Some(Box::pin(
+            async move { rx.await.unwrap() },
+        )))));
+        bootstrap::set_node_host_resolver(Some(resolver.clone()));
+        let deadline = Instant::now() + Duration::from_millis(budget);
+        let mut attempt = std::pin::pin!(scored_deadline_attempt(
+            &node,
+            ProxyRegistry::default_resolver().unwrap(),
+            &generation,
+            deadline
+        ));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        assert!(
+            resolver.0.lock().is_none(),
+            "must reach DNS before deadline"
+        );
+        advance(Duration::from_millis(budget - 1)).await;
+        tx.send(if refuse {
+            Err(PacketRejection::Policy.into())
+        } else {
+            Ok(vec![addr.ip()])
+        })
+        .unwrap();
+        advance(Duration::from_millis(lag)).await;
+        let result = attempt.await;
+        if refuse {
+            assert_eq!(
+                packet_rejection(&result.unwrap_err()),
+                Some(PacketRejection::Policy)
+            );
+        } else {
+            result.unwrap();
+        }
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "late DNS connect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tcp_addr2_waiter_fence() {
+    use honk_outbound::proxy::{PacketRejection, ProtocolEntry, TcpOutbound, packet_rejection};
+    use honk_outbound::util::connect_marked_resolved;
+    use tokio::sync::Notify;
+    use tokio::time::{Instant, advance};
+    struct Pair {
+        first: SocketAddr,
+        second: SocketAddr,
+        queued: Notify,
+        refuse: Notify,
+    }
+    #[async_trait::async_trait]
+    impl TcpOutbound for Pair {
+        async fn dial(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<crate::proxy::ProxyStream> {
+            let _first = connect_marked_resolved(&[self.first], None, timeout).await?;
+            let addrs = [self.second];
+            let mut second = std::pin::pin!(connect_marked_resolved(&addrs, None, timeout));
+            assert!(futures::poll!(&mut second).is_pending());
+            self.queued.notify_one();
+            tokio::select! {
+                biased;
+                _ = &mut second => panic!("late addr2 connect completed"),
+                _ = self.refuse.notified() => Err(PacketRejection::Policy.into()),
+            }
+        }
+    }
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    second.set_nonblocking(true).unwrap();
+    let pair = Arc::new(Pair {
+        first: first.local_addr().unwrap(),
+        second: second.local_addr().unwrap(),
+        queued: Notify::new(),
+        refuse: Notify::new(),
+    });
+    let node = Node::from_share_link("socks5://127.0.0.1:1080#dual").unwrap();
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(node.protocol(), pair.clone()));
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
+            std::slice::from_ref(&node),
+            2,
+            None,
+        )
+        .unwrap()
+        .0,
+    );
+    let held = generation.acquire_dial_permit().await;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut attempt = std::pin::pin!(scored_deadline_attempt(
+        &node,
+        registry,
+        &generation,
+        deadline
+    ));
+    tokio::select! {
+        _ = pair.queued.notified() => (),
+        _ = &mut attempt => panic!("second address never queued"),
+    }
+    tokio::time::pause();
+    advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+    drop(held);
+    pair.refuse.notify_one();
+    advance(Duration::from_millis(1)).await;
+    let result = attempt.await;
+    assert!(
+        matches!(second.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "late addr2 connect"
+    );
+    assert_eq!(
+        packet_rejection(&result.unwrap_err()),
+        Some(PacketRejection::Policy)
+    );
+}
+#[tokio::test]
+async fn deadline_fences_waiting_retry_but_drains_started_refusal() {
+    use honk_outbound::proxy::{PacketRejection, ProtocolEntry, TcpOutbound};
+    use tokio::time::{Instant, advance};
+    struct Refuse(SocketAddr, tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl TcpOutbound for Refuse {
+        async fn dial(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<crate::proxy::ProxyStream> {
+            let _socket =
+                honk_outbound::util::connect_marked_resolved(&[self.0], None, timeout).await?;
+            self.1.notified().await;
+            Err(PacketRejection::Policy.into())
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let refuse = Arc::new(Refuse(listener.local_addr().unwrap(), Default::default()));
+    let nodes = [1080, 1081].map(|port| {
+        Node::from_share_link(&format!("socks5://127.0.0.1:{port}#proxy-{port}")).unwrap()
+    });
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: nodes.to_vec(),
+        groups: vec![Group {
+            name: "score".into(),
+            nodes: nodes.iter().map(|n| n.id).collect(),
+            policy: GroupPolicy::Score,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut handle = control.spawn_handle();
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(nodes[0].protocol(), refuse.clone()));
+    handle.proxy_registry = Arc::new(registry);
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&nodes, 2, None)
+            .unwrap()
+            .0,
+    );
+    let manager = handle.published.load().group_manager.clone();
+    let target = "192.0.2.1:443".parse().unwrap();
+    let context = tcp_score_context(target, None, IpVersion::V4);
+    for (case, budget, lag) in [
+        ("retry", 4000, 1),
+        ("retry", 8998, 5),
+        ("sibling", 4000, 1),
+        ("capacity", 4000, 1),
+    ] {
+        let held = generation.acquire_dial_permit().await;
+        let mut rows = Vec::new();
+        let _other = if case == "sibling" {
+            rows.push(ResolvedCandidate::unscored(OwnedTarget::node(
+                nodes[0].clone(),
+            )));
+            None
+        } else {
+            Some(generation.acquire_dial_permit().await)
+        };
+        let mut retry = ResolvedCandidate::unscored(OwnedTarget::node(nodes[1].clone()));
+        retry.feedback = Some(
+            manager
+                .score_route_for_group("score", nodes[1].id, context.clone())
+                .unwrap(),
+        );
+        rows.push(retry);
+        let native = ConnectionObservation::default();
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_millis(budget);
+        let mut race = std::pin::pin!(handle.race_candidates(
+            &rows,
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_secs(if case == "capacity" { 1 } else { 3 }),
+            deadline,
+            &generation,
+            &manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &native,
+        ));
+        assert!(futures::poll!(&mut race).is_pending());
+        if case == "sibling" {
+            listener.accept().expect("sibling started before deadline");
+            refuse.1.notify_one();
+        }
+        advance(Duration::from_millis(budget + 1)).await;
+        drop(held);
+        advance(Duration::from_millis(lag)).await;
+        let result = race.await;
+        tokio::time::resume();
+        if case == "retry" {
+            assert!(
+                matches!(result, Ok((None, Some(dial::DialFailure::Deadline)))),
+                "queued deadline: budget={budget}"
+            );
+        } else {
+            let expected = if case == "capacity" {
+                PacketRejection::Capacity
+            } else {
+                PacketRejection::Policy
+            };
+            assert_eq!(
+                result
+                    .err()
+                    .as_ref()
+                    .and_then(honk_outbound::proxy::packet_rejection),
+                Some(expected)
+            );
+        }
+        let report = manager.score_runtime_telemetry("score", std::time::Instant::now());
+        assert_eq!(
+            report.member(nodes[1].id).1.unwrap().fail_streak,
+            0,
+            "{case}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "late physical start: {case}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_dial_only_promotes_the_selected_winner_not_a_drained_loser() {
+    struct DelayedSuccess(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl honk_outbound::proxy::TcpOutbound for DelayedSuccess {
+        async fn dial(
+            &self,
+            _: &Node,
+            target: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<crate::proxy::ProxyStream> {
+            tokio::task::yield_now().await;
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::proxy::ProxyStream::new(
+                Box::new(tokio::io::duplex(1).0),
+                target,
+                None,
+            ))
+        }
+    }
+    let nodes = [1080, 1081].map(|port| {
+        Node::from_share_link(&format!("socks5://127.0.0.1:{port}#proxy-{port}")).unwrap()
+    });
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: nodes.to_vec(),
+        ..Default::default()
+    });
+    let mut handle = control.spawn_handle();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut registry = ProxyRegistry::new();
+    registry.register(honk_outbound::proxy::ProtocolEntry::new(
+        nodes[1].protocol(),
+        Arc::new(DelayedSuccess(calls.clone())),
+    ));
+    handle.proxy_registry = Arc::new(registry);
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&nodes, 1, None)
+            .unwrap()
+            .0,
+    );
+    let group = Group {
+        name: "score".into(),
+        policy: GroupPolicy::Score,
+        nodes: nodes.iter().map(|n| n.id).collect(),
+        idle_timeout: Some(0),
+        ..Default::default()
+    };
+    let manager = crate::group::GroupManager::new(&[group], &nodes);
+    let target = "192.0.2.1:443".parse().unwrap();
+    let context = tcp_score_context(target, None, IpVersion::V4);
+    let winner = || {
+        manager.selection_plan_for_target("score", &context).entries[0]
+            .node
+            .id
+    };
+    assert_eq!(winner(), nodes[0].id);
+    for expired in [true, false] {
+        let mut row = ResolvedCandidate::unscored(OwnedTarget::node(nodes[1].clone()));
+        row.feedback = Some(
+            manager
+                .score_route_for_group("score", nodes[1].id, context.clone())
+                .unwrap(),
+        );
+        let native = ConnectionObservation::default();
+        let race = handle.race_candidates(
+            std::slice::from_ref(&row),
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_secs(5),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            &generation,
+            &manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &native,
+        );
+        let mut race = std::pin::pin!(race);
+        assert!(futures::poll!(&mut race).is_pending());
+        if expired {
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        let (picked, _) = race.await.unwrap();
+        assert_eq!(picked.is_some(), !expired);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            if expired { 1 } else { 2 }
+        );
+        assert_eq!(
+            winner(),
+            nodes[usize::from(!expired)].id,
+            "expired={expired}"
+        );
+    }
 }

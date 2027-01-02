@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{capacity, stream_error};
+use crate::observe::meter::{DirWindow, DownloadRates, DownloadSnapshot};
 
 mod download;
 pub(in crate::control) use download::LOOKAHEAD_MEMORY;
@@ -422,9 +423,11 @@ struct ProgressState {
     bytes: AtomicU64,
     first: OnceLock<Instant>,
     last_nanos: AtomicU64,
+    rates: Option<Box<DownloadRates>>,
     finished: AtomicBool,
     changed: AtomicWaker,
-    counters: Option<RemoteCounters>,
+    download: Option<Arc<AtomicU64>>,
+    outbound: Option<Arc<crate::stats::OutboundTracker>>,
     _memory: MemoryReservation,
 }
 
@@ -434,36 +437,37 @@ struct ProgressState {
 pub(in crate::control) struct RemoteProgress(Arc<ProgressState>);
 
 impl RemoteProgress {
-    fn accept(&self, count: usize, now: Instant, last_report: &mut Option<Instant>) {
+    fn accept(&self, count: usize, now: Instant, mut live: Option<&mut LiveDownload>) {
         let p = &self.0;
-        let was_zero = p.bytes.load(Ordering::Relaxed) == 0;
-        if let Some(counters) = &p.counters {
-            counters.download.fetch_add(count as u64, Ordering::Relaxed);
-            if let Some(outbound) = &counters.outbound {
-                outbound.rx_bytes.fetch_add(count as u64, Ordering::Relaxed);
-            }
+        let accepted = p.bytes.load(Ordering::Relaxed).saturating_add(count as u64);
+        if let Some(download) = &p.download {
+            download.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        if let Some(outbound) = &p.outbound {
+            outbound.rx_bytes.fetch_add(count as u64, Ordering::Relaxed);
         }
         let seq = p.sequence.load(Ordering::Relaxed);
         p.sequence.store(seq.wrapping_add(1), Ordering::Relaxed);
-        // Seeing any new field must also expose the in-progress version to the final read.
         fence(Ordering::Release);
         let first = *p.first.get_or_init(|| now);
-        p.last_nanos.store(
-            u64::try_from(now.saturating_duration_since(first).as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        p.bytes.store(
-            p.bytes.load(Ordering::Relaxed).saturating_add(count as u64),
-            Ordering::Release,
-        );
+        let nanos =
+            u64::try_from(now.saturating_duration_since(first).as_nanos()).unwrap_or(u64::MAX);
+        p.last_nanos.store(nanos, Ordering::Relaxed);
+        let completed = live
+            .as_mut()
+            .and_then(|writer| writer.window.record(count as u64, now));
+        if let Some(rate) = completed {
+            p.rates.as_ref().unwrap().push([accepted, nanos, rate]);
+        }
+        p.bytes.store(accepted, Ordering::Release);
         p.sequence.store(seq.wrapping_add(2), Ordering::Release);
-        let observe_live = p.counters.as_ref().is_some_and(|c| c.observe_live);
-        if observe_live
-            && (was_zero
-                || last_report
+        if let Some(writer) = live
+            && (completed.is_some()
+                || writer
+                    .last_report
                     .is_none_or(|at| now.saturating_duration_since(at) >= PROGRESS_REPORT_INTERVAL))
         {
-            *last_report = Some(now);
+            writer.last_report = Some(now);
             p.changed.wake();
         }
     }
@@ -472,7 +476,14 @@ impl RemoteProgress {
         self.0.bytes.load(Ordering::Acquire)
     }
 
-    pub(in crate::control) fn snapshot(&self) -> (u64, Option<Instant>, Option<Instant>) {
+    pub(in crate::control) fn snapshot(
+        &self,
+    ) -> (
+        u64,
+        Option<Instant>,
+        Option<Instant>,
+        Option<DownloadSnapshot>,
+    ) {
         let p = &self.0;
         loop {
             let seq = p.sequence.load(Ordering::Acquire);
@@ -480,9 +491,15 @@ impl RemoteProgress {
                 let bytes = p.bytes.load(Ordering::Relaxed);
                 let first = p.first.get().copied();
                 let nanos = p.last_nanos.load(Ordering::Relaxed);
+                let rates = p.rates.as_ref().map(|r| r.snapshot());
                 fence(Ordering::Acquire);
                 if p.sequence.load(Ordering::Relaxed) == seq {
-                    return (bytes, first, first.map(|t| t + Duration::from_nanos(nanos)));
+                    return (
+                        bytes,
+                        first,
+                        first.map(|t| t + Duration::from_nanos(nanos)),
+                        rates,
+                    );
                 }
             }
             std::hint::spin_loop();
@@ -517,11 +534,17 @@ impl RemoteProgress {
     }
 }
 
+struct LiveDownload {
+    last_report: Option<Instant>,
+    window: DirWindow,
+}
+
 pub(in crate::control) struct RemoteOwner {
     id: FlowId,
     wire: Arc<Wire>,
+    // The endpoint may already be gone. Free the writer before its progress credit.
+    live: Option<Box<LiveDownload>>,
     progress: RemoteProgress,
-    last_report: Option<Instant>,
     rx: Writer,
     tx: Reader,
 }
@@ -563,17 +586,28 @@ pub(super) fn pair(
     let memory = pool
         .reserve(ARC_HEADER + size_of::<Wire>() + size_of::<Application>())
         .ok_or_else(capacity)?;
+    let (download, outbound, live) = match counters {
+        Some(c) => (Some(c.download), c.outbound, c.observe_live),
+        None => (None, None, false),
+    };
+    let extra = if live {
+        size_of::<DownloadRates>() + size_of::<LiveDownload>()
+    } else {
+        0
+    };
     let progress_memory = pool
-        .reserve(ARC_HEADER + size_of::<ProgressState>())
+        .reserve(ARC_HEADER + size_of::<ProgressState>() + extra)
         .ok_or_else(capacity)?;
     let progress = RemoteProgress(Arc::new(ProgressState {
         sequence: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         first: OnceLock::new(),
         last_nanos: AtomicU64::new(0),
+        rates: live.then(Box::default),
         finished: AtomicBool::new(false),
         changed: AtomicWaker::new(),
-        counters,
+        download,
+        outbound,
         _memory: progress_memory,
     }));
     let wire = Arc::new(Wire {
@@ -601,8 +635,13 @@ pub(super) fn pair(
         RemoteOwner {
             id,
             wire: Arc::clone(&wire),
+            live: live.then(|| {
+                Box::new(LiveDownload {
+                    last_report: None,
+                    window: DirWindow::seed(0, Instant::now()),
+                })
+            }),
             progress: progress.clone(),
-            last_report: None,
             rx: Writer::default(),
             tx: Reader::default(),
         },
@@ -663,14 +702,18 @@ impl RemoteOwner {
         limit: usize,
         now: Instant,
     ) -> Result<usize, StreamError> {
+        if let Some(&err) = self.wire.tx_error.get() {
+            return Err(err);
+        }
+        // FIN terminates the download writer, not the client upload half.
+        if self.progress.finished() || limit == 0 || !self.tx_pending() {
+            return Ok(0);
+        }
         let mut written = 0;
         let mut freed = false;
         let mut remaining = SLOTS;
         let mut error = None;
         while written < limit {
-            if let Some(&err) = self.wire.tx_error.get() {
-                return Err(err);
-            }
             let Some(data) = self.tx.front(&self.wire.tx) else {
                 break;
             };
@@ -708,7 +751,7 @@ impl RemoteOwner {
             }
         }
         if written != 0 {
-            self.progress.accept(written, now, &mut self.last_report);
+            self.progress.accept(written, now, self.live.as_deref_mut());
         }
         if freed {
             fence(Ordering::SeqCst);
