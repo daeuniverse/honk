@@ -4,7 +4,7 @@ use super::{
     EbpfBackend, UdpDecisionCommitResult, UdpDecisionTransition, apply_udp_decision_transition,
     udp_state_is_legacy_userspace_owned, udp_state_is_staged, udp_state_is_userspace_owned,
 };
-use honk_ebpf_common::conn::{REDIRECT_TRACK_TIMEOUT_NS, ROUTING_HANDOFF_TIMEOUT_NS};
+use honk_ebpf_common::conn::{REDIRECT_TRACK_TIMEOUT_NS, ROUTING_HANDOFF_TIMEOUT_NS, TcpState};
 #[cfg(test)]
 use honk_ebpf_common::redirect_need::TcpSocketBinding;
 use honk_ebpf_common::{ConnState, RedirectEntry, RoutingHandoffEntry, TuplesKey};
@@ -140,7 +140,8 @@ impl std::ops::AddAssign for RetireCounts {
 /// Per-request result of `retire_batch`. `NotRun` is the pre-filled value and
 /// survives only where the batch failed first, so it is never settled.
 /// `ConnRetired` means this request physically deleted the flow's conn entry;
-/// `Done(Applied)` acknowledges only auxiliary retirement, not a conn deletion.
+/// `Done(Applied)` acknowledges only auxiliary retirement, not a conn deletion;
+/// for `RetireKind::Tcp` it means a closing flow was left to its normal expiry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RetireOutcome {
     #[default]
@@ -150,8 +151,8 @@ pub enum RetireOutcome {
 }
 
 impl RetireOutcome {
-    /// The requested owner is gone: removed, already absent, or replaced by a
-    /// newer incarnation that retirement must not touch.
+    /// The requested owner is gone: removed, already absent, closing, or replaced
+    /// by a newer incarnation that retirement must not touch.
     pub fn settled(self) -> bool {
         use UdpDecisionCommitResult::*;
         matches!(
@@ -228,7 +229,7 @@ fn handoff_matches(a: &RoutingHandoffEntry, b: &RoutingHandoffEntry, cutoff: u64
 
 pub(crate) fn conn_state_timeout_ns(proto: u8, state: &ConnState) -> u64 {
     use honk_ebpf_common::conn::{
-        TCP_CONN_STATE_CLOSING_TIMEOUT_NS, TCP_CONN_STATE_ESTABLISHED_TIMEOUT_NS, TcpState,
+        TCP_CONN_STATE_CLOSING_TIMEOUT_NS, TCP_CONN_STATE_ESTABLISHED_TIMEOUT_NS,
         UDP_CONN_STATE_TIMEOUT_NS,
     };
     if proto == libc::IPPROTO_UDP as u8 {
@@ -425,6 +426,12 @@ pub(crate) fn plan_retirement(
             owners.redirect,
         ) {
             return Err(TokenMismatch);
+        }
+        // The socket may still wait for the peer's final ACK, which needs these
+        // entries to reach it instead of leaving through the WAN.
+        if matches!(kind, RetireKind::Tcp { .. }) && state.state == TcpState::TcpStateClosing as u8
+        {
+            return Ok(RetirePlan::auxiliary(Applied));
         }
         Ok(RetirePlan {
             handoff: owners.handoff.is_some(),
