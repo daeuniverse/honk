@@ -575,7 +575,7 @@ async fn plane_shutdown_closes_flows_without_blame_and_joins_the_owner() {
             .unwrap()
             .registry()
             .contains(&config),
-        "the owner task had ended when shutdown returned"
+        "the driver had exited when shutdown returned"
     );
     let error = tokio::time::timeout(TIMEOUT, stream.stream.read(&mut [0; 8]))
         .await
@@ -735,6 +735,31 @@ async fn received_cookie_reply_does_not_roam() {
     assert_eq!(tunnel.endpoint(), original_addr);
     assert_eq!(packet[0], 1);
     assert!(packet[len - 16..len].iter().any(|byte| *byte != 0));
+}
+
+#[tokio::test]
+async fn reactor_wake_shortens_idle_deadline_and_registry_drop_stops_live_owner() {
+    let fixture = Fixture::new().await;
+    let template = TunnelConfig::from_node(&fixture.node).unwrap();
+    let registry = Registry::new();
+    let limits = Limits::new(DEFAULT_SHARE);
+    let active = silent(&template, &registry, &limits).await.unwrap();
+    let start = std::time::Instant::now();
+    let idle = silent(&template, &registry, &limits).await.unwrap();
+    wait_until("first turn parked", || idle.parked()).await;
+    idle.set_idle_timeout(Duration::from_millis(20));
+    wait_until("wake and idle deadline", || !registry.contains(&idle.0.cfg)).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(150),
+        "waited for periodic tick"
+    );
+    assert!(idle.is_dead() && !active.is_dead());
+    drop(registry);
+    wait_until("unjoined lease release", || {
+        Arc::strong_count(&active.0) == 1
+    })
+    .await;
+    assert!(active.is_dead());
 }
 
 /// A tunnel whose peer never answers, with its own key pair: it costs the registry a slot and the
