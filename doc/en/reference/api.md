@@ -786,6 +786,8 @@ An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 
 
 A diagnostic is `{level,source_id,line,column,span,code,message}` plus an optional static schema `field` path (omitted for whole-file errors or indexed paths). `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.
 
+Full validation uses the accepted ID for an unsubmitted include when that ID is free. Otherwise it uses `included-N`. A compatibility report, when present, uses the same IDs.
+
 Full mode overlays the first document on the configured entry file, resolves additional `.dae` paths within its authorized entry root, and checks real local dependencies. They are cached subscriptions, geodata, hosts and ECH material. A never-fetched subscription is admitted with a warning and no cached nodes. If the same fetch already has active nodes, they can still be rebased.
 
 Other missing or invalid dependencies are errors. A full-mode first `path` other than the entry file, a non-`.dae` path, or a path outside the entry root returns `400 invalid_request`. Validation never fetches dependencies, creates or changes permissions on cache directories, starts workers or publishes a generation.

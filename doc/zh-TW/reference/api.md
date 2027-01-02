@@ -737,6 +737,8 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 診斷物件是 `{level,source_id,line,column,span,code,message}`，靜態設定欄位路徑可用時附加選填的 `field`（整檔錯誤或含索引路徑省略）。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
 
+對於未提交的被引入檔案，`full` 驗證在已接受的 ID 未被佔用時使用該 ID。否則使用 `included-N`。回應中如有相容性報告，報告使用相同的 ID。
+
 `full` 模式下，第一份文件對應入口主檔案，額外的路徑必須落在入口根目錄之內。完整離線 admission 會用到 overlay、已放行的本地 include、唯讀訂閱快取，以及實際的本地 geodata/hosts/ECH 依賴。從未抓取過的訂閱依 warning 等級 admission，不會產生快取節點。
 
 已經有相同抓取設定的使用中節點仍然可以 rebase。其他缺少或無效的依賴都算錯誤。`full` 模式下，如果第一份文件的 `path` 不是入口主檔案、不是 `.dae`，或者跑到入口根目錄之外，回傳 `400 invalid_request`。

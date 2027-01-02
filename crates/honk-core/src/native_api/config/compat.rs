@@ -78,6 +78,42 @@ impl CompatReport {
     }
 }
 
+/// Reserve submitted IDs before reusing accepted IDs.
+pub(super) fn source_ids(
+    paths: &[PathBuf],
+    mut ids: HashMap<PathBuf, String>,
+    accepted: Option<&Accepted>,
+) -> HashMap<PathBuf, String> {
+    let mut used: HashSet<String> = ids.values().cloned().collect();
+    let mut unnamed = Vec::new();
+    for path in paths {
+        if ids.contains_key(path) {
+            continue;
+        }
+        match accepted.and_then(|accepted| accepted.ids.get(path)) {
+            Some(id) if used.insert(id.clone()) => {
+                ids.insert(path.clone(), id.clone());
+            }
+            _ => unnamed.push(path),
+        }
+    }
+    let mut serial = 0;
+    for path in unnamed {
+        if ids.contains_key(path) {
+            continue;
+        }
+        let id = loop {
+            serial += 1;
+            let candidate = format!("included-{serial}");
+            if !used.contains(&candidate) {
+                break candidate;
+            }
+        };
+        ids.insert(path.clone(), id);
+    }
+    ids
+}
+
 pub(super) fn validation(
     response: &mut Value,
     mode: &str,
@@ -85,37 +121,11 @@ pub(super) fn validation(
     report: Option<&CompatReport>,
     sources: &[SourceSnapshot],
     ids: &HashMap<PathBuf, String>,
-    accepted: Option<&Accepted>,
 ) {
     if mode != "full" || !valid {
         return;
     }
     let report = report.expect("successful full validation indexed its source tree");
-    // Submitted IDs take precedence over accepted IDs for implicitly loaded sources.
-    let mut used: HashSet<&str> = ids.values().map(String::as_str).collect();
-    let mut resolved: Vec<Option<&str>> = sources
-        .iter()
-        .map(|s| {
-            ids.get(&s.path).map(String::as_str).or_else(|| {
-                let id = accepted?.ids.get(&s.path)?.as_str();
-                used.insert(id).then_some(id)
-            })
-        })
-        .collect();
-    let mut serial = 0;
-    let generated: Vec<_> = (0..resolved.iter().filter(|s| s.is_none()).count())
-        .map(|_| {
-            loop {
-                serial += 1;
-                let candidate = format!("included-{serial}");
-                if !used.contains(candidate.as_str()) {
-                    break candidate;
-                }
-            }
-        })
-        .collect();
-    for (missing, id) in resolved.iter_mut().filter(|s| s.is_none()).zip(&generated) {
-        *missing = Some(id);
-    }
-    response["x-honk"] = json!({"compatibility":report.project(&resolved.into_iter().flatten().collect::<Vec<_>>())});
+    let ids: Vec<_> = sources.iter().map(|s| ids[&s.path].as_str()).collect();
+    response["x-honk"] = json!({"compatibility":report.project(&ids)});
 }

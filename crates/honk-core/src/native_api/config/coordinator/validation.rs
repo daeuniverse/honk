@@ -142,6 +142,18 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
         .as_ref()
         .map(|loaded| loaded.sources.as_slice())
         .unwrap_or(&initial_sources);
+    // Includes can load files the request did not submit. A failed load keeps no snapshots,
+    // so a live tree then names them through its diagnostics.
+    let loaded: Vec<PathBuf> = if sources.is_empty() && live.is_some() {
+        diagnostics
+            .iter()
+            .filter_map(|d| diagnostic_path(&d.source))
+            .collect()
+    } else {
+        sources.iter().map(|source| source.path.clone()).collect()
+    };
+    let accepted = live.as_ref().and_then(|l| l.accepted.as_ref());
+    let ids = compat::source_ids(&loaded, ids, accepted);
     let main_id = if live.is_some() {
         ids.get(&documents[0].0).map(String::as_str)
     } else {
@@ -168,7 +180,6 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
         compatibility.as_ref(),
         sources,
         &ids,
-        live.as_ref().and_then(|l| l.accepted.as_ref()),
     );
     if request.include_diff {
         response["diff"] = match (live, result) {

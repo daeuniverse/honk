@@ -737,6 +737,8 @@ warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都�
 
 诊断对象是 `{level,source_id,line,column,span,code,message}`，静态配置字段路径可用时附加可选 `field`（整文件错误或含下标路径省略）。`level` 为 `error`、`warning` 或 `info`。解析器能定位源码范围时，`span` 为 `{start_line,start_column,end_line,end_column}`。行号和 UTF-8 字节列均从 1 开始，终点不包含在范围内。无法定位的位置为 `null`。
 
+对于未提交的被引入文件，`full` 验证在已接受的 ID 未被占用时使用该 ID。否则使用 `included-N`。响应中如有兼容性报告，报告使用相同的 ID。
+
 `full` 模式下，第一份文档对应入口主文件，额外的路径必须落在入口根目录之内。完整离线 admission 会用到 overlay、已放行的本地 include、只读订阅缓存，以及实际的本地 geodata/hosts/ECH 依赖。从未拉取过的订阅按 warning 级别 admission，不会产生缓存节点。
 
 已经有相同拉取配置的活动节点仍然可以 rebase。其他缺失或无效的依赖都算错误。`full` 模式下，如果首份文档的 `path` 不是入口主文件、不是 `.dae`，或者跑到入口根目录之外，返回 `400 invalid_request`。
