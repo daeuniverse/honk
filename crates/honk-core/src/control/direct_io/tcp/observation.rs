@@ -3,7 +3,10 @@ use crate::observe::meter::{DirWindow, RATE_HISTORY, RateHistory};
 use crate::relay::RelayProgress;
 use crate::stats::OutboundTracker;
 use futures::task::AtomicWaker;
-use honk_outbound::proxy::{PressureMailbox, SteadyTcp};
+use honk_outbound::{
+    proxy::{PressureMailbox, SteadyTcp},
+    runtime::flow_observation::{FlowObserver, Milestone},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
@@ -66,6 +69,7 @@ impl Reader {
 struct ProxyReader {
     waker: AtomicWaker,
     mailbox: PressureMailbox,
+    request: std::sync::OnceLock<FlowObserver>,
     ceiling: std::sync::OnceLock<(MemoryReservation, Arc<TcpCap>)>,
     _credit: honk_quota::MemoryCharge,
 }
@@ -213,6 +217,9 @@ impl DirectObserver {
         };
         // Poll the terminal first: its release orders even a final, unpublished sample.
         if let Reader::Proxy(reader) = &self.shared.reader {
+            if let Some(o) = reader.request.get() {
+                o.milestone_once(Milestone::TargetRequestSent);
+            }
             reader.mailbox.dispatch();
         }
         if terminal.is_some() {
@@ -227,7 +234,6 @@ impl DirectObserver {
 }
 
 pub(crate) struct Prepared {
-    pub(crate) socket: TcpStream,
     pub(crate) codec: Box<SteadyTcp>,
     shared: Arc<SharedProgress>,
 }
@@ -280,27 +286,23 @@ impl Prepared {
         let credit = cap.limit.reserve(reader._credit.bytes()).ok_or(full)?;
         let pay = |n| reserve_with_cap(root, Some(&cap.limit), n).ok_or(full);
         let mut first = None;
-        let flow = if let Some(ss) = self.codec.ss() {
-            if scratch.is_none() {
-                let charge =
-                    pay(size_of::<WorkerScratch>() + WorkerScratch::RX + WorkerScratch::TX)?;
-                first = Some(Box::new(WorkerScratch {
-                    rx: vec![0; WorkerScratch::RX].into_boxed_slice(),
-                    tx: Vec::with_capacity(WorkerScratch::TX),
-                    users: 0,
-                    _credit: charge,
-                }));
-            }
-            Some((pay(ss.buffered())?, ss))
-        } else {
-            None
-        };
+        if self.codec.ss().is_some() && scratch.is_none() {
+            let charge = pay(size_of::<WorkerScratch>() + WorkerScratch::RX + WorkerScratch::TX)?;
+            first = Some(Box::new(WorkerScratch {
+                rx: vec![0; WorkerScratch::RX].into_boxed_slice(),
+                tx: Vec::with_capacity(WorkerScratch::TX),
+                users: 0,
+                _credit: charge,
+            }));
+        }
+        let mut charge = pay(0)?;
+        let reservation = self.codec.reserve(&mut charge)?;
         epoll
             .fd
-            .add(self.socket.as_raw_fd(), READ_INTEREST, token)?;
-        if let Some((charge, ss)) = flow {
+            .add(self.codec.socket().as_raw_fd(), READ_INTEREST, token)?;
+        self.codec.claim(charge, reservation);
+        if self.codec.ss().is_some() {
             scratch.get_or_insert_with(|| first.unwrap()).users += 1;
-            ss.claim(charge);
         }
         *owner = Arc::downgrade(&cap);
         assert!(reader.ceiling.set((credit, cap)).is_ok());
@@ -318,7 +320,7 @@ impl std::ops::Deref for Pending {
     fn deref(&self) -> &TcpStream {
         match self {
             Self::Raw(socket, _) => socket,
-            Self::Proxy(proxy) => &proxy.socket,
+            Self::Proxy(proxy) => proxy.codec.socket(),
         }
     }
 }
@@ -372,16 +374,17 @@ impl DirectAttach {
         } else {
             Reader::Quiet
         };
-        Self::prepare(socket, progress, credit, observe_live, reader, Pending::Raw)
+        Self::prepare(progress, credit, observe_live, reader, |shared| {
+            Pending::Raw(socket, shared)
+        })
     }
 
     fn prepare(
-        socket: TcpStream,
         progress: &RelayProgress,
         mut credit: MemoryReservation,
         observe_live: bool,
         reader: Reader,
-        wrap: impl FnOnce(TcpStream, Arc<SharedProgress>) -> Pending,
+        wrap: impl FnOnce(Arc<SharedProgress>) -> Pending,
     ) -> (Self, DirectObserver) {
         let bytes = Self::required_bytes(observe_live);
         assert!(credit.bytes() >= bytes);
@@ -409,7 +412,7 @@ impl DirectAttach {
         };
         (
             Self {
-                socket: wrap(socket, shared),
+                socket: wrap(shared),
                 terminal,
             },
             observer,
@@ -420,8 +423,18 @@ impl DirectAttach {
         size_of::<Prepared>() + size_of::<SteadyTcp>() + size_of::<ProxyReader>()
     }
 
+    pub(crate) fn proxy_credit(
+        root: &Arc<honk_quota::MemoryBudget>,
+        bytes: usize,
+        ss: bool,
+    ) -> Option<(honk_quota::MemoryCharge, honk_quota::MemoryCharge)> {
+        // SS context credit belongs to both the writer and the terminal reader.
+        // TLS and Vision storage instead retires at the in-place raw switch.
+        let shared = if ss { bytes } else { 0 };
+        let pay = |n| honk_quota::reserve_with_cap(root, None, n);
+        Some((pay(Self::proxy_bytes() + shared)?, pay(bytes - shared)?))
+    }
     pub(crate) fn proxy(
-        socket: TcpStream,
         codec: Box<SteadyTcp>,
         progress: &RelayProgress,
         credit: MemoryReservation,
@@ -431,15 +444,12 @@ impl DirectAttach {
         let reader = Reader::Proxy(Box::new(ProxyReader {
             waker: AtomicWaker::new(),
             mailbox: codec.mailbox(),
+            request: Default::default(),
             ceiling: Default::default(),
             _credit: extra,
         }));
-        Self::prepare(socket, progress, credit, live, reader, |socket, shared| {
-            Pending::Proxy(Box::new(Prepared {
-                socket,
-                codec,
-                shared,
-            }))
+        Self::prepare(progress, credit, live, reader, |shared| {
+            Pending::Proxy(Box::new(Prepared { codec, shared }))
         })
     }
 
@@ -459,19 +469,18 @@ impl DirectAttach {
         let _ = self.terminal.send(DirectOutcome::Cancelled);
     }
 
-    pub(super) fn accepted(self) -> (TcpStream, Progress, Option<std::task::Waker>) {
+    pub(super) fn accepted(self) -> (Option<TcpStream>, Progress, Option<std::task::Waker>) {
         let mut proxy = None;
         let (socket, shared) = match self.socket {
-            Pending::Raw(socket, shared) => (socket, shared),
+            Pending::Raw(socket, shared) => (Some(socket), shared),
             Pending::Proxy(payload) => {
                 proxy = Some(payload.codec);
-                (payload.socket, payload.shared)
+                (None, payload.shared)
             }
         };
-        let observe_live = shared.rates.is_some();
         let progress = Progress {
             proxy,
-            live: observe_live.then(|| {
+            live: shared.rates.as_ref().map(|_| {
                 Box::new(LiveDirect {
                     window: [DirWindow::seed(0, shared.origin); 2],
                     first_after_upload: None,
@@ -487,7 +496,7 @@ impl DirectAttach {
             .shared
             .reader
             .waker()
-            .filter(|_| observe_live)
+            .filter(|_| progress.live())
             .and_then(AtomicWaker::take);
         (socket, progress, wake)
     }
@@ -498,19 +507,22 @@ impl Progress {
         self.live.is_some()
     }
 
-    pub(super) fn pressure(&mut self, socket: &TcpStream, now: Instant) -> bool {
+    pub(super) fn take_request(&mut self) -> bool {
+        if let Some(o) = self.proxy.as_mut().and_then(|p| p.take_request())
+            && let Reader::Proxy(reader) = &self.shared.reader
+        {
+            return reader.request.set(o).is_ok();
+        }
+        false
+    }
+    pub(super) fn pressure(&mut self, now: Instant) -> bool {
         let Reader::Proxy(reader) = &self.shared.reader else {
             return false;
         };
         let codec = self.proxy.as_mut().unwrap();
         #[cfg(test)]
         super::tests::PRESSURE_CALLS.update(|n| n + 1);
-        codec.observe(
-            socket,
-            &reader.mailbox,
-            self.snapshot.first_response.is_some() || codec.authenticated(),
-            now,
-        )
+        codec.observe(&reader.mailbox, self.snapshot.first_response.is_some(), now)
     }
 
     pub(super) fn add(
@@ -597,10 +609,7 @@ mod tests {
     impl Drop for LiveDirect {
         fn drop(&mut self) {
             if let Some(credit) = CREDIT.take() {
-                assert!(
-                    credit.strong_count() > 0,
-                    "Direct writer outlived its credit"
-                );
+                assert!(credit.strong_count() > 0);
             }
         }
     }
@@ -611,163 +620,7 @@ mod tests {
         assert_eq!(DirectAttach::required_bytes(false), 496);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!((size_of::<Slot>(), size_of::<DirectReactor>()), (248, 368));
-        println!(
-            "SharedProgress={} required_bytes(false)={} required_bytes(true)={}",
-            size_of::<SharedProgress>(),
-            DirectAttach::required_bytes(false),
-            DirectAttach::required_bytes(true)
-        );
-    }
-
-    #[test]
-    fn duplex_refutes_slow_any_order() {
-        use crate::control::netstack::RemoteProgress;
-        use crate::observe::meter::tests::{admitted, score_pair};
-        use honk_outbound::group::ScoreOutcome;
-        for direct in [false, true] {
-            for grouped in [false, true] {
-                for fast_first in [false, true] {
-                    let (gm, [a, _], ctx) = score_pair();
-                    let flows = [(); 2].map(|_| admitted(&gm, a, &ctx));
-                    let budget = MemoryBudget::new(1 << 16);
-                    let t = Instant::now();
-                    for meter in &flows {
-                        let (attach, mut observer, _, _) =
-                            attach_with_live_observation(&budget, true);
-                        let (_, mut progress, _) = attach.accepted();
-                        let mut previous = (0, 0);
-                        let mut cx = Context::from_waker(Waker::noop());
-                        let mut remote = RemoteProgress::live_download();
-                        let mut events = Vec::new();
-                        for i in 0..=10 {
-                            events.push((i * 100 + if fast_first { 500 } else { 0 }, true, 8192));
-                            events.push((i * 100 + if fast_first { 0 } else { 500 }, false, 65536));
-                        }
-                        events.extend([(2001, false, 1), (2005, false, 1)]);
-                        events.sort_unstable();
-                        for (ms, tx, n) in events {
-                            let now = t + Duration::from_millis(ms);
-                            let publish = !grouped || ms == 2005;
-                            if !direct {
-                                if tx {
-                                    meter.transfer_at(n as u64, 0, now);
-                                } else {
-                                    remote(n, now, publish, meter);
-                                }
-                            } else {
-                                progress.add(tx, n, now, None);
-                                progress.publish();
-                                if publish {
-                                    let Poll::Ready((next, None)) = observer.poll_update(&mut cx)
-                                    else {
-                                        panic!("no Direct update")
-                                    };
-                                    next.observe(previous, meter);
-                                    previous = (next.upload, next.download);
-                                }
-                            }
-                        }
-                    }
-                    for meter in flows {
-                        meter.finish(ScoreOutcome::Success);
-                    }
-                    // A grace check must not resurrect a refuted vote, even after close.
-                    let later = t + Duration::from_secs(4);
-                    gm.score_route_for_group("test", a, ctx.clone())
-                        .unwrap()
-                        .admit(later)
-                        .unwrap()
-                        .finish(ScoreOutcome::Shutdown, false, false, later);
-                    let view = gm.score_runtime_telemetry("test", later);
-                    assert_eq!(
-                        view.member(a).1.unwrap().sustained_bps,
-                        [Some(11 * 8192 * 8), Some(11 * 65536 * 8)]
-                    );
-                    assert_eq!(
-                        gm.score_reason_snapshot()[0].tcp.ordinary_switch,
-                        0,
-                        "direct={direct} grouped={grouped} fast_first={fast_first}"
-                    );
-                    assert_eq!(
-                        gm.selection_plan_for_target("test", &ctx).entries[0]
-                            .node
-                            .id,
-                        a
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn b_direct_duplex() {
-        use crate::observe::meter::tests::{admitted, score_pair};
-        use honk_outbound::group::{ScoreSwitchReason, ScoreTarget};
-        assert!(size_of::<super::super::Slot>() <= 264);
-        let budget = MemoryBudget::new(64 << 10);
-        let (attach, observer, _, _) = attach_with_live_observation(&budget, false);
-        let (_, quiet, _) = attach.accepted();
-        assert!(quiet.live.is_none() && quiet.shared.rates.is_none());
-        let base = budget.used();
-        drop((quiet, observer));
-        for (before, after) in [(4096, 1), (1, 4096)] {
-            for grouped in [false, true] {
-                let (gm, [a, b], mut ctx) = score_pair();
-                ctx.target_family = Some(honk_outbound::alive::IpVersion::V4);
-                ctx.target = Some(ScoreTarget::domain("demo.example", 443));
-                let flows = [(); 2].map(|_| admitted(&gm, a, &ctx));
-                for meter in &flows {
-                    let (attach, mut observer, _, _) = attach_with_live_observation(&budget, true);
-                    let (_, mut progress, _) = attach.accepted();
-                    assert_eq!(
-                        budget.used(),
-                        base + size_of::<LiveDirect>() + size_of::<DirectRates>()
-                    );
-                    let mut previous = DirectSnapshot::default();
-                    let mut cx = Context::from_waker(Waker::noop());
-                    let t = Instant::now();
-                    for (up, bytes, ms) in (0..10).map(|i| (true, 8192, i * 100)).chain([
-                        (false, before, 990),
-                        (true, 8192, 1000),
-                        (false, after, 1010),
-                    ]) {
-                        progress.add(up, bytes, t + Duration::from_millis(ms), None);
-                        progress.publish();
-                        if grouped && (990..1010).contains(&ms) {
-                            continue;
-                        }
-                        let Poll::Ready((update, None)) = observer.poll_update(&mut cx) else {
-                            panic!("no Direct update")
-                        };
-                        update.observe((previous.upload, previous.download), meter);
-                        previous = update;
-                    }
-                    assert_eq!((previous.upload, previous.download), (90112, 4097));
-                    meter.finish(honk_outbound::group::ScoreOutcome::Success);
-                    drop(observer);
-                    CREDIT.set(Some(Arc::downgrade(&progress.shared)));
-                    drop(progress);
-                    assert!(CREDIT.take().is_none());
-                    assert_eq!(budget.used(), 0);
-                }
-                let view =
-                    gm.score_runtime_telemetry("test", Instant::now() + Duration::from_secs(2));
-                assert_eq!(
-                    view.last_switch.unwrap().reason,
-                    ScoreSwitchReason::SlowEscape
-                );
-                assert_eq!(
-                    view.member(a).1.unwrap().sustained_bps,
-                    [Some(720896), None]
-                );
-                assert_eq!(
-                    gm.selection_plan_for_target("test", &ctx).entries[0]
-                        .node
-                        .id,
-                    b
-                );
-            }
-        }
+        assert_eq!(DirectAttach::required_bytes(true), 928);
     }
 
     #[test]

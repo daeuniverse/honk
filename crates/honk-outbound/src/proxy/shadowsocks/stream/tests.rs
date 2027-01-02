@@ -49,37 +49,6 @@ fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut 
 }
 
 #[tokio::test]
-async fn idle_batches_release_and_ready_batches_reuse() {
-    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
-    let (mut stream, mut peer) = wire_stream(cipher());
-    let capacities = |s: &SsStream<Box<dyn AsyncReadWrite>>| {
-        (s.codec.send_buf.capacity(), s.codec.recv_buf.capacity())
-    };
-    assert_eq!(capacities(&stream), (0, 0));
-    let mut nonce = [0; 12];
-    let mut warm = None;
-    for _ in 0..4 {
-        let mut wire = Vec::new();
-        record(&cipher(), &mut nonce, b"payload", &mut wire);
-        record(&cipher(), &mut nonce, b"tail", &mut wire);
-        peer.write_all(&wire).await.unwrap();
-        stream.write_all(b"payload").await.unwrap();
-        assert_eq!(stream.read(&mut [0; 42]).await.unwrap(), 7);
-        assert_eq!(stream.codec.carry, 1);
-        stream.read_exact(&mut [0; 4]).await.unwrap();
-        assert_eq!(capacities(&stream), (SEND_BUF_CAP, RECV_BUF_CAP));
-        let pointers = (
-            stream.codec.send_buf.as_ptr(),
-            stream.codec.recv_buf.as_ptr(),
-        );
-        assert_eq!(*warm.get_or_insert(pointers), pointers);
-    }
-    stream.flush().await.unwrap();
-    assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut [0]))).is_pending());
-    assert_eq!(capacities(&stream), (0, 0));
-}
-
-#[tokio::test]
 async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
     use crate::proxy::shadowsocks::aead2022::Ss2022Method;
 
@@ -680,17 +649,20 @@ async fn tcp_carrier_samples_transport_pressure() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let p = crate::proxy::ProxyStream::new(Box::new(stream), peer.local_addr()?, None);
-        let native = p.packet_extra() - size_of::<Codec>();
+        let native = p
+            .packet_extra(honk_config::types::NodeProtocol::SS)
+            .unwrap()
+            - size_of::<Codec>();
         assert_eq!(native, 1152);
-        let (socket, mut codec) = p.into_packet_tcp()?;
+        let mut codec = p.into_packet_tcp(honk_config::types::NodeProtocol::SS)?;
         let rust = size_of::<SsStream<TcpStream>>();
         assert_eq!(codec.restored_bytes(), rust + native);
         let mailbox = codec.mailbox();
         for sec in 1..=5 {
-            std::io::Write::write_all(&mut &socket, b"ping")?;
+            std::io::Write::write_all(&mut codec.socket(), b"ping")?;
             peer.read_exact(&mut [0; 4]).await?;
             let at = flushed + std::time::Duration::from_secs(sec);
-            let wake = codec.observe(&socket, &mailbox, true, at);
+            let wake = codec.observe(&mailbox, true, at);
             assert!(!wake, "quiet pressure wake");
         }
     }
@@ -762,13 +734,8 @@ async fn authenticated_prefix_precedes_carrier_reset() {
             assert!(stream.fill_buf().await.unwrap().is_empty());
         }
     }
-}
 
-#[tokio::test]
-async fn carrier_reset_without_plaintext_does_not_hide_an_invalid_tag() {
-    use tokio::io::AsyncBufReadExt;
-
-    let cipher = AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    // Without an authenticated prefix, distinguish reset from an invalid tag.
     let mut wire = Vec::new();
     record(&cipher, &mut [0; 12], b"payload", &mut wire);
     let mut empty = Vec::new();

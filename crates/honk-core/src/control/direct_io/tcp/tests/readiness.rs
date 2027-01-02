@@ -534,7 +534,7 @@ fn shared_mod_failure_finishes_and_releases_the_absent_watch() {
     reactor.bind_worker_epoll(shared, 0).unwrap();
     let (attach, mut observer, _peer, _) = constrained_socket(&budget);
     let handle = attach_flow(&mut reactor, id, attach, now);
-    let socket = &reactor.slots[0].pump.as_ref().unwrap().socket;
+    let socket = reactor.slots[0].pump.as_ref().unwrap().socket();
     reactor.epoll.as_ref().unwrap().fd.delete(socket).unwrap();
     let request = [0x5a; 64 << 10];
     assert_eq!(client.tcp_write(client_id, &request), Ok(request.len()));

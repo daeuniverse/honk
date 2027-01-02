@@ -561,4 +561,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod wire_tests;
+pub(crate) mod wire_tests;
