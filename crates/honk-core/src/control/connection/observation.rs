@@ -861,29 +861,6 @@ impl ConnectionObservation {
         );
     }
 
-    pub(super) fn first_response(
-        &self,
-        previous: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let Some(flow) = self.flow() else {
-            return previous;
-        };
-        let flow = Arc::clone(flow);
-        Some(Arc::new(move || {
-            if let Some(callback) = &previous {
-                callback();
-            }
-            tcp_first_response(&flow);
-        }))
-    }
-
-    #[cfg(packet_datapath)]
-    pub(super) fn tcp_first_response(&self) {
-        if let Some(flow) = self.flow() {
-            tcp_first_response(flow);
-        }
-    }
-
     pub(super) fn udp_preparing(&self) {
         if let Some(flow) = self.flow() {
             flow.transition(
@@ -893,17 +870,6 @@ impl ConnectionObservation {
                 Some(false),
             );
         }
-    }
-}
-
-fn tcp_first_response(flow: &FlowGuard) {
-    if flow.first_reply() {
-        flow.transition(
-            ConnectionState::Active,
-            "response_received",
-            ConnectionMilestone::FirstReply,
-            Some(true),
-        );
     }
 }
 

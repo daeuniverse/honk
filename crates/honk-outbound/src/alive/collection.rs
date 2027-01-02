@@ -2,7 +2,6 @@
 
 use super::latencies::{LatencySample, SyncLatencies10};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(crate) const TIMEOUT_LATENCY: Duration = Duration::from_secs(10);
@@ -31,18 +30,14 @@ pub(crate) const SLOW_DIAL_FLOOR: Duration = Duration::from_millis(250);
 /// failure (the retry race rescues the flow) must not demote the node.
 pub(crate) const DIAL_FAILURE_STRIKE_AT: u8 = 2;
 
-/// Verdict of one real dial against the node's own traffic EMA.
-pub(crate) enum TrafficVerdict {
-    /// EMA still warming up — no judgement made.
-    Warmup,
-    Fast,
-    Slow,
-}
 #[derive(Default)]
 struct FailureState {
     strikes: u8,
     clear_progress: u8,
     dial_fail_streak: u8,
+    traffic_ema_nanos: u64,
+    traffic_samples: u8,
+    slow_dial_streak: u8,
 }
 
 impl FailureState {
@@ -67,9 +62,6 @@ pub(crate) struct DialerCollection {
     pub latencies: SyncLatencies10,
     pub moving_average: Mutex<Duration>,
     failure_state: Mutex<FailureState>,
-    traffic_ema_nanos: AtomicU64,
-    traffic_samples: AtomicU8,
-    slow_dial_streak: AtomicU8,
 }
 
 impl DialerCollection {
@@ -78,9 +70,6 @@ impl DialerCollection {
             latencies: SyncLatencies10::new(10),
             moving_average: Mutex::new(Duration::ZERO),
             failure_state: Mutex::new(FailureState::default()),
-            traffic_ema_nanos: AtomicU64::new(0),
-            traffic_samples: AtomicU8::new(0),
-            slow_dial_streak: AtomicU8::new(0),
         }
     }
 
@@ -109,11 +98,6 @@ impl DialerCollection {
         // average; the failure strike owns ranking demotion.
         self.latencies
             .append(LatencySample::synthetic(TIMEOUT_LATENCY));
-    }
-
-    pub(crate) fn mark_unavailable(&self) {
-        let mut failure = self.failure_state.lock();
-        self.mark_unavailable_locked(&mut failure);
     }
 
     /// Record probe unavailability without creating a ranking strike. Probe
@@ -145,51 +129,31 @@ impl DialerCollection {
         self.failure_state.lock().strikes > 0
     }
 
-    /// Judge one real dial against the node's own traffic EMA, then fold it
-    /// in. Sudden degradation (elapsed > min(2×ema, ema+SLOW_DIAL_MARGIN),
-    /// floored at SLOW_DIAL_FLOOR) reports Slow; gradual drift stays owned
-    /// by the probe cycle.
-    pub(crate) fn record_traffic_latency(&self, elapsed: Duration) -> TrafficVerdict {
-        let elapsed_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let ema = self.traffic_ema_nanos.load(Ordering::Relaxed);
-        let samples = self.traffic_samples.load(Ordering::Relaxed);
-        let verdict = if samples < TRAFFIC_EMA_WARMUP {
-            TrafficVerdict::Warmup
-        } else if ema > 0
-            && elapsed_nanos
+    /// Judge against the prior EMA and publish a demotion in the same sample order.
+    pub(crate) fn record_traffic_latency(&self, elapsed: Duration) -> bool {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let mut state = self.failure_state.lock();
+        let ema = state.traffic_ema_nanos;
+        let slow = state.traffic_samples >= TRAFFIC_EMA_WARMUP
+            && ema != 0
+            && nanos
                 > ema
                     .saturating_mul(2)
-                    .min(ema.saturating_add(
-                        u64::try_from(SLOW_DIAL_MARGIN.as_nanos()).unwrap_or(u64::MAX),
-                    ))
-                    .max(u64::try_from(SLOW_DIAL_FLOOR.as_nanos()).unwrap_or(u64::MAX))
-        {
-            TrafficVerdict::Slow
+                    .min(ema.saturating_add(SLOW_DIAL_MARGIN.as_nanos() as u64))
+                    .max(SLOW_DIAL_FLOOR.as_nanos() as u64);
+        state.traffic_ema_nanos = if ema == 0 {
+            nanos
         } else {
-            TrafficVerdict::Fast
+            ema.saturating_mul(7).saturating_add(nanos) >> TRAFFIC_EMA_SHIFT
         };
-        let new_ema = if ema == 0 {
-            elapsed_nanos
-        } else {
-            ema.saturating_mul(7).saturating_add(elapsed_nanos) >> TRAFFIC_EMA_SHIFT
-        };
-        self.traffic_ema_nanos.store(new_ema, Ordering::Relaxed);
-        if samples < TRAFFIC_EMA_WARMUP {
-            self.traffic_samples.store(samples + 1, Ordering::Relaxed);
+        state.traffic_samples = (state.traffic_samples + 1).min(TRAFFIC_EMA_WARMUP);
+        state.slow_dial_streak = if slow { state.slow_dial_streak + 1 } else { 0 };
+        if state.slow_dial_streak < SLOW_DIAL_STREAK_MAX {
+            return false;
         }
-        verdict
-    }
-
-    /// One more consecutive slow dial; returns the new streak length.
-    pub(crate) fn bump_slow_streak(&self) -> u8 {
-        let streak = self.slow_dial_streak.load(Ordering::Relaxed);
-        let streak = (streak + 1).min(SLOW_DIAL_STREAK_MAX);
-        self.slow_dial_streak.store(streak, Ordering::Relaxed);
-        streak
-    }
-
-    pub(crate) fn reset_slow_streak(&self) {
-        self.slow_dial_streak.store(0, Ordering::Relaxed);
+        state.slow_dial_streak = 0;
+        self.mark_unavailable_locked(&mut state);
+        true
     }
 
     /// Seed a restored (persisted) sample: feeds latency history and the
@@ -206,5 +170,51 @@ impl DialerCollection {
 
     pub(crate) fn moving_average_duration(&self) -> Duration {
         *self.moving_average.lock()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn traffic_samples_order_warmup_reset_and_concurrent_strikes() {
+        let collection = Arc::new(DialerCollection::new());
+        let record = |ms| collection.record_traffic_latency(Duration::from_millis(ms));
+        for ms in [10, 10, 810] {
+            assert!(!record(ms));
+        }
+        {
+            let state = collection.failure_state.lock();
+            assert_eq!((state.traffic_samples, state.slow_dial_streak), (3, 0));
+            assert_eq!(state.traffic_ema_nanos, 110_000_000);
+        }
+        assert!(!record(1010));
+        assert_eq!(collection.failure_state.lock().slow_dial_streak, 1);
+        assert!(!record(10));
+        assert_eq!(collection.failure_state.lock().slow_dial_streak, 0);
+        let mut expected = collection.failure_state.lock().traffic_ema_nanos;
+        let mut demotions = 0;
+        for seconds in [5, 10, 20] {
+            let gate = Arc::new(tokio::sync::Barrier::new(3));
+            let calls = [(); 3].map(|_| {
+                let gate = gate.clone();
+                let coll = collection.clone();
+                tokio::spawn(async move {
+                    gate.wait().await;
+                    coll.record_traffic_latency(Duration::from_secs(seconds))
+                })
+            });
+            for call in calls {
+                demotions += u8::from(call.await.unwrap());
+                expected = (7 * expected + seconds * 1_000_000_000) / 8;
+            }
+            let state = collection.failure_state.lock();
+            assert_eq!(state.traffic_ema_nanos, expected);
+            assert_eq!(state.slow_dial_streak, 0);
+            assert_eq!(state.strikes, demotions);
+        }
+        assert_eq!(demotions, 3);
     }
 }

@@ -144,6 +144,24 @@ pub struct RelayStats {
     pub duration_ms: u64,
 }
 
+/// Read boundaries are separate from accepted writes: a greeting may still be
+/// draining when the first request is sent. Return true to observe another read.
+pub trait TransferObserver: Send + Sync {
+    fn upstream_read(&self, _bytes: u64, _at: std::time::Instant) -> bool {
+        false
+    }
+    fn transferred(&self, upload: u64, download: u64);
+    fn uploaded_at(&self, bytes: u64, _at: std::time::Instant) {
+        self.transferred(bytes, 0);
+    }
+}
+
+impl<F: Fn(u64, u64) + Send + Sync> TransferObserver for F {
+    fn transferred(&self, upload: u64, download: u64) {
+        self(upload, download);
+    }
+}
+
 /// Live relay counters, source-arrival notification and accepted-write observation.
 #[derive(Clone)]
 pub struct RelayProgress {
@@ -153,7 +171,7 @@ pub struct RelayProgress {
     /// First nonempty upstream read, independent of client write backpressure.
     pub first_response: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Accepted destination writes. `(0, 0)` marks an upstream-first EOF without payload.
-    pub on_transfer: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    pub on_transfer: Option<std::sync::Arc<dyn TransferObserver>>,
 }
 
 pub type OptionalRelayProgress = Option<RelayProgress>;
@@ -181,7 +199,7 @@ impl RelayProgress {
             && self.download.load(Ordering::Relaxed) == 0
             && let Some(report) = &self.on_transfer
         {
-            report(0, 0);
+            report.transferred(0, 0);
         }
     }
 }
@@ -192,8 +210,9 @@ pub(crate) struct RelayIo<S> {
     counter: Option<Arc<AtomicU64>>,
     aggregate: Option<Arc<crate::stats::OutboundTracker>>,
     on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
-    on_transfer: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    on_transfer: Option<Arc<dyn TransferObserver>>,
     upload: bool,
+    track_reads: bool,
 }
 impl<S> RelayIo<S> {
     pub(crate) fn wrap(
@@ -201,7 +220,7 @@ impl<S> RelayIo<S> {
         counter: impl Into<Option<Arc<AtomicU64>>>,
         aggregate: Option<Arc<crate::stats::OutboundTracker>>,
         on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
-        on_transfer: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+        on_transfer: Option<Arc<dyn TransferObserver>>,
         upload: bool,
     ) -> Self {
         Self {
@@ -209,6 +228,7 @@ impl<S> RelayIo<S> {
             counter: counter.into(),
             aggregate,
             on_progress,
+            track_reads: !upload && on_transfer.is_some(),
             on_transfer,
             upload,
         }
@@ -225,6 +245,10 @@ impl<S> RelayIo<S> {
         )
     }
     fn read_bytes(&mut self, n: u64) {
+        self.count(n);
+        self.arrived(n);
+    }
+    fn count(&self, n: u64) {
         if let Some(c) = &self.counter {
             c.fetch_add(n, Ordering::Relaxed);
         }
@@ -236,6 +260,13 @@ impl<S> RelayIo<S> {
             };
             c.fetch_add(n, Ordering::Relaxed);
         }
+    }
+    fn arrived(&mut self, n: u64) {
+        if self.track_reads
+            && let Some(report) = &self.on_transfer
+        {
+            self.track_reads = report.upstream_read(n, std::time::Instant::now());
+        }
         if let Some(first) = self.on_progress.take() {
             first();
         }
@@ -245,9 +276,9 @@ impl<S> RelayIo<S> {
             && let Some(report) = &self.on_transfer
         {
             if self.upload {
-                report(n as u64, 0);
+                report.transferred(n as u64, 0);
             } else {
-                report(0, n as u64);
+                report.transferred(0, n as u64);
             }
         }
     }
@@ -347,7 +378,7 @@ async fn copy_buf_way<R, W>(
     wr: &mut W,
     progress: &CopyProgress,
     eof: &Eof<'_>,
-    mut on_upload: impl FnMut(u64),
+    mut on_upload: impl FnMut(u64, std::time::Instant),
 ) -> Result<(), RelayError>
 where
     R: AsyncBufRead + Unpin,
@@ -360,7 +391,7 @@ where
     let mut written_total = 0;
     let mut seen_read = 0;
     loop {
-        let written = std::future::poll_fn(|cx| {
+        let write = std::future::poll_fn(|cx| {
             let buf = match Pin::new(&mut *rd).poll_fill_buf(cx) {
                 Poll::Pending => {
                     ready!(Pin::new(&mut *wr).poll_flush(cx)).map_err(write_error)?;
@@ -369,7 +400,7 @@ where
                 Poll::Ready(result) => result.map_err(read_error)?,
             };
             if buf.is_empty() {
-                return Poll::Ready(Ok(0));
+                return Poll::Ready(Ok(None));
             }
 
             // A pending or short write can leave this same slice at the front.
@@ -382,18 +413,19 @@ where
             if n == 0 {
                 return Poll::Ready(Err(write_error(io::ErrorKind::WriteZero.into())));
             }
+            // Returning a chunk can block on the recycle pool, after the write succeeded.
+            let at = tokio::time::Instant::now().into_std();
             Pin::new(&mut *rd).consume(n);
-            Poll::Ready(Ok(n))
+            Poll::Ready(Ok(Some((n as u64, at))))
         })
         .await?;
-        if written == 0 {
+        let Some((written, at)) = write else {
             eof.record(true);
             break;
-        }
-        let written = written as u64;
+        };
         written_total += written;
-        on_upload(written);
         progress.written.store(written_total, Ordering::Relaxed);
+        on_upload(written, at);
         // Some codecs accept writes without touching a Tokio I/O budget.
         tokio::task::consume_budget().await;
     }
@@ -612,7 +644,7 @@ async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
     wr: &mut W,
     progress: &CopyProgress,
     eof: &Eof<'_>,
-    mut on_read: impl FnMut(),
+    mut on_read: impl FnMut(u64),
 ) -> Result<(), RelayError> {
     let upstream = |e| RelayError::new(e, false);
     let client = |e| RelayError::new(e, true);
@@ -630,7 +662,7 @@ async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
             eof.record(false);
             break;
         }
-        on_read();
+        on_read(read as u64);
         progress
             .read
             .store(written + read as u64, Ordering::Relaxed);
@@ -685,16 +717,14 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin,
 {
     let start = tokio::time::Instant::now();
-    let mut first_response = progress.first_response.as_ref();
-    let on_reply = move || {
-        if let Some(callback) = first_response.take() {
-            callback();
+    let mut downstream = RelayIo::direction((), Some(progress), false);
+    let on_reply = move |bytes| downstream.arrived(bytes);
+    let observed = RelayIo::direction((), Some(progress), true);
+    let on_upload = |bytes, at| {
+        observed.count(bytes);
+        if let Some(report) = &observed.on_transfer {
+            report.uploaded_at(bytes, at);
         }
-    };
-    let mut observed = RelayIo::direction((), Some(progress), true);
-    let on_upload = move |bytes| {
-        observed.read_bytes(bytes);
-        observed.transferred(bytes as usize);
     };
     let proxy = Mutex::new(proxy);
     let mut proxy_rd = ProxyRead(&proxy);

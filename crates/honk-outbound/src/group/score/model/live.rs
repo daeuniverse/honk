@@ -168,6 +168,9 @@ fn backoff(round: &mut u8, base: Duration, max: u32) -> Duration {
     *round = round.saturating_add(1);
     duration
 }
+pub(super) fn decay(value: f64, from: Instant, to: Instant) -> f64 {
+    value * (-to.saturating_duration_since(from).as_secs_f64() / 1800.).exp2()
+}
 pub(super) fn fast(v: f64, pk: f64) -> bool {
     v >= if pk < 4. * MIB {
         MIB / 2.
@@ -313,6 +316,10 @@ impl Score {
         }
     }
     pub(in crate::group) fn settle_expired_canary(&mut self, now: Instant) {
+        self.expire_canary(now);
+        self.try_slow_escape(now);
+    }
+    pub(super) fn expire_canary(&mut self, now: Instant) {
         let expired = |c: &Canary| now >= c.opened + CANARY;
         if self.canary.as_deref().is_some_and(expired) {
             self.decide(now);
@@ -622,6 +629,7 @@ impl Score {
         id: Uuid,
         c: Calibration,
         rate: [Option<u64>; 2],
+        final_sample: bool,
         now: Instant,
     ) -> Option<TrialOutcome> {
         let w = self.winner?;
@@ -647,6 +655,15 @@ impl Score {
                 failed |= 1 << d;
             }
         }
+        // A sole losing direction cannot decide a duplex calibration.
+        if !final_sample
+            && match c.reason {
+                Some(Slow { dirs }) => dirs & !passed != 0,
+                _ => wins == 0,
+            }
+        {
+            return None;
+        }
         if let Some(Slow { dirs }) = c.reason {
             let remaining = dirs & !passed;
             if remaining == 0 {
@@ -671,9 +688,7 @@ impl Score {
         Some(TrialOutcome::Success)
     }
     pub(super) fn peak(&self, d: usize, now: Instant) -> f64 {
-        self.live.peak[d].map_or(0., |(v, at)| {
-            v * (-now.saturating_duration_since(at).as_secs_f64() / 1800.).exp2()
-        })
+        self.live.peak[d].map_or(0., |(v, at)| decay(v, at, now))
     }
     pub(super) fn escape_alt(&self, id: Uuid, now: Instant) -> Option<Uuid> {
         let candidates = self.alternatives(Some(id), now).filter(|(r, _)| {
@@ -822,7 +837,7 @@ mod tests {
             };
             let due = s.members[&b].cooldown.unwrap();
             s.members.get_mut(&a).unwrap().rates = [Some((60. * MIB, due)); 2];
-            s.compare_rate(b, c, rates, due);
+            s.compare_rate(b, c, rates, true, due);
             assert!(
                 s.members[&b].demoted == (remaining != 0).then_some(Slow { dirs: remaining }),
                 "still outclassed or unmeasured: {rates:?}"
@@ -836,7 +851,7 @@ mod tests {
                 reason: Some(reason),
                 round: s.members[&b].round_live,
             };
-            s.compare_rate(b, c, [rate(200); 2], now + SLOW_HOLD);
+            s.compare_rate(b, c, [rate(200); 2], true, now + SLOW_HOLD);
             assert!(s.members[&b].demoted == Some(reason));
             assert_eq!(s.winner, Some(a));
         }
@@ -853,6 +868,7 @@ mod tests {
                 round: 0,
             },
             [Some(60 << 20), Some(11 << 20)],
+            true,
             t,
         );
         assert_eq!((s.winner, s.live.live_verified_winner), (Some(b), Some(b)));
@@ -870,16 +886,17 @@ mod tests {
             );
         }
         assert_eq!(s.winner, Some(b));
-        s.transfer(b, [Some(1000), None], true, t + Duration::from_secs(612));
-        s.transfer(
-            b,
-            [None, Some(10 << 20)],
-            false,
-            t + Duration::from_secs(613),
+        s.closed_rate(b, 0, 1000, t + Duration::from_secs(612));
+        s.closed_rate(b, 1, 10 << 20, t + Duration::from_secs(613));
+        assert_eq!(
+            s.members[&b].slow_votes.as_ref().unwrap()[0]
+                .iter()
+                .flatten()
+                .count(),
+            1
         );
-        assert_eq!(s.members[&b].slow_flows, [1, 0]);
         s.hold(t);
-        s.transfer(b, [Some(20 << 20), None], true, t);
+        s.closed_rate(b, 0, 20 << 20, t);
         s.hold(t + SLOW_HOLD);
         assert_eq!(s.origin_hold_until, Some(t + SLOW_HOLD * 3));
     }

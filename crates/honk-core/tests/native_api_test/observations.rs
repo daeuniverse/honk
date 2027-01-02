@@ -789,7 +789,9 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
             admit(trained, &tagged, at).finish(ScoreOutcome::TargetFailure, true, false, at);
         }
     }
-    admit(trained, &ctx, now).rate([Some(70000), Some(90000)], false, now);
+    let transfer = admit(trained, &ctx, now);
+    transfer.rate_dir(0, 70000, now);
+    transfer.rate_dir(1, 90000, now);
     let evidence = get(&path).await;
     fn row<'a>(detail: &'a Value, id: &str) -> &'a Value {
         detail["members"]

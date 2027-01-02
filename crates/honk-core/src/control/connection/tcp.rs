@@ -126,17 +126,25 @@ impl RelayCompletion {
     }
 }
 
-fn accepted_transfer(
+fn first_response(
     meter: Option<&crate::observe::meter::CoreFlowMeter>,
-) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
-    let meter = meter?.clone();
-    Some(Arc::new(move |upload, download| {
-        if upload == 0 && download == 0 {
-            meter.upstream_eof();
-        } else {
-            meter.transfer(upload, download);
+    route: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let Some(meter) = meter.filter(|m| m.records_flow()).cloned() else {
+        return route;
+    };
+    Some(Arc::new(move || {
+        meter.first_response();
+        if let Some(report) = &route {
+            report();
         }
     }))
+}
+
+fn accepted_transfer(
+    meter: Option<&crate::observe::meter::CoreFlowMeter>,
+) -> Option<Arc<dyn relay::TransferObserver>> {
+    Some(Arc::new(meter?.clone()))
 }
 
 async fn write_prefix(
@@ -1338,7 +1346,7 @@ impl ControlPlaneHandle {
                     flow: observation.flow().filter(|_| has_prefix).cloned(),
                 };
 
-                let first_response =
+                let route_response =
                     if let Some(traffic) = route_traffic.filter(|traffic| !traffic.confirmed) {
                         let manager = Arc::clone(generation_group_manager);
                         let generation = Arc::clone(&runtime_generation);
@@ -1358,7 +1366,7 @@ impl ControlPlaneHandle {
                     } else {
                         None
                     };
-                conn_progress.first_response = observation.first_response(first_response);
+                conn_progress.first_response = first_response(flow_meter.as_ref(), route_response);
                 conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
                 #[cfg(packet_datapath)]
