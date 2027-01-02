@@ -633,6 +633,7 @@ pub(crate) async fn discover_ech(
     {
         epoch.check()?;
     }
+    let timed_out = matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut);
     let (config, ttl) = match result {
         Ok(Some((bytes, ttl))) if has_selectable_ech_v13(&bytes) => {
             (Some(Arc::<[u8]>::from(bytes)), ttl.min(86_400))
@@ -647,6 +648,8 @@ pub(crate) async fn discover_ech(
         Err(error) if required || crate::util::socket_protection_refused(&error) => {
             return Err(error);
         }
+        // A resolver that never answers would delay every dial by the whole timeout.
+        Err(_) if timed_out => (None, 300),
         Err(_) => {
             check_current()?;
             return Ok(EchDiscovery::default());
@@ -654,8 +657,16 @@ pub(crate) async fn discover_ech(
     };
     let mut cache = ECH_DISCOVERY_CACHE.lock();
     check_current()?;
-    if ttl != 0 {
-        let now = std::time::Instant::now();
+    let now = std::time::Instant::now();
+    // A late timeout must not replace a list that a concurrent lookup found.
+    let superseded = timed_out
+        && cache.get(&key).is_some_and(|hit| {
+            hit.epoch == epoch
+                && hit.version == version
+                && hit.config.is_some()
+                && hit.expires > now
+        });
+    if ttl != 0 && !superseded {
         insert_ech_cache_entry(
             &mut cache,
             key,

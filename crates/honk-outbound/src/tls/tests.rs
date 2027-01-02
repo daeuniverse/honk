@@ -695,6 +695,45 @@ async fn ech_transient_dns_failure_retries_and_zero_ttl_is_not_cached() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn ech_timeout_is_cached_but_keeps_a_concurrent_answer() {
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::ech_timeout_is_cached_but_keeps_a_concurrent_answer",
+    ) {
+        return;
+    }
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(
+        &silent.local_addr().unwrap().to_string(),
+    ));
+    let queries = || std::iter::from_fn(|| silent.recv(&mut [0; 512]).ok()).count();
+
+    assert!(discover_ech_config("silent.test").await.unwrap().is_none());
+    assert_ne!(queries(), 0);
+    assert!(discover_ech_config("silent.test").await.unwrap().is_none());
+    assert_eq!(queries(), 0, "a timeout must be cached");
+
+    let late = tokio::spawn(discover_ech_config("raced.test"));
+    while queries() == 0 {
+        tokio::task::yield_now().await;
+    }
+    ECH_DISCOVERY_CACHE.lock().insert(
+        "raced.test".into(),
+        EchCacheEntry {
+            epoch: crate::util::current_network_epoch(),
+            version: ECH_CACHE_VERSION.load(Ordering::Acquire),
+            config: Some(VALID_ECH.into()),
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
+        },
+    );
+    assert!(late.await.unwrap().unwrap().is_none());
+    assert_eq!(
+        discover_ech_config("raced.test").await.unwrap().as_deref(),
+        Some(VALID_ECH)
+    );
+}
+
 #[tokio::test]
 async fn changed_bootstrap_fences_late_ech_publication() {
     if crate::bootstrap::run_global_test_in_child(
