@@ -43,7 +43,11 @@ pub enum CacheDbError {
 
 impl From<rusqlite::Error> for CacheDbError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error.sqlite_error().map_or(-1, |error| error.extended_code))
+        Self::Sqlite(
+            error
+                .sqlite_error()
+                .map_or(-1, |error| error.extended_code.get()),
+        )
     }
 }
 
