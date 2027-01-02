@@ -8,9 +8,22 @@ use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 #[derive(Default)]
 pub(crate) struct RouteFailures(Vec<(DialKey, IpVersion)>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportPass {
+    First,
+    Retry,
+    ScoreReplacement,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("DNS transport requests its single protocol retry")]
-pub(crate) struct ProtocolRetry;
+pub(crate) struct ProtocolRetry(#[source] pub(crate) anyhow::Error);
+
+impl ProtocolRetry {
+    pub(crate) fn reused_stream(&self) -> bool {
+        self.0.is::<super::idle_pool::ReusedStreamFailure>()
+    }
+}
 
 pub(crate) enum RouteExchange<'a> {
     Tcp(TcpRouteExchange<'a>),
@@ -95,7 +108,7 @@ pub(crate) fn score_failure(
     }
 }
 
-fn should_retry(error: &anyhow::Error) -> bool {
+pub(super) fn should_retry(error: &anyhow::Error) -> bool {
     !honk_outbound::fault::is_local_refusal(error.as_ref())
         && !error.chain().any(|cause| {
             cause.is::<super::doh_message::DeterministicResponse>()
@@ -166,7 +179,7 @@ where
             record_reset(label);
             reset(&first).await;
             if external_retry.is_some() {
-                return Err(first.context(ProtocolRetry));
+                return Err(anyhow::Error::new(ProtocolRetry(first)));
             }
             if let Some(reporter) = &reporter {
                 reporter.restart()?;

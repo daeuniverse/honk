@@ -40,6 +40,7 @@ pub(in crate::group) struct ScoreSelectionRules<'a, 'g> {
     pub(in crate::group) cold_urltest: bool,
     pub(in crate::group) relay: bool,
     pub(in crate::group) excluded: Option<&'a ExcludedScoreLeaf<'a>>,
+    pub(in crate::group) allow_tripped_retry: bool,
     pub(in crate::group) selector: Option<&'a SelectorState>,
     /// The root group's `routes`: false when no group the root reaches has
     /// an exit, so nested levels skip their exit checks. True when unknown.
@@ -59,8 +60,8 @@ impl Default for ScoreSelectionRules<'_, '_> {
             children: None,
             cold_urltest: false,
             relay: false,
-
             excluded: None,
+            allow_tripped_retry: false,
             selector: None,
             routes: true,
             node_targets_only: false,
@@ -454,6 +455,7 @@ impl GroupManager {
                 (
                     ScoreSelectionRules {
                         excluded: Some(&excluded),
+                        allow_tripped_retry: original.is_tripped_fallback(),
                         selector,
                         ..Default::default()
                     },
@@ -625,7 +627,7 @@ impl GroupManager {
     ) -> (SelectionPlanMode, Vec<Candidate<'a>>) {
         if depth != 0
             || context.network != SelectionNetwork::Tcp
-            || rules.excluded.is_some()
+            || (rules.excluded.is_some() && !rules.allow_tripped_retry)
             || rules.tcp_fallback != TcpFallbackMode::Standard
         {
             return self.selection_candidates_once(
@@ -1662,11 +1664,12 @@ impl GroupManager {
     }
 
     /// Inspect the ordinary aggregate choice without reserving validation work.
+    /// An evaluated pool in backoff has coverage but no selected member.
     pub fn score_verification_for_network(
         &self,
         group_name: &str,
         network: SelectionNetwork,
-    ) -> Option<(String, ScoreVerificationSnapshot)> {
+    ) -> Option<(Option<String>, ScoreVerificationSnapshot)> {
         self.score_verification(group_name, network, &mut HashMap::new())
     }
 
@@ -1675,7 +1678,7 @@ impl GroupManager {
         group_name: &str,
         network: SelectionNetwork,
         positions: &mut HashMap<Uuid, usize>,
-    ) -> Option<(String, ScoreVerificationSnapshot)> {
+    ) -> Option<(Option<String>, ScoreVerificationSnapshot)> {
         let entry = self.groups.get(group_name)?;
         let group = &entry.group;
         if group.policy != GroupPolicy::Score {
@@ -1705,6 +1708,9 @@ impl GroupManager {
             },
         );
         candidates.truncate(len);
+        if candidates.is_empty() {
+            return None;
+        }
         let udp = network == SelectionNetwork::Udp && group.tcp_udp_affinity;
         let udp_pin = udp.then(|| self.selector_member(group, network)).flatten();
         let (preferred, pinned_via) = if udp && udp_pin.is_none() {
@@ -1732,25 +1738,27 @@ impl GroupManager {
         };
         let (hot, len) = s.request_keys(&pool, &candidates, &context, now);
         let (id, used) = s.rank_with_preferred(&hot[..len], &context, now, preferred);
-        let selected = if let Some(pin) = udp_pin {
-            candidates
-                .iter()
-                .find(|c| Self::same_member(c.member(), pin))?
-        } else {
-            let id = id?;
-            candidates
-                .iter()
-                .find(|c| c.matches_leaf(id, pinned_via.filter(|_| used)))?
+        let selected = match (udp_pin, id) {
+            (Some(pin), _) => Some(
+                candidates
+                    .iter()
+                    .find(|c| Self::same_member(c.member(), pin))?,
+            ),
+            (None, Some(id)) => Some(
+                candidates
+                    .iter()
+                    .find(|c| c.matches_leaf(id, pinned_via.filter(|_| used)))?,
+            ),
+            (None, None) if len == 0 => return None,
+            (None, None) => None,
         };
-        let id = selected.node.id;
-        let selected = selected.tag().to_owned();
         let mut members: Vec<ScoreMemberCoverage> = Vec::new();
         for c in &candidates {
             let row = *positions.entry(c.node.id).or_insert_with(|| {
                 let pos = members.len();
                 let m = s.members.get(&c.node.id);
                 let evaluated = hot[..len].contains(&c.node.id);
-                let excluded = m.is_some_and(|m| m.failures >= 3);
+                let excluded = m.is_some_and(|m| !m.closed());
                 members.push(ScoreMemberCoverage {
                     node_id: c.node.id,
                     via_groups: Vec::new(),
@@ -1772,17 +1780,33 @@ impl GroupManager {
                 members[row].via_groups.push(via.name.clone());
             }
         }
+        let (next_action, question, wait_reason) = if selected.is_none() {
+            (
+                ScoreValidationAction::Backoff,
+                ScoreEvidenceQuestion::Recovery,
+                ScoreWaitReason::Backoff,
+            )
+        } else {
+            (
+                ScoreValidationAction::None,
+                ScoreEvidenceQuestion::None,
+                ScoreWaitReason::None,
+            )
+        };
         Some((
-            selected,
+            selected.map(|c| c.tag().to_owned()),
             ScoreVerificationSnapshot {
-                state: if s.members.get(&id).is_some_and(|m| m.replied) {
+                state: if selected
+                    .and_then(|c| s.members.get(&c.node.id))
+                    .is_some_and(|m| m.replied)
+                {
                     ScoreVerificationState::ObservedUsable
                 } else {
                     ScoreVerificationState::Provisional
                 },
-                next_action: ScoreValidationAction::None,
-                question: ScoreEvidenceQuestion::None,
-                wait_reason: ScoreWaitReason::None,
+                next_action,
+                question,
+                wait_reason,
                 challengers: Vec::new(),
                 candidate_count: members.len(),
                 evaluated_count: len,

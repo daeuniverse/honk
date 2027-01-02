@@ -118,6 +118,10 @@ impl ScoreRoute {
     pub fn is_current(&self) -> bool {
         self.path.owner.active.load(Ordering::Acquire)
     }
+    /// Only a path selected by the all-tripped walk can retry through another open circuit.
+    pub fn is_tripped_fallback(&self) -> bool {
+        self.path.scopes.iter().any(|s| s.tripped_fallback)
+    }
     pub fn context(&self) -> &ScoreSelectionContext {
         &self.context
     }
@@ -179,8 +183,11 @@ impl ScoreRoute {
         if self.admission.claimed.swap(true, Ordering::AcqRel) {
             return Err(PacketRejection::Cancelled);
         }
-        let mut reservations = CanaryReservations(Vec::with_capacity(self.path.scopes.len()));
-        for scope in &self.path.scopes {
+        let mut reservations = CanaryReservations {
+            scopes: Vec::with_capacity(self.path.scopes.len()),
+            fallback_writes: Vec::new(),
+        };
+        for (index, scope) in self.path.scopes.iter().enumerate() {
             let shard = &scope.shards[self.context.network.slot()];
             let mut s = shard.lock();
             let node = scope.attribution.node_id;
@@ -210,29 +217,57 @@ impl ScoreRoute {
                     s.ordinary();
                 }
             }
-            let (lease, canary) = s
+            let reservation = s
                 .admit(node, now, scope.tripped_fallback)
                 .ok_or(PacketRejection::Cancelled)?;
-            reservations.0.push(Admitted {
+            if let Some((previous, at)) = reservation.fallback
+                && index + 1 < self.path.scopes.len()
+            {
+                reservations.fallback_writes.push((index, previous, at));
+            }
+            reservations.scopes.push(Admitted {
                 calibration,
-                lease: lease.map(|id| (id, s.lease_epoch)),
-                canary,
+                lease: reservation.lease,
+                canary: reservation.canary,
+                tripped_fallback: reservation.fallback.is_some(),
                 ..Admitted::new(shard, node, s.members[&node].incarnation, s.tenure)
             });
         }
-        let flow = ScoreFlow::new(self, now, std::mem::take(&mut reservations.0));
+        let flow = ScoreFlow::new(self, now, std::mem::take(&mut reservations.scopes));
         flow.count_start();
         self.admission.complete.store(true, Ordering::Release);
         Ok(flow)
     }
 }
 
-// Borrow the eventual flow's slots for rollback; admission takes one shard lock at a time.
-struct CanaryReservations(Vec<Admitted>);
+pub(super) struct Reservation {
+    pub(super) lease: Option<(u64, u64)>,
+    pub(super) canary: Option<u64>,
+    pub(super) fallback: Option<(Option<Instant>, Instant)>,
+}
+
+// Keep undo data only while a later scope can still refuse admission.
+struct CanaryReservations {
+    scopes: Vec<Admitted>,
+    fallback_writes: Vec<(usize, Option<Instant>, Instant)>,
+}
 
 impl Drop for CanaryReservations {
     fn drop(&mut self) {
-        for scope in &self.0 {
+        if self.scopes.is_empty() {
+            return;
+        }
+        for &(index, previous, at) in &self.fallback_writes {
+            let scope = &self.scopes[index];
+            let mut s = scope.shard.lock();
+            if let Some(m) = s.members.get_mut(&scope.node)
+                && m.incarnation == scope.incarnation
+                && m.recovery_tried_at == Some(at)
+            {
+                m.recovery_tried_at = previous;
+            }
+        }
+        for scope in &self.scopes {
             if let Some(id) = scope.canary {
                 scope.shard.lock().release_canary(id);
             }
@@ -249,6 +284,7 @@ pub(super) struct Admitted {
     incarnation: u64,
     pub(super) lease: Option<(u64, u64)>,
     pub(super) canary: Option<u64>,
+    pub(super) tripped_fallback: bool,
     pub(super) tenure: u64,
     pub(super) calibration: Option<model::Calibration>,
     fast_seen: AtomicBool,
@@ -267,6 +303,7 @@ impl Admitted {
             calibration: None,
             lease: None,
             canary: None,
+            tripped_fallback: false,
             fast_seen: AtomicBool::new(false),
             consumed: OnceLock::new(),
             rate_settled: AtomicBool::new(false),
@@ -274,7 +311,10 @@ impl Admitted {
         }
     }
     fn is_live_tenure(&self, s: &Score) -> bool {
-        self.lease.is_none() && self.tenure == s.tenure && s.members[&self.node].closed()
+        self.lease.is_none()
+            && !self.tripped_fallback
+            && self.tenure == s.tenure
+            && s.members[&self.node].closed()
     }
 
     fn current(&self, s: &Score) -> bool {
@@ -495,6 +535,7 @@ impl ScoreFlow {
                     scope.settle_trial(&mut scope.shard.lock(), model::TrialOutcome::Cancelled);
                 }
             } else if scope.lease.is_none()
+                && !scope.tripped_fallback
                 && let Some(m) = scope.shard.lock().members.get_mut(&scope.node)
             {
                 m.remove_vote(self.flow_id);

@@ -575,7 +575,10 @@ fn readonly_score_udp_excludes_unsupported_exits_without_spending_selection_stat
     let (selected, snapshot) = manager
         .score_verification_for_network("parent", udp)
         .unwrap();
-    assert_eq!((selected.as_str(), snapshot.candidate_count), ("round", 1));
+    assert_eq!(
+        (selected.as_deref(), snapshot.candidate_count),
+        (Some("round"), 1)
+    );
     assert_eq!(
         manager
             .get_score_selection_for_network("parent", udp)

@@ -1982,7 +1982,9 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 
 ### Score 验证信息
 
-`/proxies` 和 `/proxies/{name}` 的 `scoreVerification` 是只读兼容视图，保留 `objective`、`scope` 和独立的 TCP/UDP 结果。`selected` 是常规聚合选择，无候选时为 `null`；`state` 表示所选叶是否记录过回复。`coverage` 为 `{scope, candidates, evaluated, unevaluated, pending}`，其中 `scope` 为 `bounded` 或 `all`。`network` 为 `tcp` 或 `udp`，`healthFamily` 固定为 `ipv4`，`targetFamily` 固定为 `null`，`targetSpecific` 固定为 `false`。`challengers` 为空，`nextAction`、`question` 与 `waitReason` 均为 `none`；读取不派发工作，也不证明该路径最优。
+`/proxies` 和 `/proxies/{name}` 的 `scoreVerification` 是只读兼容视图，保留 `objective`、`scope` 和独立的 TCP/UDP 结果。`selected` 为常规聚合选择或 `null`；`state` 表示所选叶是否记录过回复。`coverage` 为 `{scope, candidates, evaluated, unevaluated, pending}`，其中 `scope` 为 `bounded` 或 `all`。`network` 为 `tcp` 或 `udp`，`healthFamily` 固定为 `ipv4`，`targetFamily` 固定为 `null`，`targetSpecific` 固定为 `false`。`challengers` 为空。
+
+所有已评估的热候选都处于熔断退避期时，`selected` 为 `null`，`coverage` 保留 `candidates` 和 `evaluated` 的实际计数。此时 `nextAction` 为 `backoff`，`question` 为 `recovery`，`waitReason` 为 `backoff`；其他情况下这三个字段均为 `none`。读取不派发工作，也不证明该路径最优。
 
 ### Score 工作预算与观测成本
 

@@ -272,6 +272,8 @@ DNS 任务所有者持有连接驱动，包括尚未发布的握手。会话关�
 
 拨号、TLS、QUIC、HTTP session 建立用 dial/handshake timeout，请求和响应交换用独立的 query timeout。一次查询尝试只有一个绝对的交换 deadline。每个 transport 失败后最多重试一次，需要时重置无效的可复用 session，所以总查询工作有界。Transport slot 对并发初始化做 singleflight，每个正在关闭的资源保留唯一的 teardown future。池关闭先停止 admission，等已通过 admission 的交换结束，再关闭空闲资源，并显式 join 每个 receive 或协议 driver task。
 
+DNS 经 Score 组代理的 TCP 拨号失败后，可在本次尝试的拨号截止时间前通过 `score_retry_dial_plan` 改用另一个叶节点重试一次；若拨号截止时间已到，DNS 立即停止，不再发起第二次拨号。单节点、非 Score 组、投机拨号（speculative）、DoQ 和 DoH3 的行为不变。
+
 DoH 和 DoH3 在分配或读取响应体之前先判断 HTTP 状态。以下情况不会重置或重试
 session：2xx/5xx 之外的状态、长度不足 DNS 头的响应体，以及超过 DNS 大小上限的响
 应。5xx 和传输错误保留一次查询级 reset/retry；typed packet refusal 仍是终局拒绝。

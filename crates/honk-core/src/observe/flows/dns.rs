@@ -1106,6 +1106,19 @@ impl OutboundGuard {
             self.publish(status, error);
         }
     }
+
+    pub(crate) fn finish_failed(&mut self, error: &anyhow::Error) {
+        use super::record::FlowError;
+
+        let (status, cause) = if cancelled(error) {
+            (TransportStatus::Cancelled, FlowError::Cancelled)
+        } else if honk_outbound::fault::is_local_refusal(error.as_ref()) {
+            (TransportStatus::Failed, FlowError::LocalRefusal)
+        } else {
+            (TransportStatus::Failed, FlowError::DialFailed)
+        };
+        self.finish(status, Some(cause));
+    }
 }
 impl Drop for OutboundGuard {
     fn drop(&mut self) {
@@ -1128,32 +1141,11 @@ pub(crate) async fn outbound_scope<T, F: Future<Output = anyhow::Result<T>>>(
         return future.await;
     };
     let result = guard.observer.scope(future).await;
-    if result
-        .as_ref()
-        .is_err_and(|e| e.is::<crate::dns::transport::ProtocolRetry>())
-    {
-        *pending = Some(guard);
-        return result;
+    match &result {
+        Ok(_) => guard.finish(TransportStatus::Succeeded, None),
+        Err(error) if error.is::<crate::dns::transport::ProtocolRetry>() => *pending = Some(guard),
+        Err(error) => guard.finish_failed(error),
     }
-    let was_cancelled = result.as_ref().err().is_some_and(cancelled);
-    guard.finish(
-        if result.is_ok() {
-            TransportStatus::Succeeded
-        } else if was_cancelled {
-            TransportStatus::Cancelled
-        } else {
-            TransportStatus::Failed
-        },
-        result.as_ref().err().map(|error| {
-            if was_cancelled {
-                super::record::FlowError::Cancelled
-            } else if honk_outbound::fault::is_local_refusal(error.as_ref()) {
-                super::record::FlowError::LocalRefusal
-            } else {
-                super::record::FlowError::DialFailed
-            }
-        }),
-    );
     result
 }
 

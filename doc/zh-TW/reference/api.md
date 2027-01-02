@@ -1985,7 +1985,9 @@ honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使
 
 ### Score 驗證資訊
 
-`/proxies` 與 `/proxies/{name}` 的 `scoreVerification` 是唯讀相容檢視，保留 `objective`、`scope` 與獨立的 TCP/UDP 結果。`selected` 是一般彙總選擇，沒有候選時為 `null`；`state` 表示所選葉節點是否記錄過回覆。`coverage` 為 `{scope, candidates, evaluated, unevaluated, pending}`，其中 `scope` 為 `bounded` 或 `all`。`network` 為 `tcp` 或 `udp`，`healthFamily` 固定為 `ipv4`，`targetFamily` 固定為 `null`，`targetSpecific` 固定為 `false`。`challengers` 為空，`nextAction`、`question` 與 `waitReason` 均為 `none`；讀取不派送工作，也不證明該路徑最佳。
+`/proxies` 與 `/proxies/{name}` 的 `scoreVerification` 是唯讀相容檢視，保留 `objective`、`scope` 與獨立的 TCP/UDP 結果。`selected` 為一般彙總選擇或 `null`；`state` 表示所選葉節點是否記錄過回覆。`coverage` 為 `{scope, candidates, evaluated, unevaluated, pending}`，其中 `scope` 為 `bounded` 或 `all`。`network` 為 `tcp` 或 `udp`，`healthFamily` 固定為 `ipv4`，`targetFamily` 固定為 `null`，`targetSpecific` 固定為 `false`。`challengers` 為空。
+
+所有已評估的熱候選都處於斷路退避期時，`selected` 為 `null`，`coverage` 保留 `candidates` 與 `evaluated` 的實際計數。此時 `nextAction` 為 `backoff`，`question` 為 `recovery`，`waitReason` 為 `backoff`；其他情況下這三個欄位皆為 `none`。讀取不派送工作，也不證明該路徑最佳。
 
 ### Score 工作預算與觀測成本
 

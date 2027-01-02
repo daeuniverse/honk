@@ -2,21 +2,24 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use honk_config::types::DnsProtocol;
+use honk_outbound::alive::RouteHealthStamp;
+use honk_outbound::group::{ScoreOutcome, ScoreRoute};
+use tokio::time::{Instant, timeout_at};
 
 use super::UpstreamPool;
 use super::admission::{AdmissionGate, AdmissionPermit};
 use super::entries::{UdpFamily, UpstreamEntry};
 use super::routing::DnsDialRoute;
-use crate::dns::transport::{IdlePressureRelease, RouteFailures, UdpPool, UdpPoolCapacity};
+use crate::dns::transport::{
+    AttemptFeedback, IdlePressureRelease, ProtocolRetry, RouteExchange, RouteFailures,
+    SpeculativeSettlement, TransportPass, UdpPool, UdpPoolCapacity, score_failure,
+};
 use honk_dns::ecs::EcsQuery;
 use honk_dns::executor::{
     ExchangeBudget, ExchangeError, ExchangeReply, ExchangeRequest, ExchangeTarget, UpstreamExchange,
 };
 use honk_dns::ir::EcsPolicy;
 use honk_dns::query::IngressProfile;
-
-use crate::dns::transport::{AttemptFeedback, SpeculativeSettlement};
-use honk_outbound::group::ScoreRoute;
 
 struct UdpRetirementDrain<'a>(&'a UpstreamPool);
 
@@ -59,6 +62,8 @@ pub(super) fn network_changed() -> anyhow::Error {
 #[derive(Default)]
 pub struct PoolAttempt {
     route: Option<DnsDialRoute>,
+    retry_route: Option<DnsDialRoute>,
+    attempt_deadline: Option<Instant>,
     original: Option<ScoreRoute>,
     first_failure: Option<(SocketAddr, anyhow::Error)>,
     feedback: Option<AttemptFeedback>,
@@ -376,51 +381,42 @@ impl UpstreamPool {
         raw_query: crate::dns::transport::WireQuery<'_>,
         business: Option<AttemptFeedback>,
         route_failures: &mut RouteFailures,
-        retry: bool,
-    ) -> anyhow::Result<Vec<u8>> {
+        pass: TransportPass,
+    ) -> (anyhow::Result<Vec<u8>>, Option<RouteHealthStamp>) {
         Box::pin(async move {
             let _release = IdlePressureRelease(&self.socket_budget);
             let exchange = route.route_exchange(entry.protocol, route_failures);
-            let stamp = match (&business, &exchange) {
-                (
-                    Some(AttemptFeedback::Deferred(_)),
-                    Some(crate::dns::transport::RouteExchange::Tcp(tcp)),
-                ) => Some(tcp.revision.admit()),
+            let stamp = match &exchange {
+                Some(RouteExchange::Tcp(tcp)) => Some(tcp.revision.admit()),
                 _ => None,
             };
-            match self
-                .get_transport(entry, route.node.as_ref(), route.target)
+            let result = match self
+                .get_transport(entry, route.node.as_deref(), route.target)
                 .await
             {
                 Ok(transport) => {
                     transport
-                        .exchange(raw_query, business, exchange, retry)
+                        .exchange(raw_query, business, exchange, pass)
                         .await
                 }
                 Err(error) => {
                     if let Some(business) = business {
                         let (target, tcp) = match &exchange {
-                            Some(crate::dns::transport::RouteExchange::Tcp(tcp)) => {
-                                (Some(tcp.target), true)
-                            }
-                            Some(crate::dns::transport::RouteExchange::Packet(target)) => {
-                                (Some(*target), false)
-                            }
+                            Some(RouteExchange::Tcp(tcp)) => (Some(tcp.target), true),
+                            Some(RouteExchange::Packet(target)) => (Some(*target), false),
                             None => (None, false),
                         };
-                        if business
-                            .finish(crate::dns::transport::score_failure(target, tcp, &error))
-                            && let (
-                                Some(crate::dns::transport::RouteExchange::Tcp(mut route)),
-                                Some(stamp),
-                            ) = (exchange, stamp)
+                        if business.finish(score_failure(target, tcp, &error))
+                            && let (Some(RouteExchange::Tcp(mut route)), Some(stamp)) =
+                                (exchange, stamp)
                         {
                             route.report_failure(&error, stamp);
                         }
                     }
                     Err(error)
                 }
-            }
+            };
+            (result, stamp)
         })
         .await
     }
@@ -456,15 +452,29 @@ impl UpstreamPool {
         };
         let _admission = self.admit_query().await.map_err(failure)?;
         self.addr_cache.check(epoch)?;
-        if let Some(route) = chosen {
+        let pass = if let Some(route) = chosen {
+            state.retry_route = None;
+            state.attempt_deadline = route
+                .score_retry
+                .is_some()
+                .then(|| Instant::now() + self.dns_dial_timeout);
             state.admit(&route, speculative).map_err(failure)?;
             state.tcp = !udp || route.node.is_some();
             state.route = Some(route);
-        } else if let Some(feedback) = &state.feedback {
-            feedback
-                .restart()
-                .map_err(|_| ExchangeError::SpeculativeIneligible)?;
-        }
+            TransportPass::First
+        } else if let Some(next) = state.retry_route.take() {
+            // The executor charged this retry and the pool admitted it before we claim a lease.
+            state.admit(&next, false).map_err(failure)?;
+            state.route = Some(next);
+            TransportPass::ScoreReplacement
+        } else {
+            if let Some(feedback) = &state.feedback {
+                feedback
+                    .restart()
+                    .map_err(|_| ExchangeError::SpeculativeIneligible)?;
+            }
+            TransportPass::Retry
+        };
         let route = state
             .route
             .as_ref()
@@ -475,6 +485,7 @@ impl UpstreamPool {
             _ => None,
         };
         let injected = subnet.and_then(|n| EcsQuery::prepare(raw, n).ok().flatten());
+        let mut stamp = None;
         let outcome = {
             let wire = injected.as_ref().map_or(raw, EcsQuery::wire);
             let exchange = async {
@@ -482,15 +493,36 @@ impl UpstreamPool {
                     crate::observe::flows::dns::tcp_fallback();
                 }
                 if state.tcp {
-                    self.exchange_routed(
+                    let routed = self.exchange_routed(
                         entry,
                         route,
                         (wire, req.submitted),
                         state.feedback.clone(),
                         &mut state.failures,
-                        retry,
-                    )
-                    .await
+                        pass,
+                    );
+                    let (result, admitted) = if pass == TransportPass::ScoreReplacement {
+                        let deadline = state.attempt_deadline.expect("Score retry has a deadline");
+                        if Instant::now() < deadline
+                            && let Ok(result) = timeout_at(deadline, routed).await
+                        {
+                            result
+                        } else {
+                            // Exhausting the first leaf's budget is not evidence against its replacement.
+                            if let Some(fb) = state.feedback.take() {
+                                fb.finish(ScoreOutcome::Shutdown);
+                            }
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "DNS Score retry exceeded the dial deadline",
+                            )
+                            .into());
+                        }
+                    } else {
+                        routed.await
+                    };
+                    stamp = admitted;
+                    result
                 } else {
                     crate::observe::flows::dns::transport("udp", "udp");
                     let query = std::pin::pin!(self.exchange_udp_shards(
@@ -513,6 +545,44 @@ impl UpstreamPool {
         if self.addr_cache.epoch() != epoch && self.admission.is_open() {
             return Err(failure(network_changed()));
         }
+        let outcome = match outcome {
+            Err(e) if !retry && e.is::<ProtocolRetry>() => {
+                if route.score_retry.is_none()
+                    || e.downcast_ref::<ProtocolRetry>()
+                        .is_some_and(ProtocolRetry::reused_stream)
+                {
+                    return Err(ExchangeError::Retry);
+                }
+                let deadline = state
+                    .attempt_deadline
+                    .expect("Score attempt has a deadline");
+                let next = if Instant::now() < deadline {
+                    // Address retries share the business start, not the current leaf's eligibility.
+                    let original = route.feedback.as_ref().expect("Score route has feedback");
+                    match self.resolve_score_retry_route(entry, route, original) {
+                        Ok(None) => return Err(ExchangeError::Retry),
+                        replacement => replacement,
+                    }
+                } else {
+                    Ok(None)
+                };
+                let ProtocolRetry(inner) = e.downcast::<ProtocolRetry>().unwrap();
+                let cause = next.as_ref().err().unwrap_or(&inner);
+                if let Some(feedback) = state.feedback.take() {
+                    feedback.finish(score_failure(route.node.as_deref(), true, cause));
+                }
+                route.report_failure(cause, stamp, &mut state.failures);
+                if let Some(mut outbound) = state.outbound.take() {
+                    outbound.finish_failed(cause);
+                }
+                if let Some(next) = next.map_err(failure)? {
+                    state.retry_route = Some(next);
+                    return Err(ExchangeError::Retry);
+                }
+                Err(inner)
+            }
+            other => other,
+        };
         match outcome {
             Ok(response) if !state.tcp && !retry && honk_dns::response::is_truncated(&response) => {
                 state.truncated = true;
@@ -540,9 +610,6 @@ impl UpstreamPool {
                         .map_err(|_| ExchangeError::InvalidResponse),
                     None => Ok(response),
                 }
-            }
-            Err(e) if !retry && e.is::<crate::dns::transport::ProtocolRetry>() => {
-                Err(ExchangeError::Retry)
             }
             Err(e)
                 if address == 0

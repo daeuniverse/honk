@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::dial::CarrierIo;
 use super::retry::exchange_with_route_retry;
-use super::{DialContext, RouteExchange};
+use super::{DialContext, RouteExchange, TransportPass};
 
 const MAX_IDLE_STREAMS: usize = 4;
 
@@ -22,6 +22,10 @@ pub(super) struct IdleStream<S> {
     next_id: u16,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("reused idle DNS stream failed")]
+pub(super) struct ReusedStreamFailure(#[source] anyhow::Error);
+
 /// Pop an idle stream or dial a fresh one, run one length-prefixed exchange,
 /// and return the stream to the pool on success (DoT / plain-TCP shared shape).
 pub(super) async fn idle_pool_exchange<S, Dial, DialFut>(
@@ -30,7 +34,7 @@ pub(super) async fn idle_pool_exchange<S, Dial, DialFut>(
     dial: Dial,
     query: super::WireQuery<'_>,
     query_timeout: Duration,
-    reporter: Option<&super::AttemptFeedback>,
+    feedback: Option<(Option<&super::AttemptFeedback>, Option<TransportPass>)>,
     routed: bool,
 ) -> anyhow::Result<Vec<u8>>
 where
@@ -43,7 +47,10 @@ where
         IdlePoolState::Open => {}
         IdlePoolState::Closed => anyhow::bail!("DNS transport pool is closed"),
     }
+    let (reporter, pass) = feedback.unwrap_or_default();
+    // A replacement has no retry left. Release the idle stream's credit before dialing fresh.
     let taken = idle.lock().pop();
+    let taken = taken.filter(|_| pass != Some(TransportPass::ScoreReplacement));
     let reused = taken.is_some();
     let mut stream = match taken {
         Some(s) => {
@@ -66,11 +73,15 @@ where
         routed.then_some(stream.next_id),
     )
     .await
-    .inspect_err(|_| {
-        // The upstream may have closed the others with it, and the retry pops one.
+    .map_err(|error| {
         if reused {
+            // The upstream may have expired all idle streams, not the selected leaf.
             idle.lock().clear();
+            if pass == Some(TransportPass::First) && super::retry::should_retry(&error) {
+                return anyhow::Error::new(ReusedStreamFailure(error));
+            }
         }
+        error
     })?;
     if routed {
         let Some(next_id) = stream.next_id.checked_add(1) else {
@@ -154,35 +165,28 @@ impl<D: StreamDialect> StreamPool<D> {
         query: super::WireQuery<'_>,
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
-        retry: Option<bool>,
+        pass: Option<TransportPass>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
         exchange_with_route_retry(
             D::LABEL,
             query.0,
-            |reporter| async move { self.exchange_once(query, reporter.as_ref(), routed).await },
+            |reporter| async move {
+                idle_pool_exchange(
+                    &self.lifecycle,
+                    &self.idle,
+                    || self.dialect.dial(&self.dial, routed),
+                    query,
+                    self.dial.query_timeout,
+                    Some((reporter.as_ref(), pass)),
+                    routed,
+                )
+                .await
+            },
             |_| async {},
             feedback,
             route,
-            retry,
-        )
-        .await
-    }
-
-    async fn exchange_once(
-        &self,
-        query: super::WireQuery<'_>,
-        reporter: Option<&super::AttemptFeedback>,
-        routed: bool,
-    ) -> anyhow::Result<Vec<u8>> {
-        idle_pool_exchange(
-            &self.lifecycle,
-            &self.idle,
-            || self.dialect.dial(&self.dial, routed),
-            query,
-            self.dial.query_timeout,
-            reporter,
-            routed,
+            pass.map(|pass| pass != TransportPass::First),
         )
         .await
     }
@@ -399,9 +403,9 @@ mod tests {
         let query = build_dns_query("example.com", 1);
         let exchange =
             |retry| pool.exchange_routed((&query, Default::default()), None, None, Some(retry));
-        let error = exchange(false).await.unwrap_err();
+        let error = exchange(TransportPass::First).await.unwrap_err();
         assert!(error.is::<super::super::ProtocolRetry>());
-        let response = exchange(true).await.unwrap();
+        let response = exchange(TransportPass::Retry).await.unwrap();
         assert!(super::super::is_valid_response(&query, &response));
         assert_eq!(pool.idle.lock().len(), 1);
         pool.idle.lock().clear();

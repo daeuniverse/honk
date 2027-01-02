@@ -283,25 +283,48 @@ fn all_tripped_tcp_ranks_and_admits_without_recovery_or_duplicate_metrics() {
         .unwrap()
         .finish(ScoreOutcome::NodeFailure, false, false, now);
     let shard = gm.shard("g", ctx.network).unwrap();
-    let (counts, coverage, budgets) = {
+    let first = nodes[2].id.min(nodes[3].id);
+    let second = nodes[2].id.max(nodes[3].id);
+    let admit = |plan: ScoreSelectionPlan<'_>, id| {
+        let [entry] = plan.entries.as_slice() else {
+            panic!("expected one TCP leaf")
+        };
+        assert_eq!(entry.node.id, id);
+        entry.feedback.as_ref().unwrap().admit(now).unwrap()
+    };
+    let pick = |id| admit(gm.selection_plan_for_target("g", &ctx), id);
+    pick(first).finish(ScoreOutcome::Success, true, true, now);
+    let (counts, coverage, budgets, backoff) = {
         let s = shard.lock();
-        (s.counts, s.coverage, s.recovery_starts)
+        (
+            s.counts,
+            s.coverage,
+            s.recovery_starts,
+            s.recovery_order(first),
+        )
     };
-    let plan = gm.selection_plan_for_target("g", &ctx);
-    let [entry] = plan.entries.as_slice() else {
-        panic!("expected one tripped TCP fallback")
-    };
-    assert_eq!(entry.node.id, nodes[2].id.min(nodes[3].id));
-    let flow = entry.feedback.as_ref().unwrap().admit(now).unwrap();
-    let retry = gm
-        .score_retry_dial_plan("g", &ctx, entry.node.id, &[], &flow.origin())
-        .0;
-    assert!(retry.entries.is_empty());
+    let starts = gm.score_state().root_business_starts();
+    let (selected, v) = gm.score_verification_for_network("g", ctx.network).unwrap();
+    assert_eq!(selected, None);
+    assert_eq!(v.next_action, ScoreValidationAction::Backoff);
+    assert_eq!(v.question, ScoreEvidenceQuestion::Recovery);
+    assert_eq!((v.candidate_count, v.evaluated_count), (4, 4));
+
+    let flow = pick(first);
+    let origin = flow.origin();
+    flow.finish(ScoreOutcome::NodeFailure, false, false, now);
+    let rotated = gm.peek_selection("g", ctx.network).unwrap();
+    assert_eq!(rotated.leaf.unwrap().id, second);
+    let (retry, _) = gm.score_retry_dial_plan("g", &ctx, first, &[], &origin);
+    admit(retry, second).finish(ScoreOutcome::Success, true, true, now);
+    assert_eq!(gm.score_state().root_business_starts() - starts, 1);
     let s = shard.lock();
+    assert_eq!(s.recovery_order(first), backoff);
+    assert_eq!(s.recovery_order(second), backoff);
     assert_eq!(s.recovery_starts, budgets);
     assert_eq!(
         s.coverage.provisional_selections,
-        coverage.provisional_selections + 1
+        coverage.provisional_selections + 2
     );
     // The explicit retry accounts its three remaining eligible leaves separately.
     assert_eq!(
@@ -309,6 +332,14 @@ fn all_tripped_tcp_ranks_and_admits_without_recovery_or_duplicate_metrics() {
         4 + 3
     );
     assert_eq!(s.counts.dead_filtered - counts.dead_filtered, 2);
+    drop(s);
+
+    pick(second).finish(ScoreOutcome::Success, true, true, now);
+    assert_eq!(shard.lock().recovery_order(second), (0, None));
+    assert_eq!(shard.lock().winner, Some(second));
+    let healthy = pick(second);
+    let retry = gm.score_retry_plan_for_target("g", &ctx, second, &[], &healthy.origin());
+    assert!(retry.entries.is_empty());
 }
 
 #[test]
@@ -462,6 +493,8 @@ fn nested_score_defers_membership_and_does_not_lend_fallback_to_a_healthy_child(
         .admit(now)
         .unwrap()
         .origin();
+    let sibling = gm.selection_plan_for_target("root", &ctx).entries.remove(0);
+    sibling.feedback.unwrap().admit(now).unwrap();
     trip(&gm, "child", nodes[0].id, &ctx, now);
     assert!(held.rebind(ctx.clone()).unwrap().admit(now).is_err());
     let plan = gm.selection_plan_for_target("root", &ctx);
