@@ -31,6 +31,8 @@ flowchart LR
 - `honk-io` 和 `honk-datapath` 直接使用 `honk-quota`，不依赖协议栈。`honk-io` 选择可合并发送的 UDP 前缀，协议栈独立校验分段数和报文长度。
 - `wire` 公开 IPv4/IPv6/TCP/UDP/ICMP 编解码和校验和。
 
+Linux 上，非物理 TUN 队列可以直接驱动 Shadowsocks 和 SOCKS5 的原生 UDP 源，也能将 TUIC 和 Hysteria2 数据报桥接到相应的 QUIC 会话。仅 epoll TUN 路径还会在建连后将符合条件的内置 Shadowsocks、Trojan、VLESS（含 Vision）和 VMess 流交给 `DirectReactor`。物理 XDP 和 `io_uring` 队列不接管这些 TCP 代理流。`honk-quota` 计入额外的编解码器与缓冲区开销。
+
 ## 编程模型
 
 栈由唯一的 owner 通过 `&mut Stack` 驱动，没有锁或无界队列。TCP 待发义务一直保留在流上，直到被拉取；有界的控制回复和分片队列遵守下文所列限制。只有 owner 拉取时才物化为报文。
@@ -271,7 +273,7 @@ Linux 上的 `honk-io` 环形队列核心分别跟踪目标操作的完成事件
 
 能直接生成输出的原生 XDP Endpoint 工作线程为自己持有的每个域分片尝试一个 `io_uring`。当共享接收缓冲区数 `B` 为 8、16、32 或 64 时，每流最多持有 4、8、16 或 32 块，即 `(B / 2).clamp(4, 32)`。每轮最多接纳同样多的缓冲区，后续完成项留在环内供下一轮读取。所有流合计最多跨轮保留 `B - max(B / 4, 4)` 块；没有积压的流可在本轮借用预留区交付，超额未消费的缓冲区从队尾丢弃。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重发已接受的数据报。
 
-物理 XDP 的 UDP 端点池最多接纳 256 个端点，TUN 和嵌入式包端点的上限为 64，均受资源预算限制。这些数值不是接收缓冲区或物理回复槽的数量。
+XDP 和 TUN 的 UDP 端点池容量受配置的 `ResourceBudget.udp_endpoints` 限制，也受静态额度 `min(capture_limit / 16, remaining / 4)` 按 `static_bytes_for` 计价能容纳的端点数限制。静态额度不超过 24 MiB 时，搜索上限为 1,024，超过时为 32,768。裸 TUN 则在资源上限内请求确切数量，启动时必须全额支付，否则启动失败。例如，24 MiB 的捕获预算可以满足裸 TUN 对 256 个端点的请求。端点数与接收缓冲区或物理回复槽的数量无关。
 
 队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
 
@@ -470,17 +472,17 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 
 driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./outbound.md#wireguard-隧道)，此处只写对栈有约束的部分。
 
-- **所有权。** 每条隧道一把 `Mutex<Inner { Stack, Tunn, .. }>`。应用流（TCP 的 `FlowIo`、UDP 的 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`。owner 任务负责外层收发、解密、`receive`、`poll_transmit_scratch`、加密拉取的包和定时器。每次应用调用都在锁内检查 `take_tx_wakeup()`，需要唤醒时通过 `Notify` 通知准备等待的 owner；`Notify` 会存一个 permit，所以 owner 开始等待之前发出的通知不会丢失。没有数据的读者在 owner 发布就绪状态时持有的同一把锁内登记 waker，所以两者之间不存在丢失唤醒的窗口。
-- **批处理。** owner 每次持锁期间，所有 `receive` 共用一个 `Instant`。接收段、拉取的发送包、回复和定时器产生的包合计不超过 64 个。外层套接字通过 `honk-io` 复用一组 16 个接收槽位（`recvmmsg`，可选 GRO），把等长密文组成 GSO 批次发送。
+- **所有权。** 每条隧道一把 `Mutex<Inner { Stack, Tunn, .. }>`。应用流（TCP 的 `FlowIo`、UDP 的 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`。隧道驱动负责外层收发、解密、`receive`、`poll_transmit_scratch`、加密拉取的包和定时器。每次应用调用都在锁内检查 `take_tx_wakeup()`。Linux 和 Android 由共享的 `honk_io::reactor::Reactor`（`honk-wg-io`）驱动各隧道，共用一组 16 槽的 `ReceiveBatch`。`ReactorWake` 通知就绪，`honk-wg-drop` 在反应器线程外释放租约。其他平台仍为每条隧道分配任务和 `Notify`。没有数据的读者在 owner 发布就绪状态时持有的同一把锁内登记 waker，所以两者之间不存在丢失唤醒的窗口。
+- **批处理。** owner 每次持锁期间，所有 `receive` 共用一个 `Instant`。接收段、拉取的发送包、回复和定时器产生的包合计不超过 64 个。Linux 和 Android 通过 `honk-io` 批量接收（`recvmmsg`，可选 GRO），把等长密文组成 GSO 批次发送。
 - **输出。** owner 交换两个密文缓冲区（每个最多 256 KiB），解锁后发送。每个缓冲区中应用 UDP 最多使用 256 个槽位，为控制包预留 2 个槽位和 2 × 148 字节。续期后仍有待排空的输出时，还要从应用额度中留出 1 个槽位和 `MTU + 32` 字节。字节限制可能先于槽位限制生效。
 - **拷贝。** 满尺寸段在每个方向上被复制三次（应用 ↔ 环、环 ↔ 明文 buffer、boringtun 自己的 `src → dst`）。稳态每包不分配（`tests/alloc_free.rs` 在批量收发期间统计分配）；scratch、输出和接收 buffer 都被复用。在途数据完全排空的流会释放描述符存储，下一次突发需要重新增长，每次突发几次分配，而不是每包一次。
-- **注册表与空闲回收。** 隧道注册表对每个（本地私钥，peer 公钥，端点主机，端点端口）恰好保留一条活动隧道，因为同密钥、同 peer 的两个会话会使彼此的握手失效；不同端点共用的密钥对各有隧道。注册表归一个 control plane 的 runtime 各代所有（重载后继代、DNS fork 与冷探测继承它），所以同一进程中的两个 plane 绝不共享或关闭对方的隧道；不带 runtime 的拨号共用一个无人关闭的进程级注册表。设置相同的 runtime 共享活动隧道；同一密钥与端点的不同设置会替换它，并以 `RuntimeClosed` 关闭其流（不是节点失败）。owner 任务属于注册表而不是节点的 task owner，在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`（其终止流程 join 它）、最后一个使用它的 runtime 关闭且没有可承载数据的流时（立即），或 120 秒无流且无 warm 持有者时结束。warm 保留持有隧道（计数，因此重新装入同一隧道不丢失钉住），最后一次释放会撤销持有但不切断流。所有隧道的栈共享一份进程预算，约束的是栈承诺的内存，不是 RSS。各注册表另行限制活动隧道数（见规模）。
+- **注册表与空闲回收。** 隧道注册表对每个（本地私钥，peer 公钥，端点主机，端点端口）恰好保留一条活动隧道，因为同密钥、同 peer 的两个会话会使彼此的握手失效；不同端点共用的密钥对各有隧道。注册表归一个 control plane 的 runtime 各代所有（重载后继代、DNS fork 与冷探测继承它），所以同一进程中的两个 plane 绝不共享或关闭对方的隧道；不带 runtime 的拨号共用一个无人关闭的进程级注册表。设置相同的 runtime 共享活动隧道；同一密钥与端点的不同设置会替换它，并以 `RuntimeClosed` 关闭其流（不是节点失败）。隧道驱动属于注册表而不是节点的 task owner，在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`（其终止流程 join 它）、最后一个使用它的 runtime 关闭且没有可承载数据的流时（立即），或 120 秒无流且无 warm 持有者时结束。warm 保留持有隧道（计数，因此重新装入同一隧道不丢失钉住），最后一次释放会撤销持有但不切断流。所有隧道的栈共享一份进程预算，约束的是栈承诺的内存，不是 RSS。各注册表另行限制活动隧道数（见规模）。
 - **DNS fork 共享（偏离）。** DNS fork runtime 通常拥有全新的协议状态；WireGuard 则与业务 runtime 共用隧道（该 plane 的注册表），因为第二个会话会把它顶掉。runtime 关闭只终止它自己打开的流（`RuntimeClosed`）。
 - **Reserved 字节。** WARP 风格的 reserved 字节在加密之后写入每个出站数据报的第 1–3 字节，并在解密之前对每个入站数据报清零；Noise MAC 从不覆盖它们。
 - **Allowed IPs（单 peer）。** 拨号或 UDP 关联的目标若在 `wg_allowed_ips` 之外（或所在地址族没有隧道地址），会在发出任何包之前被拒绝；之后对其他不被允许目的地的 UDP 发送是 `Policy` 拒绝；源地址在其之外的入站 inner 包在进入栈之前被丢弃。列表被聚合为有序、不相交的网络并用二分查找。目标始终是数字地址，目标域名不会在远端解析。Allowed IPs 不用于在多个 peer 之间选择，因为 peer 只有一个。
 - **Endpoint。** 所有解析出的地址都是候选（地址族交替；双栈 IPv6 socket 以映射地址承载 IPv4 peer）。会话建立之前 initiation 在 1 秒与再过 2 秒后重发（刻意偏离 boringtun 首次重试在 5 秒，使一个丢失的数据报不会让 3 秒拨号失败），每次发往下一个候选，之后沿用 boringtun 的 5 秒节奏。握手尝试超时会让下一次获取重新解析域名。来自新源地址并通过认证的数据报会移动 outer endpoint（roaming）；cookie reply 不算认证。
 - **UDP。** 每个已准备的 source 一个栈 socket，服务所有目的地（`MultiTargetTransport`）；收到的数据报复制进容量 256 的有界队列，溢出按 socket 缓冲区语义丢弃。confirmed 发送只有在 owner 把数据报交给 socket 之后才完成。
-- **错误归因。** 对 SYN 的 inner RST 或 ICMP unreachable，以及 allowed IPs 之外或所属 IP 族没有隧道地址的目标（TCP 拨号或打开 UDP 关联，在任何握手之前拒绝），是目标失败。SYN 超时仅当对端在拨号期间送达过其他 inner 包时才是目标失败，否则保持为无类型超时，Score 按节点保守处理。握手预算耗尽的等待者得到节点失败，同一次尝试上的等待者共享它，但隧道本身不失败；存在流时 boringtun 会话过期以及 owner 任务意外结束，会让隧道对所有等待者失败一次（同一个共享节点失败事件）。认证失败的数据报被静默丢弃（没有失败阈值：源地址可伪造）。本地耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是 `Capacity` 拒绝。所有者关闭隧道（runtime 关闭、设置替换、进程关闭）时，流以 `RuntimeClosed` 失败，它不是节点失败。handler 自身不报告 Score 或健康。
+- **错误归因。** 对 SYN 的 inner RST 或 ICMP unreachable，以及 allowed IPs 之外或所属 IP 族没有隧道地址的目标（TCP 拨号或打开 UDP 关联，在任何握手之前拒绝），是目标失败。SYN 超时仅当对端在拨号期间送达过其他 inner 包时才是目标失败，否则保持为无类型超时，Score 按节点保守处理。握手预算耗尽的等待者得到节点失败，同一次尝试上的等待者共享它，但隧道本身不失败；存在流时 boringtun 会话过期以及 隧道驱动意外结束，会让隧道对所有等待者失败一次（同一个共享节点失败事件）。认证失败的数据报被静默丢弃（没有失败阈值：源地址可伪造）。本地耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是 `Capacity` 拒绝。所有者关闭隧道（runtime 关闭、设置替换、进程关闭）时，流以 `RuntimeClosed` 失败，它不是节点失败。handler 自身不报告 Score 或健康。
 
 ## 验证
 
@@ -500,7 +502,7 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 | IP | Endpoint 模式：无分片与重组（分片被丢弃，超长 UDP 为 `TooLarge`），不生成 ICMP。透明模式在 `FragmentLimits` 内重组并保留 IP ECN，对 UDP 回复分片，至多 64 KiB。发送不带 IPv4 选项。 |
 | TCP | listen/accept 仅在透明模式，供配置 XDP/TUN 使用；accepted-flow keepalive 可选。默认 BBRv3（`draft-ietf-ccwg-bbr-07`，不含 ECN），可选启用 CUBIC；无 urgent-data API、TCP Fast Open、ECN 协商或 PLPMTUD；忽略未知 option，畸形长度终止解析。 |
 | 接收 | 每流最多 32 个乱序区间；WireGuard 的 owner 每轮最多接收 4 批 `recvmmsg`，多次持锁期间产生的 ACK 可以合并。 |
-| 规模 | 空闲的已建立流约占 1.4 KiB 堆（无 chunk）。每条隧道允许 4096 个流，每条被接纳的 TCP 流从进程预算预留约 33 KiB 的 floor。预算份额默认 256 MiB；在 honk 中取内存的八分之一，并限制在 64 MiB..4 GiB。所有隧道的栈共同使用这份预算。64 MiB / 256 MiB / 1 GiB 下仅 floor 约可容纳 2,000 / 8,000 / 32,000 条流。活动隧道数受固定开销限制，为 `share / 4 MiB`，夹在 1..128。`max_flows` 统计 UDP 关联。每条隧道一把锁、一个 owner 任务，因此单条隧道受限于一个核。 |
+| 规模 | 空闲的已建立流约占 1.4 KiB 堆（无 chunk）。每条隧道允许 4096 个流，每条被接纳的 TCP 流从进程预算预留约 33 KiB 的 floor。预算份额默认 256 MiB；在 honk 中取内存的八分之一，并限制在 64 MiB..4 GiB。所有隧道的栈共同使用这份预算。64 MiB / 256 MiB / 1 GiB 下仅 floor 约可容纳 2,000 / 8,000 / 32,000 条流。活动隧道数受固定开销限制，为 `share / 4 MiB`，夹在 1..128。`max_flows` 统计 UDP 关联。每条隧道一把锁、一个 隧道驱动，因此单条隧道受限于一个核。 |
 | WireGuard | 每条隧道恰好一个 peer；无入站连接；IPv4 与 IPv6 各自需要配置隧道地址。endpoint 域名只在握手尝试超时后的下一次获取时重新解析，已有会话时端点集合不变。每个 control plane 每个（密钥对，端点）只有一条隧道；不带 runtime 的拨号共用一个单独的进程级 registry。每个 registry 的活动隧道最多 `share / 4 MiB` 条（1..128，见规模）。共享密钥对与端点的节点必须所有隧道设置一致，否则互相替换。主机名与 IP 字面量写法的同一端点是不同的隧道。内层 MTU 至多 65472，使外层数据报能装进一个 UDP 载荷。 |
 | 透明 | core packet 嵌入与 Linux XDP/TUN Endpoint 后端。暂不支持 netmap、Windows 或 Android/VpnService。TUN 支持 1–8 个队列及 checksum/TCP offload，socket HostFacts 只支持单队列。仅使用守护进程自建的非持久化 FD。Direct 新建出站 socket，使用新的操作与路由语义。第二阶段需要一次性 VM 验证 Linux 设备行为及 1/2/4/8 队列扩展性。 |
 | 验证 | 没有针对非 Linux TCP 实现的互通测试，没有 ARM 实测，也没有运行 `test-routing`/`test-netns` 虚拟机门槛。设计阈值在一台 x86-64 4-vCPU 虚拟机上以内核 WireGuard + 内核 TCP 为对照实测（不是设计里的同一外层引擎 + TUN 对照臂，且 honk 一侧多一跳本地中继）：G1–G4 通过，G5 下行公平性按中位数通过，G5 空闲内存（含驱动与中继状态约每流 4 KiB）未达到 1 KiB 目标；证据在 `bench` 分支的 `bench/netstack/results/` 下。 |
