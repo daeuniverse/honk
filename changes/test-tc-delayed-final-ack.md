@@ -1,3 +1,3 @@
-Internal
+Fixed
 
-- Exercise the IPv4 and IPv6 final ACK path after transparent TCP retirement in the kernel VM.
+- On the TC datapath, the last ACK of a proxied TCP connection that the client closes first no longer leaves through the WAN. honk now keeps the flow's map entries until the closing timeout (#631).

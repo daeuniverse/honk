@@ -279,7 +279,7 @@ Accepted TCP FD 在 tuple 路由、pin 或取得清理 authority 之前，必須
 
 Janitor 的收集階段在消耗 candidate budget 之前先排除 pinned TCP，並在 backend 寫所有權下再查一次當前 pin。child 的 socket storage 保留自己的證明，和 janitor 的狀態無關。退役只用 guard 擷取的 incarnation，不會去選 tuple 的後繼佔用者。
 
-I/O 完成後，joined retirement worker 持有已通過 admission 的 TCP 退役、socket、tracker/close completion 和出站統計 guard，即使等待方取消也不會丟所有權。它的 `FlowPin` 在同一個 backend 寫 guard 內釋放 local 和精確 native pin，然後才檢查外部 owner；釋放失敗就不能確認清理成功。admission 之前取消會同步 Drop native pin，實體 tuple 的回收交給原子 janitor，不聲稱已經確認。控制面的 `RetirementPort` 把 native Drop 錯誤發到當前 worker epoch 的 critical channel，並透過 joined worker handle 收回 hint receiver。Worker 和 janitor 在關閉 warning 之後仍會 join 已通過 admission 的工作，不執行 abort。
+I/O 完成後，joined retirement worker 持有已通過 admission 的 TCP 退役、socket、tracker/close completion 和出站統計 guard，即使等待方取消也不會丟所有權。它的 `FlowPin` 在同一個 backend 寫 guard 內釋放 local 和精確 native pin，然後才檢查外部 owner；釋放失敗就不能確認清理成功。已進入 closing 的流會保留 conn、redirect 和 handoff 項，讓對端最後的 ACK 仍能到達正在關閉的 socket；worker 在 12 秒後再次退役它，屆時尚未過期的交給 janitor。admission 之前取消會同步 Drop native pin，實體 tuple 的回收交給原子 janitor，不聲稱已經確認。控制面的 `RetirementPort` 把 native Drop 錯誤發到當前 worker epoch 的 critical channel，並透過 joined worker handle 收回 hint receiver。Worker 和 janitor 在關閉 warning 之後仍會 join 已通過 admission 的工作，不執行 abort。
 
 普通 UDP 只在冷 admission、非同步準備之前擷取一次驗證過的 `UdpFlowOwner`，裡面有 token 和可選的非零 kernel incarnation；這個 owner 貫穿 initializer、endpoint 和 tombstone。Ready enqueue 不會多查一次 backend。Token-zero UDP 只要任一埠是 53，以及畸形目的埠 53 的回退，都保持無狀態；源埠 53 的 transport 不是控制器 DNS，模型執行不聲稱有原生證明。Hint/janitor 請求真正刪除 conn 之後，只透過 tombstone 和 acknowledgement 退役匹配 client/destination/incarnation 的 endpoint，也包括 batch 出錯前已經完成的那部分刪除。只涉及輔助項、`Missing`、`Superseded`、外來 incarnation、無狀態 endpoint 或無身份 owner 的，都不授權退役。
 

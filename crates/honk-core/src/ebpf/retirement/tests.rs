@@ -277,6 +277,46 @@ fn token_zero_requires_legacy_ownership_or_exact_aborted_owner() {
 }
 
 #[test]
+fn closing_tcp_retirement_settles_without_deleting_its_entries() {
+    let conn = |state: TcpState| ConnState {
+        incarnation: 1,
+        state: state as u8,
+        ..Default::default()
+    };
+    let plan = |state: &ConnState, incarnation, handoff_incarnation| {
+        let handoff = RoutingHandoffEntry {
+            incarnation: handoff_incarnation,
+            ..Default::default()
+        };
+        let request = RetireRequest {
+            key: TuplesKey {
+                l4proto: 6,
+                ..Default::default()
+            },
+            kind: RetireKind::Tcp { incarnation },
+        };
+        let owners = Owners {
+            conn: Some(state),
+            handoff: Some(&handoff),
+            redirect: None,
+        };
+        plan_retirement(&request, &owners).map(|plan| {
+            (
+                plan.conn,
+                plan.handoff,
+                plan.outcome(RetireCounts::default()).settled(),
+            )
+        })
+    };
+    let closing = conn(TcpState::TcpStateClosing);
+    assert_eq!(plan(&closing, 1, 1), Ok((false, false, true)));
+    assert_eq!(plan(&closing, 2, 1), Err(Superseded));
+    assert_eq!(plan(&closing, 1, 2), Err(TokenMismatch));
+    let active = conn(TcpState::TcpStateActive);
+    assert_eq!(plan(&active, 1, 1), Ok((true, true, true)));
+}
+
+#[test]
 fn expiry_hint_checks_incarnation_and_strict_protocol_deadlines() {
     for (proto, decision, timeout) in [
         (

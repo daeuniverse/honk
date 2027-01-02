@@ -755,24 +755,7 @@ async fn close_and_retire(
         !handle.tcp_flow_pins.contains(key),
         "normal closure leaked local tuple pin"
     );
-    let backend = tokio::sync::RwLockReadGuard::map(handle.ebpf.read().await, |backend| {
-        backend.tc().unwrap()
-    });
-    ensure!(
-        backend.conn_state_lookup(key)?.is_none(),
-        "normal retirement retained conn"
-    );
-    ensure!(
-        backend.routing_handoff_lookup(key)?.is_none(),
-        "normal retirement retained handoff"
-    );
-    ensure!(
-        backend
-            .redirect_track_lookup(&RedirectTuple::from_tuples(key))?
-            .is_none(),
-        "normal retirement retained redirect"
-    );
-    Ok(())
+    assert_authority(key, incarnation).context("closing flow lost the entries its final ACK needs")
 }
 
 /// A real RST frees the client's tuple without waiting for TIME_WAIT, while the accepted

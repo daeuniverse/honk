@@ -3,7 +3,16 @@ use super::udp_endpoint::{EndpointRemoval, RemovalReason};
 use super::*;
 use crate::ebpf::{
     FlowExpiryHint, RETIRE_BATCH_CAPACITY, RetireKind, RetireOutcome, RetireRequest,
+    UdpDecisionCommitResult,
 };
+use std::collections::VecDeque;
+
+/// When a closing TCP flow is retired again: its kernel timeout plus room for a
+/// final ACK that refreshed it. Later refreshes are left to the janitor.
+const CLOSING_RETIRE_DELAY: Duration =
+    Duration::from_nanos(honk_ebpf_common::conn::TCP_CONN_STATE_CLOSING_TIMEOUT_NS + 2_000_000_000);
+/// One per redirect/handoff map entry; further flows are left to the janitor.
+const CLOSING_CAPACITY: usize = 65_536;
 
 pub(in crate::control) type RetirementWorker =
     tokio::task::JoinHandle<Option<mpsc::Receiver<FlowExpiryHint>>>;
@@ -139,10 +148,31 @@ struct Ingress {
     udp: Option<mpsc::Receiver<EndpointRemoval>>,
     tcp: Option<mpsc::Receiver<TcpRetirement>>,
     hints: Option<mpsc::Receiver<FlowExpiryHint>>,
+    /// Retired TCP flows still closing, in due order; dropped at worker exit.
+    closing: VecDeque<(tokio::time::Instant, FlowExpiryHint)>,
     fatal: mpsc::UnboundedSender<anyhow::Error>,
 }
 
 impl Ingress {
+    fn defer_closing(&mut self, flow: &TcpFlowGuard) {
+        if self.closing.len() < CLOSING_CAPACITY {
+            self.closing.push_back((
+                tokio::time::Instant::now() + CLOSING_RETIRE_DELAY,
+                FlowExpiryHint {
+                    key: flow.tuples,
+                    incarnation: flow.incarnation,
+                },
+            ));
+        }
+    }
+
+    fn closing_due(&mut self) -> Option<Retirement> {
+        let (_, hint) = self
+            .closing
+            .pop_front_if(|(due, _)| *due <= tokio::time::Instant::now())?;
+        Some(Retirement::Hint(hint))
+    }
+
     fn drained(&mut self) -> bool {
         if self
             .udp
@@ -182,6 +212,7 @@ impl Ingress {
             if self.drained() {
                 return None;
             }
+            let due = self.closing.front().map(|(due, _)| *due);
             return Some(tokio::select! {
                 biased;
                 removal = async { self.udp.as_mut().unwrap().recv().await }, if self.udp.is_some() => match removal {
@@ -195,6 +226,10 @@ impl Ingress {
                 hint = async { self.hints.as_mut().unwrap().recv().await }, if self.hints.is_some() => match hint {
                     Some(hint) => Retirement::Hint(hint),
                     None => { self.hints = None; self.hint_closed(); continue; }
+                },
+                () = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => match self.closing_due() {
+                    Some(hint) => hint,
+                    None => continue,
                 },
             });
         }
@@ -216,6 +251,11 @@ impl Ingress {
                 && let Some(hint) = self.hints.as_mut().and_then(|rx| rx.try_recv().ok())
             {
                 slots.push(Retirement::Hint(hint).into());
+            }
+            if slots.len() < RETIRE_BATCH_CAPACITY
+                && let Some(hint) = self.closing_due()
+            {
+                slots.push(hint.into());
             }
             if slots.len() == before {
                 break;
@@ -288,6 +328,7 @@ fn spawn_worker(
             udp: Some(remove_rx),
             tcp,
             hints,
+            closing: VecDeque::new(),
             fatal: fatal_tx.clone(),
         };
         let mut slots = Vec::with_capacity(RETIRE_BATCH_CAPACITY);
@@ -378,6 +419,11 @@ fn spawn_worker(
                 }
             }
             for slot in slots.drain(..) {
+                if let Retirement::Tcp(retirement) = &slot.job
+                    && slot.outcome == RetireOutcome::Done(UdpDecisionCommitResult::Applied)
+                {
+                    ingress.defer_closing(&retirement.flow);
+                }
                 slot.job.settle(slot.ok, slot.outcome, &udp_pool, &tracker);
             }
             requests.clear();
@@ -494,6 +540,7 @@ mod tests {
             udp: Some(udp_rx),
             tcp: Some(tcp_rx),
             hints: Some(hint_rx),
+            closing: VecDeque::new(),
             fatal,
         };
         drop(hint_tx);
@@ -660,6 +707,73 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
             0
         );
+        assert!(fatal_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_tcp_flow_keeps_its_entries_until_expiry() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (accepted, peer) = tokio::join!(
+            listener.accept(),
+            TcpStream::connect(listener.local_addr()?)
+        );
+        let (stream, _peer) = (accepted?.0, peer?);
+        let key = connection::build_tuples_key(
+            "203.0.113.2".parse()?,
+            443,
+            "192.0.2.1".parse()?,
+            50002,
+            6,
+        );
+        let mut mock = MockEbpfBackend::new();
+        mock.tcp_conn_state_store(
+            &key,
+            &ConnState {
+                state: TcpState::TcpStateClosing as u8,
+                incarnation: 73,
+                ..ConnState::default()
+            },
+        )?;
+        let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+            Arc::new(RwLock::new(Box::new(mock)));
+        let pool = Arc::new(UdpEndpointPool::new());
+        let pins = Arc::new(TcpFlowPins::default());
+        let port = Arc::new(RetirementPort::default());
+        let (_hint_tx, hint_rx) = mpsc::channel(1);
+        *port.hints.lock() = Some(hint_rx);
+        let flow = TcpFlowGuard::new(
+            stream,
+            key,
+            73,
+            Arc::clone(&pins),
+            Arc::new(ConnectionTracker::new()),
+            Arc::clone(&port),
+            TcpPin::Model,
+        );
+        let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
+        let worker = spawn_retirement_worker(
+            Arc::clone(&pool),
+            crate::control::TcKernelController::for_test(Arc::clone(&backend)),
+            Arc::new(ConnectionTracker::new()),
+            fatal_tx,
+            Arc::clone(&pins),
+            Arc::clone(&port),
+        );
+        let conn = async || {
+            let backend = backend.read().await;
+            backend.tc().unwrap().conn_state_lookup(&key)
+        };
+        tokio::time::pause();
+        assert!(flow.retire(RetireAck::default()).await);
+        assert!(!pins.contains(&key));
+        tokio::time::sleep(CLOSING_RETIRE_DELAY - Duration::from_secs(1)).await;
+        assert!(conn().await?.is_some());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(conn().await?.is_none());
+        port.sink.lock().take();
+        assert!(pool.shutdown().await.joined);
+        worker.await?;
         assert!(fatal_rx.try_recv().is_err());
         Ok(())
     }
