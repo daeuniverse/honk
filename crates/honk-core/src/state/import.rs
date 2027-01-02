@@ -109,7 +109,11 @@ enum ImportError {
 
 impl From<rusqlite::Error> for ImportError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error.sqlite_error().map_or(-1, |error| error.extended_code))
+        Self::Sqlite(
+            error
+                .sqlite_error()
+                .map_or(-1, |error| error.extended_code.get()),
+        )
     }
 }
 

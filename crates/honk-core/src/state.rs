@@ -757,7 +757,7 @@ fn path_error(target: Target, error: Errno) -> StateError {
 }
 
 pub(crate) fn log_sql(error: &rusqlite::Error) {
-    let code = error.sqlite_error().map(|error| error.extended_code);
+    let code = error.sqlite_error().map(|error| error.extended_code.get());
     tracing::debug!(sqlite_code = ?code, "state database operation failed");
 }
 
@@ -777,7 +777,7 @@ pub(crate) fn sql(error: rusqlite::Error) -> StateError {
 fn is_symlink_refusal(error: &rusqlite::Error) -> bool {
     error
         .sqlite_error()
-        .is_some_and(|error| error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK)
+        .is_some_and(|error| error.extended_code.get() == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK)
 }
 
 #[cfg(test)]

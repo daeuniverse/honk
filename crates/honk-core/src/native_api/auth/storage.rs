@@ -214,7 +214,7 @@ impl CredentialStore {
             }
             Err((error, _))
                 if error.sqlite_error().is_some_and(|error| {
-                    error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
                 }) =>
             {
                 Err(SetupError::AlreadyCompleted)
